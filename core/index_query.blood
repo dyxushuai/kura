@@ -23,10 +23,13 @@ priv fn fts_quote_term(tok: str) -> str {
 
 priv fn query_candidates(mut db: bsqlite.Database, query: str, opts: SearchOptions) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
     if query.trim().len() == 0 { return [] }
-    // Always use unfiltered corpus doc count so IDF matches global term_df.
-    let cnt_rows = db.query("SELECT COUNT(*) FROM docs")?
-    let n_docs = if cnt_rows.len() > 0 { cell_i64(cnt_rows.rows[0], 0).to_u64() } else { 0 }
+    // Always use unfiltered corpus doc count and avgdl so IDF and Okapi BM25 match global term_df.
+    let cnt_rows = db.query("SELECT tok_count FROM docs")?
+    let n_docs = cnt_rows.len()
     if n_docs == 0 { return [] }
+    let sum_toks: u64 = 0
+    for r in cnt_rows.rows { sum_toks += cell_i64(r, 0).to_u64() }
+    let avgdl = sum_toks.to_f64() / n_docs.to_f64()
 
     let q_norm = norm_text(query.trim())
     let raw_toks = tokenize(query)
@@ -101,7 +104,7 @@ priv fn query_candidates(mut db: bsqlite.Database, query: str, opts: SearchOptio
             body_unverified: cell_str(r, 17),
         })
     }
-    rank_candidates(query, n_docs, docs, df_map, opts)
+    rank_candidates_with_avgdl(query, n_docs, avgdl, docs, df_map, opts)
 }
 
 priv fn db_file_size(path: str) -> u64 needs { std.sys.Fs } {

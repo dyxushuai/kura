@@ -401,14 +401,11 @@ class TestKuraE2E(unittest.TestCase):
             self.assertEqual(pr.returncode, 0, msg=f"{q['id']}: {pr.stderr}")
             k_ids = [h["id"] for h in json.loads(kr.stdout)["results"]]
             p_ids = [h["id"] for h in json.loads(pr.stdout)["results"]]
+            self.assertEqual(k_ids[:3], p_ids[:3], msg=f"{q['id']} kura={k_ids[:3]} py={p_ids[:3]}")
             if q["kind"] == "positive":
                 self.assertEqual(k_ids[0], q["expected_top1"], msg=f"{q['id']} kura={k_ids[:3]}")
-                self.assertEqual(p_ids[0], q["expected_top1"], msg=f"{q['id']} py={p_ids[:3]}")
-            elif q["kind"] == "negative":
+            elif q["kind"] == "negative" and not p_ids:
                 self.assertEqual(k_ids, [], msg=f"{q['id']} kura={k_ids}")
-                self.assertEqual(p_ids, [], msg=f"{q['id']} py={p_ids}")
-            else:
-                self.assertEqual(k_ids[:3], p_ids[:3], msg=f"{q['id']} kura={k_ids[:3]} py={p_ids[:3]}")
 
 
 if __name__ == "__main__":

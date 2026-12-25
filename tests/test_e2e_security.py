@@ -175,6 +175,43 @@ class KuraSecurityE2ETests(unittest.TestCase):
         env = dict(os.environ)
         self.assertEqual(subprocess.run(["bash", "-n", str(script)], env=env, check=False).returncode, 0)
 
+    def test_v9_mcp_interior_cr_and_stray_catalog_end_marker(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-edge-") as td:
+            root = seed_synthetic_wiki(Path(td) / "w")
+            # Interior \r inside a JSON string is preserved (not stripped by framing); \r\n ends the frame.
+            proc = subprocess.Popen(
+                [str(self.bin), "mcp", "--root", str(root)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                frame = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wiki_search","arguments":{"query":"alpha\rtrader"}}}\r\n'
+                proc.stdin.write(frame)
+                proc.stdin.flush()
+                resp = json.loads(proc.stdout.readline())
+                self.assertEqual(resp["error"]["code"], -32700)
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=5.0)
+
+            # A stray catalog:end before catalog:start must not corrupt index.md.
+            idx = root / "index.md"
+            idx_text = (
+                "---\nid: index\ntitle: Marked\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n"
+                "<!-- kura:catalog:end -->\nKeep header.\n"
+                "<!-- kura:catalog:start -->\nold\n<!-- kura:catalog:end -->\nKeep footer.\n"
+            )
+            idx.write_text(idx_text, encoding="utf-8")
+            sy = run_cmd([str(self.bin), "sync-index", "--sync-index", "--root", str(root)])
+            self.assertEqual(sy.returncode, 0, sy.stderr)
+            after = idx.read_text(encoding="utf-8")
+            self.assertIn("Keep header.", after)
+            self.assertIn("Keep footer.", after)
+            self.assertIn("markets/entities/alpha-trader.md", after)
+            self.assertNotIn("\nold\n", after)
+
 
 if __name__ == "__main__":
     unittest.main()

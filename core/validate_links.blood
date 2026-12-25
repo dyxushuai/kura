@@ -17,33 +17,17 @@ pub fn is_domain_name(name: str) -> bool {
 
 pub fn is_valid_kind(s: str) -> bool {
     match s {
-        "index" => true,
-        "entity" => true,
-        "concept" => true,
-        "case" => true,
-        "note" => true,
-        "reference" => true,
-        _ => false,
+        "index" => true, "entity" => true, "concept" => true,
+        "case" => true, "note" => true, "reference" => true, _ => false,
     }
 }
 
 pub fn is_valid_status(s: str) -> bool {
-    match s {
-        "draft" => true,
-        "active" => true,
-        "stale" => true,
-        "superseded" => true,
-        _ => false,
-    }
+    match s { "draft" => true, "active" => true, "stale" => true, "superseded" => true, _ => false }
 }
 
 pub fn is_valid_confidence(s: str) -> bool {
-    match s {
-        "low" => true,
-        "medium" => true,
-        "high" => true,
-        _ => false,
-    }
+    match s { "low" => true, "medium" => true, "high" => true, _ => false }
 }
 
 pub fn is_kebab_md(name: str) -> bool {

@@ -1,0 +1,94 @@
+namespace kura_core
+
+priv fn mk_doc(
+    doc_id: str,
+    domain: str,
+    status: str,
+    confidence: str,
+    move wallets: Vec<str>,
+    title: str,
+    move body_toks: Vec<str>,
+) -> DocRecord {
+    DocRecord {
+        doc_id: doc_id.clone(),
+        path: "${domain}/${doc_id}.md",
+        title: title.clone(),
+        kind: "note",
+        domain: domain.clone(),
+        status: status.clone(),
+        confidence: confidence.clone(),
+        event_date: "",
+        observed_at: "2026-12-25",
+        tags: [],
+        aliases: [],
+        wallets,
+        title_toks: tokenize(title),
+        meta_toks: [],
+        body_toks,
+        unverified_toks: [],
+        body_verified: "Sample snippet line.",
+        body_unverified: "",
+    }
+}
+
+test "lucene_idf clamps df above n_docs" {
+    let clamped = lucene_idf(5, 10)
+    let equal = lucene_idf(5, 5)
+    assert clamped == equal
+    assert lucene_idf(10, 1) > lucene_idf(10, 8)
+}
+
+test "okapi_bm25_tiebreak rewards rare terms and handles zero avgdl" {
+    let t_tf: Map<str, u64> = Map.new()
+    let m_tf: Map<str, u64> = Map.new()
+    let b_rare: Map<str, u64> = Map.new()
+    b_rare.insert("alpha", 2)
+    let b_common: Map<str, u64> = Map.new()
+    b_common.insert("beta", 2)
+    let u_tf: Map<str, u64> = Map.new()
+
+    let df_map: Map<str, u64> = Map.new()
+    df_map.insert("alpha", 1)
+    df_map.insert("beta", 9)
+
+    assert okapi_bm25_tiebreak(t_tf, m_tf, b_rare, u_tf, ["alpha"], 10, df_map, 10, 0.0) == 0.0
+    let s_rare = okapi_bm25_tiebreak(t_tf, m_tf, b_rare, u_tf, ["alpha"], 10, df_map, 10, 10.0)
+    let s_common = okapi_bm25_tiebreak(t_tf, m_tf, b_common, u_tf, ["beta"], 10, df_map, 10, 10.0)
+    assert s_rare > s_common
+}
+
+test "rank_candidates filters before averaging, prefers longest hex wallet, and weights status" {
+    let full_w = "0xabcdef1234567890abcdef1234567890abcdef12"
+    let d_act = mk_doc("act-doc", "markets", "active", "high", [full_w.clone()], "Signal", ["alpha", "beta"])
+    let d_sup = mk_doc("sup-doc", "markets", "superseded", "low", [], "Signal", ["alpha", "beta"])
+    let d_sys = mk_doc("sys-doc", "systems", "active", "high", [], "Signal", ["alpha", "beta"])
+    let df_map: Map<str, u64> = Map.new()
+    df_map.insert("alpha", 2)
+    df_map.insert("beta", 2)
+
+    // Domain and active_only filtering exclude d_sup and d_sys.
+    let h_dom = rank_candidates("alpha beta", 3, [d_act, d_sup, d_sys], df_map, SearchOptions { domain: "markets", active_only: true })
+    assert h_dom.len() == 1 && h_dom[0].id == "act-doc"
+
+    // Full 42-char wallet query must trigger strong "wallet" reason (not "wallet-short").
+    let d_w = mk_doc("wallet-doc", "markets", "active", "high", [full_w.clone()], "Wallet", [])
+    let h_w = rank_candidates(full_w, 1, [d_w], df_map, SearchOptions {})
+    assert h_w.len() == 1 && h_w[0].reasons.contains("wallet")
+
+    // Active high-confidence doc outranks superseded low-confidence doc on identical terms.
+    let d1 = mk_doc("hi", "notes", "active", "high", [], "Note", ["alpha"])
+    let d2 = mk_doc("lo", "notes", "superseded", "low", [], "Note", ["alpha"])
+    let h_sw = rank_candidates("alpha", 10, [d1, d2], df_map, SearchOptions { min_score: 0.1 })
+    assert h_sw.len() == 2 && h_sw[0].id == "hi" && h_sw[0].score > h_sw[1].score
+}
+
+test "rank_candidates enforces multi-concept coverage gating" {
+    let d_partial = mk_doc("partial", "notes", "active", "high", [], "Alpha", ["alpha"])
+    let df_map: Map<str, u64> = Map.new()
+    df_map.insert("alpha", 1)
+    df_map.insert("gamma", 1)
+    df_map.insert("delta", 1)
+    // Matching only 1 of 3 equally rare concepts must be dropped.
+    let hits = rank_candidates("alpha gamma delta", 5, [d_partial], df_map, SearchOptions {})
+    assert hits.len() == 0
+}

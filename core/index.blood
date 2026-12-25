@@ -1,7 +1,7 @@
 /// Incremental pure-Blood SQLite FTS5 index schema and sync backed by pkg/bsqlite.
 namespace kura_core
 
-pub const INDEX_SCHEMA_VERSION: str = "2"
+pub const INDEX_SCHEMA_VERSION: str = "3"
 
 @derive(Copy)
 pub struct IndexOptions { pub rebuild: bool = false, pub in_memory: bool = false, pub optimize: bool = false }
@@ -93,7 +93,7 @@ priv fn split_spaces(s: str) -> Vec<str> {
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, inode INTEGER NOT NULL, size_bytes INTEGER NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL, domain TEXT NOT NULL, status TEXT NOT NULL, confidence TEXT NOT NULL, event_date TEXT NOT NULL, observed_at TEXT NOT NULL, updated TEXT NOT NULL, tags_json TEXT NOT NULL, aliases_json TEXT NOT NULL, wallets_json TEXT NOT NULL, title_toks TEXT NOT NULL, meta_toks TEXT NOT NULL, body_toks TEXT NOT NULL, unverified_toks TEXT NOT NULL, body_verified TEXT NOT NULL, body_unverified TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, inode INTEGER NOT NULL, size_bytes INTEGER NOT NULL, tok_count INTEGER NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL, domain TEXT NOT NULL, status TEXT NOT NULL, confidence TEXT NOT NULL, event_date TEXT NOT NULL, observed_at TEXT NOT NULL, updated TEXT NOT NULL, tags_json TEXT NOT NULL, aliases_json TEXT NOT NULL, wallets_json TEXT NOT NULL, title_toks TEXT NOT NULL, meta_toks TEXT NOT NULL, body_toks TEXT NOT NULL, unverified_toks TEXT NOT NULL, body_verified TEXT NOT NULL, body_unverified TEXT NOT NULL)")?
     let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(title_toks, meta_toks, body_toks, unverified_toks, content='docs', content_rowid='id')")?
     let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN INSERT INTO docs_fts(rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES (new.id, new.title_toks, new.meta_toks, new.body_toks, new.unverified_toks); END")?
     let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN INSERT INTO docs_fts(docs_fts, rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES ('delete', old.id, old.title_toks, old.meta_toks, old.body_toks, old.unverified_toks); END")?
@@ -234,6 +234,7 @@ priv fn parse_scanned_doc(sf: ScannedFile) -> Option<ParsedDoc> needs { std.sys.
     let meta_buf = std.bytes.Bytes.new()
     for a in aliases { meta_buf.push_str(a); meta_buf.push_byte(32u8) }
     for tg in tags { meta_buf.push_str(tg); meta_buf.push_byte(32u8) }
+    for d in extract_iso_dates(doc_id) { meta_buf.push_str(d); meta_buf.push_byte(32u8) }
     meta_buf.push_str(doc_id.replace("-", " "))
     meta_buf.push_byte(32u8)
     if ev_date.len() > 0 { meta_buf.push_str(ev_date) }
@@ -255,10 +256,12 @@ priv fn parse_scanned_doc(sf: ScannedFile) -> Option<ParsedDoc> needs { std.sys.
 
 priv fn insert_parsed_doc(mut db: bsqlite.Database, pd: ParsedDoc) needs { std.sys.Fs } fails { bsqlite.Error } {
     delete_doc_by_id(mut db, pd.doc_id)?
+    let tok_count = (pd.t_toks.len() + pd.m_toks.len() + pd.b_toks.len() + pd.u_toks.len()).to_i64()
     let ins_p: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(pd.doc_id), bsqlite.OwnedVal.text(pd.rel),
         bsqlite.OwnedVal.Int(pd.mtime_ns), bsqlite.OwnedVal.Int(pd.ctime_ns),
         bsqlite.OwnedVal.Int(pd.inode), bsqlite.OwnedVal.Int(pd.size_bytes),
+        bsqlite.OwnedVal.Int(tok_count),
         bsqlite.OwnedVal.text(pd.title), bsqlite.OwnedVal.text(pd.kind),
         bsqlite.OwnedVal.text(pd.domain), bsqlite.OwnedVal.text(pd.status),
         bsqlite.OwnedVal.text(pd.confidence), bsqlite.OwnedVal.text(pd.event_date),
@@ -272,7 +275,7 @@ priv fn insert_parsed_doc(mut db: bsqlite.Database, pd: ParsedDoc) needs { std.s
         bsqlite.OwnedVal.text(std.text.join(pd.u_toks, " ")),
         bsqlite.OwnedVal.text(pd.body_ver), bsqlite.OwnedVal.text(pd.body_unver),
     ]
-    let _ = db.exec_params("INSERT INTO docs(doc_id, path, mtime_ns, ctime_ns, inode, size_bytes, title, kind, domain, status, confidence, event_date, observed_at, updated, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ins_p.view_of())?
+    let _ = db.exec_params("INSERT INTO docs(doc_id, path, mtime_ns, ctime_ns, inode, size_bytes, tok_count, title, kind, domain, status, confidence, event_date, observed_at, updated, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ins_p.view_of())?
     for w in pd.wallets {
         let wp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(w), bsqlite.OwnedVal.text(pd.doc_id)]
         let _ = db.exec_params("INSERT OR IGNORE INTO doc_wallets(wallet, doc_id) VALUES (?, ?)", wp.view_of())?

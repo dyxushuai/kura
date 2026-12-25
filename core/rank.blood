@@ -155,7 +155,38 @@ priv fn round3(x: f64) -> f64 {
     scaled.to_f64() / 1000.0
 }
 
-priv fn extract_iso_dates(text: str) -> Vec<str> {
+pub fn okapi_bm25_tiebreak(
+    t_tf: Map<str, u64>,
+    m_tf: Map<str, u64>,
+    b_tf: Map<str, u64>,
+    u_tf: Map<str, u64>,
+    q_terms: Vec<str>,
+    n_docs: u64,
+    df_map: Map<str, u64>,
+    doc_len: u64,
+    avgdl: f64,
+) -> f64 {
+    if avgdl <= 0.0 || n_docs == 0 { return 0.0 }
+    let norm = 1.2 * (0.25 + 0.75 * (doc_len.to_f64() / avgdl))
+    let s: f64 = 0.0
+    for q in q_terms {
+        let df = df_map.get(q) ?? 0
+        if df == 0 { continue }
+        let df_c = if df > n_docs { n_docs } else { df }
+        let ratio = ((n_docs - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)
+        let idf = if ratio > 1.0 { std.f64.ln(ratio) } else { 0.000001 }
+        let f = 3.0 * (t_tf.get(q) ?? 0).to_f64()
+            + 2.5 * (m_tf.get(q) ?? 0).to_f64()
+            + 1.0 * (b_tf.get(q) ?? 0).to_f64()
+            + 0.15 * (u_tf.get(q) ?? 0).to_f64()
+        if f > 0.0 {
+            s += idf * (f * 2.2) / (f + norm)
+        }
+    }
+    s
+}
+
+pub fn extract_iso_dates(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let b: [u8] = text
     let i: u64 = 0
@@ -171,9 +202,10 @@ priv fn extract_iso_dates(text: str) -> Vec<str> {
     out
 }
 
-pub fn rank_candidates(
+pub fn rank_candidates_with_avgdl(
     query: str,
     n_docs: u64,
+    avgdl: f64,
     candidates: Vec<DocRecord>,
     df_map: Map<str, u64>,
     opts: SearchOptions,
@@ -190,11 +222,13 @@ pub fn rank_candidates(
         if w > prev { q_w_map.insert(tok.clone(), w) }
     }
     let q_weights: Vec<(str, f64)> = []
+    let q_terms: Vec<str> = []
     let high_q: Vec<str> = []
     let q_hex: Vec<str> = []
     for k in q_w_map.keys_view() {
         let w = q_w_map.get(k) ?? 0.35
         q_weights.push((k.clone(), w))
+        q_terms.push(k.clone())
         if is_high_signal_token(k) { high_q.push(k.clone()) }
         if is_hex_tok_ge8(k) { q_hex.push(k.clone()) }
     }
@@ -323,7 +357,9 @@ pub fn rank_candidates(
         let (ms, mh) = bm25_plus(m_tf, q_weights, idf_map, avg_m, 0.25)
         let (bs, bh) = bm25_plus(b_tf, q_weights, idf_map, avg_b, 0.75)
         let (us, uh) = bm25_plus(u_tf, q_weights, idf_map, avg_u, 0.75)
+        let doc_len = doc.title_toks.len() + doc.meta_toks.len() + doc.body_toks.len() + doc.unverified_toks.len()
         score += 3.0 * ts + 2.5 * ms + 1.0 * bs + 0.15 * us
+        score += 0.15 * okapi_bm25_tiebreak(t_tf, m_tf, b_tf, u_tf, q_terms, n_docs, df_map, doc_len, avgdl)
         let tot_h = th + mh + bh + uh
         if tot_h > 0 { reasons.push("fts5(t=${th},m=${mh},b=${bh},u=${uh})") }
 
@@ -409,4 +445,20 @@ pub fn rank_candidates(
         })
     }
     out
+}
+
+pub fn rank_candidates(
+    query: str,
+    n_docs: u64,
+    candidates: Vec<DocRecord>,
+    df_map: Map<str, u64>,
+    opts: SearchOptions,
+) -> Vec<SearchHit> {
+    if candidates.len() == 0 { return [] }
+    let sum_all: u64 = 0
+    for d in candidates {
+        sum_all += d.title_toks.len() + d.meta_toks.len() + d.body_toks.len() + d.unverified_toks.len()
+    }
+    let avgdl = sum_all.to_f64() / candidates.len().to_f64()
+    rank_candidates_with_avgdl(query, n_docs, avgdl, candidates, df_map, opts)
 }
