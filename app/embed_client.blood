@@ -163,7 +163,10 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     let doc_n: u64 = 0
     if norm_kind == "all" || norm_kind == "mem" {
         match sync_one_kind(root, "mem", url) {
-            .Ok(n) => mem_n = n,
+            .Ok(n) => {
+                mem_n = n
+                let _ = kura_core.gc_vectors(root, "mem")
+            },
             .Err(m) => {
                 let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
                 return EmbedSyncResult { ok: false, kind: norm_kind, synced: mem_n, mem_synced: mem_n, doc_synced: 0, elapsed_ms: dt, err: m }
@@ -172,7 +175,10 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     }
     if norm_kind == "all" || norm_kind == "doc" {
         match sync_one_kind(root, "doc", url) {
-            .Ok(n) => doc_n = n,
+            .Ok(n) => {
+                doc_n = n
+                let _ = kura_core.gc_vectors(root, "doc")
+            },
             .Err(m) => {
                 let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
                 return EmbedSyncResult { ok: false, kind: norm_kind, synced: mem_n + doc_n, mem_synced: mem_n, doc_synced: doc_n, elapsed_ms: dt, err: m }
@@ -200,6 +206,134 @@ pub fn embed_saved_memory_if_enabled(root: str, mem_id: str)
                 content_sha: m.sha256,
                 vec: vecs[0].clone(),
             }])
+        }
+    }
+}
+
+priv fn strip_md_link_targets_for_embed(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == 93u8 && i + 1 < b.len && b[i + 1] == 40u8 {
+            let j = i + 2
+            while j < b.len && b[j] != 41u8 && b[j] != 10u8 { j += 1 }
+            if j < b.len && b[j] == 41u8 {
+                out.push_byte(93u8)
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn embed_written_page_if_enabled(root: str, page_id: str)
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    let url = KuraEmbedder.resolve_url("")
+    if url.len() == 0 { return }
+    let r = kura_core.read_page(root, page_id)
+    if !r.ok || !kura_core.is_domain_rel(r.path) { return }
+    let .Some(fm) = kura_core.parse_frontmatter(r.content).fm else { return }
+    let did = fm.get_str("id") ?? kura_core.file_stem_md(r.path)
+    let title = fm.get_str("title") ?? kura_core.file_stem_md(r.path)
+    let clean_body = strip_md_link_targets_for_embed(kura_core.strip_fenced_code(fm.body))
+    let (bv, bu) = kura_core.split_verified_body(clean_body)
+    let body = if bv.trim().len() > 0 { bv } else { bu }
+    let text = if body.trim().len() > 0 { "${title}\n${body}" } else { title }
+    let sha = kura_core.sha256_hex(text)
+    if KuraEmbedder.embed_batch(url, [text]) is .Ok(vecs) {
+        if vecs.len() == 1 {
+            let _ = kura_core.upsert_vector_batch(root, "doc", [kura_core.VectorUpsertEntry {
+                item_id: did,
+                content_sha: sha,
+                vec: vecs[0].clone(),
+            }])
+        }
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct McpHookArgs {
+    dry_run: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct McpHookParams {
+    name: Option<str> = .None,
+    arguments: Option<McpHookArgs> = .None,
+}
+
+@derive(std.Json)
+priv struct McpHookReq {
+    method: Option<str> = .None,
+    params: Option<McpHookParams> = .None,
+}
+
+@derive(std.Json)
+priv struct McpHookTextItem {
+    text: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpHookResult {
+    content: Option<Vec<McpHookTextItem>> = .None,
+    isError: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct McpHookResp {
+    result: Option<McpHookResult> = .None,
+}
+
+@derive(std.Json)
+priv struct McpHookPayload {
+    status: Option<str> = .None,
+    ok: Option<bool> = .None,
+    id: Option<str> = .None,
+    path: Option<str> = .None,
+    memory_id: Option<str> = .None,
+    wiki_page_id: Option<str> = .None,
+    wiki_path: Option<str> = .None,
+    dry_run: Option<bool> = .None,
+}
+
+pub fn post_mcp_embed_hook(root: str, raw_req: [u8], reply_json: str)
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    if KuraEmbedder.resolve_url("").len() == 0 { return }
+    let .Ok(req) = (try { std.json.decode_bytes<McpHookReq>(raw_req)? }) else { return }
+    if (req.method ?? "") != "tools/call" { return }
+    let .Some(p) = req.params else { return }
+    let tname = p.name ?? ""
+    if tname != "memory_save" && tname != "wiki_write" && tname != "memory_promote" { return }
+    if p.arguments is .Some(a) {
+        if (a.dry_run ?? false) { return }
+    }
+    let .Ok(resp) = (try { std.json.decode<McpHookResp>(reply_json)? }) else { return }
+    let .Some(res) = resp.result else { return }
+    if (res.isError ?? false) { return }
+    let .Some(items) = res.content else { return }
+    if items.len() == 0 { return }
+    let .Some(inner) = items[0].text else { return }
+    let .Ok(pay) = (try { std.json.decode<McpHookPayload>(inner)? }) else { return }
+    if (pay.dry_run ?? false) { return }
+    if tname == "memory_save" {
+        if (pay.status ?? "") == "ok" {
+            if pay.id is .Some(mid) { embed_saved_memory_if_enabled(root, mid) }
+        }
+    } else if tname == "wiki_write" {
+        if (pay.status ?? "") == "ok" {
+            if pay.path is .Some(wp) { embed_written_page_if_enabled(root, wp) }
+        }
+    } else if tname == "memory_promote" {
+        if (pay.ok ?? false) {
+            if pay.memory_id is .Some(mid) { embed_saved_memory_if_enabled(root, mid) }
+            let wtarget = pay.wiki_page_id ?? (pay.wiki_path ?? "")
+            if wtarget.len() > 0 { embed_written_page_if_enabled(root, wtarget) }
         }
     }
 }

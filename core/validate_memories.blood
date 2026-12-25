@@ -1,0 +1,138 @@
+/// L1 memories/ schema, canonical bucket path, byte limit, temporal, and target validator.
+namespace kura_core
+
+priv fn walk_memories_tree(
+    root: str,
+    rel_dir: str,
+    mut files: Vec<str>,
+    mut symlinks: Vec<str>,
+    mut hidden_dirs: Vec<str>,
+) needs { std.sys.Fs } {
+    let abs = join_rel(root, rel_dir)
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        let next_rel = join_rel(rel_dir, entry.name)
+        if entry.kind is .Symlink {
+            symlinks.push(next_rel)
+        } else if entry.kind is .Dir {
+            if entry.name.starts_with(".") {
+                hidden_dirs.push(next_rel)
+                continue
+            }
+            walk_memories_tree(root, next_rel, mut files, mut symlinks, mut hidden_dirs)
+        } else if entry.kind is .File {
+            files.push(next_rel)
+        }
+    }
+}
+
+pub fn validate_memories_at(
+    root: str,
+    max_days: i64,
+    wiki_status_by_id: Map<str, str>,
+    mut errors: Vec<str>,
+    mut warnings: Vec<str>,
+) -> u64 needs { std.sys.Fs } {
+    let mem_root = join_rel(root, "memories")
+    if !fs_exists(mem_root) { return 0 }
+    if has_symlink_component(root, "memories") {
+        errors.push("memories: symlink component rejected")
+        return 0
+    }
+    let files: Vec<str> = []
+    let symlinks: Vec<str> = []
+    let hidden_dirs: Vec<str> = []
+    walk_memories_tree(root, "memories", mut files, mut symlinks, mut hidden_dirs)
+    symlinks.sort()
+    hidden_dirs.sort()
+    files.sort()
+    for sl in symlinks {
+        errors.push("${sl}: symlink rejected in memories/")
+    }
+    for hd in hidden_dirs {
+        errors.push("${hd}: hidden directory rejected in memories/")
+    }
+
+    let mem_id_to_rel: Map<str, str> = Map.new()
+    let sup_refs: Vec<(str, str, str)> = []
+    let mem_count: u64 = 0
+
+    for rel in files {
+        if rel == "memories/.gitkeep" { continue }
+        let leaf = path_leaf(rel)
+        if leaf.starts_with(".") || !rel.ends_with(".md") {
+            errors.push("${rel}: unexpected non-markdown or hidden file in memories/")
+            continue
+        }
+        mem_count += 1
+        if has_symlink_component(root, rel) || !is_regular_file_nofollow(root, rel) {
+            errors.push("${rel}: symlink or non-regular file rejected in memories/")
+            continue
+        }
+        let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch {
+            std.sys.IoError { .. } => { errors.push("${rel}: unreadable file"); continue },
+        }
+        let .Ok(txt) = (try std.text.from_utf8_slice(raw.view_of())) else {
+            errors.push("${rel}: invalid UTF-8")
+            continue
+        }
+        let sha = sha256_hex(raw.view_of())
+        let rec = match parse_memory_markdown(rel, txt, sha) {
+            .Ok(r) => r,
+            .Err(msg) => { errors.push(msg); continue },
+        }
+
+        let stem = file_stem_md(rel)
+        if rec.id != stem {
+            errors.push("${rel}: memory id '${rec.id}' does not match filename stem '${stem}'")
+        }
+        match mem_id_to_rel.lookup(rec.id) {
+            .Some(prev) => errors.push("${rel}: duplicate memory id '${rec.id}' (already used by ${prev})"),
+            .None => mem_id_to_rel.insert(rec.id.clone(), rel.clone()),
+        }
+        if parse_scope(rec.scope) is .Ok(scope_val) {
+            let exp_rel = join_rel(scope_bucket_rel(scope_val), "${rec.id}.md")
+            if rel != exp_rel {
+                errors.push("${rel}: non-canonical bucket path (expected '${exp_rel}')")
+            }
+        }
+        let cap = if rec.kind == "wiki_pointer" { MAX_POINTER_BYTES } else { MAX_MEMORY_BYTES }
+        if rec.text.len() > cap {
+            errors.push("${rel}: memory text exceeds ${cap}-byte limit (${rec.text.len()} bytes)")
+        }
+        if validate_iso_date(rec.observed_at) is .Some(od) {
+            if od.to_epoch_days() > max_days {
+                errors.push("${rel}: observed_at date '${rec.observed_at}' is in the future")
+            }
+        }
+        if validate_iso_date(rec.updated) is .Some(ud) {
+            if ud.to_epoch_days() > max_days {
+                errors.push("${rel}: updated date '${rec.updated}' is in the future")
+            }
+        }
+        if (rec.state == "active" || rec.state == "candidate") && (rec.kind == "wiki_pointer" || rec.wiki_target.len() > 0) {
+            match wiki_status_by_id.lookup(rec.wiki_target) {
+                .None => errors.push("${rel}: wiki_target '${rec.wiki_target}' does not exist"),
+                .Some(wst) => {
+                    if wst == "superseded" {
+                        warnings.push("${rel}: wiki_target '${rec.wiki_target}' is superseded")
+                    }
+                },
+            }
+        }
+        if rec.superseded_by.len() > 0 {
+            if rec.superseded_by == rec.id {
+                errors.push("${rel}: 'superseded_by' cannot point to itself")
+            } else {
+                sup_refs.push((rel.clone(), rec.id.clone(), rec.superseded_by.clone()))
+            }
+        }
+    }
+
+    for sr in sup_refs {
+        if !mem_id_to_rel.contains(sr.2) {
+            errors.push("${sr.0}: superseded_by target '${sr.2}' does not exist")
+        }
+    }
+    mem_count
+}

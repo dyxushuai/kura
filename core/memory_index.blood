@@ -12,6 +12,7 @@ pub struct MemorySearchOptions {
     pub all_scopes: bool = false,
     pub top: u64 = 8,
     pub min_score: f64 = 0.5,
+    pub mode: str = "",
 }
 
 @derive(std.Json)
@@ -138,7 +139,7 @@ priv fn subtract_mem_df_for_path(mut db: bsqlite.Database, rel: str, mut df_delt
     }
 }
 
-pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str, opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_path: str, cur_sigs: [FileSig], opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } fails { bsqlite.Error } {
     let ver_ok = if opts.rebuild { false } else {
         match (try {
             let vr = db.query("SELECT value FROM mem_meta WHERE key = 'schema_version'")?
@@ -150,9 +151,8 @@ pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str,
     }
     if opts.rebuild || !ver_ok { reset_mem_schema_tx(mut db)? }
 
-    let files = list_memory_files_rel(root)
     let live_paths: Set<str> = Set.new()
-    for rel in files { live_paths.insert(rel.clone()) }
+    for sf in cur_sigs { live_paths.insert(sf.rel.clone()) }
 
     let existing = db.query("SELECT mem_id, path, mtime_ns, ctime_ns, inode, size_bytes FROM memories")?
     let sig_map: Map<str, (str, i64, i64, i64, i64)> = Map.new()
@@ -168,23 +168,16 @@ pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str,
 
     let to_upsert: Vec<(str, i64, i64, i64, i64, bool)> = []
     let skipped: u64 = 0
-    for rel in files {
-        let abs = join_rel(root, rel)
-        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
-        let .Some(st) = st_opt else { continue }
-        let m_ns = st.modified.ns
-        let c_ns = st.changed.ns
-        let ino = st.inode.to_i64()
-        let sz = st.len.to_i64()
+    for sf in cur_sigs {
         let existed = false
-        if sig_map.lookup(rel) is .Some((_, om, oc, oi, osz)) {
+        if sig_map.lookup(sf.rel) is .Some((_, om, oc, oi, osz)) {
             existed = true
-            if om == m_ns && oc == c_ns && oi == ino && osz == sz {
+            if om == sf.mtime_ns && oc == sf.ctime_ns && oi == sf.inode && osz == sf.size_bytes {
                 skipped += 1
                 continue
             }
         }
-        to_upsert.push((rel.clone(), m_ns, c_ns, ino, sz, existed))
+        to_upsert.push((sf.rel.clone(), sf.mtime_ns, sf.ctime_ns, sf.inode, sf.size_bytes, existed))
     }
 
     let indexed: u64 = 0
@@ -200,6 +193,7 @@ pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str,
             for item in to_upsert {
                 let rel = item.0
                 let existed = item.5
+                if has_symlink_component(root, rel) { continue }
                 let abs = join_rel(root, rel)
                 let raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => continue }
                 let .Ok(txt) = (try std.text.from_utf8_slice(raw.view_of())) else { continue }
@@ -245,9 +239,14 @@ pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str,
         optimized = opt_res is .Ok(true)
     }
     IndexSyncStats {
-        mode: mode.clone(), db_path: db_path.clone(), total: files.len(), indexed, skipped,
+        mode: mode.clone(), db_path: db_path.clone(), total: cur_sigs.len, indexed, skipped,
         deleted: to_del.len(), optimized, db_bytes: if mode == "disk" { db_file_size(db_path) } else { 0 },
     }
+}
+
+pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str, opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur_sigs = scan_memory_sigs(root)
+    sync_mem_db_with_sigs(mut db, root, mode, db_path, cur_sigs.view_of(), opts)?
 }
 
 pub fn read_mem_corpus_stats(mut db: bsqlite.Database) -> (u64, f64) needs { std.sys.Fs } fails { bsqlite.Error } {

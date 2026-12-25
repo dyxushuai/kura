@@ -1,6 +1,13 @@
 /// Unit tests for memory_promote, kura_recall, and maintain memory hygiene.
 namespace kura_core
 
+priv fn test_read_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "__ERR_IO__",
+        std.Malformed { .. } => "__ERR_UTF8__",
+    }
+}
+
 test "memory_promote_recall_and_hygiene" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-mem-bridge-")?
@@ -45,6 +52,244 @@ test "memory_promote_recall_and_hygiene" {
             if a.category == "broken_memory_pointer" { break true }
         } else { false }
         assert saw_broken
+
+        let _ = try tmp.close()
+    }
+}
+
+test "memory_promote_prevalidation_and_dry_run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-preval-")?
+        let root = tmp.path()
+        let _ = init_wiki(root, "Preval Test")
+
+        let .Saved { id: mid, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Keep L1 and L2 pre-validated before touching disk.",
+            tags: ["validation"],
+        }) else { let _ = try tmp.close(); assert false; return }
+
+        // L2 invalid payload must leave both L2 and L1 untouched.
+        let r_bad_l2 = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/bad-page.md",
+            wiki_content: "missing frontmatter",
+            pointer_summary: "Valid summary.",
+        })
+        assert !r_bad_l2.ok
+        assert r_bad_l2.err.contains("wiki invalid")
+        assert !fs_exists(join_rel(root, "notes/bad-page.md"))
+        let rm1 = read_memory(root, mid)
+        let .Some(rec1) = rm1.memory else { let _ = try tmp.close(); assert false; return }
+        assert rec1.kind == "fact"
+
+        // Disallowed wiki_path (index.md) must fail pre-validation cleanly.
+        let r_idx = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "index.md",
+            wiki_content: "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n# Index\n",
+            pointer_summary: "Index target.",
+        })
+        assert !r_idx.ok
+        assert r_idx.err.contains("domain markdown page")
+
+        // L1 secret in pointer_summary must fail BEFORE L2 file is written.
+        let pfx = "gh"
+        let fake_tok = "${pfx}p_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let good_doc = "---\nid: valid-page\ntitle: Valid Page\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [validation]\n---\n\nValid L2 body.\n"
+        let r_bad_l1 = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/valid-page.md",
+            wiki_content: good_doc.clone(),
+            pointer_summary: "Leak ${fake_tok}",
+        })
+        assert !r_bad_l1.ok
+        assert r_bad_l1.err.contains("memory invalid")
+        assert !fs_exists(join_rel(root, "notes/valid-page.md"))
+        let rm2 = read_memory(root, mid)
+        let .Some(rec2) = rm2.memory else { let _ = try tmp.close(); assert false; return }
+        assert rec2.kind == "fact"
+
+        // dry_run must validate without acquiring locks or writing disk.
+        let _ = try std.sys.Fs.remove(join_rel(root, ".cache/kura-write.lock"))
+        let _ = try std.sys.Fs.remove(join_rel(root, ".cache/kura-memory.lock"))
+        let r_dry = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/valid-page.md",
+            wiki_content: good_doc,
+            pointer_summary: "Dry run summary.",
+            dry_run: true,
+        })
+        assert r_dry.ok && r_dry.dry_run
+        assert r_dry.wiki_page_id == "valid-page"
+        assert !fs_exists(join_rel(root, ".cache/kura-write.lock"))
+        assert !fs_exists(join_rel(root, ".cache/kura-memory.lock"))
+        assert !fs_exists(join_rel(root, "notes/valid-page.md"))
+        let rm3 = read_memory(root, mid)
+        let .Some(rec3) = rm3.memory else { let _ = try tmp.close(); assert false; return }
+        assert rec3.kind == "fact"
+
+        let _ = try tmp.close()
+    }
+}
+
+test "memory_promote_rollback_on_l1_failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-rb-")?
+        let root = tmp.path()
+        let _ = init_wiki(root, "Rollback Test")
+
+        let .Saved { id: mid, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Rollback L2 and index.md when L1 shrink fails.",
+            tags: ["rollback"],
+        }) else { let _ = try tmp.close(); assert false; return }
+
+        let idx_before = test_read_text(join_rel(root, "index.md"))
+        let new_doc = "---\nid: new-rb\ntitle: New Rollback\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [rollback]\n---\n\nNew page content.\n"
+
+        // L1 CAS conflict rolls back newly created L2 page and index.md.
+        let r_new_rb = promote_memory_with_saver(
+            root,
+            PromoteMemoryRequest {
+                memory_id: mid.clone(),
+                wiki_path: "notes/new-rb.md",
+                wiki_content: new_doc,
+                pointer_summary: "Rollback test pointer.",
+                sync_index: true,
+            },
+            { _r, _sr => SaveMemoryOutcome.Conflict {
+                id: mid.clone(), expected_sha256: "aaa", current_sha256: "bbb",
+                diff: "", message: "simulated conflict",
+            } },
+        )
+        assert !r_new_rb.ok
+        assert r_new_rb.err.contains("memory CAS conflict")
+        assert r_new_rb.err.contains("rolled back")
+        assert !fs_exists(join_rel(root, "notes/new-rb.md"))
+        assert test_read_text(join_rel(root, "index.md")) == idx_before
+
+        // Pre-existing L2 overwrite failure restores original L2 bytes and index.md.
+        let v1_doc = "---\nid: existing-rb\ntitle: Existing v1\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [rollback]\n---\n\nVersion 1 body.\n"
+        let .Ok { new_sha256: sha_v1, .. } = write_page_cas(root, WriteRequest {
+            path: "notes/existing-rb.md",
+            content: v1_doc.clone(),
+            sync_index: true,
+        }) else { let _ = try tmp.close(); assert false; return }
+        let idx_v1 = test_read_text(join_rel(root, "index.md"))
+        let v2_doc = "---\nid: existing-rb\ntitle: Existing v2\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [rollback]\n---\n\nVersion 2 body.\n"
+
+        let r_ov_rb = promote_memory_with_saver(
+            root,
+            PromoteMemoryRequest {
+                memory_id: mid.clone(),
+                wiki_path: "notes/existing-rb.md",
+                wiki_content: v2_doc,
+                wiki_expected_sha256: sha_v1.clone(),
+                pointer_summary: "Overwrite rollback pointer.",
+                sync_index: true,
+            },
+            { _r, _sr => SaveMemoryOutcome.Invalid { errors: ["simulated validation failure"] } },
+        )
+        assert !r_ov_rb.ok
+        assert r_ov_rb.err.contains("memory invalid")
+        assert r_ov_rb.err.contains("rolled back")
+        let rd = read_page(root, "existing-rb")
+        assert rd.ok && rd.sha256 == sha_v1
+        assert rd.content == v1_doc
+        assert test_read_text(join_rel(root, "index.md")) == idx_v1
+        let rm = read_memory(root, mid)
+        let .Some(rec) = rm.memory else { let _ = try tmp.close(); assert false; return }
+        assert rec.kind == "fact"
+
+        let _ = try tmp.close()
+    }
+}
+
+test "memory_promote_idempotency_and_memory_cas" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-idem-")?
+        let root = tmp.path()
+        let _ = init_wiki(root, "Idempotent Test")
+
+        let .Saved { id: mid, new_sha256: mem_sha1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Crash-resume and idempotent retry behavior for promote_memory.",
+            tags: ["idempotency"],
+        }) else { let _ = try tmp.close(); assert false; return }
+
+        let crash_doc = "---\nid: crash-resume\ntitle: Crash Resume\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [idempotency]\n---\n\nDurable L2 content.\n"
+
+        // memory_expected_sha256 mismatch aborts before touching L2 or L1.
+        let r_cas = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/crash-resume.md",
+            wiki_content: crash_doc.clone(),
+            memory_expected_sha256: "000000000000",
+        })
+        assert !r_cas.ok
+        assert r_cas.err.contains("memory CAS conflict")
+        assert !fs_exists(join_rel(root, "notes/crash-resume.md"))
+
+        // Simulate prior crash after L2 write before L1 shrink and index sync.
+        let w_pre = write_page_cas(root, WriteRequest {
+            path: "notes/crash-resume.md",
+            content: crash_doc.clone(),
+            sync_index: false,
+        })
+        assert w_pre is .Ok
+        assert !test_read_text(join_rel(root, "index.md")).contains("notes/crash-resume.md")
+
+        // Resume with matching L2 content and matching memory_expected_sha256 succeeds and shrinks L1.
+        let r_res = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/crash-resume.md",
+            wiki_content: crash_doc.clone(),
+            pointer_summary: "Crash resume pointer.",
+            memory_expected_sha256: mem_sha1.clone(),
+            sync_index: true,
+        })
+        assert r_res.ok
+        assert r_res.wiki_page_id == "crash-resume"
+        assert r_res.memory_sha256 != mem_sha1
+        assert test_read_text(join_rel(root, "index.md")).contains("notes/crash-resume.md")
+
+        // Idempotent retry when already a wiki_pointer with matching L2 sha returns ok: true.
+        let r_idem = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/crash-resume.md",
+            wiki_content: crash_doc.clone(),
+            pointer_summary: "Crash resume pointer.",
+        })
+        assert r_idem.ok
+        assert r_idem.wiki_sha256 == r_res.wiki_sha256
+        assert r_idem.memory_sha256 == r_res.memory_sha256
+
+        // Already a wiki_pointer with mismatched content, target, or stale memory_expected_sha256 errors.
+        let r_diff_c = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/crash-resume.md",
+            wiki_content: "${crash_doc}\nExtra line.\n",
+        })
+        assert !r_diff_c.ok && r_diff_c.err.contains("already a wiki_pointer")
+
+        let r_diff_t = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/other-target.md",
+            wiki_content: crash_doc,
+        })
+        assert !r_diff_t.ok && r_diff_t.err.contains("already a wiki_pointer")
+
+        let r_stale_m = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/crash-resume.md",
+            wiki_content: "---\nid: crash-resume\ntitle: Crash Resume\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [idempotency]\n---\n\nDurable L2 content.\n",
+            memory_expected_sha256: mem_sha1,
+        })
+        assert !r_stale_m.ok && r_stale_m.err.contains("memory CAS conflict")
 
         let _ = try tmp.close()
     }

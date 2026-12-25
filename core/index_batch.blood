@@ -18,6 +18,14 @@ pub struct DbStatSig {
     pub size_bytes: i64,
 }
 
+pub fn empty_stat_sig() -> DbStatSig {
+    DbStatSig { exists: false, mtime_ns: 0i64, ctime_ns: 0i64, inode: 0i64, size_bytes: 0i64 }
+}
+
+pub fn sig_changed(a: DbStatSig, b: DbStatSig) -> bool {
+    a.exists != b.exists || a.mtime_ns != b.mtime_ns || a.ctime_ns != b.ctime_ns || a.inode != b.inode || a.size_bytes != b.size_bytes
+}
+
 pub fn stat_file_sig(path: str) -> DbStatSig needs { std.sys.Fs } {
     let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
     match st_opt {
@@ -28,7 +36,7 @@ pub fn stat_file_sig(path: str) -> DbStatSig needs { std.sys.Fs } {
             inode: st.inode.to_i64(),
             size_bytes: st.len.to_i64(),
         },
-        .None => DbStatSig { exists: false, mtime_ns: 0i64, ctime_ns: 0i64, inode: 0i64, size_bytes: 0i64 },
+        .None => empty_stat_sig(),
     }
 }
 

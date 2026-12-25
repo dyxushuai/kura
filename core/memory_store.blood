@@ -247,7 +247,7 @@ priv fn write_memory_file_atomic(root: str, rel: str, md: str) -> Result<(), str
     .Ok(())
 }
 
-priv fn save_memory_inner(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock } {
+pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock } {
     let scope_val = match parse_scope(req.scope) {
         .Ok(s) => s,
         .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
@@ -354,12 +354,12 @@ priv fn save_memory_inner(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcom
 }
 
 pub fn save_memory(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock } {
-    if req.dry_run { return save_memory_inner(root, req) }
+    if req.dry_run { return save_memory_unlocked(root, req) }
     let fd = match open_named_lock(root, "kura-memory.lock") {
         .Ok(f) => f,
         .Err(msg) => return SaveMemoryOutcome.IoError { message: msg },
     }
-    let out = save_memory_inner(root, req)
+    let out = save_memory_unlocked(root, req)
     let _ = close_lock_fd(move fd)
     out
 }
@@ -401,7 +401,10 @@ priv fn forget_memory_inner(root: str, mem_id: str, expected_sha256: str) -> For
     let md = render_memory_markdown(updated_rec)
     let new_sha = sha256_hex(md)
     match write_memory_file_atomic(root, rec.rel_path, md) {
-        .Ok(_) => ForgetMemoryResult { ok: true, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: new_sha },
+        .Ok(_) => {
+            let _ = delete_vector_item(root, "mem", rec.id)
+            ForgetMemoryResult { ok: true, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: new_sha }
+        },
         .Err(msg) => ForgetMemoryResult { ok: false, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: "", err: msg },
     }
 }

@@ -138,8 +138,9 @@ priv fn cmd_timer(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
     0u8
 }
 
-priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
     let root = root0.clone()
+    let tel_on = tel0
     let use_http = !allow_http_flag
     let host = "127.0.0.1"
     let port: u16 = DEFAULT_HTTP_PORT
@@ -180,6 +181,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool) ->
                 saw_http_only = true
                 allow_unauth = true
             },
+            "--no-telemetry" => tel_on = false,
             _ => {
                 let kind = if allow_http_flag { "mcp" } else { "serve" }
                 write_stderr("ERROR: unknown ${kind} option: ${a}")
@@ -193,22 +195,22 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool) ->
             write_stderr("ERROR: --host/--port/--token/--allow-unauthenticated require --http")
             return 2u8
         }
-        return run_mcp_stdio(root)
+        return run_mcp_stdio(root, tel_on)
     }
     if !has_token_flag {
         if std.sys.Env.var("KURA_TOKEN") is .Some(ev) {
             token = ev.trim()
         }
     }
-    run_http_server(HttpServerConfig { root, host, port, token, allow_unauthenticated: allow_unauth })
+    run_http_server(HttpServerConfig { root, host, port, token, allow_unauthenticated: allow_unauth, telemetry_enabled: tel_on })
 }
 
-priv fn cmd_serve(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
-    parse_and_run_http(args, root0, false)
+priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+    parse_and_run_http(args, root0, false, tel0)
 }
 
-priv fn cmd_mcp(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
-    parse_and_run_http(args, root0, true)
+priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+    parse_and_run_http(args, root0, true, tel0)
 }
 
 priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {

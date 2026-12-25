@@ -8,14 +8,16 @@ priv fn rrf_score(lex_rank: u64, vec_rank: u64) -> f64 {
     round3((l + v + bonus) * 100.0)
 }
 
-pub fn fuse_rrf_rank(
+pub fn fuse_rrf_rank_mode(
     lex_ids: Vec<str>,
     vec_ranked: Vec<(str, f64)>,
     strict_lex_ids: Set<str>,
+    enforce_strict: bool,
     min_score: f64,
     cos_threshold: f64,
     top: u64,
 ) -> Vec<(str, f64, u64, u64, f64)> {
+    let _ = min_score
     let lex_rank: Map<str, u64> = Map.new()
     let seen: Set<str> = Set.new()
     let cands: Vec<str> = []
@@ -38,7 +40,7 @@ pub fn fuse_rrf_rank(
         let lr = lex_rank.get(id) ?? 0
         let vr = vec_rank.get(id) ?? 0
         let cos = cos_map.get(id) ?? 0.0
-        if min_score > 0.0 {
+        if enforce_strict {
             if !strict_lex_ids.contains(id) && cos < cos_threshold { continue }
         }
         let s = rrf_score(lr, vr)
@@ -55,22 +57,29 @@ pub fn fuse_rrf_rank(
     out
 }
 
-pub fn query_mem_db_hybrid_with_stats(
+pub fn fuse_rrf_rank(
+    lex_ids: Vec<str>,
+    vec_ranked: Vec<(str, f64)>,
+    strict_lex_ids: Set<str>,
+    min_score: f64,
+    cos_threshold: f64,
+    top: u64,
+) -> Vec<(str, f64, u64, u64, f64)> {
+    fuse_rrf_rank_mode(lex_ids, vec_ranked, strict_lex_ids, min_score > 0.0, min_score, cos_threshold, top)
+}
+
+pub fn query_mem_db_hybrid_with_vecs(
     mut db: bsqlite.Database,
-    root: str,
     query: str,
     opts: MemorySearchOptions,
     n_docs: u64,
     avgdl: f64,
     as_of_days: i64,
     query_vec: [f64],
+    vec_map: Map<str, Vec<u8>>,
 ) -> Vec<MemorySearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
     if query.trim().len() == 0 || n_docs == 0 { return [] }
-    if query_vec.len == 0 {
-        return query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
-    }
-    let vec_map = load_vectors_for_kind(root, "mem")
-    if vec_map.len() == 0 {
+    if query_vec.len == 0 || vec_map.len() == 0 {
         return query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
     }
 
@@ -84,7 +93,7 @@ pub fn query_mem_db_hybrid_with_stats(
     let max_cands = std.num.max(400, top_cand * 40)
     let (cand_rows, df_map, _) = fetch_mem_cand_pool_with_df(mut db, query, opts, n_docs, max_cands)?
 
-    let opts_min0 = MemorySearchOptions {
+    let opts_lex = MemorySearchOptions {
         project: opts.project.clone(),
         agent: opts.agent.clone(),
         kind: opts.kind.clone(),
@@ -92,33 +101,21 @@ pub fn query_mem_db_hybrid_with_stats(
         include_archived: opts.include_archived,
         all_scopes: opts.all_scopes,
         top: top_cand,
-        min_score: 0.0,
+        min_score: opts.min_score,
+        mode: opts.mode.clone(),
     }
-    let lex_hits = if cand_rows.len() > 0 {
-        score_memory_candidates(query, cand_rows, df_map, n_docs, avgdl, opts_min0, norm_proj, as_of_days)
-    } else { [] }
+    let (lex_hits, strict_ids) = if cand_rows.len() > 0 {
+        score_memory_candidates_with_strict(query, cand_rows, df_map, n_docs, avgdl, opts_lex, norm_proj, as_of_days)
+    } else {
+        let empty_h: Vec<MemorySearchHit> = []
+        let empty_s: Set<str> = Set.new()
+        (empty_h, empty_s)
+    }
     let lex_ids: Vec<str> = Vec.with_capacity(lex_hits.len())
     let hit_map: Map<str, MemorySearchHit> = Map.new()
     for h in lex_hits {
         lex_ids.push(h.id.clone())
         hit_map.insert(h.id.clone(), h.clone())
-    }
-
-    let strict_ids: Set<str> = Set.new()
-    if opts.min_score > 0.0 && cand_rows.len() > 0 {
-        let opts_strict = MemorySearchOptions {
-            project: opts.project.clone(),
-            agent: opts.agent.clone(),
-            kind: opts.kind.clone(),
-            include_candidates: opts.include_candidates,
-            include_archived: opts.include_archived,
-            all_scopes: opts.all_scopes,
-            top: top_cand,
-            min_score: opts.min_score,
-        }
-        for sh in score_memory_candidates(query, cand_rows, df_map, n_docs, avgdl, opts_strict, norm_proj, as_of_days) {
-            strict_ids.insert(sh.id.clone())
-        }
     }
 
     let qv_i8 = quantize_l2_i8(query_vec)
@@ -166,7 +163,8 @@ pub fn query_mem_db_hybrid_with_stats(
     let vec_top: Vec<(str, f64)> = Vec.with_capacity(vlim)
     for i in 0..vlim { vec_top.push(vec_cands[i].clone()) }
 
-    let fused = fuse_rrf_rank(lex_ids, vec_top, strict_ids, opts.min_score, 0.65, opts.top)
+    let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
+    let fused = fuse_rrf_rank_mode(lex_ids, vec_top, strict_ids, enforce_strict, opts.min_score, 0.65, opts.top)
     let out: Vec<MemorySearchHit> = Vec.with_capacity(fused.len())
     for item in fused {
         let .Some(base) = hit_map.lookup(item.0) else { continue }
@@ -185,6 +183,24 @@ pub fn query_mem_db_hybrid_with_stats(
         })
     }
     out
+}
+
+pub fn query_mem_db_hybrid_with_stats(
+    mut db: bsqlite.Database,
+    root: str,
+    query: str,
+    opts: MemorySearchOptions,
+    n_docs: u64,
+    avgdl: f64,
+    as_of_days: i64,
+    query_vec: [f64],
+) -> Vec<MemorySearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if query.trim().len() == 0 || n_docs == 0 { return [] }
+    if query_vec.len == 0 {
+        return query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
+    }
+    let vec_map = load_vectors_for_kind(root, "mem")
+    query_mem_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, as_of_days, query_vec, vec_map)?
 }
 
 pub fn search_memories_hybrid(
@@ -225,44 +241,42 @@ pub fn search_memories_hybrid(
     search_memories(root, query, opts, idx_opts)
 }
 
-pub fn query_wiki_db_hybrid_with_stats(
+pub fn query_wiki_db_hybrid_with_vecs(
     mut db: bsqlite.Database,
-    root: str,
     query: str,
     opts: SearchOptions,
     n_docs: u64,
     avgdl: f64,
     query_vec: [f64],
+    vec_map: Map<str, Vec<u8>>,
 ) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
     if query.trim().len() == 0 || n_docs == 0 { return [] }
-    if query_vec.len == 0 {
-        return query_candidates_with_stats(mut db, query, opts, n_docs, avgdl)?
-    }
-    let vec_map = load_vectors_for_kind(root, "doc")
-    if vec_map.len() == 0 {
+    if query_vec.len == 0 || vec_map.len() == 0 {
         return query_candidates_with_stats(mut db, query, opts, n_docs, avgdl)?
     }
 
     let top_cand = std.num.max(opts.top * 10, 64)
     let max_lex = std.num.max(400, top_cand * 40)
     let (cand_docs, df_map) = fetch_wiki_cand_pool_with_df(mut db, query, n_docs, max_lex)?
-    let opts_min0 = SearchOptions { domain: opts.domain.clone(), top: top_cand, min_score: 0.0, active_only: opts.active_only }
-    let lex_hits = if cand_docs.len() > 0 {
-        rank_candidates_with_avgdl(query, n_docs, avgdl, cand_docs, df_map, opts_min0)
-    } else { [] }
+    let opts_lex = SearchOptions {
+        domain: opts.domain.clone(),
+        top: top_cand,
+        min_score: opts.min_score,
+        active_only: opts.active_only,
+        mode: opts.mode.clone(),
+    }
+    let (lex_hits, strict_ids) = if cand_docs.len() > 0 {
+        rank_candidates_with_strict(query, n_docs, avgdl, cand_docs, df_map, opts_lex)
+    } else {
+        let empty_h: Vec<SearchHit> = []
+        let empty_s: Set<str> = Set.new()
+        (empty_h, empty_s)
+    }
     let lex_ids: Vec<str> = Vec.with_capacity(lex_hits.len())
     let hit_map: Map<str, SearchHit> = Map.new()
     for h in lex_hits {
         lex_ids.push(h.id.clone())
         hit_map.insert(h.id.clone(), h.clone())
-    }
-
-    let strict_ids: Set<str> = Set.new()
-    if opts.min_score > 0.0 && cand_docs.len() > 0 {
-        let opts_strict = SearchOptions { domain: opts.domain.clone(), top: top_cand, min_score: opts.min_score, active_only: opts.active_only }
-        for sh in rank_candidates_with_avgdl(query, n_docs, avgdl, cand_docs, df_map, opts_strict) {
-            strict_ids.insert(sh.id.clone())
-        }
     }
 
     let qv_i8 = quantize_l2_i8(query_vec)
@@ -307,7 +321,8 @@ pub fn query_wiki_db_hybrid_with_stats(
     let vec_top: Vec<(str, f64)> = Vec.with_capacity(vlim)
     for i in 0..vlim { vec_top.push(vec_cands[i].clone()) }
 
-    let fused = fuse_rrf_rank(lex_ids, vec_top, strict_ids, opts.min_score, 0.65, opts.top)
+    let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
+    let fused = fuse_rrf_rank_mode(lex_ids, vec_top, strict_ids, enforce_strict, opts.min_score, 0.65, opts.top)
     let out: Vec<SearchHit> = Vec.with_capacity(fused.len())
     for item in fused {
         let .Some(base) = hit_map.lookup(item.0) else { continue }
@@ -322,6 +337,23 @@ pub fn query_wiki_db_hybrid_with_stats(
         })
     }
     out
+}
+
+pub fn query_wiki_db_hybrid_with_stats(
+    mut db: bsqlite.Database,
+    root: str,
+    query: str,
+    opts: SearchOptions,
+    n_docs: u64,
+    avgdl: f64,
+    query_vec: [f64],
+) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if query.trim().len() == 0 || n_docs == 0 { return [] }
+    if query_vec.len == 0 {
+        return query_candidates_with_stats(mut db, query, opts, n_docs, avgdl)?
+    }
+    let vec_map = load_vectors_for_kind(root, "doc")
+    query_wiki_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, query_vec, vec_map)?
 }
 
 pub fn search_wiki_hybrid(
@@ -401,17 +433,32 @@ pub fn pack_recall_response(
     }
 }
 
-pub fn recall_context_hybrid(root: str, req: RecallRequest, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    if query_vec.len == 0 { return recall_context(root, req) }
+pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    let eff_mode = resolve_search_mode(mode, 1.0)
+    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
+    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
+    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
     let mem_resp = search_memories_hybrid(root, req.query, MemorySearchOptions {
         project: req.project.clone(),
         agent: req.agent.clone(),
         include_candidates: req.include_candidates,
         top: req.top_memories,
+        min_score: mem_min,
+        mode: mode_str.clone(),
     }, IndexOptions {}, query_vec)
     let wiki_resp = search_wiki_hybrid(root, req.query, SearchOptions {
         top: req.top_wiki,
+        min_score: wiki_min,
         active_only: req.active_only_wiki,
+        mode: mode_str,
     }, IndexOptions {}, query_vec)
     pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
+}
+
+pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    recall_context_hybrid_with_mode(root, req, mode, [])
+}
+
+pub fn recall_context_hybrid(root: str, req: RecallRequest, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    recall_context_hybrid_with_mode(root, req, "", query_vec)
 }

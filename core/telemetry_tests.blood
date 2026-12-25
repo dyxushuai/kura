@@ -1,4 +1,4 @@
-/// Unit tests for local JSONL telemetry, secret scrubbing, and rollup stats.
+/// Unit tests for local JSONL telemetry, secret scrubbing, locked rotation, and rollup stats.
 namespace kura_core
 
 test "telemetry_scrub_and_rollup" {
@@ -11,6 +11,7 @@ test "telemetry_scrub_and_rollup" {
         assert scrubbed.len() <= 64 && scrubbed.len() > 0
 
         let tmp = std.r#test.TempDir.with_prefix("kura-tel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
         let _ = init_wiki(root, "Telemetry Test")
 
@@ -40,7 +41,69 @@ test "telemetry_scrub_and_rollup" {
         assert st.hot_memories.len() == 1 && st.hot_memories[0].id == hot_id && st.hot_memories[0].promote_candidate
         assert st.cold_memories.len() == 1 && st.cold_memories[0] == cold_id
         assert st.top_zero_hit_queries.len() == 1 && st.top_zero_hit_queries[0].query == "missing"
+        assert render_telemetry_markdown(st).contains("kura telemetry")
+    }
+}
 
-        let _ = try tmp.close()
+test "telemetry_locked_rotation_and_direct_mcp_emission" {
+    provide { std.sys.Host } {
+        assert TELEMETRY_MAX_BYTES == 5_000_000
+
+        let tmp = std.r#test.TempDir.with_prefix("kura-tel-rot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let now = now_epoch_ms()
+
+        // First write creates active log without .1 backup.
+        record_telemetry_with_limit(root, TelemetryEvent { ts_ms: now, op: "wiki_search", transport: "mcp", hits: 1, q_preview: "first", elapsed_ms: 1.0 }, 128u64)
+        let log_abs = join_rel(root, TELEMETRY_REL)
+        let prev_abs = join_rel(root, TELEMETRY_PREV_REL)
+        assert fs_exists(log_abs) && !fs_exists(prev_abs)
+
+        // Second write exceeds 128B threshold, rotating first log into .1 under lock.
+        record_telemetry_with_limit(root, TelemetryEvent { ts_ms: now, op: "wiki_search", transport: "mcp", hits: 2, q_preview: "second", elapsed_ms: 2.0 }, 128u64)
+        assert fs_exists(log_abs) && fs_exists(prev_abs)
+
+        // Third write rotates again and overwrites .1 cleanly; stats reads both files.
+        record_telemetry_with_limit(root, TelemetryEvent { ts_ms: now, op: "wiki_search", transport: "mcp", hits: 0, q_preview: "third", elapsed_ms: 3.0 }, 128u64)
+        let active_txt = std.sys.Fs.read_text(log_abs)?
+        assert active_txt.contains("\"third\"") && !active_txt.contains("\"first\"")
+        let prev_txt = std.sys.Fs.read_text(prev_abs)?
+        assert prev_txt.contains("\"second\"")
+        let rot_st = compute_telemetry_stats_at(root, 7i64, now)
+        assert rot_st.total_events == 2 && rot_st.zero_hit_calls == 1
+
+        // Direct MCP emission across wiki + memory tools without JSON decode roundtrip.
+        let tmp_mcp = std.r#test.TempDir.with_prefix("kura-tel-mcp-")?
+        defer std.r#test.TempDir.close_quiet(move tmp_mcp)
+        let mroot = tmp_mcp.path()
+        let _ = init_wiki(mroot, "Direct MCP Telemetry")
+        let _ = save_memory(mroot, SaveMemoryRequest { scope: "project:github.com/acme/demo", kind: "fact", text: "Beta unrelated baseline note", force: true })
+        let _ = save_memory(mroot, SaveMemoryRequest { scope: "project:github.com/acme/demo", kind: "fact", text: "Gamma unrelated baseline note", force: true })
+        let cache = KuraSessionCache.new(mroot)
+
+        let doc = "---\\nid: direct-note\\ntitle: Direct Note\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [direct]\\n---\\n\\nTelemetry direct body.\\n"
+        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/direct-note.md\",\"content\":\"${doc}\"}}}", [])) is .Reply
+        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Direct Note\"}}}", [])) is .Reply
+        let .Reply(ms_rep) = handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Alpha direct memory rule\",\"scope\":\"project:github.com/acme/demo\",\"kind\":\"fact\",\"force\":true}}}", []) else { assert false; return }
+        assert ms_rep.contains("\\\"status\\\":\\\"ok\\\"")
+        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}", [])) is .Reply
+        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kura_recall\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}", [])) is .Reply
+        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_forget\",\"arguments\":{\"id\":\"m_nonexistent\"}}}", [])) is .Reply
+
+        let mcp_st = compute_telemetry_stats(mroot, 7i64)
+        assert mcp_st.total_events == 6
+        assert mcp_st.ops.len() == 6
+        assert mcp_st.search_calls == 3
+        assert mcp_st.zero_hit_calls == 0
+
+        // Fail-safe silent return when .cache is blocked by a regular file.
+        let tmp_ro = std.r#test.TempDir.with_prefix("kura-tel-block-")?
+        defer std.r#test.TempDir.close_quiet(move tmp_ro)
+        let broot = tmp_ro.path()
+        let block_bytes: Vec<u8> = [120u8]
+        std.sys.Fs.write(join_rel(broot, ".cache"), block_bytes)?
+        record_telemetry(broot, TelemetryEvent { ts_ms: now, op: "wiki_search", transport: "mcp" })
+        assert !fs_exists(join_rel(broot, TELEMETRY_REL))
     }
 }

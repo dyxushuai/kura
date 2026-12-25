@@ -12,6 +12,7 @@ priv struct MemSearchArgs {
     all_scopes: Option<bool> = .None,
     top: Option<u64> = .None,
     min_score: Option<f64> = .None,
+    mode: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -69,6 +70,7 @@ priv struct RecallArgs {
     top_wiki: Option<u64> = .None,
     include_candidates: Option<bool> = .None,
     active_only_wiki: Option<bool> = .None,
+    mode: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -132,36 +134,71 @@ pub fn encode_save_memory_outcome(move out: SaveMemoryOutcome) -> (str, bool) {
 
 pub fn memory_tools_schema_entries() -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str(",{\"name\":\"memory_search\",\"description\":\"Scoped FTS5 search over L1 memories with active-state filtering and abstention.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"include_candidates\":{\"type\":\"boolean\"},\"include_archived\":{\"type\":\"boolean\"},\"all_scopes\":{\"type\":\"boolean\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"}},\"required\":[\"query\"]}}")
+    out.push_str(",{\"name\":\"memory_search\",\"description\":\"Scoped FTS5 search over L1 memories with active-state filtering and abstention.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"include_candidates\":{\"type\":\"boolean\"},\"include_archived\":{\"type\":\"boolean\"},\"all_scopes\":{\"type\":\"boolean\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"]}},\"required\":[\"query\"]}}")
     out.push_str(",{\"name\":\"memory_save\",\"description\":\"Create or update a typed L1 memory under memories/ with secret scanning, byte caps, scope normalization, write-time similarity guard, and CAS.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"wiki_target\":{\"type\":\"string\"},\"origin\":{\"type\":\"string\"},\"candidate\":{\"type\":\"boolean\"},\"source_agent\":{\"type\":\"string\"},\"source_session\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}}")
     out.push_str(",{\"name\":\"memory_forget\",\"description\":\"Soft-archive an L1 memory by id with optional CAS check.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}},\"required\":[\"id\"]}}")
     out.push_str(",{\"name\":\"memory_list\",\"description\":\"List L1 memories with optional scope, project, agent, kind, and state filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"scope\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"include_inactive\":{\"type\":\"boolean\"}}}}")
     out.push_str(",{\"name\":\"memory_promote\",\"description\":\"Compile an L1 memory into an L2 wiki page and shrink the original memory into a typed wiki_pointer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"memory_id\":{\"type\":\"string\"},\"wiki_path\":{\"type\":\"string\"},\"wiki_content\":{\"type\":\"string\"},\"pointer_summary\":{\"type\":\"string\"},\"wiki_expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"memory_id\",\"wiki_path\",\"wiki_content\"]}}")
-    out.push_str(",{\"name\":\"kura_recall\",\"description\":\"Budgeted unified recall returning matching L1 memories first, then L2 wiki hits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"budget_bytes\":{\"type\":\"integer\"},\"top_memories\":{\"type\":\"integer\"},\"top_wiki\":{\"type\":\"integer\"},\"include_candidates\":{\"type\":\"boolean\"},\"active_only_wiki\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}}")
+    out.push_str(",{\"name\":\"kura_recall\",\"description\":\"Budgeted unified recall returning matching L1 memories first, then L2 wiki hits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"budget_bytes\":{\"type\":\"integer\"},\"top_memories\":{\"type\":\"integer\"},\"top_wiki\":{\"type\":\"integer\"},\"include_candidates\":{\"type\":\"boolean\"},\"active_only_wiki\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"]}},\"required\":[\"query\"]}}")
     out.to_str() ?? ""
 }
 
-pub fn dispatch_memory_tool_call(root: str, name: str, args_json: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, MemorySearchOptions, str), jsonrpc.RpcError> {
+    let .Ok(args) = (try { std.json.decode<MemSearchArgs>(args_json)? }) else {
+        return .Err(jsonrpc.RpcError.invalid_params("invalid memory_search arguments"))
+    }
+    let mode_raw = args.mode ?? ""
+    let mode_val = match parse_search_mode(mode_raw) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err(jsonrpc.RpcError.invalid_params(msg)),
+    }
+    let min_score = match args.min_score {
+        .Some(v) => v,
+        .None => if mode_val == .Recall { 0.0 } else { 0.5 },
+    }
+    let proj = args.project ?? ""
+    .Ok((args.query, MemorySearchOptions {
+        project: proj.clone(),
+        agent: args.agent ?? "",
+        kind: args.kind ?? "",
+        include_candidates: args.include_candidates ?? false,
+        include_archived: args.include_archived ?? false,
+        all_scopes: args.all_scopes ?? false,
+        top: args.top ?? 8,
+        min_score,
+        mode: mode_raw,
+    }, proj))
+}
+
+pub fn mcp_parse_recall(args_json: str) -> Result<RecallRequest, jsonrpc.RpcError> {
+    let .Ok(args) = (try { std.json.decode<RecallArgs>(args_json)? }) else {
+        return .Err(jsonrpc.RpcError.invalid_params("invalid kura_recall arguments"))
+    }
+    let mode_raw = args.mode ?? ""
+    if parse_search_mode(mode_raw) is .Err(msg) {
+        return .Err(jsonrpc.RpcError.invalid_params(msg))
+    }
+    .Ok(RecallRequest {
+        query: args.query,
+        project: args.project ?? "",
+        agent: args.agent ?? "",
+        budget_bytes: args.budget_bytes ?? 8192,
+        top_memories: args.top_memories ?? 6,
+        top_wiki: args.top_wiki ?? 4,
+        include_candidates: args.include_candidates ?? false,
+        active_only_wiki: args.active_only_wiki ?? true,
+        mode: mode_raw,
+    })
+}
+
+pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str, args_json: str, t0: u64) -> Result<(str, bool, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
     match name {
-        "memory_search" => {
-            let .Ok(args) = (try { std.json.decode<MemSearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_search arguments")) }
-            let resp = search_memories(root, args.query, MemorySearchOptions {
-                project: args.project ?? "",
-                agent: args.agent ?? "",
-                kind: args.kind ?? "",
-                include_candidates: args.include_candidates ?? false,
-                include_archived: args.include_archived ?? false,
-                all_scopes: args.all_scopes ?? false,
-                top: args.top ?? 8,
-                min_score: args.min_score ?? 0.5,
-            }, IndexOptions {})
-            .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
-        },
         "memory_save" => {
             let .Ok(args) = (try { std.json.decode<MemSaveArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_save arguments")) }
+            let scope_str = args.scope ?? "global"
             let out = save_memory(root, SaveMemoryRequest {
                 id: args.id ?? "",
-                scope: args.scope ?? "global",
+                scope: scope_str.clone(),
                 kind: args.kind ?? "fact",
                 text: args.text,
                 why: args.why ?? "",
@@ -175,13 +212,19 @@ pub fn dispatch_memory_tool_call(root: str, name: str, args_json: str) -> Result
                 force: args.force ?? false,
                 dry_run: args.dry_run ?? false,
             })
+            if telemetry_enabled {
+                record_mem_save_telemetry(root, "mcp", scope_str, out, t0)
+            }
             let (payload, is_err) = encode_save_memory_outcome(out)
-            .Ok(tool_json(payload, is_err))
+            .Ok((tool_json(payload, is_err), false, true))
         },
         "memory_forget" => {
             let .Ok(args) = (try { std.json.decode<MemForgetArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_forget arguments")) }
             let res = forget_memory(root, args.id, args.expected_sha256 ?? "")
-            .Ok(tool_json(std.json.encode(res), !res.ok))
+            if telemetry_enabled {
+                record_mem_forget_telemetry(root, "mcp", res.ok, t0)
+            }
+            .Ok((tool_json(std.json.encode(res), !res.ok), false, true))
         },
         "memory_list" => {
             let .Ok(args) = (try { std.json.decode<MemListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_list arguments")) }
@@ -193,7 +236,7 @@ pub fn dispatch_memory_tool_call(root: str, name: str, args_json: str) -> Result
                 state: args.state ?? "",
                 include_inactive: args.include_inactive ?? false,
             })
-            .Ok(tool_json(std.json.encode(res), !res.ok))
+            .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
         "memory_promote" => {
             let .Ok(args) = (try { std.json.decode<MemPromoteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_promote arguments")) }
@@ -206,83 +249,48 @@ pub fn dispatch_memory_tool_call(root: str, name: str, args_json: str) -> Result
                 dry_run: args.dry_run ?? false,
                 sync_index: args.sync_index ?? true,
             })
-            .Ok(tool_json(std.json.encode(res), !res.ok))
-        },
-        "kura_recall" => {
-            let .Ok(args) = (try { std.json.decode<RecallArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid kura_recall arguments")) }
-            let res = recall_context(root, RecallRequest {
-                query: args.query,
-                project: args.project ?? "",
-                agent: args.agent ?? "",
-                budget_bytes: args.budget_bytes ?? 8192,
-                top_memories: args.top_memories ?? 6,
-                top_wiki: args.top_wiki ?? 4,
-                include_candidates: args.include_candidates ?? false,
-                active_only_wiki: args.active_only_wiki ?? true,
-            })
-            .Ok(tool_json(std.json.encode(res), false))
+            if telemetry_enabled {
+                record_mem_promote_telemetry(root, "mcp", res.ok, t0)
+            }
+            .Ok((tool_json(std.json.encode(res), !res.ok), true, true))
         },
         _ => .Err(jsonrpc.RpcError.method_not_found_name(name)),
     }
 }
 
 pub fn dispatch_memory_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = if c.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     match name {
         "memory_search" => {
-            let .Ok(args) = (try { std.json.decode<MemSearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_search arguments")) }
-            let resp = c.search_memory_vec(args.query, MemorySearchOptions {
-                project: args.project ?? "",
-                agent: args.agent ?? "",
-                kind: args.kind ?? "",
-                include_candidates: args.include_candidates ?? false,
-                include_archived: args.include_archived ?? false,
-                all_scopes: args.all_scopes ?? false,
-                top: args.top ?? 8,
-                min_score: args.min_score ?? 0.5,
-            }, query_vec)
+            let (q, opts, proj) = mcp_parse_mem_search(args_json)?
+            let q_str = q.clone()
+            let resp = c.search_memory_vec(q, opts, query_vec)
+            if c.telemetry_enabled {
+                record_memory_search_telemetry(c.root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, resp)
+            }
             .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
         },
         "kura_recall" => {
-            let .Ok(args) = (try { std.json.decode<RecallArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid kura_recall arguments")) }
-            let res = c.recall_vec(RecallRequest {
-                query: args.query,
-                project: args.project ?? "",
-                agent: args.agent ?? "",
-                budget_bytes: args.budget_bytes ?? 8192,
-                top_memories: args.top_memories ?? 6,
-                top_wiki: args.top_wiki ?? 4,
-                include_candidates: args.include_candidates ?? false,
-                active_only_wiki: args.active_only_wiki ?? true,
-            }, query_vec)
+            let req = mcp_parse_recall(args_json)?
+            let proj = req.project.clone()
+            let q_str = req.query.clone()
+            let res = c.recall_vec(req, query_vec)
+            if c.telemetry_enabled {
+                record_recall_telemetry(c.root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res)
+            }
             .Ok(tool_json(std.json.encode(res), false))
         },
-        "memory_save" | "memory_forget" => {
-            let res = dispatch_memory_tool_call(c.root, name, args_json)?
-            c.invalidate_memory()
-            .Ok(res)
+        _ => {
+            let (raw, inv_l2, inv_l1) = exec_memory_tool_stateless(c.root, c.telemetry_enabled, name, args_json, t0)?
+            if inv_l2 { c.invalidate_wiki() }
+            if inv_l1 { c.invalidate_memory() }
+            .Ok(raw)
         },
-        "memory_promote" => {
-            let res = dispatch_memory_tool_call(c.root, name, args_json)?
-            c.invalidate_wiki()
-            c.invalidate_memory()
-            .Ok(res)
-        },
-        _ => dispatch_memory_tool_call(c.root, name, args_json),
     }
 }
 
-pub fn timed_mcp_tool_call(root: str, name: str, args_json: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
-    let t0 = std.sys.Clock.now()
-    let raw = dispatch_tool_call(root, name, args_json)?
-    record_mcp_tool_telemetry(root, McpTelMeta { transport: "mcp", tool_name: name.clone(), args_json: args_json.clone(), result_json: raw.clone(), start_ns: t0 })
-    .Ok(raw)
-}
-
 pub fn timed_mcp_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
-    let t0 = std.sys.Clock.now()
-    let raw = dispatch_tool_call_cached(mut c, name, args_json, query_vec)?
-    record_mcp_tool_telemetry(c.root, McpTelMeta { transport: "mcp", tool_name: name.clone(), args_json: args_json.clone(), result_json: raw.clone(), start_ns: t0 })
-    .Ok(raw)
+    dispatch_tool_call_cached(mut c, name, args_json, query_vec)
 }
 
 pub fn render_memories_resource(root: str) -> str needs { std.sys.Fs } {

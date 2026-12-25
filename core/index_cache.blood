@@ -3,6 +3,7 @@ namespace kura_core
 
 pub struct KuraSessionCache {
     pub root: str,
+    pub telemetry_enabled: bool,
     pub l2_valid: bool,
     pub l2_sigs: Vec<FileSig>,
     pub l2_db_sig: DbStatSig,
@@ -11,6 +12,10 @@ pub struct KuraSessionCache {
     pub l2_n_docs: u64,
     pub l2_avgdl: f64,
     pub l2_stats: IndexSyncStats,
+    pub l2_vecs: Map<str, Vec<u8>>,
+    pub l2_vec_valid: bool,
+    pub l2_vec_db_sig: DbStatSig,
+    pub l2_vec_wal_sig: DbStatSig,
     pub l1_valid: bool,
     pub l1_sigs: Vec<FileSig>,
     pub l1_db_sig: DbStatSig,
@@ -19,22 +24,27 @@ pub struct KuraSessionCache {
     pub l1_n_docs: u64,
     pub l1_avgdl: f64,
     pub l1_stats: IndexSyncStats,
+    pub l1_vecs: Map<str, Vec<u8>>,
+    pub l1_vec_valid: bool,
+    pub l1_vec_db_sig: DbStatSig,
+    pub l1_vec_wal_sig: DbStatSig,
 }
 
-priv fn empty_sync_stats() -> IndexSyncStats {
+pub fn empty_sync_stats() -> IndexSyncStats {
     IndexSyncStats {
         mode: "", db_path: "", total: 0, indexed: 0, skipped: 0,
         deleted: 0, optimized: false, db_bytes: 0, err: "",
     }
 }
 
-priv fn empty_stat_sig() -> DbStatSig {
-    DbStatSig { exists: false, mtime_ns: 0i64, ctime_ns: 0i64, inode: 0i64, size_bytes: 0i64 }
+pub fn KuraSessionCache.new(root: str) -> KuraSessionCache {
+    KuraSessionCache.new_with_telemetry(root, true)
 }
 
-pub fn KuraSessionCache.new(root: str) -> KuraSessionCache {
+pub fn KuraSessionCache.new_with_telemetry(root: str, telemetry_enabled: bool) -> KuraSessionCache {
     KuraSessionCache {
         root: root.clone(),
+        telemetry_enabled,
         l2_valid: false,
         l2_sigs: [],
         l2_db_sig: empty_stat_sig(),
@@ -43,6 +53,10 @@ pub fn KuraSessionCache.new(root: str) -> KuraSessionCache {
         l2_n_docs: 0,
         l2_avgdl: 0.0,
         l2_stats: empty_sync_stats(),
+        l2_vecs: Map.new(),
+        l2_vec_valid: false,
+        l2_vec_db_sig: empty_stat_sig(),
+        l2_vec_wal_sig: empty_stat_sig(),
         l1_valid: false,
         l1_sigs: [],
         l1_db_sig: empty_stat_sig(),
@@ -51,15 +65,69 @@ pub fn KuraSessionCache.new(root: str) -> KuraSessionCache {
         l1_n_docs: 0,
         l1_avgdl: 1.0,
         l1_stats: empty_sync_stats(),
+        l1_vecs: Map.new(),
+        l1_vec_valid: false,
+        l1_vec_db_sig: empty_stat_sig(),
+        l1_vec_wal_sig: empty_stat_sig(),
     }
 }
 
 pub fn KuraSessionCache.invalidate_wiki(mut c: KuraSessionCache) {
     c.l2_valid = false
+    c.l2_vec_valid = false
 }
 
 pub fn KuraSessionCache.invalidate_memory(mut c: KuraSessionCache) {
     c.l1_valid = false
+    c.l1_vec_valid = false
+}
+
+pub fn KuraSessionCache.ensure_l2_vecs(mut c: KuraSessionCache) needs { std.sys.Fs } {
+    if has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura-vectors.sqlite") {
+        if c.l2_vecs.len() > 0 { c.l2_vecs = Map.new() }
+        c.l2_vec_db_sig = empty_stat_sig()
+        c.l2_vec_wal_sig = empty_stat_sig()
+        c.l2_vec_valid = false
+        return
+    }
+    let vdb = join_rel(join_rel(c.root, ".cache"), "kura-vectors.sqlite")
+    let cur_vdb = stat_file_sig(vdb)
+    let cur_vwal = stat_file_sig("${vdb}-wal")
+    if c.l2_vec_valid && !sig_changed(cur_vdb, c.l2_vec_db_sig) && !sig_changed(cur_vwal, c.l2_vec_wal_sig) {
+        return
+    }
+    if !cur_vdb.exists {
+        if c.l2_vecs.len() > 0 { c.l2_vecs = Map.new() }
+    } else {
+        c.l2_vecs = load_vectors_for_kind(c.root, "doc")
+    }
+    c.l2_vec_db_sig = cur_vdb
+    c.l2_vec_wal_sig = cur_vwal
+    c.l2_vec_valid = true
+}
+
+pub fn KuraSessionCache.ensure_l1_vecs(mut c: KuraSessionCache) needs { std.sys.Fs } {
+    if has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura-vectors.sqlite") {
+        if c.l1_vecs.len() > 0 { c.l1_vecs = Map.new() }
+        c.l1_vec_db_sig = empty_stat_sig()
+        c.l1_vec_wal_sig = empty_stat_sig()
+        c.l1_vec_valid = false
+        return
+    }
+    let vdb = join_rel(join_rel(c.root, ".cache"), "kura-vectors.sqlite")
+    let cur_vdb = stat_file_sig(vdb)
+    let cur_vwal = stat_file_sig("${vdb}-wal")
+    if c.l1_vec_valid && !sig_changed(cur_vdb, c.l1_vec_db_sig) && !sig_changed(cur_vwal, c.l1_vec_wal_sig) {
+        return
+    }
+    if !cur_vdb.exists {
+        if c.l1_vecs.len() > 0 { c.l1_vecs = Map.new() }
+    } else {
+        c.l1_vecs = load_vectors_for_kind(c.root, "mem")
+    }
+    c.l1_vec_db_sig = cur_vdb
+    c.l1_vec_wal_sig = cur_vwal
+    c.l1_vec_valid = true
 }
 
 pub fn KuraSessionCache.search_wiki(mut c: KuraSessionCache, query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse needs { std.sys.Fs } {
@@ -79,7 +147,10 @@ pub fn KuraSessionCache.search_wiki_vec(mut c: KuraSessionCache, query: str, opt
     let cur_sigs = scan_domain_sigs(c.root)
     let cur_db_sig = stat_file_sig(db_path)
     let cur_wal_sig = stat_file_sig("${db_path}-wal")
-    let use_vec = query_vec.len > 0 && has_vectors(c.root, "doc")
+    let use_vec = if query_vec.len > 0 {
+        c.ensure_l2_vecs()
+        c.l2_vecs.len() > 0
+    } else { false }
 
     if c.l2_valid && cur_db_sig.exists
         && cur_db_sig == c.l2_db_sig
@@ -93,7 +164,7 @@ pub fn KuraSessionCache.search_wiki_vec(mut c: KuraSessionCache, query: str, opt
                     Option<Vec<SearchHit>>.None
                 } else {
                     let hs = if use_vec {
-                        query_wiki_db_hybrid_with_stats(mut db, c.root, query, opts, c.l2_n_docs, c.l2_avgdl, query_vec)?
+                        query_wiki_db_hybrid_with_vecs(mut db, query, opts, c.l2_n_docs, c.l2_avgdl, query_vec, c.l2_vecs)?
                     } else {
                         query_candidates_with_stats(mut db, query, opts, c.l2_n_docs, c.l2_avgdl)?
                     }
@@ -125,11 +196,11 @@ pub fn KuraSessionCache.search_wiki_vec(mut c: KuraSessionCache, query: str, opt
             db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
             let run_res = try {
                 let _ = db.exec("PRAGMA journal_mode=WAL")?
-                let st = sync_into(mut db, c.root, idx_opts, true)?
+                let st = sync_into_with_sigs(mut db, c.root, cur_sigs.view_of(), idx_opts, true)?
                 let (n_docs, avgdl) = read_wiki_corpus_stats(mut db)?
                 let uv = read_user_version(mut db)?
                 let hs = if use_vec {
-                    query_wiki_db_hybrid_with_stats(mut db, c.root, query, opts, n_docs, avgdl, query_vec)?
+                    query_wiki_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, query_vec, c.l2_vecs)?
                 } else {
                     query_candidates_with_stats(mut db, query, opts, n_docs, avgdl)?
                 }
@@ -174,7 +245,10 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
     let cur_sigs = scan_memory_sigs(c.root)
     let cur_db_sig = stat_file_sig(db_path)
     let cur_wal_sig = stat_file_sig("${db_path}-wal")
-    let use_vec = query_vec.len > 0 && has_vectors(c.root, "mem")
+    let use_vec = if query_vec.len > 0 {
+        c.ensure_l1_vecs()
+        c.l1_vecs.len() > 0
+    } else { false }
 
     if c.l1_valid && cur_db_sig.exists
         && cur_db_sig == c.l1_db_sig
@@ -188,7 +262,7 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
                     Option<Vec<MemorySearchHit>>.None
                 } else {
                     let hs = if use_vec {
-                        query_mem_db_hybrid_with_stats(mut db, c.root, query, opts, c.l1_n_docs, c.l1_avgdl, as_of_days, query_vec)?
+                        query_mem_db_hybrid_with_vecs(mut db, query, opts, c.l1_n_docs, c.l1_avgdl, as_of_days, query_vec, c.l1_vecs)?
                     } else {
                         query_mem_db_with_stats(mut db, query, opts, c.l1_n_docs, c.l1_avgdl, as_of_days)?
                     }
@@ -213,11 +287,11 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
             db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
             let run_res = try {
                 let _ = db.exec("PRAGMA journal_mode=WAL")?
-                let st = sync_mem_db(mut db, c.root, "disk", db_path, IndexOptions {})?
+                let st = sync_mem_db_with_sigs(mut db, c.root, "disk", db_path, cur_sigs.view_of(), IndexOptions {})?
                 let (n_docs, avgdl) = read_mem_corpus_stats(mut db)?
                 let uv = read_user_version(mut db)?
                 let hs = if use_vec {
-                    query_mem_db_hybrid_with_stats(mut db, c.root, query, opts, n_docs, avgdl, as_of_days, query_vec)?
+                    query_mem_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, as_of_days, query_vec, c.l1_vecs)?
                 } else {
                     query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
                 }
@@ -248,15 +322,23 @@ pub fn KuraSessionCache.recall(mut c: KuraSessionCache, req: RecallRequest) -> R
 }
 
 pub fn KuraSessionCache.recall_vec(mut c: KuraSessionCache, req: RecallRequest, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    let eff_mode = resolve_search_mode(req.mode, 1.0)
+    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
+    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
+    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
     let mem_resp = c.search_memory_vec(req.query, MemorySearchOptions {
         project: req.project.clone(),
         agent: req.agent.clone(),
         include_candidates: req.include_candidates,
         top: req.top_memories,
+        min_score: mem_min,
+        mode: mode_str.clone(),
     }, query_vec)
     let wiki_resp = c.search_wiki_vec(req.query, SearchOptions {
         top: req.top_wiki,
+        min_score: wiki_min,
         active_only: req.active_only_wiki,
+        mode: mode_str,
     }, IndexOptions {}, query_vec)
     pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
 }

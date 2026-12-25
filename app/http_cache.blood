@@ -1,0 +1,480 @@
+/// Unlocked snapshot read cache for HTTP/MCP handlers using Shared immutable snapshots.
+namespace kura_cli
+
+pub struct L2ReadSnap {
+    pub sigs: Vec<kura_core.FileSig>,
+    pub db_sig: kura_core.DbStatSig,
+    pub wal_sig: kura_core.DbStatSig,
+    pub user_ver: i64,
+    pub n_docs: u64,
+    pub avgdl: f64,
+    pub stats: kura_core.IndexSyncStats,
+    pub vecs_loaded: bool,
+    pub vec_db_sig: kura_core.DbStatSig,
+    pub vec_wal_sig: kura_core.DbStatSig,
+    pub vecs: Map<str, Vec<u8>>,
+}
+
+pub struct L1ReadSnap {
+    pub sigs: Vec<kura_core.FileSig>,
+    pub db_sig: kura_core.DbStatSig,
+    pub wal_sig: kura_core.DbStatSig,
+    pub user_ver: i64,
+    pub n_docs: u64,
+    pub avgdl: f64,
+    pub stats: kura_core.IndexSyncStats,
+    pub vecs_loaded: bool,
+    pub vec_db_sig: kura_core.DbStatSig,
+    pub vec_wal_sig: kura_core.DbStatSig,
+    pub vecs: Map<str, Vec<u8>>,
+}
+
+pub struct KuraHttpCache {
+    pub root: str,
+    pub telemetry_enabled: bool,
+    pub l2: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<L2ReadSnap>>>>,
+    pub l1: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<L1ReadSnap>>>>,
+    pub l2_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    pub l1_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
+}
+
+pub fn KuraHttpCache.new(root: str, telemetry_enabled: bool) -> KuraHttpCache {
+    KuraHttpCache {
+        root: root.clone(),
+        telemetry_enabled,
+        l2: std.sync.Shared.new_mutex<Option<std.sync.Shared<L2ReadSnap>>>(.None),
+        l1: std.sync.Shared.new_mutex<Option<std.sync.Shared<L1ReadSnap>>>(.None),
+        l2_sync_lock: std.sync.Shared.new_mutex<()>(()),
+        l1_sync_lock: std.sync.Shared.new_mutex<()>(()),
+    }
+}
+
+pub fn release_http_cache(move c: KuraHttpCache) {
+    let KuraHttpCache { root: _, telemetry_enabled: _, l2, l1, l2_sync_lock, l1_sync_lock } = move c
+    std.sync.Shared.release_mutex_with<Option<std.sync.Shared<L2ReadSnap>>>(move l2, { move opt =>
+        match opt {
+            .Some(s) => std.sync.Shared.release(move s),
+            .None => (),
+        }
+    })
+    std.sync.Shared.release_mutex_with<Option<std.sync.Shared<L1ReadSnap>>>(move l1, { move opt =>
+        match opt {
+            .Some(s) => std.sync.Shared.release(move s),
+            .None => (),
+        }
+    })
+    std.sync.Shared.release_mutex(move l2_sync_lock)
+    std.sync.Shared.release_mutex(move l1_sync_lock)
+}
+
+priv fn share_l2_snap(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<L2ReadSnap>>>>) -> Option<std.sync.Shared<L2ReadSnap>> {
+    std.sync.Shared.with_mutex<Option<std.sync.Shared<L2ReadSnap>>, Option<std.sync.Shared<L2ReadSnap>>>(slot, { mut cur =>
+        if cur is .Some(s) { .Some(std.sync.Shared.share(s)) } else { .None }
+    })
+}
+
+priv fn replace_l2_snap(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<L2ReadSnap>>>>, move next: Option<std.sync.Shared<L2ReadSnap>>) {
+    let old = std.sync.Shared.with_mutex<Option<std.sync.Shared<L2ReadSnap>>, Option<std.sync.Shared<L2ReadSnap>>>(slot, { mut cur =>
+        std.mem.replace(mut cur, move next)
+    })
+    match old {
+        .Some(s) => std.sync.Shared.release(move s),
+        .None => (),
+    }
+}
+
+priv fn share_l1_snap(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<L1ReadSnap>>>>) -> Option<std.sync.Shared<L1ReadSnap>> {
+    std.sync.Shared.with_mutex<Option<std.sync.Shared<L1ReadSnap>>, Option<std.sync.Shared<L1ReadSnap>>>(slot, { mut cur =>
+        if cur is .Some(s) { .Some(std.sync.Shared.share(s)) } else { .None }
+    })
+}
+
+priv fn replace_l1_snap(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<L1ReadSnap>>>>, move next: Option<std.sync.Shared<L1ReadSnap>>) {
+    let old = std.sync.Shared.with_mutex<Option<std.sync.Shared<L1ReadSnap>>, Option<std.sync.Shared<L1ReadSnap>>>(slot, { mut cur =>
+        std.mem.replace(mut cur, move next)
+    })
+    match old {
+        .Some(s) => std.sync.Shared.release(move s),
+        .None => (),
+    }
+}
+
+pub fn KuraHttpCache.invalidate_l2(c: KuraHttpCache) {
+    replace_l2_snap(c.l2, .None)
+}
+
+pub fn KuraHttpCache.invalidate_l1(c: KuraHttpCache) {
+    replace_l1_snap(c.l1, .None)
+}
+
+priv fn vec_sigs_stat(root: str) -> (kura_core.DbStatSig, kura_core.DbStatSig, bool) needs { std.sys.Fs } {
+    if kura_core.has_symlink_component(root, ".cache") || kura_core.has_symlink_component(root, ".cache/kura-vectors.sqlite") {
+        return (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false)
+    }
+    let vdb = kura_core.join_rel(kura_core.join_rel(root, ".cache"), "kura-vectors.sqlite")
+    (kura_core.stat_file_sig(vdb), kura_core.stat_file_sig("${vdb}-wal"), true)
+}
+
+priv fn l2_snap_matches(
+    s: L2ReadSnap,
+    cur_sigs: Vec<kura_core.FileSig>,
+    cur_db_sig: kura_core.DbStatSig,
+    cur_wal_sig: kura_core.DbStatSig,
+    need_vecs: bool,
+    cur_vdb_sig: kura_core.DbStatSig,
+    cur_vwal_sig: kura_core.DbStatSig,
+) -> bool {
+    if !cur_db_sig.exists || cur_db_sig != s.db_sig || cur_wal_sig != s.wal_sig { return false }
+    if !kura_core.file_sigs_equal(cur_sigs, s.sigs) { return false }
+    if need_vecs {
+        if !s.vecs_loaded || kura_core.sig_changed(cur_vdb_sig, s.vec_db_sig) || kura_core.sig_changed(cur_vwal_sig, s.vec_wal_sig) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn l1_snap_matches(
+    s: L1ReadSnap,
+    cur_sigs: Vec<kura_core.FileSig>,
+    cur_db_sig: kura_core.DbStatSig,
+    cur_wal_sig: kura_core.DbStatSig,
+    need_vecs: bool,
+    cur_vdb_sig: kura_core.DbStatSig,
+    cur_vwal_sig: kura_core.DbStatSig,
+) -> bool {
+    if !cur_db_sig.exists || cur_db_sig != s.db_sig || cur_wal_sig != s.wal_sig { return false }
+    if !kura_core.file_sigs_equal(cur_sigs, s.sigs) { return false }
+    if need_vecs {
+        if !s.vecs_loaded || kura_core.sig_changed(cur_vdb_sig, s.vec_db_sig) || kura_core.sig_changed(cur_vwal_sig, s.vec_wal_sig) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn query_l2_snap_unlocked(
+    db_path: str,
+    s: L2ReadSnap,
+    query: str,
+    opts: kura_core.SearchOptions,
+    query_vec: [f64],
+    move override_stats: Option<kura_core.IndexSyncStats>,
+) -> Option<kura_core.SearchResponse> needs { std.sys.Fs } {
+    let .Ok(db) = (try { bsqlite.Database.open(db_path)? }) else { return .None }
+    let res = try {
+        let uv = kura_core.read_user_version(mut db)?
+        if uv != s.user_ver {
+            Option<Vec<kura_core.SearchHit>>.None
+        } else {
+            let hs = if query_vec.len > 0 && s.vecs_loaded && s.vecs.len() > 0 {
+                kura_core.query_wiki_db_hybrid_with_vecs(mut db, query, opts, s.n_docs, s.avgdl, query_vec, s.vecs)?
+            } else {
+                kura_core.query_candidates_with_stats(mut db, query, opts, s.n_docs, s.avgdl)?
+            }
+            Option<Vec<kura_core.SearchHit>>.Some(hs)
+        }
+    }
+    bsqlite.Database.close(move db)
+    if res is .Ok(.Some(hits)) {
+        let st = match move override_stats {
+            .Some(ms) => move ms,
+            .None => kura_core.IndexSyncStats {
+                mode: s.stats.mode.clone(), db_path: db_path.clone(), total: s.n_docs,
+                indexed: 0, skipped: s.n_docs, deleted: 0, optimized: false,
+                db_bytes: s.stats.db_bytes, err: "",
+            },
+        }
+        return .Some(kura_core.SearchResponse { query: query.clone(), index: st, results: hits })
+    }
+    .None
+}
+
+priv fn query_l1_snap_unlocked(
+    db_path: str,
+    s: L1ReadSnap,
+    query: str,
+    opts: kura_core.MemorySearchOptions,
+    as_of_days: i64,
+    query_vec: [f64],
+    move override_stats: Option<kura_core.IndexSyncStats>,
+) -> Option<kura_core.MemorySearchResponse> needs { std.sys.Fs } {
+    let .Ok(db) = (try { bsqlite.Database.open(db_path)? }) else { return .None }
+    let res = try {
+        let uv = kura_core.read_user_version(mut db)?
+        if uv != s.user_ver {
+            Option<Vec<kura_core.MemorySearchHit>>.None
+        } else {
+            let hs = if query_vec.len > 0 && s.vecs_loaded && s.vecs.len() > 0 {
+                kura_core.query_mem_db_hybrid_with_vecs(mut db, query, opts, s.n_docs, s.avgdl, as_of_days, query_vec, s.vecs)?
+            } else {
+                kura_core.query_mem_db_with_stats(mut db, query, opts, s.n_docs, s.avgdl, as_of_days)?
+            }
+            Option<Vec<kura_core.MemorySearchHit>>.Some(hs)
+        }
+    }
+    bsqlite.Database.close(move db)
+    if res is .Ok(.Some(hits)) {
+        let st = match move override_stats {
+            .Some(ms) => move ms,
+            .None => kura_core.IndexSyncStats {
+                mode: "disk", db_path: db_path.clone(), total: s.n_docs,
+                indexed: 0, skipped: s.n_docs, deleted: 0, optimized: false,
+                db_bytes: s.stats.db_bytes, err: "",
+            },
+        }
+        return .Some(kura_core.MemorySearchResponse { query: query.clone(), index: st, results: hits })
+    }
+    .None
+}
+
+priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.IndexOptions, need_vecs: bool) -> (Option<std.sync.Shared<L2ReadSnap>>, Option<kura_core.IndexSyncStats>) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<(), (Option<std.sync.Shared<L2ReadSnap>>, Option<kura_core.IndexSyncStats>)>(c.l2_sync_lock, { _ =>
+        let cur_sigs = kura_core.scan_domain_sigs(c.root)
+        let cur_db = kura_core.stat_file_sig(db_path)
+        let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
+        let (cur_vdb, cur_vwal, v_safe) = vec_sigs_stat(c.root)
+
+        let prev_opt = share_l2_snap(c.l2)
+        let reused: Option<std.sync.Shared<L2ReadSnap>> = match prev_opt {
+            .None => .None,
+            .Some(prev) => {
+                let ok = std.sync.Shared.with<L2ReadSnap, bool>(prev, { s =>
+                    l2_snap_matches(s, cur_sigs, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal)
+                })
+                if ok { .Some(move prev) } else { std.sync.Shared.release(move prev); .None }
+            },
+        }
+        match reused {
+            .Some(snap) => return (.Some(move snap), .None),
+            .None => (),
+        }
+
+        if (try std.sys.Fs.make_dir_all(kura_core.join_rel(c.root, ".cache"))) is .Err(_) {
+            return (.None, .None)
+        }
+        let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else {
+            return (.None, .None)
+        }
+        db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+        let run_res = try {
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+            let st = kura_core.sync_into_with_sigs(mut db, c.root, cur_sigs.view_of(), idx_opts, true)?
+            let (n_docs, avgdl) = kura_core.read_wiki_corpus_stats(mut db)?
+            let uv = kura_core.read_user_version(mut db)?
+            (st, n_docs, avgdl, uv)
+        }
+        bsqlite.Database.close(move db)
+        let .Ok((st, n_docs, avgdl, uv)) = run_res else { return (.None, .None) }
+
+        let vecs: Map<str, Vec<u8>> = if need_vecs && v_safe && cur_vdb.exists {
+            kura_core.load_vectors_for_kind(c.root, "doc")
+        } else { Map.new() }
+        let db_b = kura_core.db_file_size(db_path)
+        let sync_stats = kura_core.IndexSyncStats {
+            mode: "disk", db_path: db_path.clone(), total: st.0, indexed: st.1,
+            skipped: st.2, deleted: st.3, optimized: st.4, db_bytes: db_b, err: "",
+        }
+        let cached_stats = kura_core.IndexSyncStats {
+            mode: "disk", db_path: db_path.clone(), total: st.0, indexed: 0,
+            skipped: st.0, deleted: 0, optimized: false, db_bytes: db_b, err: "",
+        }
+        let new_snap = std.sync.Shared.new(L2ReadSnap {
+            sigs: cur_sigs,
+            db_sig: kura_core.stat_file_sig(db_path),
+            wal_sig: kura_core.stat_file_sig("${db_path}-wal"),
+            user_ver: uv,
+            n_docs,
+            avgdl,
+            stats: cached_stats,
+            vecs_loaded: need_vecs && v_safe,
+            vec_db_sig: cur_vdb,
+            vec_wal_sig: cur_vwal,
+            vecs: move vecs,
+        })
+        replace_l2_snap(c.l2, .Some(std.sync.Shared.share(new_snap)))
+        (.Some(move new_snap), .Some(sync_stats))
+    })
+}
+
+priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool) -> (Option<std.sync.Shared<L1ReadSnap>>, Option<kura_core.IndexSyncStats>) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<(), (Option<std.sync.Shared<L1ReadSnap>>, Option<kura_core.IndexSyncStats>)>(c.l1_sync_lock, { _ =>
+        let cur_sigs = kura_core.scan_memory_sigs(c.root)
+        let cur_db = kura_core.stat_file_sig(db_path)
+        let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
+        let (cur_vdb, cur_vwal, v_safe) = vec_sigs_stat(c.root)
+
+        let prev_opt = share_l1_snap(c.l1)
+        let reused: Option<std.sync.Shared<L1ReadSnap>> = match prev_opt {
+            .None => .None,
+            .Some(prev) => {
+                let ok = std.sync.Shared.with<L1ReadSnap, bool>(prev, { s =>
+                    l1_snap_matches(s, cur_sigs, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal)
+                })
+                if ok { .Some(move prev) } else { std.sync.Shared.release(move prev); .None }
+            },
+        }
+        match reused {
+            .Some(snap) => return (.Some(move snap), .None),
+            .None => (),
+        }
+
+        if kura_core.ensure_real_dir(c.root, ".cache") is .Err(_) {
+            return (.None, .None)
+        }
+        let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else {
+            return (.None, .None)
+        }
+        db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+        let run_res = try {
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+            let st = kura_core.sync_mem_db_with_sigs(mut db, c.root, "disk", db_path, cur_sigs.view_of(), kura_core.IndexOptions {})?
+            let (n_docs, avgdl) = kura_core.read_mem_corpus_stats(mut db)?
+            let uv = kura_core.read_user_version(mut db)?
+            (st, n_docs, avgdl, uv)
+        }
+        bsqlite.Database.close(move db)
+        let .Ok((st, n_docs, avgdl, uv)) = run_res else { return (.None, .None) }
+
+        let vecs: Map<str, Vec<u8>> = if need_vecs && v_safe && cur_vdb.exists {
+            kura_core.load_vectors_for_kind(c.root, "mem")
+        } else { Map.new() }
+        let cached_stats = kura_core.IndexSyncStats {
+            mode: "disk", db_path: db_path.clone(), total: st.total, indexed: 0,
+            skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "",
+        }
+        let new_snap = std.sync.Shared.new(L1ReadSnap {
+            sigs: cur_sigs,
+            db_sig: kura_core.stat_file_sig(db_path),
+            wal_sig: kura_core.stat_file_sig("${db_path}-wal"),
+            user_ver: uv,
+            n_docs,
+            avgdl,
+            stats: cached_stats,
+            vecs_loaded: need_vecs && v_safe,
+            vec_db_sig: cur_vdb,
+            vec_wal_sig: cur_vwal,
+            vecs: move vecs,
+        })
+        replace_l1_snap(c.l1, .Some(std.sync.Shared.share(new_snap)))
+        (.Some(move new_snap), .Some(st))
+    })
+}
+
+pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions, query_vec: [f64]) -> kura_core.SearchResponse needs { std.sys.Fs } {
+    if idx_opts.rebuild || idx_opts.in_memory || idx_opts.optimize
+        || kura_core.has_symlink_component(c.root, ".cache")
+        || kura_core.has_symlink_component(c.root, ".cache/kura.sqlite")
+    {
+        c.invalidate_l2()
+        return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec)
+    }
+    let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
+    let need_vecs = query_vec.len > 0
+    let snap_opt = share_l2_snap(c.l2)
+    let cur_sigs = kura_core.scan_domain_sigs(c.root)
+    let cur_db = kura_core.stat_file_sig(db_path)
+    let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
+    let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
+
+    let fast_hit: Option<kura_core.SearchResponse> = match snap_opt {
+        .None => .None,
+        .Some(snap) => {
+            let r = std.sync.Shared.with<L2ReadSnap, Option<kura_core.SearchResponse>>(snap, { s =>
+                if !l2_snap_matches(s, cur_sigs, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal) {
+                    .None
+                } else {
+                    query_l2_snap_unlocked(db_path, s, query, opts, query_vec, .None)
+                }
+            })
+            std.sync.Shared.release(move snap)
+            r
+        },
+    }
+    if fast_hit is .Some(resp) { return resp }
+
+    let (miss_snap, miss_stats) = refresh_l2_snap(c, db_path, idx_opts, need_vecs)
+    let miss_hit: Option<kura_core.SearchResponse> = match miss_snap {
+        .None => .None,
+        .Some(snap) => {
+            let r = std.sync.Shared.with<L2ReadSnap, Option<kura_core.SearchResponse>>(snap, { s =>
+                query_l2_snap_unlocked(db_path, s, query, opts, query_vec, miss_stats.clone())
+            })
+            std.sync.Shared.release(move snap)
+            r
+        },
+    }
+    match miss_hit {
+        .Some(resp) => resp,
+        .None => kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec),
+    }
+}
+
+pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core.MemorySearchOptions, query_vec: [f64]) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    let as_of_days = kura_core.today_utc_date().to_epoch_days()
+    if kura_core.has_symlink_component(c.root, ".cache") || kura_core.has_symlink_component(c.root, ".cache/kura-memory.sqlite") {
+        c.invalidate_l1()
+        return kura_core.search_memories_hybrid(c.root, query, opts, kura_core.IndexOptions {}, query_vec)
+    }
+    let db_path = kura_core.join_rel(kura_core.join_rel(c.root, ".cache"), "kura-memory.sqlite")
+    let need_vecs = query_vec.len > 0
+    let snap_opt = share_l1_snap(c.l1)
+    let cur_sigs = kura_core.scan_memory_sigs(c.root)
+    let cur_db = kura_core.stat_file_sig(db_path)
+    let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
+    let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
+
+    let fast_hit: Option<kura_core.MemorySearchResponse> = match snap_opt {
+        .None => .None,
+        .Some(snap) => {
+            let r = std.sync.Shared.with<L1ReadSnap, Option<kura_core.MemorySearchResponse>>(snap, { s =>
+                if !l1_snap_matches(s, cur_sigs, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal) {
+                    .None
+                } else {
+                    query_l1_snap_unlocked(db_path, s, query, opts, as_of_days, query_vec, .None)
+                }
+            })
+            std.sync.Shared.release(move snap)
+            r
+        },
+    }
+    if fast_hit is .Some(resp) { return resp }
+
+    let (miss_snap, miss_stats) = refresh_l1_snap(c, db_path, need_vecs)
+    let miss_hit: Option<kura_core.MemorySearchResponse> = match miss_snap {
+        .None => .None,
+        .Some(snap) => {
+            let r = std.sync.Shared.with<L1ReadSnap, Option<kura_core.MemorySearchResponse>>(snap, { s =>
+                query_l1_snap_unlocked(db_path, s, query, opts, as_of_days, query_vec, miss_stats.clone())
+            })
+            std.sync.Shared.release(move snap)
+            r
+        },
+    }
+    match miss_hit {
+        .Some(resp) => resp,
+        .None => kura_core.search_memories_hybrid(c.root, query, opts, kura_core.IndexOptions {}, query_vec),
+    }
+}
+
+pub fn KuraHttpCache.recall(c: KuraHttpCache, req: kura_core.RecallRequest, query_vec: [f64]) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    let eff_mode = kura_core.resolve_search_mode(req.mode, 1.0)
+    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
+    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
+    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
+    let mem_resp = c.search_memory(req.query, kura_core.MemorySearchOptions {
+        project: req.project.clone(),
+        agent: req.agent.clone(),
+        include_candidates: req.include_candidates,
+        top: req.top_memories,
+        min_score: mem_min,
+        mode: mode_str.clone(),
+    }, query_vec)
+    let wiki_resp = c.search_wiki(req.query, kura_core.SearchOptions {
+        top: req.top_wiki,
+        min_score: wiki_min,
+        active_only: req.active_only_wiki,
+        mode: mode_str,
+    }, kura_core.IndexOptions {}, query_vec)
+    kura_core.pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
+}

@@ -256,3 +256,114 @@ pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { 
     }
     out
 }
+
+/// Deletes a single vector row `(kind, item_id)` from `.cache/kura-vectors.sqlite` if present.
+pub fn delete_vector_item(root: str, kind: str, item_id: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if kind != "mem" && kind != "doc" { return .Err("invalid vector kind: ${kind}") }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
+        return .Err("vector store path is a symlink")
+    }
+    let db_path = vectors_db_path(root)
+    if !fs_exists(db_path) { return .Ok(false) }
+    let db = match (try { bsqlite.Database.open_rw(db_path)? }) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err("failed to open vector store: ${std.text.show(e)}"),
+    }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let dr = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        init_vec_schema(mut db)?
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(item_id)]
+        db.exec_params("DELETE FROM vec_items WHERE kind = ? AND item_id = ?", p.view_of())?
+    }
+    bsqlite.Database.close(move db)
+    match dr {
+        .Ok(n) => .Ok(n > 0i64),
+        .Err(e) => .Err("vector delete failed: ${std.text.show(e)}"),
+    }
+}
+
+priv fn live_doc_ids(root: str) -> Set<str> needs { std.sys.Fs } {
+    let live: Set<str> = Set.new()
+    for rel in list_domain_md_rel(root) {
+        if path_leaf(rel).starts_with(".") { continue }
+        if has_symlink_component(root, rel) || !is_regular_file_nofollow(root, rel) { continue }
+        let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let .Some(fm) = parse_frontmatter(txt).fm else { continue }
+        let did = fm.get_str("id") ?? file_stem_md(rel)
+        live.insert(did)
+    }
+    live
+}
+
+/// Removes orphaned, archived, or stale-SHA vectors for `kind` inside a single transaction.
+pub fn gc_vectors(root: str, kind: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if kind != "mem" && kind != "doc" { return .Err("invalid vector kind: ${kind}") }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
+        return .Ok(0)
+    }
+    let db_path = vectors_db_path(root)
+    if !fs_exists(db_path) { return .Ok(0) }
+
+    let live_mem_shas: Map<str, str> = Map.new()
+    let live_docs: Set<str> = Set.new()
+    if kind == "mem" {
+        for m in load_all_memories(root) {
+            if m.state == "active" || m.state == "candidate" {
+                live_mem_shas.insert(m.id.clone(), m.sha256.clone())
+            }
+        }
+    } else {
+        live_docs = live_doc_ids(root)
+    }
+
+    let db = match (try { bsqlite.Database.open_rw(db_path)? }) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err("failed to open vector store: ${std.text.show(e)}"),
+    }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let deleted: u64 = 0
+    let gr = try {
+        let tbl = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_items' LIMIT 1")?
+        if tbl.len() == 0 { () } else {
+            let to_delete: Vec<str> = []
+            let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
+            let rs = db.query_params("SELECT item_id, content_sha FROM vec_items WHERE kind = ?", qp.view_of())?
+            for r in rs.rows {
+                let iid = cell_str(r, 0)
+                let sha = cell_str(r, 1)
+                if kind == "mem" {
+                    let keep = match live_mem_shas.lookup(iid) {
+                        .Some(cur_sha) => cur_sha == sha,
+                        .None => false,
+                    }
+                    if !keep { to_delete.push(iid) }
+                } else {
+                    if !live_docs.contains(iid) { to_delete.push(iid) }
+                }
+            }
+            if to_delete.len() > 0 {
+                let _ = db.exec("BEGIN IMMEDIATE")?
+                let tx = try {
+                    for iid in to_delete {
+                        let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(iid)]
+                        let n = db.exec_params("DELETE FROM vec_items WHERE kind = ? AND item_id = ?", dp.view_of())?
+                        if n > 0i64 { deleted += n.to_u64() }
+                    }
+                    let _ = db.exec("COMMIT")?
+                }
+                if tx is .Err(e) {
+                    match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+                }
+            }
+        }
+    }
+    bsqlite.Database.close(move db)
+    match gr {
+        .Ok(_) => .Ok(deleted),
+        .Err(e) => .Err("vector gc failed: ${std.text.show(e)}"),
+    }
+}

@@ -119,7 +119,7 @@ priv fn sanitize_slug(raw: str, fallback: str, max_len: u64) -> str {
     if trimmed.len() == 0 { fallback.clone() } else { trimmed }
 }
 
-priv fn is_domain_rel(rel: str) -> bool {
+pub fn is_domain_rel(rel: str) -> bool {
     let first = first_path_segment(rel)
     is_domain_name(first) && rel.len() > first.len() + 1 && rel.ends_with(".md")
 }
@@ -267,7 +267,67 @@ pub fn open_write_lock(root: str) -> Result<std.os.Fd, str> needs { std.sys.Fs }
     open_named_lock(root, "kura-write.lock")
 }
 
-priv fn write_page_cas_inner(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
+pub struct FileSnapshot {
+    pub rel: str,
+    pub exists: bool,
+    pub bytes: Vec<u8>,
+    pub sha256: str,
+}
+
+pub fn snapshot_file_nofollow(root: str, rel: str) -> Result<FileSnapshot, str> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) {
+        return .Err("symlink path rejected: ${rel}")
+    }
+    let abs = join_rel(root, rel)
+    let st_res = try { std.sys.Fs.lstat(abs)? }
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return .Err("target is not a regular file: ${rel}")
+            }
+            let raw = try { std.sys.Fs.read(abs)? } catch {
+                std.sys.IoError { .. } => return .Err("failed to read ${rel}"),
+            }
+            let sha = sha256_hex(raw.view_of())
+            .Ok(FileSnapshot { rel: rel.clone(), exists: true, bytes: raw, sha256: sha })
+        },
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(FileSnapshot { rel: rel.clone(), exists: false, bytes: [], sha256: "" })
+            }
+            .Err("failed to stat ${rel}")
+        },
+    }
+}
+
+pub fn restore_file_snapshot(root: str, snap: FileSnapshot) -> Result<(), str> needs { std.sys.Fs } {
+    if has_symlink_component(root, snap.rel) {
+        return .Err("symlink path rejected: ${snap.rel}")
+    }
+    let abs = join_rel(root, snap.rel)
+    if snap.exists {
+        let wr = try { std.sys.Fs.write_atomic(abs, snap.bytes.view_of())? }
+        if wr is .Err(_) { return .Err("failed to restore ${snap.rel}") }
+        return .Ok(())
+    }
+    let rm_res = try { std.sys.Fs.remove(abs)? }
+    match rm_res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.kind is .NotFound { .Ok(()) } else { .Err("failed to remove ${snap.rel}") }
+        },
+    }
+}
+
+pub fn restore_snapshot_if_changed(root: str, snap: FileSnapshot) -> Result<(), str> needs { std.sys.Fs } {
+    let cur = snapshot_file_nofollow(root, snap.rel)?
+    if cur.exists == snap.exists && cur.sha256 == snap.sha256 {
+        return .Ok(())
+    }
+    restore_file_snapshot(root, snap)
+}
+
+pub fn write_page_cas_unlocked(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
     let .Some(rel) = resolve_safe_write_rel(req.path) else {
         return WriteOutcome.Invalid { path: req.path.clone(), errors: ["disallowed or unsafe path '${req.path}'"] }
     }
@@ -335,10 +395,10 @@ priv fn write_page_cas_inner(root: str, req: WriteRequest) -> WriteOutcome needs
 }
 
 pub fn write_page_cas(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
-    if req.dry_run { return write_page_cas_inner(root, req) }
+    if req.dry_run { return write_page_cas_unlocked(root, req) }
     match open_write_lock(root) {
         .Ok(lock_fd) => {
-            let outcome = write_page_cas_inner(root, req)
+            let outcome = write_page_cas_unlocked(root, req)
             let _ = close_lock_fd(move lock_fd)
             outcome
         },

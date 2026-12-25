@@ -126,3 +126,118 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
         }
     }
 }
+
+priv layer MockHttpEmbedder: KuraEmbedder {
+    fn resolve_url(override_url: str) -> str {
+        if override_url.trim().len() > 0 { override_url.trim() } else { "http://mock-embed" }
+    }
+    fn embed_batch(url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str> {
+        let _ = url
+        let out: Vec<Vec<f64>> = []
+        for _ in texts { out.push([1.0, 0.0, 0.0, 0.0]) }
+        .Ok(out)
+    }
+}
+
+test "KuraHttpCache concurrent unlocked reads, mode strict|recall, telemetry opt-out, and cache invalidation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-http-cache-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = kura_core.init_wiki(root, "HTTP Cache Test")
+        let p_a = "---\nid: alpha-mesh\ntitle: Alpha Mesh\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [mesh]\n---\n\nOverlay packet routing protocol.\n"
+        assert (kura_core.write_page_cas(root, kura_core.WriteRequest { path: "systems/alpha-mesh.md", content: p_a, sync_index: false })) is .Ok
+        let .Saved { id: m1, .. } = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
+            scope: "global", kind: "fact",
+            text: "Aurora cluster uses NVMe telemetry shards.",
+        }) else { assert false; return }
+        let _ = m1
+
+        // 1. Concurrent unlocked reads on KuraHttpCache.
+        let hcache = KuraHttpCache.new(root, false)
+        defer release_http_cache(move hcache)
+        let w_warm = hcache.search_wiki("Alpha Mesh", kura_core.SearchOptions { top: 5 }, kura_core.IndexOptions {}, [])
+        let m_warm = hcache.search_memory("Aurora NVMe", kura_core.MemorySearchOptions { top: 5 }, [])
+        assert w_warm.results.len() == 1 && m_warm.results.len() == 1
+
+        provide { std.tasks.Tasks.Deterministic } {
+            let (ra, rb, rc) = all {
+                hcache.search_wiki("Alpha Mesh", kura_core.SearchOptions { top: 5 }, kura_core.IndexOptions {}, []),
+                hcache.search_memory("Aurora NVMe", kura_core.MemorySearchOptions { top: 5 }, []),
+                hcache.recall(kura_core.RecallRequest { query: "Aurora mesh", budget_bytes: 4096, mode: "recall" }, []),
+            }
+            assert ra.index.indexed == 0 && ra.results.len() == 1
+            assert rb.index.indexed == 0 && rb.results.len() == 1
+            assert rc.memories.len() >= 1
+        }
+
+        // 2. KURA_NO_TELEMETRY / telemetry_enabled=false writes zero telemetry, and mode strict|recall + 400/-32602 work.
+        let tel_path = kura_core.join_rel(root, ".cache/kura-telemetry.jsonl")
+        provide { OfflineEmbedder, KuraHttpAppLive(root, "tok", false) } {
+            let bad_s = http.call_req(http.TestReq.get("/api/search?q=mesh&mode=bad").bearer("tok"))
+            assert bad_s.status == 400u16
+
+            let strict_s = http.call_req(http.TestReq.get("/api/search?q=mesh+routing+extra+missing+term&mode=strict").bearer("tok"))
+            assert strict_s.status == 200u16 && !(strict_s.body_text()?).contains("alpha-mesh")
+
+            let recall_s = http.call_req(http.TestReq.get("/api/search?q=mesh+routing+extra+missing+term&mode=recall").bearer("tok"))
+            assert recall_s.status == 200u16 && (recall_s.body_text()?).contains("alpha-mesh")
+
+            let bad_ms = http.call_req(http.TestReq.post("/api/memory/search").bearer("tok").body_json("{\"query\":\"Aurora\",\"mode\":\"invalid\"}"))
+            assert bad_ms.status == 400u16
+            let rec_ms = http.call_req(http.TestReq.post("/api/memory/search").bearer("tok").body_json("{\"query\":\"Aurora cluster extra missing\",\"mode\":\"recall\"}"))
+            assert rec_ms.status == 200u16 && (rec_ms.body_text()?).contains("Aurora")
+
+            let bad_rc = http.call_req(http.TestReq.post("/api/recall").bearer("tok").body_json("{\"query\":\"Aurora\",\"mode\":\"nope\"}"))
+            assert bad_rc.status == 400u16
+            let ok_rc = http.call_req(http.TestReq.post("/api/recall").bearer("tok").body_json("{\"query\":\"Aurora extra missing\",\"mode\":\"recall\"}"))
+            assert ok_rc.status == 200u16 && (ok_rc.body_text()?).contains("Aurora")
+
+            let mcp_bad_mode = http.call_req(
+                http.TestReq.post("/mcp").bearer("tok")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"mesh\",\"mode\":\"bogus\"}}}"),
+            )
+            assert mcp_bad_mode.status == 200u16 && (mcp_bad_mode.body_text()?).contains("-32602")
+
+            let mcp_recall = http.call_req(
+                http.TestReq.post("/mcp").bearer("tok")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"kura_recall\",\"arguments\":{\"query\":\"Aurora extra missing\",\"mode\":\"recall\"}}}"),
+            )
+            assert mcp_recall.status == 200u16 && (mcp_recall.body_text()?).contains("Aurora")
+
+            // Write new page via POST /api/write invalidates cache so immediate search finds it.
+            let p_b = "---\nid: beta-node\ntitle: Beta Node\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [beta]\n---\n\nBeta distributed cache.\n"
+            let w_resp = http.call_req(
+                http.TestReq.post("/api/write").bearer("tok")
+                    .body_json(std.json.encode(WriteApiArgs { path: "systems/beta-node.md", content: p_b, sync_index: .Some(false) })),
+            )
+            assert w_resp.status == 200u16
+            let s_beta = http.call_req(http.TestReq.get("/api/search?q=Beta+Node").bearer("tok"))
+            assert s_beta.status == 200u16 && (s_beta.body_text()?).contains("beta-node")
+        }
+        assert !kura_core.fs_exists(tel_path)
+
+        // 3. Write-time MCP embed hooks + dry_run skip + index.md skip + promote dual-embed.
+        provide { MockHttpEmbedder, KuraHttpAppLive(root, "tok", false) } {
+            let dry_w = http.call_req(
+                http.TestReq.post("/mcp").bearer("tok")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Dry run memory must not embed.\",\"dry_run\":true}}}"),
+            )
+            assert dry_w.status == 200u16 && !kura_core.has_vectors(root, "mem")
+
+            let save_w = http.call_req(
+                http.TestReq.post("/mcp").bearer("tok")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Gamma vector hook memory.\"}}}"),
+            )
+            assert save_w.status == 200u16 && kura_core.has_vectors(root, "mem")
+
+            let p_c = "---\nid: gamma-page\ntitle: Gamma Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [gamma]\n---\n\nGamma vector wiki page.\n"
+            let w_args = std.json.encode(WriteApiArgs { path: "systems/gamma-page.md", content: p_c, sync_index: .Some(false) })
+            let mcp_w = http.call_req(
+                http.TestReq.post("/mcp").bearer("tok")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":${w_args}}}"),
+            )
+            assert mcp_w.status == 200u16 && kura_core.load_vectors_for_kind(root, "doc").contains("gamma-page")
+        }
+    }
+}

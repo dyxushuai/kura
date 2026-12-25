@@ -37,25 +37,51 @@ pub struct SearchHit {
     pub snippet: str,
 }
 
+@derive(Copy, std.Eq)
+pub enum SearchMode {
+    Strict,
+    Recall,
+}
+
+pub fn parse_search_mode(raw: str) -> Result<SearchMode, str> {
+    match ascii_lower(raw.trim()) {
+        "" => .Ok(.Strict),
+        "strict" => .Ok(.Strict),
+        "recall" => .Ok(.Recall),
+        _ => .Err("invalid search mode '${raw}' (expected strict or recall)"),
+    }
+}
+
+pub fn resolve_search_mode(raw: str, min_score: f64) -> SearchMode {
+    match ascii_lower(raw.trim()) {
+        "strict" => .Strict,
+        "recall" => .Recall,
+        _ => if min_score <= 0.0 { .Recall } else { .Strict },
+    }
+}
+
 pub struct SearchOptions {
     pub domain: str = "",
     pub top: u64 = 5,
     pub min_score: f64 = 1.2,
     pub active_only: bool = false,
+    pub mode: str = "",
 }
 
-pub fn rank_candidates_with_avgdl(
+priv fn rank_candidates_core(
     query: str,
     n_docs: u64,
     avgdl: f64,
     candidates: Vec<DocRecord>,
     df_map: Map<str, u64>,
     opts: SearchOptions,
-) -> Vec<SearchHit> {
-    if query.trim().len() == 0 || n_docs == 0 || candidates.len() == 0 { return [] }
+    collect_strict_set: bool,
+) -> (Vec<SearchHit>, Set<str>) {
+    let empty_strict: Set<str> = Set.new()
+    if query.trim().len() == 0 || n_docs == 0 || candidates.len() == 0 { return ([], empty_strict) }
     let q_norm = norm_text(query.trim())
     let raw_toks = tokenize(query)
-    if raw_toks.len() == 0 { return [] }
+    if raw_toks.len() == 0 { return ([], empty_strict) }
 
     let q_w_map: Map<str, f64> = Map.new()
     for tok in raw_toks {
@@ -97,7 +123,9 @@ pub fn rank_candidates_with_avgdl(
         if opts.active_only && doc.status != "active" { continue }
         filtered_idx.push(di)
     }
-    if filtered_idx.len() == 0 { return [] }
+    if filtered_idx.len() == 0 { return ([], empty_strict) }
+
+    let eff_mode = resolve_search_mode(opts.mode, opts.min_score)
 
     let sum_t: u64 = 0
     let sum_m: u64 = 0
@@ -118,6 +146,7 @@ pub fn rank_candidates_with_avgdl(
     let avg_u = std.num.max(avg_b * 0.25, sum_u.to_f64() / nc)
 
     let hits: Vec<SearchHit> = []
+    let strict_cands: Vec<(f64, str)> = []
     for di in filtered_idx {
         let doc = candidates[di]
         let t_tf = count_tf(doc.title_toks)
@@ -234,6 +263,7 @@ pub fn rank_candidates_with_avgdl(
         let title_meta_specific_hits: u64 = 0
         let body_specific_hits: u64 = 0
         let unverified_only_c: u64 = 0
+        let idf_cov: f64 = 0.0
         if concepts.len() > 0 {
             let total_idf: f64 = 0.0
             let matched_idf: f64 = 0.0
@@ -278,30 +308,48 @@ pub fn rank_candidates_with_avgdl(
             } else if unverified_only_c > 0 {
                 cov_mult *= 0.90
             }
-            let idf_cov = if total_idf > 0.0 { matched_idf / total_idf } else { 0.0 }
-            if !strong {
-                if opts.min_score > 0.0 {
-                    if matched_c == 0 || (concepts.len() >= 2 && idf_cov < 0.50) || (concepts.len() >= 3 && matched_c < 2) {
-                        continue
-                    }
-                    if concepts.len() >= 3 && matched_c < concepts.len() && phrase_hits == 0 && title_meta_specific_hits == 0 && body_specific_hits <= 1 {
-                        continue
-                    }
-                    cov_mult *= 0.4 + 0.6 * idf_cov
-                    if concepts.len() >= 3 { score += 0.8 * matched_c.to_f64() }
-                } else {
-                    if matched_c == 0 && tot_h == 0 { continue }
-                    cov_mult *= 0.35 + 0.65 * idf_cov
-                }
-            }
+            idf_cov = if total_idf > 0.0 { matched_idf / total_idf } else { 0.0 }
         } else if !strong && tot_h == 0 {
             continue
         }
 
+        let pass_recall = if concepts.len() > 0 && !strong { matched_c > 0 || tot_h > 0 } else { true }
+        let pass_strict_gates = if concepts.len() > 0 && !strong {
+            let ok1 = !(matched_c == 0 || (concepts.len() >= 2 && idf_cov < 0.50) || (concepts.len() >= 3 && matched_c < 2))
+            let ok2 = !(concepts.len() >= 3 && matched_c < concepts.len() && phrase_hits == 0 && title_meta_specific_hits == 0 && body_specific_hits <= 1)
+            ok1 && ok2
+        } else {
+            true
+        }
+
+        let cov_recall = if concepts.len() > 0 && !strong { cov_mult * (0.35 + 0.65 * idf_cov) } else { cov_mult }
+        let cov_strict = if concepts.len() > 0 && !strong { cov_mult * (0.4 + 0.6 * idf_cov) } else { cov_mult }
+        let base_strict = if concepts.len() > 0 && !strong && concepts.len() >= 3 {
+            score + 0.8 * matched_c.to_f64()
+        } else {
+            score
+        }
+
         let s_w = status_weight(doc.status)
         let c_w = confidence_weight(doc.confidence)
-        let final_score = score * cov_mult * s_w * c_w
-        if final_score < opts.min_score { continue }
+        let recall_score = score * cov_recall * s_w * c_w
+        let strict_score = base_strict * cov_strict * s_w * c_w
+        let pass_strict = pass_strict_gates && strict_score >= opts.min_score
+
+        if collect_strict_set && pass_strict {
+            strict_cands.push((round3(strict_score), doc.doc_id.clone()))
+        }
+
+        let emit_hit = if collect_strict_set {
+            pass_recall
+        } else if eff_mode == .Strict {
+            pass_strict
+        } else {
+            pass_recall && (opts.min_score <= 0.0 || recall_score >= opts.min_score)
+        }
+        if !emit_hit { continue }
+
+        let chosen_score = if !collect_strict_set && eff_mode == .Strict { strict_score } else { recall_score }
         if doc.status.len() > 0 && doc.status != "active" { reasons.push("status-w=${s_w}") }
 
         let snip_src = if doc.body_verified.trim().len() > 0 { doc.body_verified } else { doc.body_unverified }
@@ -315,7 +363,7 @@ pub fn rank_candidates_with_avgdl(
             status: doc.status.clone(),
             confidence: doc.confidence.clone(),
             observed_at: doc.observed_at.clone(),
-            score: round3(final_score),
+            score: round3(chosen_score),
             reasons,
             snippet: snip,
         })
@@ -339,7 +387,40 @@ pub fn rank_candidates_with_avgdl(
             score: h.score, reasons: rs, snippet: h.snippet.clone(),
         })
     }
-    out
+    let strict_ids: Set<str> = Set.new()
+    if collect_strict_set && strict_cands.len() > 0 {
+        strict_cands.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less }
+            else if a.0 < b.0 { Ordering.Greater }
+            else { a.1.cmp(b.1) }
+        }
+        let slim = std.num.min(opts.top, strict_cands.len())
+        for i in 0..slim { strict_ids.insert(strict_cands[i].1.clone()) }
+    }
+    (out, strict_ids)
+}
+
+pub fn rank_candidates_with_strict(
+    query: str,
+    n_docs: u64,
+    avgdl: f64,
+    candidates: Vec<DocRecord>,
+    df_map: Map<str, u64>,
+    opts: SearchOptions,
+) -> (Vec<SearchHit>, Set<str>) {
+    rank_candidates_core(query, n_docs, avgdl, candidates, df_map, opts, true)
+}
+
+pub fn rank_candidates_with_avgdl(
+    query: str,
+    n_docs: u64,
+    avgdl: f64,
+    candidates: Vec<DocRecord>,
+    df_map: Map<str, u64>,
+    opts: SearchOptions,
+) -> Vec<SearchHit> {
+    let (hits, _) = rank_candidates_core(query, n_docs, avgdl, candidates, df_map, opts, false)
+    hits
 }
 
 pub fn rank_candidates(

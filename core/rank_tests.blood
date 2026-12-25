@@ -117,3 +117,125 @@ test "rank_candidates aligns entity definitions above case pages on shared walle
     let hits = rank_candidates(w, 2, [d_case, d_ent], df_map, SearchOptions {})
     assert hits.len() == 2 && hits[0].id == "ent-bot"
 }
+
+test "parse_search_mode and resolve_search_mode preserve backward compatibility" {
+    assert parse_search_mode("") is .Ok(.Strict)
+    assert parse_search_mode("strict") is .Ok(.Strict)
+    assert parse_search_mode("  RECALL ") is .Ok(.Recall)
+    assert parse_search_mode("unknown") is .Err(_)
+
+    assert resolve_search_mode("", 1.2) == .Strict
+    assert resolve_search_mode("", 0.0) == .Recall
+    assert resolve_search_mode("strict", 0.0) == .Strict
+    assert resolve_search_mode("recall", 1.2) == .Recall
+}
+
+test "SearchMode Strict vs Recall and single-pass rank_candidates_with_strict" {
+    let d_full = mk_doc("full", "notes", "active", "high", [], "Alpha Gamma Delta", ["alpha", "gamma", "delta"])
+    let d_part = mk_doc("part", "notes", "active", "high", [], "Alpha", ["alpha"])
+    let df_map: Map<str, u64> = Map.new()
+    df_map.insert("alpha", 2)
+    df_map.insert("gamma", 1)
+    df_map.insert("delta", 1)
+    let cands: Vec<DocRecord> = [d_full, d_part]
+
+    // Strict mode with min_score == 0.0 still enforces concept coverage abstention.
+    let s0 = rank_candidates("alpha gamma delta", 10, cands, df_map, SearchOptions { min_score: 0.0, mode: "strict" })
+    assert s0.len() == 1 && s0[0].id == "full"
+
+    // Recall mode with min_score > 0.0 relaxes coverage gates while still honoring explicit min_score filter.
+    let r_low = rank_candidates("alpha gamma delta", 10, cands, df_map, SearchOptions { min_score: 0.1, mode: "recall" })
+    assert r_low.len() == 2 && r_low[0].id == "full" && r_low[1].id == "part"
+    let r_high = rank_candidates("alpha gamma delta", 10, cands, df_map, SearchOptions { min_score: 50.0, mode: "recall" })
+    assert r_high.len() == 0
+
+    // Single-pass rank_candidates_with_strict matches recall hits and strict ID set.
+    let (rec_hits, strict_ids) = rank_candidates_with_strict(
+        "alpha gamma delta", 10, 4.0, cands, df_map,
+        SearchOptions { top: 10, min_score: 1.2, mode: "" },
+    )
+    assert rec_hits.len() == 2
+    assert strict_ids.len() == 1 && strict_ids.contains("full") && !strict_ids.contains("part")
+}
+
+test "SearchMode Strict vs Recall and single-pass score_memory_candidates_with_strict" {
+    let c_full = MemCandRow {
+        id: "m_full", path: "memories/global/m_full.md", scope: "global", kind: "fact",
+        state: "active", observed_at: "2026-12-25", updated: "2026-12-25", why: "",
+        wiki_target: "", text_body: "alpha gamma delta", tags_toks: "", why_toks: "",
+        text_toks: "alpha gamma delta", tok_count: 3i64,
+    }
+    let c_part = MemCandRow {
+        id: "m_part", path: "memories/global/m_part.md", scope: "global", kind: "fact",
+        state: "active", observed_at: "2026-12-25", updated: "2026-12-25", why: "",
+        wiki_target: "", text_body: "alpha", tags_toks: "", why_toks: "",
+        text_toks: "alpha", tok_count: 1i64,
+    }
+    let df_map: Map<str, u64> = Map.new()
+    df_map.insert("alpha", 2)
+    df_map.insert("gamma", 1)
+    df_map.insert("delta", 1)
+    let cands: Vec<MemCandRow> = [c_full, c_part]
+    let days: i64 = 20447i64
+
+    // Strict mode with min_score == 0.0 drops partial coverage.
+    let s0 = score_memory_candidates(
+        "alpha gamma delta", cands, df_map, 10, 2.0,
+        MemorySearchOptions { min_score: 0.0, mode: "strict" }, "", days,
+    )
+    assert s0.len() == 1 && s0[0].id == "m_full"
+
+    // Recall mode with min_score > 0.0 keeps partial hit unless final_score < min_score.
+    let r_low = score_memory_candidates(
+        "alpha gamma delta", cands, df_map, 10, 2.0,
+        MemorySearchOptions { min_score: 0.1, mode: "recall" }, "", days,
+    )
+    assert r_low.len() == 2 && r_low[0].id == "m_full" && r_low[1].id == "m_part"
+    let r_high = score_memory_candidates(
+        "alpha gamma delta", cands, df_map, 10, 2.0,
+        MemorySearchOptions { min_score: 50.0, mode: "recall" }, "", days,
+    )
+    assert r_high.len() == 0
+
+    // Single-pass score_memory_candidates_with_strict parity.
+    let (rec_hits, strict_ids) = score_memory_candidates_with_strict(
+        "alpha gamma delta", cands, df_map, 10, 2.0,
+        MemorySearchOptions { top: 10, min_score: 0.5, mode: "" }, "", days,
+    )
+    assert rec_hits.len() == 2
+    assert strict_ids.len() == 1 && strict_ids.contains("m_full") && !strict_ids.contains("m_part")
+}
+
+test "fuse_rrf_rank_mode and recall_context_with_mode enforce explicit mode" {
+    let strict: Set<str> = Set.new()
+    strict.insert("lex-strong")
+    let lex_ids: Vec<str> = ["lex-strong", "lex-weak"]
+    let vec_ranked: Vec<(str, f64)> = [("vec-para", 0.72), ("vec-noise", 0.28)]
+    // enforce_strict=true filters even when min_score == 0.0.
+    let s_out = fuse_rrf_rank_mode(lex_ids, vec_ranked, strict, true, 0.0, 0.65, 10)
+    assert s_out.len() == 2 && s_out[0].0 == "lex-strong" && s_out[1].0 == "vec-para"
+    // enforce_strict=false returns all candidates even when min_score > 0.0.
+    let r_out = fuse_rrf_rank_mode(lex_ids, vec_ranked, strict, false, 1.2, 0.65, 10)
+    assert r_out.len() == 4
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-recall-mode-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Mode Recall Test")
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact",
+            text: "Release checklist covers deterministic builds.",
+            tags: ["release"],
+        })
+        let doc = "---\nid: release-guide\ntitle: Release Guide\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [release]\n---\n\nDeterministic build steps.\n"
+        assert (write_page_cas(root, WriteRequest { path: "notes/release-guide.md", content: doc, sync_index: true })) is .Ok
+
+        let q = "release xylophone nebula"
+        let rc_strict = recall_context_with_mode(root, RecallRequest { query: q.clone(), budget_bytes: 4096 }, "strict")
+        assert rc_strict.memories.len() == 0 && rc_strict.wiki_hits.len() == 0
+
+        let rc_recall = recall_context_with_mode(root, RecallRequest { query: q, budget_bytes: 4096 }, "recall")
+        assert rc_recall.memories.len() >= 1 && rc_recall.wiki_hits.len() >= 1
+    }
+}

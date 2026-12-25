@@ -2,85 +2,50 @@
 namespace kura_core
 
 @derive(std.Json)
-priv struct McpTextContent {
-    r#type: str = "text",
-    text: str,
-}
+priv struct McpTextContent { r#type: str = "text", text: str }
 
 @derive(std.Json)
-priv struct McpToolResult {
-    content: Vec<McpTextContent>,
-    isError: bool,
-}
+priv struct McpToolResult { content: Vec<McpTextContent>, isError: bool }
 
 @derive(std.Json)
 priv struct SearchArgs {
-    query: str,
-    domain: Option<str> = .None,
-    top: Option<u64> = .None,
-    min_score: Option<f64> = .None,
-    active_only: Option<bool> = .None,
-    rebuild: Option<bool> = .None,
-    no_cache: Option<bool> = .None,
+    query: str, domain: Option<str> = .None, top: Option<u64> = .None,
+    min_score: Option<f64> = .None, active_only: Option<bool> = .None,
+    rebuild: Option<bool> = .None, no_cache: Option<bool> = .None, mode: Option<str> = .None,
 }
 
 @derive(std.Json)
-priv struct ReadArgs {
-    target: str,
-}
+priv struct ReadArgs { target: str }
 
 @derive(std.Json)
 priv struct WriteArgs {
-    path: str,
-    content: str,
-    expected_sha256: Option<str> = .None,
-    dry_run: Option<bool> = .None,
-    sync_index: Option<bool> = .None,
+    path: str, content: str, expected_sha256: Option<str> = .None,
+    dry_run: Option<bool> = .None, sync_index: Option<bool> = .None,
 }
 
 @derive(std.Json)
-priv struct InboxArgs {
-    slug: str,
-    content: str,
-    agent: Option<str> = .None,
-}
+priv struct InboxArgs { slug: str, content: str, agent: Option<str> = .None }
 
 @derive(Copy, std.Json)
-priv struct ValidateArgs {
-    strict_graph: Option<bool> = .None,
-    stale_days: Option<i64> = .None,
-}
+priv struct ValidateArgs { strict_graph: Option<bool> = .None, stale_days: Option<i64> = .None }
 
 @derive(Copy, std.Json)
 priv struct SyncIndexArgs {
-    rebuild: Option<bool> = .None,
-    no_cache: Option<bool> = .None,
-    optimize: Option<bool> = .None,
-    check_index_md: Option<bool> = .None,
+    rebuild: Option<bool> = .None, no_cache: Option<bool> = .None,
+    optimize: Option<bool> = .None, check_index_md: Option<bool> = .None,
 }
 
 @derive(Copy, std.Json)
 priv struct MaintainArgs {
-    stale_days: Option<i64> = .None,
-    inbox_warn_days: Option<i64> = .None,
-    optimize: Option<bool> = .None,
-    rebuild: Option<bool> = .None,
-    no_cache: Option<bool> = .None,
+    stale_days: Option<i64> = .None, inbox_warn_days: Option<i64> = .None,
+    optimize: Option<bool> = .None, rebuild: Option<bool> = .None, no_cache: Option<bool> = .None,
 }
 
 @derive(std.Json)
-priv struct ListArgs {
-    domain: Option<str> = .None,
-    kind: Option<str> = .None,
-    status: Option<str> = .None,
-}
+priv struct ListArgs { domain: Option<str> = .None, kind: Option<str> = .None, status: Option<str> = .None }
 
 @derive(std.Json)
-priv struct LogAppendArgs {
-    verb: str,
-    summary: str,
-    details: Option<Vec<str>> = .None,
-}
+priv struct LogAppendArgs { verb: str, summary: str, details: Option<Vec<str>> = .None }
 
 @derive(std.Json)
 priv struct McpResourceEntry {
@@ -189,7 +154,7 @@ priv fn json_str_field(obj_json: str, key: str) -> Option<str> {
 priv fn tools_list_json() -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"tools\":[")
-    out.push_str("{\"name\":\"wiki_search\",\"description\":\"Hybrid SQLite FTS5 + BM25+ search across wiki pages (wallets, aliases, event_date, CJK/ASCII).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"active_only\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}},")
+    out.push_str("{\"name\":\"wiki_search\",\"description\":\"Hybrid SQLite FTS5 + BM25+ search across wiki pages (wallets, aliases, event_date, CJK/ASCII).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"active_only\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"]}},\"required\":[\"query\"]}},")
     out.push_str("{\"name\":\"wiki_read\",\"description\":\"Read a wiki page by id or relative path and return its content, metadata, and exact SHA-256 for CAS writes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}},")
     out.push_str("{\"name\":\"wiki_write\",\"description\":\"Atomically create or update a wiki page using CAS optimistic locking (expected_sha256) with advisory flock, pre-publish validation, and deterministic index.md sync. Returns unified diff on conflict.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}},")
     out.push_str("{\"name\":\"wiki_inbox_drop\",\"description\":\"Write a collision-free timestamped staging note into inbox/.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}},\"required\":[\"slug\",\"content\"]}},")
@@ -203,120 +168,111 @@ priv fn tools_list_json() -> str {
     out.to_str() ?? "{\"tools\":[]}"
 }
 
-priv fn dispatch_tool_call(root: str, name: str, args_json: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_parse_wiki_search(args_json: str) -> Result<(str, SearchOptions, IndexOptions), jsonrpc.RpcError> {
+    let .Ok(args) = (try { std.json.decode<SearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_search arguments")) }
+    let mode_raw = args.mode ?? ""
+    let mode_val = match parse_search_mode(mode_raw) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err(jsonrpc.RpcError.invalid_params(msg)),
+    }
+    let min_score = match args.min_score {
+        .Some(v) => v,
+        .None => if mode_val == .Recall { 0.0 } else { 1.2 },
+    }
+    let opts = SearchOptions {
+        domain: args.domain ?? "",
+        top: args.top ?? 5,
+        min_score,
+        active_only: args.active_only ?? false,
+        mode: mode_raw,
+    }
+    let idx_opts = IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: false }
+    .Ok((args.query, opts, idx_opts))
+}
+
+priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, t0: u64) -> Result<(str, bool, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
     match name {
-        "wiki_search" => {
-            let .Ok(args) = (try { std.json.decode<SearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_search arguments")) }
-            let opts = SearchOptions {
-                domain: args.domain ?? "",
-                top: args.top ?? 5,
-                min_score: args.min_score ?? 1.2,
-                active_only: args.active_only ?? false,
-            }
-            let resp = sync_and_search(root, args.query, opts, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: false })
-            .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
-        },
         "wiki_read" => {
             let .Ok(args) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
             let r = read_page(root, args.target)
-            .Ok(tool_json(std.json.encode(r), !r.ok))
+            .Ok((tool_json(std.json.encode(r), !r.ok), false, false))
         },
         "wiki_write" => {
             let .Ok(args) = (try { std.json.decode<WriteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_write arguments")) }
             let out = write_page_cas(root, WriteRequest {
-                path: args.path,
-                content: args.content,
-                expected_sha256: args.expected_sha256 ?? "",
-                dry_run: args.dry_run ?? false,
-                sync_index: args.sync_index ?? true,
+                path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "",
+                dry_run: args.dry_run ?? false, sync_index: args.sync_index ?? true,
             })
-            match out {
-                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } => {
-                    .Ok(tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }), false))
-                },
-                .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => {
-                    .Ok(tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true))
-                },
-                .Invalid { path, errors } => {
-                    .Ok(tool_json(std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true))
-                },
-                .NotFound { path, message } => {
-                    .Ok(tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true))
-                },
-                .IoError { path, message } => {
-                    .Ok(tool_json(std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true))
-                },
+            if tel_on { record_write_telemetry(root, "mcp", out, t0) }
+            let payload = match out {
+                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } =>
+                    tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }), false),
+                .Conflict { path, expected_sha256, current_sha256, unified_diff, message } =>
+                    tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
+                .Invalid { path, errors } =>
+                    tool_json(std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true),
+                .NotFound { path, message } =>
+                    tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true),
+                .IoError { path, message } =>
+                    tool_json(std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true),
             }
+            .Ok((payload, true, false))
         },
         "wiki_inbox_drop" => {
             let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
             let res = inbox_drop(root, InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "agent" })
-            .Ok(tool_json(std.json.encode(res), !res.ok))
+            .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
         "wiki_validate" => {
             let .Ok(args) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
             let rep = validate_wiki(root, ValidateOptions { strict_graph: args.strict_graph ?? true, stale_days: args.stale_days ?? 90 })
-            .Ok(tool_json(std.json.encode(rep), !rep.ok))
+            .Ok((tool_json(std.json.encode(rep), !rep.ok), false, false))
         },
         "wiki_sync_index" => {
             let .Ok(args) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
             let fts = sync_index_only(root, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: args.optimize ?? false })
             let idx = sync_index(root, args.check_index_md ?? true)
             let is_err = !idx.ok || fts.mode == "error"
-            .Ok(tool_json(std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err))
+            .Ok((tool_json(std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err), true, false))
         },
         "wiki_maintain" => {
             let .Ok(args) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
             let rep = run_maintain(root, MaintainOptions {
-                stale_days: args.stale_days ?? 90,
-                inbox_warn_days: args.inbox_warn_days ?? 7,
-                optimize: args.optimize ?? false,
-                rebuild: args.rebuild ?? false,
-                in_memory: args.no_cache ?? false,
+                stale_days: args.stale_days ?? 90, inbox_warn_days: args.inbox_warn_days ?? 7,
+                optimize: args.optimize ?? false, rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false,
             })
-            .Ok(tool_json(std.json.encode(rep), !rep.ok))
+            .Ok((tool_json(std.json.encode(rep), !rep.ok), true, true))
         },
         "wiki_list" => {
             let .Ok(args) = (try { std.json.decode<ListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
             let res = list_pages(root, ListOptions { domain: args.domain ?? "", kind: args.kind ?? "", status: args.status ?? "" })
-            .Ok(tool_json(std.json.encode(res), !res.ok))
+            .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
         "wiki_log_append" => {
             let .Ok(args) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
             let res = append_log_entry(root, LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] })
-            .Ok(tool_json(std.json.encode(res), !res.ok))
+            .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
-        _ => dispatch_memory_tool_call(root, name, args_json),
+        _ => exec_memory_tool_stateless(root, tel_on, name, args_json, t0),
     }
 }
 
 priv fn dispatch_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
-    match name {
-        "wiki_search" => {
-            let .Ok(args) = (try { std.json.decode<SearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_search arguments")) }
-            let opts = SearchOptions {
-                domain: args.domain ?? "",
-                top: args.top ?? 5,
-                min_score: args.min_score ?? 1.2,
-                active_only: args.active_only ?? false,
-            }
-            let resp = c.search_wiki_vec(args.query, opts, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: false }, query_vec)
-            .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
-        },
-        "wiki_write" | "wiki_sync_index" => {
-            let res = dispatch_tool_call(c.root, name, args_json)?
-            c.invalidate_wiki()
-            .Ok(res)
-        },
-        "wiki_maintain" => {
-            let res = dispatch_tool_call(c.root, name, args_json)?
-            c.invalidate_wiki()
-            c.invalidate_memory()
-            .Ok(res)
-        },
-        "wiki_read" | "wiki_list" | "wiki_validate" | "wiki_inbox_drop" | "wiki_log_append" => dispatch_tool_call(c.root, name, args_json),
-        _ => dispatch_memory_tool_call_cached(mut c, name, args_json, query_vec),
+    let t0 = if c.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    if name == "wiki_search" {
+        let (q, opts, idx_opts) = mcp_parse_wiki_search(args_json)?
+        let q_str = q.clone()
+        let resp = c.search_wiki_vec(q, opts, idx_opts, query_vec)
+        if c.telemetry_enabled { record_wiki_search_telemetry(c.root, "mcp", q_str, resp, t0) }
+        return .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
     }
+    if name == "memory_search" || name == "kura_recall" {
+        return dispatch_memory_tool_call_cached(mut c, name, args_json, query_vec)
+    }
+    let (raw, inv_l2, inv_l1) = exec_tool_stateless(c.root, c.telemetry_enabled, name, args_json, t0)?
+    if inv_l2 { c.invalidate_wiki() }
+    if inv_l1 { c.invalidate_memory() }
+    .Ok(raw)
 }
 
 priv fn encode_resp_ok(id: jsonrpc.Id, raw_json: str) -> str {
@@ -335,7 +291,15 @@ priv fn encode_resp_err(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
     out.to_str() ?? ""
 }
 
-priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    while start < raw.len && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 10u8 || raw[start] == 13u8) { start += 1 }
+    let end = raw.len
+    while end > start && (raw[end - 1] == 32u8 || raw[end - 1] == 9u8 || raw[end - 1] == 10u8 || raw[end - 1] == 13u8) { end -= 1 }
+    raw[start..end]
+}
+
+priv fn handle_non_tool_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.Fs } {
     match req.method {
         "initialize" => {
             let requested = json_str_field(req.params ?? "", "protocolVersion") ?? "2025-06-18"
@@ -391,44 +355,22 @@ priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.F
                 contents: [McpResourceContent { uri, text: r.content }],
             }))
         },
-        "tools/call" => {
-            let params_json = req.params ?? ""
-            let .Some(tname) = json_str_field(params_json, "name") else {
-                return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
-            }
-            let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
-            let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
-            match timed_mcp_tool_call(root, tname, args_json) {
-                .Ok(raw) => encode_resp_ok(req.id, raw),
-                .Err(e) => encode_resp_err(req.id, e),
-            }
-        },
         _ => encode_resp_err(req.id, jsonrpc.RpcError.method_not_found_name(req.method)),
     }
 }
 
-priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
-    let start: u64 = 0
-    while start < raw.len && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 10u8 || raw[start] == 13u8) { start += 1 }
-    let end = raw.len
-    while end > start && (raw[end - 1] == 32u8 || raw[end - 1] == 9u8 || raw[end - 1] == 10u8 || raw[end - 1] == 13u8) { end -= 1 }
-    raw[start..end]
-}
-
 priv fn handle_request_cached(mut c: KuraSessionCache, req: jsonrpc.Request, query_vec: [f64]) -> str needs { std.sys.Fs, std.sys.Clock } {
-    if req.method == "tools/call" {
-        let params_json = req.params ?? ""
-        let .Some(tname) = json_str_field(params_json, "name") else {
-            return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
-        }
-        let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
-        let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
-        return match timed_mcp_tool_call_cached(mut c, tname, args_json, query_vec) {
-            .Ok(raw) => encode_resp_ok(req.id, raw),
-            .Err(e) => encode_resp_err(req.id, e),
-        }
+    if req.method != "tools/call" { return handle_non_tool_request(c.root, req) }
+    let params_json = req.params ?? ""
+    let .Some(tname) = json_str_field(params_json, "name") else {
+        return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
     }
-    handle_request(c.root, req)
+    let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
+    let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
+    match timed_mcp_tool_call_cached(mut c, tname, args_json, query_vec) {
+        .Ok(raw) => encode_resp_ok(req.id, raw),
+        .Err(e) => encode_resp_err(req.id, e),
+    }
 }
 
 priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
@@ -463,32 +405,59 @@ pub fn mcp_extract_search_query(raw: [u8]) -> Option<(str, str)> {
     .Some((tname, q))
 }
 
+pub enum HttpMcpDispatch {
+    Done(McpOutcome),
+    WikiSearch { id: jsonrpc.Id, query: str, opts: SearchOptions, idx_opts: IndexOptions },
+    MemSearch { id: jsonrpc.Id, query: str, opts: MemorySearchOptions, scope_log: str },
+    Recall { id: jsonrpc.Id, req: RecallRequest },
+    Mutated { outcome: McpOutcome, inv_l2: bool, inv_l1: bool },
+}
+
+pub fn mcp_reply_json(id: jsonrpc.Id, payload: str, is_error: bool) -> McpOutcome {
+    McpOutcome.Reply(encode_resp_ok(id, tool_json(payload, is_error)))
+}
+
+pub fn mcp_handle_http(root: str, telemetry_enabled: bool, raw: [u8]) -> HttpMcpDispatch needs { std.sys.Fs, std.sys.Clock } {
+    let req = match parse_mcp_request(raw) {
+        .Ok(r) => r,
+        .Err(out) => return .Done(out),
+    }
+    if req.method != "tools/call" { return .Done(.Reply(handle_non_tool_request(root, req))) }
+    let pj = req.params ?? ""
+    let .Some(tname) = json_str_field(pj, "name") else {
+        return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))))
+    }
+    let raw_args = json_raw_field(pj, "arguments") ?? "{}"
+    let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
+    match tname {
+        "wiki_search" => match mcp_parse_wiki_search(args_json) {
+            .Ok((query, opts, idx_opts)) => .WikiSearch { id: req.id, query, opts, idx_opts },
+            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        },
+        "memory_search" => match mcp_parse_mem_search(args_json) {
+            .Ok((query, opts, scope_log)) => .MemSearch { id: req.id, query, opts, scope_log },
+            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        },
+        "kura_recall" => match mcp_parse_recall(args_json) {
+            .Ok(r) => .Recall { id: req.id, req: r },
+            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        },
+        _ => {
+            let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+            match exec_tool_stateless(root, telemetry_enabled, tname, args_json, t0) {
+                .Ok((raw_tool, inv_l2, inv_l1)) => {
+                    let out = McpOutcome.Reply(encode_resp_ok(req.id, raw_tool))
+                    if inv_l2 || inv_l1 { .Mutated { outcome: out, inv_l2, inv_l1 } } else { .Done(out) }
+                },
+                .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+            }
+        },
+    }
+}
+
 pub fn handle_mcp_outcome_cached(mut c: KuraSessionCache, raw: [u8], query_vec: [f64]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
     match parse_mcp_request(raw) {
         .Ok(request) => .Reply(handle_request_cached(mut c, request, query_vec)),
         .Err(out) => out,
     }
-}
-
-/// Process one raw byte frame for MCP stdio or Streamable HTTP transport.
-pub fn handle_mcp_outcome(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
-    match parse_mcp_request(raw) {
-        .Ok(request) => .Reply(handle_request(root, request)),
-        .Err(out) => out,
-    }
-}
-
-/// Process one raw byte frame for MCP stdio transport (rejects invalid UTF-8 with -32700).
-pub fn handle_mcp_bytes(root: str, raw: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    match handle_mcp_outcome(root, raw) {
-        .Reply(s) => .Some(s),
-        .BadRequest(s) => .Some(s),
-        .Accepted => .None,
-    }
-}
-
-/// Process one newline-delimited JSON-RPC 2.0 line for MCP stdio transport.
-/// Returns `.None` for notifications (no response should be emitted).
-pub fn handle_mcp_line(root: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    handle_mcp_bytes(root, line)
 }

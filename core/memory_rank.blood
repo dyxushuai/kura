@@ -70,7 +70,7 @@ priv fn is_ascii_digits_only(s: str) -> bool {
     true
 }
 
-pub fn score_memory_candidates(
+priv fn score_memory_core(
     query: str,
     cands: Vec<MemCandRow>,
     df_map: Map<str, u64>,
@@ -79,11 +79,13 @@ pub fn score_memory_candidates(
     opts: MemorySearchOptions,
     norm_proj: str,
     as_of_days: i64,
-) -> Vec<MemorySearchHit> {
-    if query.trim().len() == 0 || n_docs == 0 || cands.len() == 0 { return [] }
+    collect_strict_set: bool,
+) -> (Vec<MemorySearchHit>, Set<str>) {
+    let empty_strict: Set<str> = Set.new()
+    if query.trim().len() == 0 || n_docs == 0 || cands.len() == 0 { return ([], empty_strict) }
     let q_norm = norm_text(query.trim())
     let raw_toks = tokenize(query)
-    if raw_toks.len() == 0 { return [] }
+    if raw_toks.len() == 0 { return ([], empty_strict) }
     let seen_q: Set<str> = Set.new()
     let uniq_q: Vec<str> = []
     for t in raw_toks {
@@ -121,7 +123,9 @@ pub fn score_memory_candidates(
     }
 
     let kind_filter = ascii_lower(opts.kind.trim())
+    let eff_mode = resolve_search_mode(opts.mode, opts.min_score)
     let hits: Vec<MemorySearchHit> = []
+    let strict_cands: Vec<(f64, str)> = []
     for r in cands {
         if !mem_scope_allowed(r.scope, opts, norm_proj) { continue }
         if !mem_state_allowed(r.state, opts) { continue }
@@ -197,25 +201,19 @@ pub fn score_memory_candidates(
         let cross_lingual_ok = has_cjk_concept && has_ascii_concept && !doc_has_cjk
             && matched_ascii_c >= 2 && ascii_idf_cov >= 0.70 && matched_rare_ascii >= 1
 
-        let cov_mult: f64 = 1.0
+        if matched_c == 0 { continue }
+        let cov_recall: f64 = 1.0
+        let cov_strict: f64 = 1.0
+        let pass_strict_gates = true
         if concepts.len() > 0 {
-            if opts.min_score > 0.0 {
-                if n_docs >= 50 && missed_digit_c > 0 { continue }
-                if !cross_lingual_ok {
-                    let min_cov = if n_docs >= 50 {
-                        if concepts.len() >= 3 { 0.72 } else { 0.65 }
-                    } else { 0.45 }
-                    if matched_c == 0 || (concepts.len() >= 2 && idf_cov < min_cov) || (concepts.len() >= 3 && matched_c < 2) {
-                        continue
-                    }
-                }
-                cov_mult = if cross_lingual_ok { 0.4 + 0.6 * ascii_idf_cov } else { 0.4 + 0.6 * idf_cov }
-            } else {
-                if matched_c == 0 { continue }
-                cov_mult = 0.35 + 0.65 * idf_cov
-            }
-        } else if matched_c == 0 {
-            continue
+            cov_recall = 0.35 + 0.65 * idf_cov
+            let ok_digit = !(n_docs >= 50 && missed_digit_c > 0)
+            let min_cov = if n_docs >= 50 {
+                if concepts.len() >= 3 { 0.72 } else { 0.65 }
+            } else { 0.45 }
+            let ok_cov = cross_lingual_ok || !((concepts.len() >= 2 && idf_cov < min_cov) || (concepts.len() >= 3 && matched_c < 2))
+            pass_strict_gates = ok_digit && ok_cov
+            cov_strict = if cross_lingual_ok { 0.4 + 0.6 * ascii_idf_cov } else { 0.4 + 0.6 * idf_cov }
         }
 
         if q_phrases.len() > 0 {
@@ -230,8 +228,25 @@ pub fn score_memory_candidates(
                 if as_of_days - od.to_epoch_days() > 90i64 { decay = 0.85 }
             }
         }
-        let final_score = raw_score * cov_mult * st_w * mem_kind_boost(r.kind) * decay
-        if final_score < opts.min_score { continue }
+        let mult = st_w * mem_kind_boost(r.kind) * decay
+        let recall_score = raw_score * cov_recall * mult
+        let strict_score = raw_score * cov_strict * mult
+        let pass_strict = pass_strict_gates && strict_score >= opts.min_score
+
+        if collect_strict_set && pass_strict {
+            strict_cands.push((strict_score, r.id.clone()))
+        }
+
+        let emit_hit = if collect_strict_set {
+            true
+        } else if eff_mode == .Strict {
+            pass_strict
+        } else {
+            opts.min_score <= 0.0 || recall_score >= opts.min_score
+        }
+        if !emit_hit { continue }
+
+        let final_score = if !collect_strict_set && eff_mode == .Strict { strict_score } else { recall_score }
         hits.push(MemorySearchHit {
             id: r.id.clone(), path: r.path.clone(), scope: r.scope.clone(), kind: r.kind.clone(),
             state: r.state.clone(), observed_at: r.observed_at.clone(), updated: r.updated.clone(),
@@ -244,9 +259,48 @@ pub fn score_memory_candidates(
         else if a.score < b.score { Ordering.Greater }
         else { a.id.cmp(b.id) }
     }
-    if opts.top > 0 && hits.len() > opts.top {
-        return hits.slice(0, opts.top)
+    let out = if opts.top > 0 && hits.len() > opts.top {
+        hits.slice(0, opts.top)
+    } else {
+        move hits
     }
+    let strict_ids: Set<str> = Set.new()
+    if collect_strict_set && strict_cands.len() > 0 {
+        strict_cands.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less }
+            else if a.0 < b.0 { Ordering.Greater }
+            else { a.1.cmp(b.1) }
+        }
+        let slim = if opts.top > 0 && strict_cands.len() > opts.top { opts.top } else { strict_cands.len() }
+        for i in 0..slim { strict_ids.insert(strict_cands[i].1.clone()) }
+    }
+    (out, strict_ids)
+}
+
+pub fn score_memory_candidates_with_strict(
+    query: str,
+    cands: Vec<MemCandRow>,
+    df_map: Map<str, u64>,
+    n_docs: u64,
+    avgdl: f64,
+    opts: MemorySearchOptions,
+    norm_proj: str,
+    as_of_days: i64,
+) -> (Vec<MemorySearchHit>, Set<str>) {
+    score_memory_core(query, cands, df_map, n_docs, avgdl, opts, norm_proj, as_of_days, true)
+}
+
+pub fn score_memory_candidates(
+    query: str,
+    cands: Vec<MemCandRow>,
+    df_map: Map<str, u64>,
+    n_docs: u64,
+    avgdl: f64,
+    opts: MemorySearchOptions,
+    norm_proj: str,
+    as_of_days: i64,
+) -> Vec<MemorySearchHit> {
+    let (hits, _) = score_memory_core(query, cands, df_map, n_docs, avgdl, opts, norm_proj, as_of_days, false)
     hits
 }
 

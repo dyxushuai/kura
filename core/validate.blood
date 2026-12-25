@@ -23,6 +23,7 @@ pub struct ValidateReport {
     pub inbound_connected: u64,
     pub secret_hits: u64,
     pub stale_warnings: u64,
+    pub memory_pages: u64 = 0,
 }
 
 priv fn should_skip_dir(name: str) -> bool {
@@ -261,6 +262,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
     }
 
     let id_to_rel: Map<str, str> = Map.new()
+    let wiki_status_by_id: Map<str, str> = Map.new()
     let alias_owner: Map<str, str> = Map.new()
     let active_wallets: Map<str, str> = Map.new()
     let bodies: Map<str, str> = Map.new()
@@ -285,6 +287,13 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
             continue
         }
         bodies.insert(rel.clone(), fm.body.clone())
+        if !is_index {
+            let wpid = fm.get_str("id") ?? file_stem_md(rel)
+            let wst = fm.get_str("status") ?? ""
+            if wpid.len() > 0 && !wiki_status_by_id.contains(wpid) {
+                wiki_status_by_id.insert(wpid, wst)
+            }
+        }
         if fm.get_str("superseded_by") is .Some(sb) {
             let pid = fm.get_str("id") ?? ""
             if sb.trim().len() > 0 && sb != pid { sup_refs.push((rel.clone(), pid, sb)) }
@@ -300,6 +309,11 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
 
     let manifests_ok = validate_sources(root, mut errors)
     let log_entries = validate_log(root, max_days, mut errors)
+    let memory_pages: u64 = if fs_exists(join_rel(root, "memories")) {
+        validate_memories_at(root, max_days, wiki_status_by_id, mut errors, mut warnings)
+    } else {
+        0
+    }
 
     let link_docs: Vec<str> = []
     for p in pages { link_docs.push(p.clone()) }
@@ -401,6 +415,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
         inbound_connected,
         secret_hits,
         stale_warnings,
+        memory_pages,
     }
 }
 

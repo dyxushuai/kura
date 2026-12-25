@@ -333,6 +333,10 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
         let _ = sync_memory_index(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
         scan_memory_hygiene(root, as_of_date.to_epoch_days(), opts.stale_days, mut actions)
     }
+    if !opts.in_memory {
+        let _ = gc_vectors(root, "doc")
+        let _ = gc_vectors(root, "mem")
+    }
 
     let idx_opt: Option<str> = if has_symlink_component(root, "index.md") { .None } else {
         try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch {

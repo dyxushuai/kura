@@ -1,7 +1,5 @@
-/// CLI and stdio MCP server entrypoint for kura.
+/// CLI entrypoint for kura.
 namespace kura_cli
-
-const MAX_MCP_LINE_BYTES: u64 = 16_777_216
 
 priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
@@ -21,28 +19,53 @@ priv fn default_root() -> str needs { std.sys.Env } {
     "."
 }
 
+pub fn telemetry_enabled_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("KURA_NO_TELEMETRY") is .Some(v) {
+        let low = kura_core.ascii_lower(v.trim())
+        if low == "1" || low == "true" || low == "yes" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_leading_global_flags(args: Vec<str>) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let no_tel = false
+    let i: u64 = 0
+    while i < args.len() && args[i] == "--no-telemetry" {
+        no_tel = true
+        i += 1
+    }
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    (out, no_tel)
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.new()
     out.push_str("kura ${kura_core.version()} - pure-Blood Markdown wiki engine & stdio MCP server\n\n")
-    out.push_str("Usage: kura <command> [options]\n\n")
+    out.push_str("Usage: kura [--no-telemetry] <command> [options]\n\n")
     out.push_str("Commands:\n")
     out.push_str("  init [--root DIR] [--title TITLE] [--json]\n")
     out.push_str("  list [--root DIR] [--domain D] [--kind K] [--status S] [--json]\n")
     out.push_str("  log --verb <ingest|query|lint> --summary TEXT [--detail LINE] [--root DIR] [--json]\n")
-    out.push_str("  search <query> [--root DIR] [--domain D] [--top N] [--min-score F] [--active-only] [--rebuild] [--no-cache] [--json]\n")
+    out.push_str("  search <query> [--root DIR] [--domain D] [--top N] [--min-score F] [--mode strict|recall] [--active-only] [--rebuild] [--no-cache] [--no-telemetry] [--json]\n")
     out.push_str("  read <id-or-path> [--root DIR] [--json]\n")
-    out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--root DIR]\n")
+    out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--no-telemetry] [--root DIR]\n")
     out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n")
     out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--json]\n")
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
-    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--json]\n")
+    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
     out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
     out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
     out.push_str("  embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--json]\n")
-    out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--json]\n")
+    out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--mode strict|recall] [--no-telemetry] [--json]\n")
     out.push_str("  stats [--root DIR] [--days N] [--json]\n")
-    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
-    out.push_str("  mcp [--root DIR] [--http] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
+    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--no-telemetry]\n")
+    out.push_str("  mcp [--root DIR] [--http] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--no-telemetry]\n")
     let _ = write_stdout(out.to_str() ?? "")
 }
 
@@ -77,59 +100,15 @@ priv fn parse_f64_opt(args: Vec<str>, idx: u64, flag: str) -> Option<f64> needs 
     }
 }
 
-priv fn strip_trailing_cr_bytes(b: [u8]) -> [u8] {
-    if b.len > 0 && b[b.len - 1] == 13u8 { b[0..(b.len - 1)] } else { b }
-}
-
-priv fn run_mcp_stdio(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let buf = std.bytes.Bytes.new()
-    let pending = std.bytes.Bytes.new()
-    let overflowed = false
-    loop {
-        buf.clear()
-        let .Ok(n) = (try { std.sys.Stdio.read_in(mut buf)? }) else { return 1u8 }
-        if n == 0 {
-            if overflowed {
-                let _ = write_stdout("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request exceeds maximum size\"}}\n")
-            } else if pending.len() > 0 {
-                let tail = strip_trailing_cr_bytes(pending.view_of())
-                if kura_core.handle_mcp_bytes(root, tail) is .Some(resp) {
-                    if !write_stdout("${resp}\n") { return 0u8 }
-                }
-            }
-            return 0u8
-        }
-        for ch in buf.view_of() {
-            if ch == 10u8 {
-                if overflowed {
-                    overflowed = false
-                    pending.clear()
-                    if !write_stdout("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request exceeds maximum size\"}}\n") { return 0u8 }
-                    continue
-                }
-                let line = strip_trailing_cr_bytes(pending.view_of())
-                if kura_core.handle_mcp_bytes(root, line) is .Some(resp) {
-                    if !write_stdout("${resp}\n") { return 0u8 }
-                }
-                pending.clear()
-            } else if !overflowed {
-                if pending.len() >= MAX_MCP_LINE_BYTES {
-                    overflowed = true
-                    pending.clear()
-                } else {
-                    pending.push_byte(ch)
-                }
-            }
-        }
-    }
-}
-
-priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
     let root = root0.clone()
+    let tel_on = tel0
     let domain = ""
     let embed_url = ""
+    let mode_raw = ""
     let top: u64 = 5
     let min_score: f64 = 1.2
+    let has_min_score = false
     let active_only = false
     let rebuild = false
     let no_cache = false
@@ -142,11 +121,13 @@ priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys
             "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
             "--domain" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; domain = v },
             "--embed-url" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; embed_url = v },
+            "--mode" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; mode_raw = v },
             "--top" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; top = v },
-            "--min-score" => { i += 1; let .Some(v) = parse_f64_opt(args, i, a) else { return 2u8 }; min_score = v },
+            "--min-score" => { i += 1; let .Some(v) = parse_f64_opt(args, i, a) else { return 2u8 }; min_score = v; has_min_score = true },
             "--active-only" => active_only = true,
             "--rebuild" => rebuild = true,
             "--no-cache" => no_cache = true,
+            "--no-telemetry" => tel_on = false,
             "--json" => as_json = true,
             _ => {
                 if a.starts_with("-") { write_stderr("ERROR: unknown search option: ${a}"); return 2u8 }
@@ -157,10 +138,15 @@ priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys
         i += 1
     }
     if query.trim().len() == 0 { write_stderr("search requires <query>"); return 2u8 }
-    let t0 = std.sys.Clock.now()
+    let mode_val = match kura_core.parse_search_mode(mode_raw) {
+        .Ok(m) => m,
+        .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 },
+    }
+    if !has_min_score && mode_val == .Recall { min_score = 0.0 }
+    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: query.clone(), url_override: embed_url })
-    let resp = kura_core.search_wiki_hybrid(root, query, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false }, qvec.view_of())
-    kura_core.record_wiki_search_telemetry(root, "cli", query, resp, t0)
+    let resp = kura_core.search_wiki_hybrid(root, query, kura_core.SearchOptions { domain, top, min_score, active_only, mode: mode_raw }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false }, qvec.view_of())
+    if tel_on { kura_core.record_wiki_search_telemetry(root, "cli", query, resp, t0) }
     if as_json {
         let _ = write_stdout("${std.json.encode(resp)}\n")
         return if resp.index.mode == "error" { 1u8 } else { 0u8 }
@@ -209,8 +195,9 @@ priv fn cmd_read(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.S
     0u8
 }
 
-priv fn cmd_write(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
     let root = root0.clone()
+    let tel_on = tel0
     let path = ""
     let file_in = ""
     let expected = ""
@@ -225,6 +212,7 @@ priv fn cmd_write(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
             "--expected-sha256" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; expected = v },
             "--dry-run" => dry_run = true,
             "--no-sync-index" => sync_idx = false,
+            "--no-telemetry" => tel_on = false,
             _ => {
                 if a.starts_with("-") { write_stderr("ERROR: unknown write option: ${a}"); return 2u8 }
                 path = a.clone()
@@ -237,11 +225,12 @@ priv fn cmd_write(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
         std.sys.IoError { .. } => { write_stderr("failed to read input file"); return 1u8 },
         std.Malformed { .. } => { write_stderr("input file is not valid UTF-8"); return 1u8 },
     }
-    let t0 = std.sys.Clock.now()
+    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let w_out = kura_core.write_page_cas(root, kura_core.WriteRequest { path, content, expected_sha256: expected, dry_run, sync_index: sync_idx })
-    kura_core.record_write_telemetry(root, "cli", w_out, t0)
+    if tel_on { kura_core.record_write_telemetry(root, "cli", w_out, t0) }
     match w_out {
         .Ok { path: p, new_sha256, bytes_written, index_synced, .. } => {
+            if !dry_run { embed_written_page_if_enabled(root, p) }
             let _ = write_stdout("OK: ${p} sha256=${new_sha256} bytes=${bytes_written} index_synced=${index_synced}\n")
             0u8
         },
@@ -316,7 +305,7 @@ priv fn cmd_validate(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
             for e in rep.errors { write_stderr("ERROR: ${e}") }
             write_stderr("FAIL: ${rep.errors.len()} error(s), ${rep.warnings.len()} warning(s).")
         } else {
-            let _ = write_stdout("OK: validated ${rep.pages} wiki pages, ${rep.links} links, ${rep.log_entries} log entries, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked, ${rep.warnings.len()} warnings, 0 errors.\n")
+            let _ = write_stdout("OK: validated ${rep.pages} wiki pages, ${rep.memory_pages} memories, ${rep.links} links, ${rep.log_entries} log entries, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked, ${rep.warnings.len()} warnings, 0 errors.\n")
         }
     }
     if rep.ok { 0u8 } else { 1u8 }
@@ -374,6 +363,8 @@ priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
     let no_cache = false
     let as_json = false
     let write_report = false
+    let lint_bundle = false
+    let max_bundle_bytes: u64 = 48000
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -385,6 +376,8 @@ priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
             "--rebuild" => rebuild = true,
             "--no-cache" => no_cache = true,
             "--write-report" => write_report = true,
+            "--lint-bundle" => lint_bundle = true,
+            "--max-bundle-bytes" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; max_bundle_bytes = v },
             "--json" => as_json = true,
             _ => { write_stderr("ERROR: unknown maintain option: ${a}"); return 2u8 },
         }
@@ -397,14 +390,22 @@ priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
             return 1u8
         }
     }
-    if as_json { let _ = write_stdout("${std.json.encode(rep)}\n") } else { let _ = write_stdout(kura_core.render_maintain_markdown(rep)) }
+    if lint_bundle {
+        let _ = write_stdout(kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes))
+    } else if as_json {
+        let _ = write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        let _ = write_stdout(kura_core.render_maintain_markdown(rep))
+    }
     if rep.ok { 0u8 } else { 1u8 }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { LiveEmbedder } {
-            let args = std.os.args()
+            let raw_args = std.os.args()
+            let (args, flag_no_tel) = strip_leading_global_flags(raw_args)
+            let tel_on = !flag_no_tel && telemetry_enabled_env()
             let root = default_root()
             if args.len() == 0 { print_usage(); return 0u8 }
             match args[0] {
@@ -414,20 +415,20 @@ pub fn main() -> u8 {
                 "init" => cmd_init(args, root),
                 "list" => cmd_list(args, root),
                 "log" => cmd_log(args, root),
-                "search" => cmd_search(args, root),
+                "search" => cmd_search(args, root, tel_on),
                 "read" => cmd_read(args, root),
-                "write" => cmd_write(args, root),
+                "write" => cmd_write(args, root, tel_on),
                 "inbox" => cmd_inbox(args, root),
                 "validate" => cmd_validate(args, root),
                 "sync-index" => cmd_sync_index(args, root),
                 "maintain" => cmd_maintain(args, root),
                 "timer" => cmd_timer(args, root),
-                "memory" => cmd_memory(args, root),
+                "memory" => cmd_memory(args, root, tel_on),
                 "embed" => cmd_embed(args, root),
-                "recall" => cmd_recall(args, root),
+                "recall" => cmd_recall(args, root, tel_on),
                 "stats" => cmd_stats(args, root),
-                "serve" => cmd_serve(args, root),
-                "mcp" => cmd_mcp(args, root),
+                "serve" => cmd_serve(args, root, tel_on),
+                "mcp" => cmd_mcp(args, root, tel_on),
                 _ => {
                     write_stderr("unknown command: ${args[0]}")
                     print_usage()

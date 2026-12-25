@@ -26,15 +26,6 @@ pub struct SearchResponse {
     pub results: Vec<SearchHit>,
 }
 
-priv struct ScannedFile {
-    rel: str,
-    abs: str,
-    mtime_ns: i64,
-    ctime_ns: i64,
-    inode: i64,
-    size_bytes: i64,
-}
-
 priv struct ParsedDoc {
     rel: str,
     mtime_ns: i64,
@@ -140,24 +131,9 @@ priv fn strip_md_link_targets_keep_label(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-priv fn scan_domain_files(root: str) -> Vec<ScannedFile> needs { std.sys.Fs } {
-    let out: Vec<ScannedFile> = []
-    for rel in list_domain_md_rel(root) {
-        if has_symlink_component(root, rel) { continue }
-        let abs = join_rel(root, rel)
-        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
-        let .Some(st) = st_opt else { continue }
-        if !(st.kind is .File) { continue }
-        out.push(ScannedFile {
-            rel: rel.clone(), abs, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns,
-            inode: st.inode.to_i64(), size_bytes: st.len.to_i64(),
-        })
-    }
-    out
-}
-
-priv fn parse_scanned_doc(sf: ScannedFile) -> Option<ParsedDoc> needs { std.sys.Fs } {
-    let txt = try { std.sys.Fs.read_text(sf.abs)? } catch {
+priv fn parse_scanned_doc(root: str, sf: FileSig) -> Option<ParsedDoc> needs { std.sys.Fs } {
+    let abs = join_rel(root, sf.rel)
+    let txt = try { std.sys.Fs.read_text(abs)? } catch {
         std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,
     }
@@ -238,7 +214,7 @@ priv fn insert_parsed_doc_delta(mut db: bsqlite.Database, pd: ParsedDoc, mut df_
     add_df_delta(mut df_deltas, collect_unique_tokens_4(pd.t_toks, pd.m_toks, pd.b_toks, pd.u_toks), 1i64)
 }
 
-pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileSig], idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     let ver_ok = if idx_opts.rebuild { false } else {
         match (try {
             let vr = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
@@ -250,9 +226,8 @@ pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is
     }
     if idx_opts.rebuild || !ver_ok { reset_schema_tx(mut db)? }
 
-    let current = scan_domain_files(root)
     let cur_paths: Set<str> = Set.new()
-    for sf in current { cur_paths.insert(sf.rel.clone()) }
+    for sf in cur_sigs { cur_paths.insert(sf.rel.clone()) }
 
     let existing_rows = db.query("SELECT path, doc_id, mtime_ns, ctime_ns, inode, size_bytes FROM docs")?
     let existing: Map<str, (str, i64, i64, i64, i64)> = Map.new()
@@ -268,8 +243,8 @@ pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is
     }
     let to_process: Vec<(u64, str)> = []
     let skipped: u64 = 0
-    for idx in 0..current.len() {
-        let sf = current[idx]
+    for idx in 0..cur_sigs.len {
+        let sf = cur_sigs[idx]
         let unchanged = false
         let prev_id = ""
         if existing.get_view(sf.rel) is .Some(prev) {
@@ -292,9 +267,9 @@ pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is
             let df_deltas: Map<str, i64> = Map.new()
             for did in to_delete { delete_doc_by_id_delta(mut db, did, mut df_deltas)? }
             for item in to_process {
-                let sf = current[item.0]
+                let sf = cur_sigs[item.0]
                 let prev_id = item.1
-                let .Some(pd) = parse_scanned_doc(sf) else {
+                let .Some(pd) = parse_scanned_doc(root, sf) else {
                     if prev_id.len() > 0 { delete_doc_by_id_delta(mut db, prev_id, mut df_deltas)? }
                     continue
                 }
@@ -319,5 +294,10 @@ pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is
         let c_ok = (try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Ok
         opt_done = m_ok && c_ok
     }
-    (current.len(), indexed, skipped, deleted, opt_done)
+    (cur_sigs.len, indexed, skipped, deleted, opt_done)
+}
+
+pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur_sigs = scan_domain_sigs(root)
+    sync_into_with_sigs(mut db, root, cur_sigs.view_of(), idx_opts, is_disk)?
 }

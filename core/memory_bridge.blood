@@ -7,6 +7,7 @@ pub struct PromoteMemoryRequest {
     pub wiki_content: str,
     pub pointer_summary: str = "",
     pub wiki_expected_sha256: str = "",
+    pub memory_expected_sha256: str = "",
     pub dry_run: bool = false,
     pub sync_index: bool = true,
 }
@@ -33,6 +34,7 @@ pub struct RecallRequest {
     pub top_wiki: u64 = 4,
     pub include_candidates: bool = false,
     pub active_only_wiki: bool = true,
+    pub mode: str = "",
 }
 
 @derive(std.Json)
@@ -60,49 +62,145 @@ priv fn promote_err(id: str, path: str, dry_run: bool, msg: str) -> PromoteMemor
     }
 }
 
-pub fn promote_memory(root: str, req: PromoteMemoryRequest) -> PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+priv fn compute_pointer_text(rec_text: str, summary_override: str) -> str {
+    let summary_src = if summary_override.trim().len() > 0 {
+        summary_override.trim()
+    } else {
+        let first_line = rec_text.lines()
+        if first_line.len() > 0 { first_line[0].clone() } else { rec_text.clone() }
+    }
+    truncate_utf8_bytes(summary_src, MAX_POINTER_BYTES)
+}
+
+priv fn validate_promote_pointer(pointer_text: str, why: str, page_id: str) -> Vec<str> {
+    let errs: Vec<str> = []
+    let body = pointer_text.trim()
+    if body.len() == 0 {
+        errs.push("pointer summary cannot be empty")
+    }
+    if body.len() > MAX_POINTER_BYTES {
+        errs.push("memory text exceeds ${MAX_POINTER_BYTES}-byte limit (${body.len()} bytes)")
+    }
+    for sk in scan_secrets_in_text(body) {
+        errs.push("potential secret detected in memory text (${sk})")
+    }
+    for sk in scan_secrets_in_text(why) {
+        errs.push("potential secret detected in memory why (${sk})")
+    }
+    if !is_valid_page_id(page_id) {
+        errs.push("wiki_pointer requires valid kebab-case wiki_target '${page_id}'")
+    }
+    errs
+}
+
+priv fn promote_memory_inner(
+    root: str,
+    req: PromoteMemoryRequest,
+    save_l1: (str, SaveMemoryRequest) -> SaveMemoryOutcome from {},
+) -> PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock } {
     let .Some((rec, _)) = find_memory_by_id(root, req.memory_id) else {
         return promote_err(req.memory_id, req.wiki_path, req.dry_run, "memory not found: ${req.memory_id}")
+    }
+    let mem_exp = req.memory_expected_sha256.trim()
+    if mem_exp.len() > 0 && mem_exp != rec.sha256 {
+        return promote_err(rec.id, req.wiki_path, req.dry_run, "memory CAS conflict: expected ${mem_exp}, current ${rec.sha256}")
     }
     if rec.state != "active" && rec.state != "candidate" {
         return promote_err(rec.id, req.wiki_path, req.dry_run, "cannot promote memory in state '${rec.state}'")
     }
+    let .Some(wiki_rel) = resolve_safe_write_rel(req.wiki_path) else {
+        return promote_err(rec.id, req.wiki_path, req.dry_run, "wiki invalid: disallowed or unsafe path '${req.wiki_path}'")
+    }
+    if !is_domain_rel(wiki_rel) {
+        return promote_err(rec.id, wiki_rel, req.dry_run, "wiki invalid: wiki_path must be a domain markdown page")
+    }
+    let page_id = file_stem_md(wiki_rel)
+    let req_wiki_sha = sha256_hex(req.wiki_content)
+
+    let wiki_snap = match snapshot_file_nofollow(root, wiki_rel) {
+        .Ok(s) => s,
+        .Err(msg) => return promote_err(rec.id, wiki_rel, req.dry_run, "wiki io error: ${msg}"),
+    }
     if rec.kind == "wiki_pointer" {
-        return promote_err(rec.id, req.wiki_path, req.dry_run, "memory is already a wiki_pointer (${rec.wiki_target})")
-    }
-    let summary_src = if req.pointer_summary.trim().len() > 0 {
-        req.pointer_summary.trim()
-    } else {
-        let first_line = rec.text.lines()
-        if first_line.len() > 0 { first_line[0].clone() } else { rec.text.clone() }
-    }
-    let pointer_text = truncate_utf8_bytes(summary_src, MAX_POINTER_BYTES)
-    if pointer_text.len() == 0 {
-        return promote_err(rec.id, req.wiki_path, req.dry_run, "pointer summary cannot be empty")
+        if rec.wiki_target == page_id && wiki_snap.exists && wiki_snap.sha256 == req_wiki_sha {
+            return PromoteMemoryResult {
+                ok: true, memory_id: rec.id, wiki_path: wiki_rel, wiki_page_id: page_id,
+                wiki_sha256: req_wiki_sha, memory_sha256: rec.sha256,
+                pointer_text: rec.text.clone(), dry_run: req.dry_run,
+            }
+        }
+        return promote_err(rec.id, wiki_rel, req.dry_run, "memory is already a wiki_pointer (${rec.wiki_target})")
     }
 
-    let w_out = write_page_cas(root, WriteRequest {
-        path: req.wiki_path.clone(),
-        content: req.wiki_content.clone(),
-        expected_sha256: req.wiki_expected_sha256.clone(),
-        dry_run: req.dry_run,
-        sync_index: req.sync_index,
-    })
-    let (w_path, w_sha) = match w_out {
-        .Ok { path, new_sha256, .. } => (path, new_sha256),
-        .Conflict { path, message, .. } => return promote_err(rec.id, path, req.dry_run, "wiki conflict: ${message}"),
-        .Invalid { path, errors } => return promote_err(rec.id, path, req.dry_run, "wiki invalid: ${std.text.join(errors, "; ")}"),
-        .NotFound { path, message } => return promote_err(rec.id, path, req.dry_run, "wiki not found: ${message}"),
-        .IoError { path, message } => return promote_err(rec.id, path, req.dry_run, "wiki io error: ${message}"),
+    let pointer_text = compute_pointer_text(rec.text, req.pointer_summary)
+    let ptr_errs = validate_promote_pointer(pointer_text, rec.why, page_id)
+    if ptr_errs.len() > 0 {
+        return promote_err(rec.id, wiki_rel, req.dry_run, "memory invalid: ${std.text.join(ptr_errs, "; ")}")
     }
-    let page_id = file_stem_md(w_path)
-    if req.dry_run {
-        return PromoteMemoryResult {
-            ok: true, memory_id: rec.id, wiki_path: w_path, wiki_page_id: page_id,
-            wiki_sha256: w_sha, memory_sha256: rec.sha256, pointer_text, dry_run: true,
+    let idx_snap = match snapshot_file_nofollow(root, "index.md") {
+        .Ok(s) => s,
+        .Err(msg) => return promote_err(rec.id, wiki_rel, req.dry_run, "wiki io error: ${msg}"),
+    }
+
+    let exp_wiki = req.wiki_expected_sha256.trim()
+    let is_create_wiki = exp_wiki.len() == 0 || exp_wiki == "new"
+    let l2_already_written = is_create_wiki && wiki_snap.exists && wiki_snap.sha256 == req_wiki_sha
+    if l2_already_written {
+        let cand_errs = validate_single_page_candidate(root, wiki_rel, req.wiki_content, today_utc_date())
+        if cand_errs.len() > 0 {
+            return promote_err(rec.id, wiki_rel, req.dry_run, "wiki invalid: ${std.text.join(cand_errs, "; ")}")
+        }
+    } else {
+        let dry_w = write_page_cas_unlocked(root, WriteRequest {
+            path: wiki_rel.clone(),
+            content: req.wiki_content.clone(),
+            expected_sha256: req.wiki_expected_sha256.clone(),
+            dry_run: true,
+            sync_index: req.sync_index,
+        })
+        match dry_w {
+            .Ok { .. } => (),
+            .Conflict { path, message, .. } => return promote_err(rec.id, path, req.dry_run, "wiki conflict: ${message}"),
+            .Invalid { path, errors } => return promote_err(rec.id, path, req.dry_run, "wiki invalid: ${std.text.join(errors, "; ")}"),
+            .NotFound { path, message } => return promote_err(rec.id, path, req.dry_run, "wiki not found: ${message}"),
+            .IoError { path, message } => return promote_err(rec.id, path, req.dry_run, "wiki io error: ${message}"),
         }
     }
-    let m_out = save_memory(root, SaveMemoryRequest {
+
+    if req.dry_run {
+        return PromoteMemoryResult {
+            ok: true, memory_id: rec.id, wiki_path: wiki_rel, wiki_page_id: page_id,
+            wiki_sha256: req_wiki_sha, memory_sha256: rec.sha256, pointer_text, dry_run: true,
+        }
+    }
+
+    let (w_path, w_sha) = if l2_already_written {
+        if req.sync_index {
+            let sres = sync_index_unlocked(root, false)
+            if !sres.ok {
+                let _ = restore_snapshot_if_changed(root, idx_snap)
+                return promote_err(rec.id, wiki_rel, false, "wiki io error: ${sres.err}")
+            }
+        }
+        (wiki_rel.clone(), req_wiki_sha.clone())
+    } else {
+        let w_out = write_page_cas_unlocked(root, WriteRequest {
+            path: wiki_rel.clone(),
+            content: req.wiki_content.clone(),
+            expected_sha256: req.wiki_expected_sha256.clone(),
+            dry_run: false,
+            sync_index: req.sync_index,
+        })
+        match w_out {
+            .Ok { path, new_sha256, .. } => (path, new_sha256),
+            .Conflict { path, message, .. } => return promote_err(rec.id, path, false, "wiki conflict: ${message}"),
+            .Invalid { path, errors } => return promote_err(rec.id, path, false, "wiki invalid: ${std.text.join(errors, "; ")}"),
+            .NotFound { path, message } => return promote_err(rec.id, path, false, "wiki not found: ${message}"),
+            .IoError { path, message } => return promote_err(rec.id, path, false, "wiki io error: ${message}"),
+        }
+    }
+
+    let m_out = save_l1(root, SaveMemoryRequest {
         id: rec.id.clone(),
         scope: rec.scope,
         kind: "wiki_pointer",
@@ -121,25 +219,79 @@ pub fn promote_memory(root: str, req: PromoteMemoryRequest) -> PromoteMemoryResu
     match m_out {
         .Saved { new_sha256, .. } => PromoteMemoryResult {
             ok: true, memory_id: rec.id, wiki_path: w_path, wiki_page_id: page_id,
-            wiki_sha256: w_sha, memory_sha256: new_sha256, pointer_text, dry_run: false,
+            wiki_sha256: w_sha, memory_sha256: new_sha256.clone(), pointer_text, dry_run: false,
         },
-        .Conflict { message, .. } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory CAS conflict: ${message}"),
-        .Invalid { errors } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory invalid: ${std.text.join(errors, "; ")}"),
-        .SimilarExists { message, .. } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory rejected: ${message}"),
-        .IoError { message } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory io error: ${message}"),
+        _ => {
+            let l1_err = match m_out {
+                .Conflict { message, .. } => "memory CAS conflict: ${message}",
+                .Invalid { errors } => "memory invalid: ${std.text.join(errors, "; ")}",
+                .SimilarExists { message, .. } => "memory rejected: ${message}",
+                .IoError { message } => "memory io error: ${message}",
+                .Saved { .. } => "",
+            }
+            let w_rb = restore_snapshot_if_changed(root, wiki_snap)
+            let i_rb: Result<(), str> = if req.sync_index { restore_snapshot_if_changed(root, idx_snap) } else { .Ok(()) }
+            let rb_msg = match (w_rb, i_rb) {
+                (.Ok(_), .Ok(_)) => "rolled back ${w_path} and index.md",
+                (.Err(we), .Ok(_)) => "rollback partial (wiki restore failed: ${we})",
+                (.Ok(_), .Err(ie)) => "rollback partial (index.md restore failed: ${ie})",
+                (.Err(we), .Err(ie)) => "rollback failed (wiki: ${we}; index.md: ${ie})",
+            }
+            promote_err(rec.id, w_path, false, "${l1_err}; ${rb_msg}")
+        },
     }
 }
 
+priv fn promote_memory_with_saver(
+    root: str,
+    req: PromoteMemoryRequest,
+    save_l1: (str, SaveMemoryRequest) -> SaveMemoryOutcome from {},
+) -> PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+    if req.dry_run {
+        return promote_memory_inner(root, req, save_l1)
+    }
+    let write_fd = match open_write_lock(root) {
+        .Ok(fd) => fd,
+        .Err(msg) => return promote_err(req.memory_id, req.wiki_path, false, "write lock error: ${msg}"),
+    }
+    let mem_fd = match open_named_lock(root, "kura-memory.lock") {
+        .Ok(fd) => fd,
+        .Err(msg) => {
+            let _ = close_lock_fd(move write_fd)
+            return promote_err(req.memory_id, req.wiki_path, false, "memory lock error: ${msg}")
+        },
+    }
+    let res = promote_memory_inner(root, req, save_l1)
+    let _ = close_lock_fd(move mem_fd)
+    let _ = close_lock_fd(move write_fd)
+    res
+}
+
+pub fn promote_memory(root: str, req: PromoteMemoryRequest) -> PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+    promote_memory_with_saver(root, req, { r, sr => save_memory_unlocked(r, sr) })
+}
+
 pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    let eff_mode = match parse_search_mode(req.mode) {
+        .Ok(m) => m,
+        .Err(_) => SearchMode.Strict,
+    }
+    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
+    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
+    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
     let mem_resp = search_memories(root, req.query, MemorySearchOptions {
         project: req.project.clone(),
         agent: req.agent.clone(),
         include_candidates: req.include_candidates,
         top: req.top_memories,
+        min_score: mem_min,
+        mode: mode_str.clone(),
     }, IndexOptions {})
     let wiki_resp = sync_and_search(root, req.query, SearchOptions {
         top: req.top_wiki,
+        min_score: wiki_min,
         active_only: req.active_only_wiki,
+        mode: mode_str,
     }, IndexOptions {})
 
     pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)

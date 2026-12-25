@@ -187,3 +187,200 @@ test "validate rejects schema, date order, alias, link, orphan, manifest, log, a
         assert has_err(validate_wiki_at("m13", test_opts(), test_as_of()), "broken markdown link 'no-such.md'")
     }
 }
+
+priv fn has_warn(rep: ValidateReport, needle: str) -> bool {
+    for w in rep.warnings {
+        if w.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn mem_doc(id: str, scope: str, kind: str, state: str, wt: str, sb: str, obs: str, upd: str, body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("---\nid: ${id}\nscope: \"${scope}\"\nkind: ${kind}\nstate: ${state}\norigin: agent\nobserved_at: ${obs}\nupdated: ${upd}\ntags: [sample]\n")
+    if wt.len() > 0 { out.push_str("wiki_target: ${wt}\n") }
+    if sb.len() > 0 { out.push_str("superseded_by: ${sb}\n") }
+    out.push_str("---\n\n${body}\n")
+    out.to_str() ?? ""
+}
+
+test "validate_memories_at accepts valid L1 memories, wiki_pointer, gitkeep, and historical archived pointers" {
+    provide { std.sys.MemFs } {
+        seed_clean_wiki("mv")?
+        write_fixture_file("mv/memories/.gitkeep", "")?
+        write_fixture_file(
+            "mv/memories/global/m_valid1.md",
+            mem_doc("m_valid1", "global", "fact", "active", "", "", "2026-12-25", "2026-12-25", "Valid global fact."),
+        )?
+        write_fixture_file(
+            "mv/memories/projects/github.com__acme__demo/m_ptr1.md",
+            mem_doc("m_ptr1", "project:github.com/acme/demo", "wiki_pointer", "active", "sample-entity", "", "2026-12-25", "2026-12-25", "Pointer to sample-entity."),
+        )?
+        write_fixture_file(
+            "mv/memories/agents/claude/m_arch1.md",
+            mem_doc("m_arch1", "agent:claude", "wiki_pointer", "archived", "removed-page", "", "2026-12-24", "2026-12-25", "Historical pointer preserved."),
+        )?
+        let rep = validate_wiki_at("mv", test_opts(), test_as_of())
+        assert rep.ok
+        assert rep.memory_pages == 3
+        assert rep.warnings.len() == 0
+    }
+}
+
+test "validate_memories_at rejects hidden files, non-md, bad bucket, duplicate id, size caps, future dates, and broken refs" {
+    provide { std.sys.MemFs } {
+        // Hidden and non-.md files in memories/
+        seed_clean_wiki("me1")?
+        write_fixture_file("me1/memories/.gitkeep", "")?
+        write_fixture_file("me1/memories/global/.DS_Store", "junk\n")?
+        write_fixture_file("me1/memories/global/readme.txt", "junk\n")?
+        write_fixture_file("me1/memories/.hidden/m_hid1.md", "junk\n")?
+        let r1 = validate_wiki_at("me1", test_opts(), test_as_of())
+        assert !r1.ok
+        assert has_err(r1, ".DS_Store")
+        assert has_err(r1, "readme.txt")
+        assert has_err(r1, ".hidden")
+
+        // Non-canonical bucket path and stem mismatch
+        seed_clean_wiki("me2")?
+        write_fixture_file(
+            "me2/memories/agents/wrong/m_badloc.md",
+            mem_doc("m_other", "global", "fact", "active", "", "", "2026-12-25", "2026-12-25", "Wrong bucket and id."),
+        )?
+        let r2 = validate_wiki_at("me2", test_opts(), test_as_of())
+        assert !r2.ok
+        assert has_err(r2, "does not match filename stem")
+        assert has_err(r2, "non-canonical bucket path")
+
+        // Duplicate memory id across scopes
+        seed_clean_wiki("me3")?
+        write_fixture_file(
+            "me3/memories/global/m_dup1.md",
+            mem_doc("m_dup1", "global", "fact", "active", "", "", "2026-12-25", "2026-12-25", "First."),
+        )?
+        write_fixture_file(
+            "me3/memories/agents/codex/m_dup1.md",
+            mem_doc("m_dup1", "agent:codex", "fact", "active", "", "", "2026-12-25", "2026-12-25", "Second."),
+        )?
+        assert has_err(validate_wiki_at("me3", test_opts(), test_as_of()), "duplicate memory id 'm_dup1'")
+
+        // Oversized body (>800B) and oversized pointer (>240B)
+        seed_clean_wiki("me4")?
+        let big_body = std.bytes.Bytes.new()
+        for _ in 0..810 { big_body.push_str("a") }
+        let big_ptr = std.bytes.Bytes.new()
+        for _ in 0..250 { big_ptr.push_str("p") }
+        write_fixture_file(
+            "me4/memories/global/m_big1.md",
+            mem_doc("m_big1", "global", "fact", "active", "", "", "2026-12-25", "2026-12-25", big_body.to_str() ?? ""),
+        )?
+        write_fixture_file(
+            "me4/memories/global/m_bigp.md",
+            mem_doc("m_bigp", "global", "wiki_pointer", "active", "sample-entity", "", "2026-12-25", "2026-12-25", big_ptr.to_str() ?? ""),
+        )?
+        let r4 = validate_wiki_at("me4", test_opts(), test_as_of())
+        assert has_err(r4, "800-byte limit")
+        assert has_err(r4, "240-byte limit")
+
+        // Active pointer missing wiki_target errors; superseded target warns; missing superseded_by errors; future date errors
+        seed_clean_wiki("me5")?
+        write_fixture_file(
+            "me5/markets/entities/old-entity.md",
+            "---\nid: old-entity\ntitle: Old\nkind: entity\ndomain: markets\nstatus: superseded\nconfidence: low\nobserved_at: 2026-12-25\nupdated: 2026-12-25\nsuperseded_by: sample-entity\ntags: [sample]\n---\n\nSee [[sample-entity]].\n",
+        )?
+        let idx5 = std.sys.Fs.read_text("me5/index.md")?
+        write_fixture_file("me5/index.md", "${idx5}- [Old](markets/entities/old-entity.md)\n")?
+        let e5 = std.sys.Fs.read_text("me5/markets/entities/sample-entity.md")?
+        write_fixture_file("me5/markets/entities/sample-entity.md", "${e5}\nSee [[old-entity]].\n")?
+
+        write_fixture_file(
+            "me5/memories/global/m_miss_t.md",
+            mem_doc("m_miss_t", "global", "wiki_pointer", "active", "nonexistent-page", "", "2026-12-25", "2026-12-25", "Missing target."),
+        )?
+        write_fixture_file(
+            "me5/memories/global/m_sup_t.md",
+            mem_doc("m_sup_t", "global", "wiki_pointer", "candidate", "old-entity", "", "2026-12-25", "2026-12-25", "Points to superseded."),
+        )?
+        write_fixture_file(
+            "me5/memories/global/m_sup_m.md",
+            mem_doc("m_sup_m", "global", "fact", "superseded", "", "m_does_not_exist", "2026-12-25", "2026-12-25", "Missing replacement."),
+        )?
+        write_fixture_file(
+            "me5/memories/global/m_fut1.md",
+            mem_doc("m_fut1", "global", "fact", "active", "", "", "2099-01-01", "2099-01-01", "Future memory."),
+        )?
+        let r5 = validate_wiki_at("me5", test_opts(), test_as_of())
+        assert !r5.ok
+        assert has_err(r5, "wiki_target 'nonexistent-page' does not exist")
+        assert has_warn(r5, "wiki_target 'old-entity' is superseded")
+        assert has_err(r5, "superseded_by target 'm_does_not_exist' does not exist")
+        assert has_err(r5, "future")
+    }
+}
+
+test "build_semantic_lint_bundle enforces max_bytes, keeps last 5 log entries, truncates inbox, and prioritizes flagged pages" {
+    provide { std.sys.MemFs } {
+        seed_clean_wiki("mb")?
+        let log_buf = std.bytes.Bytes.new()
+        log_buf.push_str("# Wiki log\n")
+        for k in 1..=7 {
+            log_buf.push_str("\n## [2026-12-2${k}] ingest | entry-${k}\n\n- Log item ${k}.\n")
+        }
+        write_fixture_file("mb/log.md", log_buf.to_str() ?? "")?
+
+        let big_inbox = std.bytes.Bytes.new()
+        for _ in 0..4500 { big_inbox.push_str("x") }
+        write_fixture_file("mb/inbox/huge-note.md", big_inbox.to_str() ?? "")?
+
+        let rep = MaintainReport {
+            ok: true,
+            as_of: "2026-12-25",
+            fingerprint: "abcd1234abcd1234",
+            pages: 3,
+            domain_pages: 2,
+            links: 2,
+            manifests_ok: 1,
+            inbound_connected: 2,
+            index_chars: 120,
+            index_sync: IndexSyncStats { mode: "memory", total: 3, indexed: 0, skipped: 3, deleted: 0, optimized: false, db_bytes: 0, db_path: "", err: "" },
+            hard_errors: [],
+            action_items: [ActionItem { severity: "low", category: "approaching_oversize", path: "markets/entities/sample-entity.md", message: "flagged" }],
+            telemetry_7d: TelemetryStats { window_days: 7, total_events: 0, ops: [], search_calls: 0, zero_hit_calls: 0, zero_hit_rate: 0.0, recall_truncated: 0, memory_fallbacks: 0, write_similar: 0, write_conflicts: 0, write_invalid: 0, top_zero_hit_queries: [], hot_memories: [], cold_memories: [] },
+        }
+
+        let full_bundle = build_semantic_lint_bundle("mb", rep, 48000)
+        assert full_bundle.len() <= 48000
+        assert full_bundle.contains("FILE: index.md")
+        assert full_bundle.contains("entry-3")
+        assert full_bundle.contains("entry-7")
+        assert !full_bundle.contains("entry-1")
+        assert full_bundle.contains("...[truncated]")
+
+        // Flagged sample-entity.md must appear before unflagged sample-case.md.
+        let .Ok(pos_ent) = (try full_bundle.find("PAGE: markets/entities/sample-entity.md")) else { assert false }
+        let .Ok(pos_case) = (try full_bundle.find("PAGE: markets/cases/sample-case.md")) else { assert false }
+        assert pos_ent < pos_case
+
+        // Tight cap stays strictly bounded even with UTF-8 multi-byte text.
+        let utf8_rep = MaintainReport {
+            ok: true,
+            as_of: "2026-12-25",
+            fingerprint: "中文测试边界校验1234",
+            pages: 3,
+            domain_pages: 2,
+            links: 2,
+            manifests_ok: 1,
+            inbound_connected: 2,
+            index_chars: 120,
+            index_sync: IndexSyncStats { mode: "memory", total: 3, indexed: 0, skipped: 3, deleted: 0, optimized: false, db_bytes: 0, db_path: "", err: "" },
+            hard_errors: ["中文错误边界测试文本用于验证截断不会产生非法编码"],
+            action_items: [],
+            telemetry_7d: TelemetryStats { window_days: 7, total_events: 0, ops: [], search_calls: 0, zero_hit_calls: 0, zero_hit_rate: 0.0, recall_truncated: 0, memory_fallbacks: 0, write_similar: 0, write_conflicts: 0, write_invalid: 0, top_zero_hit_queries: [], hot_memories: [], cold_memories: [] },
+        }
+        let tight = build_semantic_lint_bundle("mb", utf8_rep, 250)
+        assert tight.len() <= 250
+        assert tight.ends_with("\n")
+        let tight_bytes: [u8] = tight
+        let _ = std.text.from_utf8_slice(tight_bytes)?
+    }
+}
