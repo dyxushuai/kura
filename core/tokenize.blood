@@ -6,36 +6,6 @@ pub struct Concept {
     pub alts: Vec<str>,
 }
 
-priv fn is_ascii_stopword(tok: str) -> bool {
-    match tok {
-        "the" => true,
-        "and" => true,
-        "for" => true,
-        "with" => true,
-        "from" => true,
-        "that" => true,
-        "this" => true,
-        "are" => true,
-        "was" => true,
-        "were" => true,
-        "is" => true,
-        "in" => true,
-        "on" => true,
-        "at" => true,
-        "of" => true,
-        "to" => true,
-        "or" => true,
-        "be" => true,
-        "by" => true,
-        "as" => true,
-        "an" => true,
-        "it" => true,
-        "why" => true,
-        "how" => true,
-        _ => false,
-    }
-}
-
 priv fn is_cjk_stopword_cp(cp: u32) -> bool {
     match cp {
         0x7684u32 => true, // 的
@@ -243,6 +213,89 @@ priv fn flush_cjk(b: [u8], seg_starts: Vec<u64>, seg_lens: Vec<u64>, mut tokens:
     concepts.push(Concept { label, alts })
 }
 
+priv fn is_neg_contraction_stem(s: str) -> bool {
+    match s {
+        "don" | "didn" | "doesn" | "isn" | "aren" | "wasn" | "weren" => true,
+        "hasn" | "haven" | "hadn" | "couldn" | "wouldn" | "shouldn" | "won" | "can" => true,
+        _ => false,
+    }
+}
+
+priv fn emit_ascii_tokens(tok: str, mut tokens: Vec<str>, mut concepts: Vec<Concept>, mut seen_concepts: Set<str>, emit_concepts: bool) {
+    if tok.starts_with("@") {
+        if !emit_concepts {
+            tokens.push(tok.clone())
+            if tok.len() > 1 {
+                let bare = tok[1..tok.len()].clone()
+                tokens.push(bare.clone())
+                if has_compound_sep(bare) && !is_digits_and_sep_only(bare) {
+                    for part in split_compound_parts(bare) {
+                        if part.len() > 0 && !is_ascii_stopword(part) {
+                            let sp = stem_english(part)
+                            if !is_ascii_stopword(sp) && sp != bare { tokens.push(sp) }
+                        }
+                    }
+                }
+            }
+        } else if tok.len() > 1 {
+            let key = tok[1..tok.len()].clone()
+            if !seen_concepts.contains(key) {
+                seen_concepts.insert(key.clone())
+                concepts.push(Concept { label: key.clone(), alts: [tok.clone(), key] })
+            }
+        }
+        return
+    }
+    if is_hex_prefix_tok(tok) {
+        if !emit_concepts {
+            tokens.push(tok.clone())
+            if tok.len() >= 16 { tokens.push(tok[0..16].clone()) }
+        } else if tok.len() > 1 && !seen_concepts.contains(tok) {
+            seen_concepts.insert(tok.clone())
+            concepts.push(Concept { label: tok.clone(), alts: [tok.clone()] })
+        }
+        return
+    }
+    if has_compound_sep(tok) && !(validate_iso_date(tok) is .Some(_)) && !is_digits_and_sep_only(tok) {
+        if !emit_concepts {
+            tokens.push(tok.clone())
+            for part in split_compound_parts(tok) {
+                if part.len() > 0 && !is_ascii_stopword(part) {
+                    let sp = stem_english(part)
+                    if !is_ascii_stopword(sp) && sp != tok { tokens.push(sp) }
+                }
+            }
+        } else {
+            let pushed_part = false
+            for part in split_compound_parts(tok) {
+                if part.len() > 1 && !is_ascii_stopword(part) {
+                    let sp = stem_english(part)
+                    if sp.len() > 1 && !is_ascii_stopword(sp) {
+                        pushed_part = true
+                        if !seen_concepts.contains(sp) {
+                            seen_concepts.insert(sp.clone())
+                            concepts.push(Concept { label: sp.clone(), alts: [sp] })
+                        }
+                    }
+                }
+            }
+            if !pushed_part && tok.len() > 1 && !seen_concepts.contains(tok) {
+                seen_concepts.insert(tok.clone())
+                concepts.push(Concept { label: tok.clone(), alts: [tok.clone()] })
+            }
+        }
+        return
+    }
+    let st = stem_english(tok)
+    if is_ascii_stopword(st) { return }
+    if !emit_concepts {
+        tokens.push(st)
+    } else if st.len() > 1 && !seen_concepts.contains(st) {
+        seen_concepts.insert(st.clone())
+        concepts.push(Concept { label: st.clone(), alts: [st] })
+    }
+}
+
 priv fn tokenize_into(normalized: str, mut tokens: Vec<str>, mut concepts: Vec<Concept>, emit_concepts: bool) {
     let b: [u8] = normalized
     let seen_concepts: Set<str> = Set.new()
@@ -253,25 +306,26 @@ priv fn tokenize_into(normalized: str, mut tokens: Vec<str>, mut concepts: Vec<C
             let start = i
             i += 1
             while i < b.len && is_ascii_tok_char(b[i]) { i += 1 }
-            let raw = std.text.from_utf8_slice(b[start..i]) ?? ""
-            let tok = trim_tok_punct(raw)
-            if tok.len() == 0 || is_ascii_stopword(tok) { continue }
-            if !emit_concepts {
-                tokens.push(tok.clone())
-                if tok.starts_with("@") && tok.len() > 1 {
-                    tokens.push(tok[1..tok.len()].clone())
-                }
-                if is_hex_prefix_tok(tok) && tok.len() >= 16 {
-                    tokens.push(tok[0..16].clone())
-                }
-            } else if tok.len() > 1 {
-                let key = if tok.starts_with("@") { tok[1..tok.len()].clone() } else { tok.clone() }
-                if !seen_concepts.contains(key) {
-                    seen_concepts.insert(key.clone())
-                    let alts: Vec<str> = if tok.starts_with("@") { [tok.clone(), key.clone()] } else { [tok.clone()] }
-                    concepts.push(Concept { label: key, alts })
+            let end_tok = i
+            let skip_neg = false
+            if i + 1 < b.len && b[i] == 39u8 {
+                let next_b = b[i + 1]
+                let after_ok = (i + 2 == b.len) || !is_ascii_lower_alnum(b[i + 2])
+                if next_b == 115u8 && after_ok {
+                    i += 2
+                } else if next_b == 116u8 && after_ok && end_tok > start && b[end_tok - 1] == 110u8 {
+                    let cand = std.text.from_utf8_slice(b[start..end_tok]) ?? ""
+                    if is_neg_contraction_stem(cand) {
+                        i += 2
+                        skip_neg = true
+                    }
                 }
             }
+            if skip_neg { continue }
+            let raw = std.text.from_utf8_slice(b[start..end_tok]) ?? ""
+            let tok = trim_tok_punct(raw)
+            if tok.len() == 0 || is_ascii_stopword(tok) { continue }
+            emit_ascii_tokens(tok, mut tokens, mut concepts, mut seen_concepts, emit_concepts)
             continue
         }
         if decode_utf8_3(b, i) is .Some(cp) {

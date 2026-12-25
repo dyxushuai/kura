@@ -1,0 +1,207 @@
+/// Pure BM25+, Lucene-IDF, snippet, date, and adjacent-phrase scoring helpers.
+namespace kura_core
+
+pub fn status_weight(status: str) -> f64 {
+    match status {
+        "active" => 1.0,
+        "draft" => 0.85,
+        "stale" => 0.70,
+        "superseded" => 0.45,
+        _ => 0.85,
+    }
+}
+
+pub fn confidence_weight(conf: str) -> f64 {
+    match conf {
+        "high" => 1.0,
+        "medium" => 0.92,
+        "low" => 0.80,
+        _ => 0.90,
+    }
+}
+
+pub fn count_tf(tokens: Vec<str>) -> Map<str, u64> {
+    let tf: Map<str, u64> = Map.new()
+    for t in tokens {
+        let prev = tf.get(t) ?? 0
+        tf.insert(t.clone(), prev + 1)
+    }
+    tf
+}
+
+pub fn lucene_idf(n_docs: u64, df_raw: u64) -> f64 {
+    let df = if df_raw > n_docs { n_docs } else { df_raw }
+    let num: f64 = (n_docs - df).to_f64() + 0.5
+    let den: f64 = df.to_f64() + 0.5
+    std.f64.ln(1.0 + num / den)
+}
+
+pub fn is_hex_tok_ge8(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len < 8 || b[0] != 48u8 || b[1] != 120u8 { return false }
+    for i in 2..b.len {
+        if !is_ascii_hex(b[i]) { return false }
+    }
+    true
+}
+
+pub fn is_ascii_word_alias(al: str) -> bool {
+    let b: [u8] = al
+    if b.len == 0 { return false }
+    for ch in b {
+        let ok = is_ascii_lower_alnum(ch) || ch == 95u8 || ch == 64u8 || ch == 46u8 || ch == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn bm25_plus(
+    tf: Map<str, u64>,
+    q_weights: Vec<(str, f64)>,
+    idf_map: Map<str, f64>,
+    avg_len: f64,
+    b_param: f64,
+    delta: f64,
+) -> (f64, u64) {
+    let dlen: u64 = 0
+    for k in tf.keys_view() { dlen += tf.get(k) ?? 0 }
+    if dlen == 0 || avg_len <= 0.0 { return (0.0, 0) }
+    let norm = 1.0 - b_param + b_param * (dlen.to_f64() / avg_len)
+    let score: f64 = 0.0
+    let hits: u64 = 0
+    for qw in q_weights {
+        let freq = tf.get(qw.0) ?? 0
+        if freq == 0 { continue }
+        hits += 1
+        let ff = freq.to_f64()
+        let idf = idf_map.get(qw.0) ?? 0.0
+        score += qw.1 * idf * (((ff * 2.2) / (ff + 1.2 * norm)) + delta)
+    }
+    (score, hits)
+}
+
+pub fn best_snippet(body: str, high_q: Vec<str>) -> str {
+    let best_line = ""
+    let best_hits: u64 = 0
+    let first_non_heading = ""
+    for line in body.lines() {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        if first_non_heading.len() == 0 { first_non_heading = t.clone() }
+        let low = norm_text(t)
+        let h: u64 = 0
+        for term in high_q {
+            if low.contains(term) { h += 1 }
+        }
+        if h > best_hits {
+            best_hits = h
+            best_line = t.clone()
+        }
+    }
+    let chosen = if best_line.len() > 0 { best_line } else { first_non_heading }
+    if chosen.len() > 160 {
+        let end = chosen.floor_char_boundary(160)
+        chosen[0..end].clone()
+    } else {
+        chosen
+    }
+}
+
+pub fn round3(x: f64) -> f64 {
+    let scaled = (x * 1000.0 + 0.5).to_i64()
+    scaled.to_f64() / 1000.0
+}
+
+pub fn okapi_bm25_tiebreak(
+    t_tf: Map<str, u64>,
+    m_tf: Map<str, u64>,
+    b_tf: Map<str, u64>,
+    u_tf: Map<str, u64>,
+    q_terms: Vec<str>,
+    n_docs: u64,
+    df_map: Map<str, u64>,
+    doc_len: u64,
+    avgdl: f64,
+) -> f64 {
+    if avgdl <= 0.0 || n_docs == 0 { return 0.0 }
+    let norm = 1.2 * (0.25 + 0.75 * (doc_len.to_f64() / avgdl))
+    let s: f64 = 0.0
+    for q in q_terms {
+        let df = df_map.get(q) ?? 0
+        if df == 0 { continue }
+        let df_c = if df > n_docs { n_docs } else { df }
+        let ratio = ((n_docs - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)
+        let idf = if ratio > 1.0 { std.f64.ln(ratio) } else { 0.000001 }
+        let f = 2.5 * (t_tf.get(q) ?? 0).to_f64()
+            + 2.2 * (m_tf.get(q) ?? 0).to_f64()
+            + 1.0 * (b_tf.get(q) ?? 0).to_f64()
+            + 0.15 * (u_tf.get(q) ?? 0).to_f64()
+        if f > 0.0 {
+            s += idf * (f * 2.2) / (f + norm)
+        }
+    }
+    s
+}
+
+pub fn extract_iso_dates(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i + 10 <= b.len {
+        let cand = std.text.from_utf8_slice(b[i..(i + 10)]) ?? ""
+        if validate_iso_date(cand) is .Some(_) {
+            out.push(cand)
+            i += 10
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn extract_raw_query_bigrams_contiguous(q_norm: str) -> Vec<str> {
+    let b: [u8] = q_norm
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let prev_word = ""
+    let gap_ok = false
+    let i: u64 = 0
+    while i < b.len {
+        if is_ascii_lower_alnum(b[i]) {
+            let start = i
+            i += 1
+            while i < b.len && (is_ascii_lower_alnum(b[i]) || b[i] == 95u8 || b[i] == 45u8) { i += 1 }
+            let w = std.text.from_utf8_slice(b[start..i]) ?? ""
+            let is_good = w.len() >= 2 && !is_ascii_stopword(w) && !is_hex_tok_ge8(w)
+            if is_good && gap_ok && prev_word.len() > 0 {
+                let ph = "${prev_word} ${w}"
+                if seen.insert(ph.clone()) { out.push(ph) }
+            }
+            if is_good {
+                prev_word = w
+                gap_ok = true
+            } else {
+                prev_word = ""
+                gap_ok = false
+            }
+        } else if b[i] == 32u8 || b[i] == 9u8 {
+            i += 1
+        } else {
+            prev_word = ""
+            gap_ok = false
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn count_adjacent_phrase_hits(phrases: Vec<str>, title_low: str, body_low: str) -> u64 {
+    if phrases.len() == 0 { return 0 }
+    let hits: u64 = 0
+    for ph in phrases {
+        if contains_word_ci(title_low, ph) || contains_word_ci(body_low, ph) {
+            hits += 1
+        }
+    }
+    hits
+}

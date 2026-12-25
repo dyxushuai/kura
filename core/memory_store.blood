@@ -73,7 +73,7 @@ pub struct ForgetMemoryResult {
     pub err: str = "",
 }
 
-priv fn list_memory_files_rel(root: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn list_memory_files_rel(root: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     if !fs_exists(join_rel(root, "memories")) { return out }
     let all: Vec<str> = []

@@ -1,0 +1,227 @@
+/// Shared SQLite batch query helpers, aggregated DF delta updates, and file-signature snapshots.
+namespace kura_core
+
+pub struct FileSig {
+    pub rel: str,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub inode: i64,
+    pub size_bytes: i64,
+}
+
+@derive(Copy, std.Eq)
+pub struct DbStatSig {
+    pub exists: bool,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub inode: i64,
+    pub size_bytes: i64,
+}
+
+pub fn stat_file_sig(path: str) -> DbStatSig needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st_opt {
+        .Some(st) => DbStatSig {
+            exists: true,
+            mtime_ns: st.modified.ns,
+            ctime_ns: st.changed.ns,
+            inode: st.inode.to_i64(),
+            size_bytes: st.len.to_i64(),
+        },
+        .None => DbStatSig { exists: false, mtime_ns: 0i64, ctime_ns: 0i64, inode: 0i64, size_bytes: 0i64 },
+    }
+}
+
+pub fn scan_domain_sigs(root: str) -> Vec<FileSig> needs { std.sys.Fs } {
+    let rels: Vec<str> = []
+    for dom in domain_names() {
+        if has_symlink_component(root, dom) { continue }
+        let all: Vec<str> = []
+        walk_files_rel(root, dom, mut all)
+        for rel in all {
+            let leaf = path_leaf(rel)
+            if leaf.starts_with(".") || !rel.ends_with(".md") { continue }
+            rels.push(rel.clone())
+        }
+    }
+    rels.sort()
+    let out: Vec<FileSig> = Vec.with_capacity(rels.len())
+    for rel in rels {
+        let abs = join_rel(root, rel)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(st) = st_opt else { continue }
+        if !(st.kind is .File) { continue }
+        out.push(FileSig {
+            rel: rel.clone(),
+            mtime_ns: st.modified.ns,
+            ctime_ns: st.changed.ns,
+            inode: st.inode.to_i64(),
+            size_bytes: st.len.to_i64(),
+        })
+    }
+    out
+}
+
+pub fn scan_memory_sigs(root: str) -> Vec<FileSig> needs { std.sys.Fs } {
+    let rels: Vec<str> = []
+    if !has_symlink_component(root, "memories") && fs_exists(join_rel(root, "memories")) {
+        let all: Vec<str> = []
+        walk_files_rel(root, "memories", mut all)
+        for rel in all {
+            if path_leaf(rel).starts_with(".") || !rel.ends_with(".md") { continue }
+            rels.push(rel.clone())
+        }
+        rels.sort()
+    }
+    let out: Vec<FileSig> = Vec.with_capacity(rels.len())
+    for rel in rels {
+        let abs = join_rel(root, rel)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(st) = st_opt else { continue }
+        if !(st.kind is .File) { continue }
+        out.push(FileSig {
+            rel: rel.clone(),
+            mtime_ns: st.modified.ns,
+            ctime_ns: st.changed.ns,
+            inode: st.inode.to_i64(),
+            size_bytes: st.len.to_i64(),
+        })
+    }
+    out
+}
+
+pub fn file_sigs_equal(a: Vec<FileSig>, b: Vec<FileSig>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.rel != y.rel || x.mtime_ns != y.mtime_ns || x.ctime_ns != y.ctime_ns || x.inode != y.inode || x.size_bytes != y.size_bytes {
+            return false
+        }
+    }
+    true
+}
+
+pub fn clone_file_sigs(src: Vec<FileSig>) -> Vec<FileSig> {
+    let out: Vec<FileSig> = Vec.with_capacity(src.len())
+    for s in src {
+        out.push(FileSig {
+            rel: s.rel.clone(),
+            mtime_ns: s.mtime_ns,
+            ctime_ns: s.ctime_ns,
+            inode: s.inode,
+            size_bytes: s.size_bytes,
+        })
+    }
+    out
+}
+
+pub fn cell_str(row: bsqlite.OutRow, col: u64) -> str {
+    match row.vals.get_view(col) {
+        .Some(v) => match v {
+            .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+            .Int(n) => "${n}",
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn cell_i64(row: bsqlite.OutRow, col: u64) -> i64 {
+    match row.vals.get_view(col) {
+        .Some(v) => match v {
+            .Int(n) => n,
+            _ => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+pub fn split_spaces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.len() == 0 { return out }
+    for part in s.split(" ") {
+        if part.len() > 0 { out.push(part.clone()) }
+    }
+    out
+}
+
+pub fn collect_unique_tokens_3(a: Vec<str>, b: Vec<str>, c: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for t in a { if seen.insert(t.clone()) { out.push(t.clone()) } }
+    for t in b { if seen.insert(t.clone()) { out.push(t.clone()) } }
+    for t in c { if seen.insert(t.clone()) { out.push(t.clone()) } }
+    out
+}
+
+pub fn collect_unique_tokens_4(a: Vec<str>, b: Vec<str>, c: Vec<str>, d: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for t in a { if seen.insert(t.clone()) { out.push(t.clone()) } }
+    for t in b { if seen.insert(t.clone()) { out.push(t.clone()) } }
+    for t in c { if seen.insert(t.clone()) { out.push(t.clone()) } }
+    for t in d { if seen.insert(t.clone()) { out.push(t.clone()) } }
+    out
+}
+
+pub fn add_df_delta(mut df_deltas: Map<str, i64>, unique_terms: Vec<str>, delta: i64) {
+    for t in unique_terms {
+        let prev = df_deltas.get(t) ?? 0i64
+        df_deltas.insert(t.clone(), prev + delta)
+    }
+}
+
+pub fn flush_df_deltas(mut db: bsqlite.Database, table_name: str, df_deltas: Map<str, i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let any_neg = false
+    let ins_sql = "INSERT INTO ${table_name}(term, df) VALUES (?, ?) ON CONFLICT(term) DO UPDATE SET df = df + ?"
+    let upd_sql = "UPDATE ${table_name} SET df = df + ? WHERE term = ?"
+    for term in df_deltas.keys_view() {
+        let d = df_deltas.get(term) ?? 0i64
+        if d == 0i64 { continue }
+        if d > 0i64 {
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(term),
+                bsqlite.OwnedVal.Int(d),
+                bsqlite.OwnedVal.Int(d),
+            ]
+            let _ = db.exec_params(ins_sql, p.view_of())?
+        } else {
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(d),
+                bsqlite.OwnedVal.text(term),
+            ]
+            let _ = db.exec_params(upd_sql, p.view_of())?
+            any_neg = true
+        }
+    }
+    if any_neg {
+        let _ = db.exec("DELETE FROM ${table_name} WHERE df <= 0")?
+    }
+}
+
+pub fn batch_fetch_df(mut db: bsqlite.Database, table_name: str, terms: Vec<str>) -> Map<str, u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, u64> = Map.new()
+    if terms.len() == 0 { return out }
+    let sql = "SELECT df FROM ${table_name} WHERE term = ?"
+    for term in terms {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(term)]
+        let rs = db.query_params(sql, p.view_of())?
+        if rs.len() > 0 {
+            let dv = cell_i64(rs.rows[0], 0)
+            if dv > 0i64 { out.insert(term.clone(), dv.to_u64()) }
+        }
+    }
+    out
+}
+
+pub fn read_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA user_version")?
+    if rs.len() > 0 { cell_i64(rs.rows[0], 0) } else { 0i64 }
+}
+
+pub fn bump_user_version(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = read_user_version(mut db)?
+    let next = (cur + 1i64) & 0x7fff_ffffi64
+    let _ = db.exec("PRAGMA user_version = ${next}")?
+}

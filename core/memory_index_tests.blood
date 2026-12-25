@@ -42,6 +42,19 @@ test "memory_index_isolation_state_and_abstention" {
         assert r_mem.index.mode == "memory"
         assert r_mem.results.len() == 1
 
+        // Cross-lingual CJK+ASCII query matches English rule memory cleanly.
+        let .Saved { id: rule_id, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "rule", force: true,
+            text: "Never invoke kani or cbmc on this LXC host.",
+            tags: ["verification"],
+        }) else { assert false; return }
+        let r_cjk = search_memories(root, "为什么不能在宿主机上运行 kani 或 cbmc", MemorySearchOptions {}, IndexOptions {})
+        assert r_cjk.results.len() >= 1 && r_cjk.results[0].id == rule_id
+
+        // min_score == 0.0 returns partial coverage hits without hard coverage drop.
+        let r_part = search_memories(root, "release xylophone nebula", MemorySearchOptions { min_score: 0.0 }, IndexOptions {})
+        assert r_part.results.len() >= 1
+
         let _ = try tmp.close()
     }
 }

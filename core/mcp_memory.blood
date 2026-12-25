@@ -226,6 +226,51 @@ pub fn dispatch_memory_tool_call(root: str, name: str, args_json: str) -> Result
     }
 }
 
+pub fn dispatch_memory_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    match name {
+        "memory_search" => {
+            let .Ok(args) = (try { std.json.decode<MemSearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_search arguments")) }
+            let resp = c.search_memory_vec(args.query, MemorySearchOptions {
+                project: args.project ?? "",
+                agent: args.agent ?? "",
+                kind: args.kind ?? "",
+                include_candidates: args.include_candidates ?? false,
+                include_archived: args.include_archived ?? false,
+                all_scopes: args.all_scopes ?? false,
+                top: args.top ?? 8,
+                min_score: args.min_score ?? 0.5,
+            }, query_vec)
+            .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
+        },
+        "kura_recall" => {
+            let .Ok(args) = (try { std.json.decode<RecallArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid kura_recall arguments")) }
+            let res = c.recall_vec(RecallRequest {
+                query: args.query,
+                project: args.project ?? "",
+                agent: args.agent ?? "",
+                budget_bytes: args.budget_bytes ?? 8192,
+                top_memories: args.top_memories ?? 6,
+                top_wiki: args.top_wiki ?? 4,
+                include_candidates: args.include_candidates ?? false,
+                active_only_wiki: args.active_only_wiki ?? true,
+            }, query_vec)
+            .Ok(tool_json(std.json.encode(res), false))
+        },
+        "memory_save" | "memory_forget" => {
+            let res = dispatch_memory_tool_call(c.root, name, args_json)?
+            c.invalidate_memory()
+            .Ok(res)
+        },
+        "memory_promote" => {
+            let res = dispatch_memory_tool_call(c.root, name, args_json)?
+            c.invalidate_wiki()
+            c.invalidate_memory()
+            .Ok(res)
+        },
+        _ => dispatch_memory_tool_call(c.root, name, args_json),
+    }
+}
+
 pub fn render_memories_resource(root: str) -> str needs { std.sys.Fs } {
     let res = list_memories(root, MemoryListOptions {})
     let out = std.bytes.Bytes.new()

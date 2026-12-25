@@ -38,6 +38,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--json]\n")
     out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
     out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
+    out.push_str("  embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--json]\n")
     out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--json]\n")
     out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
     out.push_str("  mcp [--root DIR] [--http] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
@@ -122,9 +123,10 @@ priv fn run_mcp_stdio(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 }
 
-priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, KuraEmbedder } {
     let root = root0.clone()
     let domain = ""
+    let embed_url = ""
     let top: u64 = 5
     let min_score: f64 = 1.2
     let active_only = false
@@ -138,6 +140,7 @@ priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys
         match a {
             "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
             "--domain" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; domain = v },
+            "--embed-url" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; embed_url = v },
             "--top" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; top = v },
             "--min-score" => { i += 1; let .Some(v) = parse_f64_opt(args, i, a) else { return 2u8 }; min_score = v },
             "--active-only" => active_only = true,
@@ -153,7 +156,8 @@ priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys
         i += 1
     }
     if query.trim().len() == 0 { write_stderr("search requires <query>"); return 2u8 }
-    let resp = kura_core.sync_and_search(root, query, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false })
+    let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: query.clone(), url_override: embed_url })
+    let resp = kura_core.search_wiki_hybrid(root, query, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false }, qvec.view_of())
     if as_json {
         let _ = write_stdout("${std.json.encode(resp)}\n")
         return if resp.index.mode == "error" { 1u8 } else { 0u8 }
@@ -393,33 +397,36 @@ priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        let root = default_root()
-        if args.len() == 0 { print_usage(); return 0u8 }
-        match args[0] {
-            "--help" => { print_usage(); 0u8 },
-            "-h" => { print_usage(); 0u8 },
-            "--version" => { let _ = write_stdout("kura ${kura_core.version()}\n"); 0u8 },
-            "init" => cmd_init(args, root),
-            "list" => cmd_list(args, root),
-            "log" => cmd_log(args, root),
-            "search" => cmd_search(args, root),
-            "read" => cmd_read(args, root),
-            "write" => cmd_write(args, root),
-            "inbox" => cmd_inbox(args, root),
-            "validate" => cmd_validate(args, root),
-            "sync-index" => cmd_sync_index(args, root),
-            "maintain" => cmd_maintain(args, root),
-            "timer" => cmd_timer(args, root),
-            "memory" => cmd_memory(args, root),
-            "recall" => cmd_recall(args, root),
-            "serve" => cmd_serve(args, root),
-            "mcp" => cmd_mcp(args, root),
-            _ => {
-                write_stderr("unknown command: ${args[0]}")
-                print_usage()
-                2u8
-            },
+        provide { LiveEmbedder } {
+            let args = std.os.args()
+            let root = default_root()
+            if args.len() == 0 { print_usage(); return 0u8 }
+            match args[0] {
+                "--help" => { print_usage(); 0u8 },
+                "-h" => { print_usage(); 0u8 },
+                "--version" => { let _ = write_stdout("kura ${kura_core.version()}\n"); 0u8 },
+                "init" => cmd_init(args, root),
+                "list" => cmd_list(args, root),
+                "log" => cmd_log(args, root),
+                "search" => cmd_search(args, root),
+                "read" => cmd_read(args, root),
+                "write" => cmd_write(args, root),
+                "inbox" => cmd_inbox(args, root),
+                "validate" => cmd_validate(args, root),
+                "sync-index" => cmd_sync_index(args, root),
+                "maintain" => cmd_maintain(args, root),
+                "timer" => cmd_timer(args, root),
+                "memory" => cmd_memory(args, root),
+                "embed" => cmd_embed(args, root),
+                "recall" => cmd_recall(args, root),
+                "serve" => cmd_serve(args, root),
+                "mcp" => cmd_mcp(args, root),
+                _ => {
+                    write_stderr("unknown command: ${args[0]}")
+                    print_usage()
+                    2u8
+                },
+            }
         }
     }
 }

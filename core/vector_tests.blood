@@ -1,0 +1,117 @@
+/// Unit tests for pure-Blood quantized vector store, RRF fusion, scope/lifecycle enforcement, and abstention.
+namespace kura_core
+
+test "quantize_l2_i8 and qvec_cosine preserve cosine geometry" {
+    let qa = quantize_l2_i8([3.0, 4.0, 0.0, 0.0])
+    let qb = quantize_l2_i8([0.6, 0.8, 0.0, 0.0])
+    let qc = quantize_l2_i8([0.0, 0.0, 1.0, 0.0])
+    let qd = quantize_l2_i8([-0.6, -0.8, 0.0, 0.0])
+    let (vals, norm) = unpack_i8_norm(qa.view_of())
+    let same = qvec_cosine(vals.view_of(), norm, qb.view_of())
+    let orth = qvec_cosine(vals.view_of(), norm, qc.view_of())
+    let opp = qvec_cosine(vals.view_of(), norm, qd.view_of())
+    assert same > 0.99 && orth > -0.02 && orth < 0.02 && opp < -0.99
+}
+
+test "fuse_rrf_rank enforces min_score abstention and boosts dual matches" {
+    let strict: Set<str> = Set.new()
+    strict.insert("lex-strong")
+    let lex_ids: Vec<str> = ["lex-strong", "lex-weak"]
+    let vec_ranked: Vec<(str, f64)> = [("vec-para", 0.72), ("lex-strong", 0.55), ("vec-distractor", 0.58), ("vec-noise", 0.28)]
+    let kept = fuse_rrf_rank(lex_ids, vec_ranked, strict, 0.5, 0.65, 10)
+    // lex-strong hits both channels (top), vec-para passes cos >= 0.65, lex-weak/distractor/noise abstain.
+    assert kept.len() == 2 && kept[0].0 == "lex-strong" && kept[1].0 == "vec-para"
+
+    let ir = fuse_rrf_rank(lex_ids, vec_ranked, strict, 0.0, 0.65, 10)
+    assert ir.len() == 5
+}
+
+test "search_memories_hybrid enforces scope, lifecycle, and semantic abstention" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-vec-mem-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let .Saved { id: id_alpha, new_sha256: sha_alpha, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/acme/alpha", kind: "fact",
+            text: "Aurora cluster stores telemetry shards on NVMe nodes.",
+            tags: ["storage"],
+        }) else { assert false; return }
+        let .Saved { id: id_beta, new_sha256: sha_beta, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/acme/beta", kind: "fact",
+            text: "Beta secret vault keeps isolated tokens.",
+            tags: ["vault"],
+        }) else { assert false; return }
+        let .Saved { id: id_arch, new_sha256: sha_arch, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact",
+            text: "Legacy pipeline ran on weekly cron.",
+            tags: ["legacy"],
+        }) else { assert false; return }
+
+        assert !has_vectors(root, "mem")
+        let missing = list_missing_vector_items(root, "mem")
+        assert missing.len() == 3
+
+        let up = upsert_vector_batch(root, "mem", [
+            VectorUpsertEntry { item_id: id_alpha.clone(), content_sha: sha_alpha, vec: [0.95, 0.31, 0.0, 0.0] },
+            VectorUpsertEntry { item_id: id_beta.clone(), content_sha: sha_beta, vec: [0.98, 0.19, 0.0, 0.0] },
+            VectorUpsertEntry { item_id: id_arch.clone(), content_sha: sha_arch, vec: [0.99, 0.14, 0.0, 0.0] },
+        ])
+        assert up is .Ok(3)
+        assert has_vectors(root, "mem")
+        assert list_missing_vector_items(root, "mem").len() == 0
+
+        // Archive id_arch; even with top cosine vector match it MUST be suppressed.
+        let fg = forget_memory(root, id_arch, "")
+        assert fg.ok
+
+        // Query has ZERO lexical overlap with Aurora text, but high cosine [1, 0, 0, 0] within alpha scope.
+        // id_beta and id_arch both have higher cosine than id_alpha, proving scope & lifecycle filtering work.
+        let r_alpha = search_memories_hybrid(
+            root, "disk persistence engine",
+            MemorySearchOptions { project: "github.com/acme/alpha", top: 5, min_score: 0.5 },
+            IndexOptions {},
+            [1.0, 0.0, 0.0, 0.0],
+        )
+        assert r_alpha.results.len() == 1 && r_alpha.results[0].id == id_alpha
+
+        // Unrelated semantic query (cos == 0.0 < 0.40) and zero lexical match must abstain.
+        let r_abs = search_memories_hybrid(
+            root, "totally unrelated gardening topic",
+            MemorySearchOptions { project: "github.com/acme/alpha", top: 5, min_score: 0.5 },
+            IndexOptions {},
+            [0.0, 0.0, 1.0, 0.0],
+        )
+        assert r_abs.results.len() == 0
+    }
+}
+
+test "search_wiki_hybrid enforces active_only and domain filters on vectors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-vec-wiki-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Vec Wiki")
+        let p_act = "---\nid: active-net\ntitle: Mesh Routing\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [mesh]\n---\n\nOverlay routing protocol.\n"
+        let p_dep = "---\nid: old-net\ntitle: Legacy Tunnel\nkind: note\ndomain: systems\nstatus: superseded\nsuperseded_by: active-net\nconfidence: high\nupdated: 2026-12-25\ntags: [tunnel]\n---\n\nReplaced tunnel daemon.\n"
+        assert (write_page_cas(root, WriteRequest { path: "systems/active-net.md", content: p_act, sync_index: false })) is .Ok
+        assert (write_page_cas(root, WriteRequest { path: "systems/old-net.md", content: p_dep, sync_index: false })) is .Ok
+
+        let missing = list_missing_vector_items(root, "doc")
+        assert missing.len() == 2
+        let entries: Vec<VectorUpsertEntry> = []
+        for m in missing {
+            let v: Vec<f64> = if m.item_id == "old-net" { [0.99, 0.14, 0.0, 0.0] } else { [0.92, 0.39, 0.0, 0.0] }
+            entries.push(VectorUpsertEntry { item_id: m.item_id, content_sha: m.content_sha, vec: v })
+        }
+        assert (upsert_vector_batch(root, "doc", entries)) is .Ok(2)
+
+        let r = search_wiki_hybrid(
+            root, "semantic packet forwarding",
+            SearchOptions { domain: "systems", top: 5, min_score: 0.5, active_only: true },
+            IndexOptions {},
+            [1.0, 0.0, 0.0, 0.0],
+        )
+        assert r.results.len() == 1 && r.results[0].id == "active-net"
+    }
+}

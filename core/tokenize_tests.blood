@@ -43,3 +43,31 @@ test "is_high_signal_token rejects single ASCII and single CJK chars" {
     assert is_high_signal_token("松风")
     assert is_high_signal_token("eoa")
 }
+
+test "tokenize stems English inflections safely and splits compound tokens" {
+    let toks = tokenize("Studies showed vaccines inhibited queue-jumping and priority_fee while 0xabcdef1234567890 and 2026-12-24 stay intact")
+    assert toks.contains("studi")
+    assert toks.contains("vaccin")
+    assert toks.contains("inhibit")
+    assert toks.contains("queue-jumping")
+    assert toks.contains("queue")
+    assert toks.contains("jump")
+    assert toks.contains("priority_fee")
+    assert toks.contains("prioriti")
+    assert toks.contains("fee")
+    assert toks.contains("0xabcdef1234567890")
+    assert toks.contains("2026-12-24")
+    assert !toks.contains("2026")
+    assert !toks.contains("while")
+}
+
+test "tokenize handles contractions and expanded stopwords cleanly" {
+    let toks = tokenize("What's Alice's view and why don't they have more")
+    assert toks.contains("alic")
+    assert !toks.contains("what")
+    assert !toks.contains("what's")
+    assert !toks.contains("don")
+    assert !toks.contains("they")
+    assert !toks.contains("have")
+    assert !toks.contains("more")
+}

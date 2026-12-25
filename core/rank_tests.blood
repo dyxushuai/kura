@@ -88,7 +88,32 @@ test "rank_candidates enforces multi-concept coverage gating" {
     df_map.insert("alpha", 1)
     df_map.insert("gamma", 1)
     df_map.insert("delta", 1)
-    // Matching only 1 of 3 equally rare concepts must be dropped.
-    let hits = rank_candidates("alpha gamma delta", 5, [d_partial], df_map, SearchOptions {})
+    // Matching only 1 of 3 equally rare concepts must be dropped when min_score > 0.
+    let hits = rank_candidates("alpha gamma delta", 5, [d_partial.clone()], df_map, SearchOptions {})
     assert hits.len() == 0
+    // In standard IR mode (min_score == 0.0), partial-coverage candidates are returned.
+    let ir_hits = rank_candidates("alpha gamma delta", 5, [d_partial], df_map, SearchOptions { min_score: 0.0 })
+    assert ir_hits.len() == 1 && ir_hits[0].id == "partial"
+}
+
+test "rank_candidates aligns entity definitions above case pages on shared wallets" {
+    let w = "0x9999999999999999999999999999999999999999"
+    let d_ent = DocRecord {
+        doc_id: "ent-bot", path: "markets/entities/ent-bot.md", title: "Follower Bot",
+        kind: "entity", domain: "markets", status: "active", confidence: "medium",
+        event_date: "", observed_at: "2026-12-25", tags: ["bot"], aliases: ["FollowerBot"],
+        wallets: [w.clone()], title_toks: tokenize("Follower Bot"), meta_toks: ["followerbot"],
+        body_toks: ["follower"], unverified_toks: [], body_verified: "Entity profile.", body_unverified: "",
+    }
+    let d_case = DocRecord {
+        doc_id: "case-1", path: "markets/cases/case-1.md", title: "Event Case",
+        kind: "case", domain: "markets", status: "active", confidence: "high",
+        event_date: "2026-12-25", observed_at: "2026-12-25", tags: ["case"], aliases: [],
+        wallets: [w.clone()], title_toks: tokenize("Event Case"), meta_toks: ["case"],
+        body_toks: ["follower", "case"], unverified_toks: [], body_verified: "Case prose.", body_unverified: "",
+    }
+    let df_map: Map<str, u64> = Map.new()
+    df_map.insert("follower", 2)
+    let hits = rank_candidates(w, 2, [d_case, d_ent], df_map, SearchOptions {})
+    assert hits.len() == 2 && hits[0].id == "ent-bot"
 }

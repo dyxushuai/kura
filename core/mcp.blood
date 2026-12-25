@@ -290,6 +290,35 @@ priv fn dispatch_tool_call(root: str, name: str, args_json: str) -> Result<str, 
     }
 }
 
+priv fn dispatch_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    match name {
+        "wiki_search" => {
+            let .Ok(args) = (try { std.json.decode<SearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_search arguments")) }
+            let opts = SearchOptions {
+                domain: args.domain ?? "",
+                top: args.top ?? 5,
+                min_score: args.min_score ?? 1.2,
+                active_only: args.active_only ?? false,
+            }
+            let resp = c.search_wiki_vec(args.query, opts, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: false }, query_vec)
+            .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
+        },
+        "wiki_write" | "wiki_sync_index" => {
+            let res = dispatch_tool_call(c.root, name, args_json)?
+            c.invalidate_wiki()
+            .Ok(res)
+        },
+        "wiki_maintain" => {
+            let res = dispatch_tool_call(c.root, name, args_json)?
+            c.invalidate_wiki()
+            c.invalidate_memory()
+            .Ok(res)
+        },
+        "wiki_read" | "wiki_list" | "wiki_validate" | "wiki_inbox_drop" | "wiki_log_append" => dispatch_tool_call(c.root, name, args_json),
+        _ => dispatch_memory_tool_call_cached(mut c, name, args_json, query_vec),
+    }
+}
+
 priv fn encode_resp_ok(id: jsonrpc.Id, raw_json: str) -> str {
     let out = std.bytes.Bytes.new()
     if (try jsonrpc.encode_result_raw_into(id, raw_json, mut out)) is .Err(_) {
@@ -386,25 +415,66 @@ priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
     raw[start..end]
 }
 
-/// Process one raw byte frame for MCP stdio or Streamable HTTP transport.
-pub fn handle_mcp_outcome(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
-    let trimmed = trim_ascii_ws(raw)
-    if trimmed.len == 0 { return .Accepted }
-    if (try std.bytes.validate_utf8(trimmed)) is .Err(_) {
-        return .BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error()))
+priv fn handle_request_cached(mut c: KuraSessionCache, req: jsonrpc.Request, query_vec: [f64]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if req.method == "tools/call" {
+        let params_json = req.params ?? ""
+        let .Some(tname) = json_str_field(params_json, "name") else {
+            return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
+        }
+        let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
+        let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
+        return match dispatch_tool_call_cached(mut c, tname, args_json, query_vec) {
+            .Ok(raw) => encode_resp_ok(req.id, raw),
+            .Err(e) => encode_resp_err(req.id, e),
+        }
     }
-    let parsed = try { jsonrpc.parse_incoming_bytes(trimmed)? }
-    let incoming = match parsed {
+    handle_request(c.root, req)
+}
+
+priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.len == 0 { return .Err(.Accepted) }
+    if (try std.bytes.validate_utf8(trimmed)) is .Err(_) {
+        return .Err(.BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error())))
+    }
+    let incoming = match (try { jsonrpc.parse_incoming_bytes(trimmed)? }) {
         .Ok(inc) => inc,
-        .Err(e) => return .BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.new(e.code, e.message.clone()))),
+        .Err(e) => return .Err(.BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.new(e.code, e.message.clone())))),
     }
     match incoming {
         .Single { item } => match item {
-            .Request { request } => .Reply(handle_request(root, request)),
-            .Notification { .. } => .Accepted,
-            .Invalid { id, error } => .BadRequest(encode_resp_err(id, error)),
+            .Request { request } => .Ok(request),
+            .Notification { .. } => .Err(.Accepted),
+            .Invalid { id, error } => .Err(.BadRequest(encode_resp_err(id, error))),
         },
-        .Batch { .. } => .BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"))),
+        .Batch { .. } => .Err(.BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batch requests are not supported")))),
+    }
+}
+
+pub fn mcp_extract_search_query(raw: [u8]) -> Option<(str, str)> {
+    let .Ok(request) = parse_mcp_request(raw) else { return .None }
+    if request.method != "tools/call" { return .None }
+    let pj = request.params ?? ""
+    let .Some(tname) = json_str_field(pj, "name") else { return .None }
+    if tname != "wiki_search" && tname != "memory_search" && tname != "kura_recall" { return .None }
+    let aj = json_raw_field(pj, "arguments") ?? "{}"
+    let .Some(q) = json_str_field(aj, "query") else { return .None }
+    if q.trim().len() == 0 { return .None }
+    .Some((tname, q))
+}
+
+pub fn handle_mcp_outcome_cached(mut c: KuraSessionCache, raw: [u8], query_vec: [f64]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
+    match parse_mcp_request(raw) {
+        .Ok(request) => .Reply(handle_request_cached(mut c, request, query_vec)),
+        .Err(out) => out,
+    }
+}
+
+/// Process one raw byte frame for MCP stdio or Streamable HTTP transport.
+pub fn handle_mcp_outcome(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
+    match parse_mcp_request(raw) {
+        .Ok(request) => .Reply(handle_request(root, request)),
+        .Err(out) => out,
     }
 }
 

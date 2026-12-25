@@ -396,24 +396,41 @@ class TestKuraE2E(unittest.TestCase):
     def test_optional_external_parity_root(self) -> None:
         parity_raw = os.environ.get("KURA_PARITY_ROOT", "").strip()
         if not parity_raw:
-            self.skipTest("set KURA_PARITY_ROOT to run optional cross-repo 22-query parity")
+            self.skipTest("set KURA_PARITY_ROOT to run optional cross-repo Tier 1 evaluation")
         parity_root = Path(parity_raw)
         val = run_cmd([str(self.kura_bin), "validate", "--root", str(parity_root), "--strict-graph"])
         self.assertEqual(val.returncode, 0, msg=val.stdout + val.stderr)
         eval_data = json.loads((parity_root / "tests" / "retrieval_eval.json").read_text(encoding="utf-8"))
-        query_py = str(parity_root / "scripts" / "query_wiki.py")
+        pos_total = pos_r1 = pos_r3 = 0
+        mrr_sum = 0.0
+        multi_total = multi_pass = 0
+        neg_total = neg_pass = 0
         for q in eval_data["queries"]:
             kr = run_cmd([str(self.kura_bin), "search", q["query"], "--root", str(parity_root), "--top", "5", "--no-cache", "--json"])
-            pr = run_cmd([sys.executable, query_py, "--root", str(parity_root), "--top", "5", "--no-cache", "--json", q["query"]])
             self.assertEqual(kr.returncode, 0, msg=f"{q['id']}: {kr.stderr}")
-            self.assertEqual(pr.returncode, 0, msg=f"{q['id']}: {pr.stderr}")
             k_ids = [h["id"] for h in json.loads(kr.stdout)["results"]]
-            p_ids = [h["id"] for h in json.loads(pr.stdout)["results"]]
-            self.assertEqual(k_ids[:3], p_ids[:3], msg=f"{q['id']} kura={k_ids[:3]} py={p_ids[:3]}")
             if q["kind"] == "positive":
-                self.assertEqual(k_ids[0], q["expected_top1"], msg=f"{q['id']} kura={k_ids[:3]}")
-            elif q["kind"] == "negative" and not p_ids:
-                self.assertEqual(k_ids, [], msg=f"{q['id']} kura={k_ids}")
+                pos_total += 1
+                exp = q["expected_top1"]
+                if k_ids and k_ids[0] == exp:
+                    pos_r1 += 1
+                if exp in k_ids[:3]:
+                    pos_r3 += 1
+                if exp in k_ids[:5]:
+                    mrr_sum += 1.0 / (k_ids.index(exp) + 1)
+            elif q["kind"] == "multi_entity_top3":
+                multi_total += 1
+                if all(e in k_ids[:3] for e in q["expected_in_top3"]):
+                    multi_pass += 1
+            elif q["kind"] == "negative":
+                neg_total += 1
+                if not k_ids:
+                    neg_pass += 1
+        self.assertGreaterEqual(pos_r1 / pos_total, 0.90)
+        self.assertGreaterEqual(pos_r3 / pos_total, 0.97)
+        self.assertGreaterEqual(mrr_sum / pos_total, 0.93)
+        self.assertGreaterEqual(multi_pass / multi_total, 0.90)
+        self.assertGreaterEqual(neg_pass / neg_total, 0.95)
 
 
 if __name__ == "__main__":

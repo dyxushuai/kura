@@ -166,7 +166,9 @@ priv fn parse_query_bool(val: str) -> bool {
     low == "1" || low == "true" || low == "yes"
 }
 
-priv fn handle_mcp_post(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_mcp_post(req: http.Request, root: str, cache: std.sync.Shared<std.sync.Mutex<kura_core.KuraSessionCache>>) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+{
     let acc = kura_core.ascii_lower(req.header("Accept") ?? "")
     let has_json = acc.contains("application/json")
     let has_sse = acc.contains("text/event-stream")
@@ -175,7 +177,19 @@ priv fn handle_mcp_post(req: http.Request, root: str) -> http.Response needs { s
         return json_err_resp(406u16, "Accept must allow application/json or text/event-stream")
     }
     let wants_sse = has_sse && !has_json && !has_any
-    match kura_core.handle_mcp_outcome(root, req.body_bytes()) {
+    let raw_body = req.body_bytes()
+    let qvec: Vec<f64> = if KuraEmbedder.resolve_url("").len() > 0 {
+        match kura_core.mcp_extract_search_query(raw_body) {
+            .Some(("wiki_search", q)) => embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: q, url_override: "" }),
+            .Some(("memory_search", q)) => embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: q, url_override: "" }),
+            .Some(("kura_recall", q)) => embed_query_for_recall(root, q, ""),
+            _ => [],
+        }
+    } else { [] }
+    let outcome = std.sync.Shared.with_mutex<kura_core.KuraSessionCache, kura_core.McpOutcome>(cache, |mut st: kura_core.KuraSessionCache| -> kura_core.McpOutcome {
+        kura_core.handle_mcp_outcome_cached(mut st, raw_body, qvec.view_of())
+    })
+    match outcome {
         .Accepted => {
             http.Response.empty(202u16)
                 .with_header("Cache-Control", "no-store")
@@ -238,7 +252,9 @@ priv fn handle_api_log(req: http.Request, root: str) -> http.Response needs { st
     json_raw_resp(if res.ok { 200u16 } else { 422u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_search(req: http.Request, root: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_api_search(req: http.Request, root: str, cache: std.sync.Shared<std.sync.Mutex<kura_core.KuraSessionCache>>) -> http.Response
+    needs { std.sys.Fs, KuraEmbedder }
+{
     let qstr = std.text.from_utf8_slice(req.query()) ?? ""
     let pairs = http.Form.parse(qstr)
     let q = http.Form.get_cloned(pairs.view_of(), "q") ?? ""
@@ -257,11 +273,19 @@ priv fn handle_api_search(req: http.Request, root: str) -> http.Response needs {
     let active_only = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "active_only") ?? "")
     let rebuild = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "rebuild") ?? "")
     let no_cache = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "no_cache") ?? "")
-    let resp = kura_core.sync_and_search(root, q, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false })
+    let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: q.clone(), url_override: "" })
+    let resp = std.sync.Shared.with_mutex<kura_core.KuraSessionCache, kura_core.SearchResponse>(cache, |mut st: kura_core.KuraSessionCache| -> kura_core.SearchResponse {
+        st.search_wiki_vec(q, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false }, qvec.view_of())
+    })
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
 
-layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+priv fn http_cache_new(root: str) -> std.sync.Shared<std.sync.Mutex<kura_core.KuraSessionCache>> {
+    std.sync.Shared.new_mutex<kura_core.KuraSessionCache>(kura_core.KuraSessionCache.new(root))
+}
+
+layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let cache: std.sync.Shared<std.sync.Mutex<kura_core.KuraSessionCache>> = http_cache_new(root)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let big = http.RoutePolicy { max_body: .Some(DEFAULT_HTTP_MAX_BODY) }
         b.add(.Get, "/health", 1u32)?
@@ -283,6 +307,7 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
         b.add(.Post, "/api/memory/forget", 23u32)?
         b.add(.Post, "/api/memory/promote", 24u32, big)?
         b.add(.Post, "/api/recall", 25u32)?
+        b.add(.Post, "/api/embed/sync", 26u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -303,7 +328,7 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
         }
         if check_http_guard(req, token) is .Some(denied) { return denied }
         match req.route_id {
-            2u32 => handle_mcp_post(req, root),
+            2u32 => handle_mcp_post(req, root, cache),
             3u32 => http.Response.no_content(),
             4u32 => http.Response.wrong_method("POST, DELETE"),
             10u32 => {
@@ -315,7 +340,7 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
                 })
                 json_raw_resp(200u16, std.json.encode(res))
             },
-            11u32 => handle_api_search(req, root),
+            11u32 => handle_api_search(req, root, cache),
             12u32 => {
                 let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
                 let target = http.Form.get_cloned(pairs.view_of(), "target") ?? ""
@@ -323,7 +348,11 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
                 let r = kura_core.read_page(root, target)
                 json_raw_resp(if r.ok { 200u16 } else { 404u16 }, std.json.encode(r))
             },
-            13u32 => handle_api_write(req, root),
+            13u32 => {
+                let res = handle_api_write(req, root)
+                std.sync.Shared.with_mutex<kura_core.KuraSessionCache, ()>(cache, |mut st: kura_core.KuraSessionCache| -> () { st.invalidate_wiki() })
+                res
+            },
             14u32 => handle_api_inbox(req, root),
             15u32 => handle_api_log(req, root),
             16u32 => {
@@ -354,20 +383,25 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
                     rebuild: args.rebuild ?? false,
                     in_memory: args.no_cache ?? false,
                 })
+                std.sync.Shared.with_mutex<kura_core.KuraSessionCache, ()>(cache, |mut st: kura_core.KuraSessionCache| -> () {
+                    st.invalidate_wiki()
+                    st.invalidate_memory()
+                })
                 json_raw_resp(200u16, std.json.encode(rep))
             },
             20u32 => handle_api_memory_list(req, root),
-            21u32 => handle_api_memory_search(req, root),
-            22u32 => handle_api_memory_save(req, root),
-            23u32 => handle_api_memory_forget(req, root),
-            24u32 => handle_api_memory_promote(req, root),
-            25u32 => handle_api_recall(req, root),
+            21u32 => handle_api_memory_search(req, root, cache),
+            22u32 => handle_api_memory_save(req, root, cache),
+            23u32 => handle_api_memory_forget(req, root, cache),
+            24u32 => handle_api_memory_promote(req, root, cache),
+            25u32 => handle_api_recall(req, root, cache),
+            26u32 => handle_api_embed_sync(req, root),
             _ => http.Response.status(404u16),
         }
     }
 }
 
-pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
     let .Some(addr) = parse_ipv4_host(cfg.host) else {
         write_stderr("ERROR: invalid IPv4 --host address: ${cfg.host}")
         return 2u8

@@ -100,24 +100,6 @@ priv fn strip_urls_and_link_targets(body: str) -> str {
     ver
 }
 
-priv fn is_ascii_only(s: str) -> bool {
-    let b: [u8] = s
-    for ch in b {
-        if ch >= 128u8 { return false }
-    }
-    true
-}
-
-priv fn term_mentioned(verified_low: str, term: str) -> bool {
-    let t = term.trim()
-    if t.len() == 0 { return false }
-    let tl = ascii_lower(t)
-    if is_ascii_only(t) {
-        return tl.len() >= 4 && contains_word_ci(verified_low, tl)
-    }
-    tl.len() >= 6 && verified_low.contains(tl)
-}
-
 priv fn scan_hygiene_actions(
     root: str,
     dom_pages: Vec<str>,
@@ -154,6 +136,10 @@ priv fn scan_hygiene_actions(
     let line_warn = (opts.max_lines * 8) / 10
     let byte_warn = (opts.max_bytes * 8) / 10
 
+    let dom_set: Set<str> = Set.new()
+    for rel in dom_pages { dom_set.insert(rel.clone()) }
+    let raw_links_by_rel: Map<str, (Vec<str>, Vec<str>)> = Map.new()
+
     for rel in dom_pages {
         if has_symlink_component(root, rel) { continue }
         let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue }
@@ -189,29 +175,22 @@ priv fn scan_hygiene_actions(
             }
         }
         ver_text_by_rel.insert(rel.clone(), ascii_lower(strip_urls_and_link_targets(fm.body)))
+        let cleaned = strip_code_and_comments(fm.body)
+        raw_links_by_rel.insert(rel.clone(), extract_internal_links(cleaned))
     }
 
-    let dom_set: Set<str> = Set.new()
-    for rel in dom_pages { dom_set.insert(rel.clone()) }
     for rel in dom_pages {
-        if has_symlink_component(root, rel) { continue }
-        let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
-            std.sys.IoError { .. } => continue,
-            std.Malformed { .. } => continue,
-        }
-        let .Some(fm) = parse_frontmatter(txt).fm else { continue }
-        let cleaned = strip_code_and_comments(fm.body)
+        let .Some(links_pair) = raw_links_by_rel.get_view(rel) else { continue }
         let out_set: Set<str> = Set.new()
         let base = path_parent_rel(rel)
-        let (targets, w_targets) = extract_internal_links(cleaned)
-        for t in targets {
+        for t in links_pair.0.view_of() {
             if is_external_link(t) { continue }
             let nf = strip_fragment(t)
             if normalize_rel_inside(base, nf) is .Some(nr) {
                 if dom_set.contains(nr) && nr != rel { out_set.insert(nr) }
             }
         }
-        for wid in w_targets {
+        for wid in links_pair.1.view_of() {
             if id_to_rel.lookup(wid) is .Some(tr) {
                 if tr != rel { out_set.insert(tr) }
             }
@@ -240,27 +219,8 @@ priv fn scan_hygiene_actions(
                 }
             }
         }
-        if st == "superseded" { continue }
-        let ver_low = ver_text_by_rel.get(src) ?? ""
-        for tgt in dom_pages {
-            if tgt == src || out_s.contains(tgt) { continue }
-            if (status_by_rel.get(tgt) ?? "") == "superseded" { continue }
-            if aliases_by_rel.get_view(tgt) is .Some(terms) {
-                let matched: Vec<str> = []
-                for term in terms.view_of() {
-                    if term_mentioned(ver_low, term) { matched.push(term.clone()) }
-                }
-                if matched.len() > 0 {
-                    actions.push(ActionItem {
-                        severity: "low",
-                        category: "unlinked_mention",
-                        path: src.clone(),
-                        message: "mentions '${file_stem_md(tgt)}' (${std.text.join(matched, ", ")}) without linking ${tgt}",
-                    })
-                }
-            }
-        }
     }
+    scan_unlinked_mentions_fast(dom_pages, status_by_rel, aliases_by_rel, outbound_by_rel, ver_text_by_rel, mut actions)
 
     let src_dir = join_rel(root, "sources")
     if fs_exists(src_dir) {

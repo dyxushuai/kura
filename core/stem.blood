@@ -1,0 +1,305 @@
+/// Standard English IR stopwords, Porter-lite inflection stemming, and compound token splitting.
+namespace kura_core
+
+pub fn is_ascii_stopword(tok: str) -> bool {
+    match tok {
+        "a" | "about" | "above" | "across" | "after" | "against" | "all" | "along" | "also" | "am" => true,
+        "among" | "an" | "and" | "another" | "any" | "are" | "aren't" | "around" | "as" | "at" => true,
+        "be" | "because" | "been" | "before" | "behind" | "being" | "below" | "beneath" | "beside" | "between" => true,
+        "beyond" | "both" | "but" | "by" | "can" | "can't" | "could" | "couldn't" | "did" | "didn't" => true,
+        "do" | "does" | "doesn't" | "doing" | "don't" | "down" | "during" | "each" | "else" | "even" => true,
+        "few" | "five" | "for" | "four" | "from" | "get" | "go" | "going" | "got" | "had" => true,
+        "hadn't" | "has" | "hasn't" | "have" | "haven't" | "having" | "he" | "her" | "here" | "here's" => true,
+        "hers" | "him" | "his" | "how" | "how's" | "i" | "if" | "in" | "into" | "is" => true,
+        "isn't" | "it" | "it's" | "its" | "itself" | "just" | "less" | "let's" | "made" | "make" => true,
+        "many" | "may" | "me" | "might" | "more" | "most" | "much" | "must" | "my" | "myself" => true,
+        "near" | "no" | "nor" | "not" | "of" | "off" | "often" | "on" | "one" | "only" => true,
+        "onto" | "or" | "other" | "our" | "ours" | "out" | "outside" | "over" | "own" | "past" => true,
+        "same" | "shall" | "she" | "she's" | "should" | "shouldn't" | "since" | "so" | "some" | "such" => true,
+        "take" | "than" | "that" | "that's" | "the" | "their" | "theirs" | "them" | "then" | "there" => true,
+        "there's" | "these" | "they" | "this" | "those" | "three" | "through" | "throughout" | "to" | "too" => true,
+        "took" | "toward" | "two" | "under" | "until" | "up" | "upon" | "us" | "very" | "was" => true,
+        "wasn't" | "we" | "went" | "were" | "weren't" | "what" | "what's" | "when" | "where" | "whether" => true,
+        "while" | "who" | "who's" | "whom" | "whose" | "why" | "will" | "with" | "within" | "without" => true,
+        "won't" | "would" | "wouldn't" | "you" | "your" | "yours" => true,
+        _ => false,
+    }
+}
+
+priv fn is_pure_ascii_alpha_ge4(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len < 4 { return false }
+    for c in b {
+        if c < 97u8 || c > 122u8 { return false }
+    }
+    true
+}
+
+priv fn is_consonant(b: [u8], i: u64) -> bool {
+    let c = b[i]
+    if c == 97u8 || c == 101u8 || c == 105u8 || c == 111u8 || c == 117u8 { return false }
+    if c == 121u8 {
+        if i == 0 { return true }
+        return !is_consonant(b, i - 1)
+    }
+    true
+}
+
+priv fn porter_measure(b: [u8], end: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < end && is_consonant(b, i) { i += 1 }
+    while i < end {
+        while i < end && !is_consonant(b, i) { i += 1 }
+        if i >= end { break }
+        n += 1
+        while i < end && is_consonant(b, i) { i += 1 }
+    }
+    n
+}
+
+priv fn has_vowel(b: [u8], end: u64) -> bool {
+    for i in 0..end {
+        if !is_consonant(b, i) { return true }
+    }
+    false
+}
+
+priv fn ends_double_c(b: [u8], end: u64) -> bool {
+    if end < 2 { return false }
+    b[end - 1] == b[end - 2] && is_consonant(b, end - 1)
+}
+
+priv fn ends_cvc(b: [u8], end: u64) -> bool {
+    if end < 3 { return false }
+    if !is_consonant(b, end - 1) || is_consonant(b, end - 2) || !is_consonant(b, end - 3) { return false }
+    let c = b[end - 1]
+    c != 119u8 && c != 120u8 && c != 121u8
+}
+
+priv fn str_replace_suffix(s: str, suf: str, rep: str) -> str {
+    let stem = s[0..(s.len() - suf.len())].clone()
+    "${stem}${rep}"
+}
+
+priv fn step2_rule(s: str) -> str {
+    let n = s.len()
+    if n < 3 { return s.clone() }
+    match s.byte(n - 2) {
+        97u8 => {
+            if s.ends_with("ational") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "ational", "ate") } else { s.clone() } }
+            if s.ends_with("tional") { return if porter_measure(s, n - 6) > 0 { str_replace_suffix(s, "tional", "tion") } else { s.clone() } }
+            s.clone()
+        },
+        99u8 => {
+            if s.ends_with("enci") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "enci", "ence") } else { s.clone() } }
+            if s.ends_with("anci") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "anci", "ance") } else { s.clone() } }
+            s.clone()
+        },
+        101u8 => {
+            if s.ends_with("izer") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "izer", "ize") } else { s.clone() } }
+            s.clone()
+        },
+        103u8 => {
+            if s.ends_with("logi") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "logi", "log") } else { s.clone() } }
+            s.clone()
+        },
+        108u8 => {
+            if s.ends_with("bli") { return if porter_measure(s, n - 3) > 0 { str_replace_suffix(s, "bli", "ble") } else { s.clone() } }
+            if s.ends_with("alli") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "alli", "al") } else { s.clone() } }
+            if s.ends_with("entli") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "entli", "ent") } else { s.clone() } }
+            if s.ends_with("eli") { return if porter_measure(s, n - 3) > 0 { str_replace_suffix(s, "eli", "e") } else { s.clone() } }
+            if s.ends_with("ousli") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "ousli", "ous") } else { s.clone() } }
+            s.clone()
+        },
+        111u8 => {
+            if s.ends_with("ization") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "ization", "ize") } else { s.clone() } }
+            if s.ends_with("ation") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "ation", "ate") } else { s.clone() } }
+            if s.ends_with("ator") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "ator", "ate") } else { s.clone() } }
+            s.clone()
+        },
+        115u8 => {
+            if s.ends_with("alism") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "alism", "al") } else { s.clone() } }
+            if s.ends_with("iveness") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "iveness", "ive") } else { s.clone() } }
+            if s.ends_with("fulness") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "fulness", "ful") } else { s.clone() } }
+            if s.ends_with("ousness") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "ousness", "ous") } else { s.clone() } }
+            s.clone()
+        },
+        116u8 => {
+            if s.ends_with("aliti") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "aliti", "al") } else { s.clone() } }
+            if s.ends_with("iviti") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "iviti", "ive") } else { s.clone() } }
+            if s.ends_with("biliti") { return if porter_measure(s, n - 6) > 0 { str_replace_suffix(s, "biliti", "ble") } else { s.clone() } }
+            s.clone()
+        },
+        _ => s.clone(),
+    }
+}
+
+priv fn step3_rule(s: str) -> str {
+    let n = s.len()
+    if n < 3 { return s.clone() }
+    match s.byte(n - 1) {
+        101u8 => {
+            if s.ends_with("icate") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "icate", "ic") } else { s.clone() } }
+            if s.ends_with("ative") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "ative", "") } else { s.clone() } }
+            if s.ends_with("alize") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "alize", "al") } else { s.clone() } }
+            s.clone()
+        },
+        105u8 => {
+            if s.ends_with("iciti") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "iciti", "ic") } else { s.clone() } }
+            s.clone()
+        },
+        108u8 => {
+            if s.ends_with("ical") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "ical", "ic") } else { s.clone() } }
+            if s.ends_with("ful") { return if porter_measure(s, n - 3) > 0 { str_replace_suffix(s, "ful", "") } else { s.clone() } }
+            s.clone()
+        },
+        115u8 => {
+            if s.ends_with("ness") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "ness", "") } else { s.clone() } }
+            s.clone()
+        },
+        _ => s.clone(),
+    }
+}
+
+priv fn step4_cut(s: str, suf: str) -> str {
+    let cut = s.len() - suf.len()
+    if porter_measure(s, cut) > 1 { s[0..cut].clone() } else { s.clone() }
+}
+
+priv fn step4_rule(s: str) -> str {
+    let n = s.len()
+    if n < 3 { return s.clone() }
+    match s.byte(n - 2) {
+        97u8 => if s.ends_with("al") { step4_cut(s, "al") } else { s.clone() },
+        99u8 => {
+            if s.ends_with("ance") { return step4_cut(s, "ance") }
+            if s.ends_with("ence") { return step4_cut(s, "ence") }
+            s.clone()
+        },
+        101u8 => if s.ends_with("er") { step4_cut(s, "er") } else { s.clone() },
+        105u8 => if s.ends_with("ic") { step4_cut(s, "ic") } else { s.clone() },
+        108u8 => {
+            if s.ends_with("able") { return step4_cut(s, "able") }
+            if s.ends_with("ible") { return step4_cut(s, "ible") }
+            s.clone()
+        },
+        110u8 => {
+            if s.ends_with("ant") { return step4_cut(s, "ant") }
+            if s.ends_with("ement") { return step4_cut(s, "ement") }
+            if s.ends_with("ment") { return step4_cut(s, "ment") }
+            if s.ends_with("ent") { return step4_cut(s, "ent") }
+            s.clone()
+        },
+        111u8 => {
+            if s.ends_with("ion") && n > 3 {
+                let cut = n - 3
+                let b: [u8] = s
+                if porter_measure(b, cut) > 1 && (b[cut - 1] == 115u8 || b[cut - 1] == 116u8) {
+                    return s[0..cut].clone()
+                }
+            }
+            s.clone()
+        },
+        115u8 => if s.ends_with("ism") { step4_cut(s, "ism") } else { s.clone() },
+        116u8 => {
+            if s.ends_with("ate") { return step4_cut(s, "ate") }
+            if s.ends_with("iti") { return step4_cut(s, "iti") }
+            s.clone()
+        },
+        117u8 => if s.ends_with("ous") { step4_cut(s, "ous") } else { s.clone() },
+        118u8 => if s.ends_with("ive") { step4_cut(s, "ive") } else { s.clone() },
+        122u8 => if s.ends_with("ize") { step4_cut(s, "ize") } else { s.clone() },
+        _ => s.clone(),
+    }
+}
+
+/// Lightweight Porter1 stemmer safe on short (<4 char) tokens, @handles, 0x hex, and digit/punct tokens.
+pub fn stem_english(tok: str) -> str {
+    if !is_pure_ascii_alpha_ge4(tok) { return tok.clone() }
+    let w = tok.clone()
+    // Step 1a
+    if w.ends_with("sses") {
+        w = str_replace_suffix(w, "sses", "ss")
+    } else if w.ends_with("ies") {
+        w = str_replace_suffix(w, "ies", "i")
+    } else if !w.ends_with("ss") && w.ends_with("s") {
+        if !w.ends_with("us") && !w.ends_with("is") {
+            w = w[0..(w.len() - 1)].clone()
+        }
+    }
+    // Step 1b
+    let do_1b_fix = false
+    if w.ends_with("eed") {
+        if porter_measure(w, w.len() - 3) > 0 { w = w[0..(w.len() - 1)].clone() }
+    } else if w.ends_with("ed") && has_vowel(w, w.len() - 2) {
+        w = w[0..(w.len() - 2)].clone()
+        do_1b_fix = true
+    } else if w.ends_with("ing") && has_vowel(w, w.len() - 3) {
+        w = w[0..(w.len() - 3)].clone()
+        do_1b_fix = true
+    }
+    if do_1b_fix {
+        if w.ends_with("at") || w.ends_with("bl") || w.ends_with("iz") {
+            w = "${w}e"
+        } else if ends_double_c(w, w.len()) {
+            let last = w.byte(w.len() - 1)
+            if last != 108u8 && last != 115u8 && last != 122u8 {
+                w = w[0..(w.len() - 1)].clone()
+            }
+        } else if porter_measure(w, w.len()) == 1 && ends_cvc(w, w.len()) {
+            w = "${w}e"
+        }
+    }
+    // Step 1c
+    if w.ends_with("y") && w.len() > 2 && has_vowel(w, w.len() - 1) {
+        w = str_replace_suffix(w, "y", "i")
+    }
+    // Step 2, 3, 4
+    w = step2_rule(w)
+    w = step3_rule(w)
+    w = step4_rule(w)
+    // Step 5a & 5b
+    if w.ends_with("e") && w.len() > 2 {
+        let cut = w.len() - 1
+        let m = porter_measure(w, cut)
+        if m > 1 || (m == 1 && !ends_cvc(w, cut)) {
+            w = w[0..cut].clone()
+        }
+    }
+    if porter_measure(w, w.len()) > 1 && ends_double_c(w, w.len()) && w.ends_with("l") {
+        w = w[0..(w.len() - 1)].clone()
+    }
+    if w.len() < 2 { tok.clone() } else { w }
+}
+
+pub fn has_compound_sep(tok: str) -> bool {
+    let b: [u8] = tok
+    for c in b {
+        if c == 45u8 || c == 46u8 || c == 95u8 { return true }
+    }
+    false
+}
+
+pub fn is_digits_and_sep_only(tok: str) -> bool {
+    let b: [u8] = tok
+    for c in b {
+        if !is_ascii_digit(c) && c != 45u8 && c != 46u8 && c != 95u8 { return false }
+    }
+    true
+}
+
+pub fn split_compound_parts(tok: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = tok
+    let i: u64 = 0
+    while i < b.len {
+        while i < b.len && (b[i] == 45u8 || b[i] == 46u8 || b[i] == 95u8) { i += 1 }
+        let start = i
+        while i < b.len && b[i] != 45u8 && b[i] != 46u8 && b[i] != 95u8 { i += 1 }
+        if i > start {
+            out.push(tok[start..i].clone())
+        }
+    }
+    out
+}

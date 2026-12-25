@@ -142,37 +142,7 @@ pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { s
         active_only: req.active_only_wiki,
     }, IndexOptions {})
 
-    let budget = if req.budget_bytes == 0 { 8192 } else { req.budget_bytes }
-    let used: u64 = 0
-    let truncated = false
-    let kept_mems: Vec<MemorySearchHit> = []
-    for m in mem_resp.results {
-        let est = m.id.len() + m.scope.len() + m.kind.len() + m.text.len() + m.why.len() + 32
-        if used + est > budget && kept_mems.len() > 0 {
-            truncated = true
-            break
-        }
-        used += est
-        kept_mems.push(m.clone())
-    }
-    let kept_wiki: Vec<SearchHit> = []
-    for w in wiki_resp.results {
-        let est = w.id.len() + w.path.len() + w.title.len() + w.snippet.len() + 32
-        if used + est > budget {
-            truncated = true
-            break
-        }
-        used += est
-        kept_wiki.push(w.clone())
-    }
-    RecallResponse {
-        query: req.query.clone(),
-        budget_bytes: budget,
-        used_bytes: used,
-        truncated,
-        memories: kept_mems,
-        wiki_hits: kept_wiki,
-    }
+    pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
 }
 
 priv fn load_wiki_status_by_id(root: str) -> Map<str, str> needs { std.sys.Fs } {
@@ -231,17 +201,11 @@ pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut acti
                 }
             }
         }
-        for j in (i + 1)..mems.len() {
-            let other = mems[j]
-            if other.state != "active" && other.state != "candidate" { continue }
-            if m.scope != other.scope || m.kind != other.kind { continue }
-            let (jacc, cont, min_len) = token_overlap_metrics(m.text, other.text)
-            if min_len >= 3 && (jacc >= 0.50 || cont >= 0.75) {
-                actions.push(ActionItem {
-                    severity: "low", category: "duplicate_memory", path: m.rel_path.clone(),
-                    message: "near-duplicate memory '${other.id}' in ${m.scope}/${m.kind}",
-                })
-            }
-        }
+    }
+    for dup in find_duplicate_memory_pairs(mems) {
+        actions.push(ActionItem {
+            severity: "low", category: "duplicate_memory", path: dup.0,
+            message: "near-duplicate memory '${dup.1}' in ${dup.2}",
+        })
     }
 }

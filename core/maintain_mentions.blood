@@ -1,0 +1,184 @@
+/// Inverted-index O(N) unlinked-mention scanner preserving exact `term_mentioned` semantics.
+namespace kura_core
+
+priv fn is_ascii_only_str(s: str) -> bool {
+    let b: [u8] = s
+    for ch in b {
+        if ch >= 128u8 { return false }
+    }
+    true
+}
+
+pub fn term_mentioned(verified_low: str, term: str) -> bool {
+    let t = term.trim()
+    if t.len() == 0 { return false }
+    let tl = ascii_lower(t)
+    if is_ascii_only_str(t) {
+        return tl.len() >= 4 && contains_word_ci(verified_low, tl)
+    }
+    tl.len() >= 6 && verified_low.contains(tl)
+}
+
+priv fn longest_word_token(s: str) -> str {
+    let b: [u8] = s
+    let best = ""
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if is_ascii_lower_alnum(c) || c == 95u8 {
+            let start = i
+            i += 1
+            while i < b.len && (is_ascii_lower_alnum(b[i]) || b[i] == 95u8) { i += 1 }
+            if i - start > best.len() { best = s[start..i].clone() }
+        } else {
+            i += 1
+        }
+    }
+    best
+}
+
+priv fn first_utf8_3byte_key(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i + 2 < b.len {
+        if b[i] >= 0xe0u8 && b[i] <= 0xefu8 && (b[i + 1] & 0xc0u8) == 0x80u8 && (b[i + 2] & 0xc0u8) == 0x80u8 {
+            if i + 5 < b.len && b[i + 3] >= 0xe0u8 && b[i + 3] <= 0xefu8 && (b[i + 4] & 0xc0u8) == 0x80u8 && (b[i + 5] & 0xc0u8) == 0x80u8 {
+                return s[i..(i + 6)].clone()
+            }
+            return s[i..(i + 3)].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn collect_text_keys(ver_low: str) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    let b: [u8] = ver_low
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if is_ascii_lower_alnum(c) || c == 95u8 {
+            let start = i
+            i += 1
+            while i < b.len && (is_ascii_lower_alnum(b[i]) || b[i] == 95u8) { i += 1 }
+            keys.insert(ver_low[start..i].clone())
+        } else if c >= 0xe0u8 && c <= 0xefu8 && i + 2 < b.len && (b[i + 1] & 0xc0u8) == 0x80u8 && (b[i + 2] & 0xc0u8) == 0x80u8 {
+            keys.insert(ver_low[i..(i + 3)].clone())
+            if i + 5 < b.len && b[i + 3] >= 0xe0u8 && b[i + 3] <= 0xefu8 && (b[i + 4] & 0xc0u8) == 0x80u8 && (b[i + 5] & 0xc0u8) == 0x80u8 {
+                keys.insert(ver_low[i..(i + 6)].clone())
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    keys
+}
+
+pub fn scan_unlinked_mentions_fast(
+    dom_pages: Vec<str>,
+    status_by_rel: Map<str, str>,
+    aliases_by_rel: Map<str, Vec<str>>,
+    outbound_by_rel: Map<str, Set<str>>,
+    ver_text_by_rel: Map<str, str>,
+    mut actions: Vec<ActionItem>,
+) {
+    let term_index: Map<str, Vec<(u64, str)>> = Map.new()
+    let fallback: Vec<(u64, str)> = []
+    for ti in 0..dom_pages.len() {
+        let tgt = dom_pages[ti]
+        if (status_by_rel.get(tgt) ?? "") == "superseded" { continue }
+        if aliases_by_rel.get_view(tgt) is .Some(terms) {
+            for term in terms.view_of() {
+                let t = term.trim()
+                if t.len() == 0 { continue }
+                let tl = ascii_lower(t)
+                if is_ascii_only_str(t) {
+                    if tl.len() < 4 { continue }
+                    let kw = longest_word_token(tl)
+                    if kw.len() > 0 {
+                        let list = term_index.get(kw) ?? []
+                        list.push((ti, term.clone()))
+                        term_index.insert(kw, move list)
+                    } else {
+                        fallback.push((ti, term.clone()))
+                    }
+                } else {
+                    if tl.len() < 6 { continue }
+                    let ckey = first_utf8_3byte_key(tl)
+                    if ckey.len() > 0 {
+                        let list = term_index.get(ckey) ?? []
+                        list.push((ti, term.clone()))
+                        term_index.insert(ckey, move list)
+                    } else {
+                        let kw = longest_word_token(tl)
+                        if kw.len() > 0 {
+                            let list = term_index.get(kw) ?? []
+                            list.push((ti, term.clone()))
+                            term_index.insert(kw, move list)
+                        } else {
+                            fallback.push((ti, term.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for src in dom_pages {
+        let st = status_by_rel.get(src) ?? ""
+        if st == "superseded" { continue }
+        let out_s = outbound_by_rel.get(src) ?? Set.new()
+        let ver_low = ver_text_by_rel.get(src) ?? ""
+        if ver_low.len() == 0 { continue }
+
+        let keys = collect_text_keys(ver_low)
+        let per_tgt: Map<u64, Vec<str>> = Map.new()
+        let hit_tgts: Set<u64> = Set.new()
+        for k in keys.items_view() {
+            if term_index.get_view(k) is .Some(entries) {
+                for entry in entries.view_of() {
+                    let ti = entry.0
+                    let tgt = dom_pages[ti]
+                    if tgt == src || out_s.contains(tgt) { continue }
+                    let term = entry.1
+                    if term_mentioned(ver_low, term) {
+                        hit_tgts.insert(ti)
+                        let prev = per_tgt.get(ti) ?? []
+                        if !prev.contains(term) { prev.push(term.clone()) }
+                        per_tgt.insert(ti, move prev)
+                    }
+                }
+            }
+        }
+        for entry in fallback {
+            let ti = entry.0
+            let tgt = dom_pages[ti]
+            if tgt == src || out_s.contains(tgt) { continue }
+            let term = entry.1
+            if term_mentioned(ver_low, term) {
+                hit_tgts.insert(ti)
+                let prev = per_tgt.get(ti) ?? []
+                if !prev.contains(term) { prev.push(term.clone()) }
+                per_tgt.insert(ti, move prev)
+            }
+        }
+        if hit_tgts.len() == 0 { continue }
+        let sorted_ti: Vec<u64> = []
+        for ti in hit_tgts.items_view() { sorted_ti.push(ti) }
+        sorted_ti.sort()
+        for ti in sorted_ti {
+            let tgt = dom_pages[ti]
+            let matched = per_tgt.get(ti) ?? []
+            if matched.len() > 0 {
+                actions.push(ActionItem {
+                    severity: "low",
+                    category: "unlinked_mention",
+                    path: src.clone(),
+                    message: "mentions '${file_stem_md(tgt)}' (${std.text.join(matched, ", ")}) without linking ${tgt}",
+                })
+            }
+        }
+    }
+}

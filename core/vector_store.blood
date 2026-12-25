@@ -1,0 +1,258 @@
+/// Pure-Blood quantized vector store (.cache/kura-vectors.sqlite) for L1 memories and L2 wiki docs.
+namespace kura_core
+
+pub struct MissingVectorItem {
+    pub item_id: str,
+    pub content_sha: str,
+    pub text: str,
+}
+
+pub struct VectorUpsertEntry {
+    pub item_id: str,
+    pub content_sha: str,
+    pub vec: Vec<f64>,
+}
+
+pub struct QuantVecRecord {
+    pub item_id: str,
+    pub dim: u64,
+    pub qvec: Vec<u8>,
+}
+
+priv fn round_clamp_i8(v: f64) -> i64 {
+    let clamped = if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+    let scaled = clamped * 127.0
+    let r = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    if r > 127i64 { 127i64 } else if r < -127i64 { -127i64 } else { r }
+}
+
+pub fn encode_i8_byte(q: i64) -> u8 {
+    let c = if q > 127i64 { 127i64 } else if q < -127i64 { -127i64 } else { q }
+    if c < 0i64 { (256i64 + c).to_u8() } else { c.to_u8() }
+}
+
+pub fn decode_i8_byte(u: u8) -> i64 {
+    if u >= 128u8 { u.to_i64() - 256i64 } else { u.to_i64() }
+}
+
+/// L2-normalizes `v` and quantizes each coordinate to signed i8 packed into `Vec<u8>`.
+pub fn quantize_l2_i8(v: [f64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len)
+    if v.len == 0 { return out }
+    let sq: f64 = 0.0
+    for x in v { sq += x * x }
+    let norm = if sq > 1e-24 { std.f64.sqrt(sq) } else { 1.0 }
+    for x in v {
+        let q = round_clamp_i8(x / norm)
+        out.push(encode_i8_byte(q))
+    }
+    out
+}
+
+pub fn unpack_i8_norm(qvec: [u8]) -> (Vec<i64>, f64) {
+    let vals: Vec<i64> = Vec.with_capacity(qvec.len)
+    let sq: i64 = 0i64
+    for u in qvec {
+        let q = decode_i8_byte(u)
+        vals.push(q)
+        sq += q * q
+    }
+    let norm = if sq > 0i64 { std.f64.sqrt(sq.to_f64()) } else { 0.0 }
+    (vals, norm)
+}
+
+/// Exact cosine similarity between unpacked query i8 vector and stored packed qvec bytes.
+pub fn qvec_cosine(q_vals: [i64], q_norm: f64, doc_qvec: [u8]) -> f64 {
+    if q_norm <= 0.0 || q_vals.len == 0 || doc_qvec.len != q_vals.len { return 0.0 }
+    let dot: i64 = 0i64
+    let dsq: i64 = 0i64
+    for i in 0..q_vals.len {
+        let dv = decode_i8_byte(doc_qvec[i])
+        dot += q_vals[i] * dv
+        dsq += dv * dv
+    }
+    if dsq <= 0i64 { return 0.0 }
+    dot.to_f64() / (q_norm * std.f64.sqrt(dsq.to_f64()))
+}
+
+priv fn vectors_db_path(root: str) -> str {
+    join_rel(join_rel(root, ".cache"), "kura-vectors.sqlite")
+}
+
+priv fn init_vec_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS vec_items (kind TEXT NOT NULL, item_id TEXT NOT NULL, content_sha TEXT NOT NULL, dim INTEGER NOT NULL, qvec BLOB NOT NULL, PRIMARY KEY(kind, item_id))")?
+}
+
+priv fn cell_blob_bytes(row: bsqlite.OutRow, col: u64) -> Vec<u8> {
+    match row.vals.get_view(col) {
+        .Some(v) => match v {
+            .Blob(b) => {
+                let out: Vec<u8> = Vec.with_capacity(b.len())
+                for by in b.view_of() { out.push(by) }
+                out
+            },
+            _ => [],
+        },
+        .None => [],
+    }
+}
+
+/// Fast existence check for vector records of `kind` ('mem' or 'doc') without touching the network.
+pub fn has_vectors(root: str, kind: str) -> bool needs { std.sys.Fs } {
+    let db_path = vectors_db_path(root)
+    if !fs_exists(db_path) { return false }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
+        return false
+    }
+    match (try { bsqlite.Database.open(db_path)? }) {
+        .Ok(db) => {
+            let res = try {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
+                let rs = db.query_params("SELECT 1 FROM vec_items WHERE kind = ? LIMIT 1", p.view_of())?
+                rs.len() > 0
+            }
+            bsqlite.Database.close(move db)
+            res is .Ok(true)
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn read_existing_vec_shas(root: str, kind: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let db_path = vectors_db_path(root)
+    if !fs_exists(db_path) { return out }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
+        return out
+    }
+    if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
+        let rr = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
+            let rs = db.query_params("SELECT item_id, content_sha FROM vec_items WHERE kind = ?", p.view_of())?
+            for r in rs.rows {
+                out.insert(cell_str(r, 0), cell_str(r, 1))
+            }
+        }
+        bsqlite.Database.close(move db)
+        let _ = rr
+    }
+    out
+}
+
+/// Lists active/candidate memories or indexed wiki docs whose `(kind, item_id, content_sha)` is missing or stale.
+pub fn list_missing_vector_items(root: str, kind: str) -> Vec<MissingVectorItem> needs { std.sys.Fs } {
+    let out: Vec<MissingVectorItem> = []
+    let existing = read_existing_vec_shas(root, kind)
+    if kind == "mem" {
+        for m in load_all_memories(root) {
+            if m.state != "active" && m.state != "candidate" { continue }
+            if existing.lookup(m.id) is .Some(old_sha) {
+                if old_sha == m.sha256 { continue }
+            }
+            let text = if m.why.trim().len() > 0 { "${m.text}\n${m.why}" } else { m.text.clone() }
+            out.push(MissingVectorItem { item_id: m.id, content_sha: m.sha256, text })
+        }
+        return out
+    }
+    if kind == "doc" {
+        let _ = sync_index_only(root, IndexOptions {})
+        let kdb = join_rel(join_rel(root, ".cache"), "kura.sqlite")
+        if !fs_exists(kdb) || has_symlink_component(root, ".cache/kura.sqlite") { return out }
+        if (try { bsqlite.Database.open(kdb)? }) is .Ok(db) {
+            let rr = try {
+                let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs ORDER BY doc_id")?
+                for r in rs.rows {
+                    let did = cell_str(r, 0)
+                    let title = cell_str(r, 1)
+                    let bv = cell_str(r, 2)
+                    let bu = cell_str(r, 3)
+                    let body = if bv.trim().len() > 0 { bv } else { bu }
+                    let text = if body.trim().len() > 0 { "${title}\n${body}" } else { title }
+                    let sha = sha256_hex(text)
+                    if existing.lookup(did) is .Some(old_sha) {
+                        if old_sha == sha { continue }
+                    }
+                    out.push(MissingVectorItem { item_id: did, content_sha: sha, text })
+                }
+            }
+            bsqlite.Database.close(move db)
+            let _ = rr
+        }
+        return out
+    }
+    out
+}
+
+/// Atomically upserts L2-normalized i8 quantized vectors into `.cache/kura-vectors.sqlite`.
+pub fn upsert_vector_batch(root: str, kind: str, entries: Vec<VectorUpsertEntry>) -> Result<u64, str> needs { std.sys.Fs } {
+    if kind != "mem" && kind != "doc" { return .Err("invalid vector kind: ${kind}") }
+    if entries.len() == 0 { return .Ok(0) }
+    match ensure_real_dir(root, ".cache") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m),
+    }
+    if has_symlink_component(root, ".cache/kura-vectors.sqlite") {
+        return .Err("vector store path is a symlink")
+    }
+    let db_path = vectors_db_path(root)
+    let db = match (try { bsqlite.Database.open_rw(db_path)? }) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err("failed to open vector store: ${std.text.show(e)}"),
+    }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let count: u64 = 0
+    let wr = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        init_vec_schema(mut db)?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            for ent in entries {
+                if ent.vec.len() == 0 { continue }
+                let q = quantize_l2_i8(ent.vec.view_of())
+                let dim = ent.vec.len().to_i64()
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(kind),
+                    bsqlite.OwnedVal.text(ent.item_id),
+                    bsqlite.OwnedVal.text(ent.content_sha),
+                    bsqlite.OwnedVal.Int(dim),
+                    bsqlite.OwnedVal.blob(q.view_of()),
+                ]
+                let _ = db.exec_params("INSERT OR REPLACE INTO vec_items(kind, item_id, content_sha, dim, qvec) VALUES (?, ?, ?, ?, ?)", params.view_of())?
+                count += 1
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        if tx is .Err(e) {
+            match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+        }
+    }
+    bsqlite.Database.close(move db)
+    match wr {
+        .Ok(_) => .Ok(count),
+        .Err(e) => .Err("vector upsert failed: ${std.text.show(e)}"),
+    }
+}
+
+/// Loads all quantized vectors for `kind` from `.cache/kura-vectors.sqlite` (empty if absent).
+pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    let db_path = vectors_db_path(root)
+    if !fs_exists(db_path) { return out }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
+        return out
+    }
+    if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
+        let rr = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
+            let rs = db.query_params("SELECT item_id, qvec FROM vec_items WHERE kind = ?", p.view_of())?
+            for r in rs.rows {
+                let iid = cell_str(r, 0)
+                let qv = cell_blob_bytes(r, 1)
+                if iid.len() > 0 && qv.len() > 0 { out.insert(iid, move qv) }
+            }
+        }
+        bsqlite.Database.close(move db)
+        let _ = rr
+    }
+    out
+}

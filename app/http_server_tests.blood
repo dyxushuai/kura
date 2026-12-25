@@ -22,7 +22,7 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
         let note = "---\nid: alpha-note\ntitle: Alpha HTTP\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [http]\n---\n\nHTTP body.\n"
         assert (kura_core.write_page_cas("h1", kura_core.WriteRequest { path: "notes/alpha-note.md", content: note, sync_index: false })) is .Ok
 
-        provide { KuraHttpApp("h1", "secret-tok") } {
+        provide { OfflineEmbedder, KuraHttpApp("h1", "secret-tok") } {
             // Health requires no token.
             let h = http.call_req(http.TestReq.get("/health"))
             assert h.status == 200u16
@@ -107,7 +107,7 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
         }
 
         // Unauthenticated localhost mode blocks untrusted Origin.
-        provide { KuraHttpApp("h1", "") } {
+        provide { OfflineEmbedder, KuraHttpApp("h1", "") } {
             let r_bad_orig = http.call_req(
                 http.TestReq.post("/mcp")
                     .header("Origin", "https://attacker.example")
