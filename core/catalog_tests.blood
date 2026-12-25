@@ -1,0 +1,74 @@
+namespace kura_core
+
+test "init_wiki creates valid scaffold idempotently without overwriting" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let r1 = init_wiki("iw", "My Custom Wiki")
+        assert r1.ok
+        assert r1.created.len() >= 11
+        assert fs_exists("iw/index.md")
+        assert fs_exists("iw/log.md")
+        assert fs_exists("iw/.gitignore")
+        assert fs_exists("iw/markets/entities")
+        assert fs_exists("iw/systems")
+        assert (std.sys.Fs.read_text("iw/index.md")?).contains("My Custom Wiki")
+
+        let v = validate_wiki("iw", ValidateOptions { strict_graph: true })
+        assert v.ok
+        assert v.errors.len() == 0
+        assert v.warnings.len() == 0
+
+        // Second init skips everything and preserves existing content.
+        std.sys.write_text("iw/.gitignore", ".cache/\n*.tmp\n")?
+        let r2 = init_wiki("iw", "Other Title")
+        assert r2.ok
+        assert r2.created.len() == 0
+        assert (std.sys.Fs.read_text("iw/.gitignore")?) == ".cache/\n*.tmp\n"
+        assert (std.sys.Fs.read_text("iw/index.md")?).contains("My Custom Wiki")
+    }
+}
+
+test "list_pages filters by domain, kind, and status" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = init_wiki("lp", "List Test")
+        let n1 = "---\nid: alpha-note\ntitle: Alpha Note\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t1]\n---\n\nBody.\n"
+        let n2 = "---\nid: beta-ref\ntitle: Beta Ref\nkind: reference\ndomain: systems\nstatus: draft\nconfidence: low\nupdated: 2026-12-25\ntags: [t2]\n---\n\nBody.\n"
+        assert (write_page_cas("lp", WriteRequest { path: "notes/alpha-note.md", content: n1 })) is .Ok
+        assert (write_page_cas("lp", WriteRequest { path: "systems/beta-ref.md", content: n2 })) is .Ok
+
+        let all = list_pages("lp", ListOptions {})
+        assert all.ok && all.total == 2
+        let by_dom = list_pages("lp", ListOptions { domain: "systems" })
+        assert by_dom.total == 1 && by_dom.pages[0].id == "beta-ref"
+        let by_kind = list_pages("lp", ListOptions { kind: "note" })
+        assert by_kind.total == 1 && by_kind.pages[0].id == "alpha-note"
+        let by_st = list_pages("lp", ListOptions { status: "draft" })
+        assert by_st.total == 1 && by_st.pages[0].id == "beta-ref"
+    }
+}
+
+test "append_log_entry validates verb, secrets, multiline summary, and produces valid log.md" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = init_wiki("lg", "Log Test")
+        assert !append_log_entry("lg", LogAppendRequest { verb: "delete", summary: "bad" }).ok
+        assert !append_log_entry("lg", LogAppendRequest { verb: "ingest", summary: "line1\nline2" }).ok
+
+        let leak = "gh"
+        leak.push("p_")
+        for _ in 0..34 { leak.push("A") }
+        assert !append_log_entry("lg", LogAppendRequest { verb: "ingest", summary: leak }).ok
+
+        let ok_res = append_log_entry("lg", LogAppendRequest {
+            verb: "lint",
+            summary: "verified links",
+            details: ["Checked 2 pages", "Zero errors"],
+        })
+        assert ok_res.ok && ok_res.sha256.len() == 64
+        let txt = std.sys.Fs.read_text("lg/log.md")?
+        assert txt.contains("] lint | verified links")
+        assert txt.contains("- Checked 2 pages")
+
+        let errs: Vec<str> = []
+        let count = validate_log("lg", today_utc_date().to_epoch_days() + 1i64, mut errs)
+        assert count == 2 && errs.len() == 0
+    }
+}

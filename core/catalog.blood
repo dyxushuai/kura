@@ -1,0 +1,255 @@
+/// Wiki scaffold initializer, page listing, and append-only log operations.
+namespace kura_core
+
+@derive(std.Json)
+pub struct InitWikiResult {
+    pub ok: bool,
+    pub created: Vec<str>,
+    pub skipped: Vec<str>,
+    pub err: str,
+}
+
+@derive(std.Json)
+pub struct PageSummary {
+    pub id: str,
+    pub path: str,
+    pub title: str,
+    pub kind: str,
+    pub domain: str,
+    pub status: str,
+    pub confidence: str,
+    pub observed_at: str,
+    pub updated: str,
+    pub tags: Vec<str>,
+}
+
+pub struct ListOptions {
+    pub domain: str = "",
+    pub kind: str = "",
+    pub status: str = "",
+}
+
+@derive(std.Json)
+pub struct ListPagesResult {
+    pub ok: bool,
+    pub total: u64,
+    pub pages: Vec<PageSummary>,
+}
+
+pub struct LogAppendRequest {
+    pub verb: str,
+    pub summary: str,
+    pub details: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct LogAppendResult {
+    pub ok: bool,
+    pub path: str,
+    pub heading: str,
+    pub sha256: str,
+    pub err: str,
+}
+
+priv fn init_err(msg: str, move created: Vec<str>, move skipped: Vec<str>) -> InitWikiResult {
+    InitWikiResult { ok: false, created, skipped, err: msg.clone() }
+}
+
+priv fn log_err(msg: str) -> LogAppendResult {
+    LogAppendResult { ok: false, path: "log.md", heading: "", sha256: "", err: msg.clone() }
+}
+
+priv fn has_crlf(s: str) -> bool {
+    let b: [u8] = s
+    for ch in b {
+        if ch == 10u8 || ch == 13u8 { return true }
+    }
+    false
+}
+
+priv fn sanitize_single_line(raw: str, fallback: str) -> str {
+    let s = raw.trim()
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for ch in b {
+        out.push_byte(if ch == 10u8 || ch == 13u8 || ch == 0u8 { 32u8 } else { ch })
+    }
+    let clean = (out.to_str() ?? "").trim()
+    if clean.len() == 0 { fallback.clone() } else { clean }
+}
+
+priv fn write_if_missing(root: str, rel: str, content: str, mut created: Vec<str>, mut skipped: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) { return .Err("${rel}: symlink rejected") }
+    let abs = join_rel(root, rel)
+    if fs_exists(abs) {
+        skipped.push(rel.clone())
+        return .Ok(())
+    }
+    try { std.sys.Fs.write_atomic(abs, content)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write ${rel}"),
+    }
+    created.push(rel.clone())
+    .Ok(())
+}
+
+/// Idempotently initialize a kura wiki scaffold without overwriting existing files.
+pub fn init_wiki(root: str, title: str) -> InitWikiResult needs { std.sys.Fs, std.sys.Clock } {
+    let created: Vec<str> = []
+    let skipped: Vec<str> = []
+    let check_paths: Vec<str> = ["markets", "systems", "ops", "notes", "inbox", "sources", "index.md", "log.md", ".gitignore"]
+    for cp in check_paths {
+        if has_symlink_component(root, cp) {
+            return init_err("${cp}: symlink rejected", move created, move skipped)
+        }
+    }
+    try { std.sys.Fs.make_dir_all(root)? } catch {
+        std.sys.IoError { .. } => return init_err("failed to create root directory", move created, move skipped),
+    }
+    let dirs: Vec<str> = ["markets/entities", "markets/concepts", "markets/cases", "systems", "ops", "notes", "inbox", "sources"]
+    for d in dirs {
+        let abs = join_rel(root, d)
+        if !fs_exists(abs) {
+            try { std.sys.Fs.make_dir_all(abs)? } catch {
+                std.sys.IoError { .. } => return init_err("failed to create directory ${d}", move created, move skipped),
+            }
+            created.push("${d}/")
+        } else {
+            skipped.push("${d}/")
+        }
+    }
+    let lock_fd = match open_write_lock(root) {
+        .Ok(fd) => fd,
+        .Err(msg) => return init_err(msg, move created, move skipped),
+    }
+    let today = today_utc_date().format()
+    let safe_title = sanitize_single_line(title, "Knowledge base index")
+    let index_md = "---\nid: index\ntitle: \"${safe_title.replace("\"", "'")}\"\nkind: index\ndomain: root\nupdated: ${today}\n---\n\n# ${safe_title}\n\n${GENERATED_INDEX_MARKER}\n\n${LEGACY_GENERATED_HINT}\n"
+    let log_md = "# Wiki operation log\n\n## [${today}] ingest | initialize wiki\n\n- Initialized wiki scaffold with kura.\n"
+    let gi_md = ".cache/\n"
+    let r1 = write_if_missing(root, "index.md", index_md, mut created, mut skipped)
+    let r2 = if r1 is .Ok { write_if_missing(root, "log.md", log_md, mut created, mut skipped) } else { r1 }
+    let r3 = if r2 is .Ok { write_if_missing(root, ".gitignore", gi_md, mut created, mut skipped) } else { r2 }
+    let _ = close_lock_fd(move lock_fd)
+    match r3 {
+        .Ok(_) => InitWikiResult { ok: true, created, skipped, err: "" },
+        .Err(msg) => init_err(msg, move created, move skipped),
+    }
+}
+
+/// List domain markdown pages with optional domain, kind, and status filters.
+pub fn list_pages(root: str, opts: ListOptions) -> ListPagesResult needs { std.sys.Fs } {
+    let f_dom = opts.domain.trim()
+    let f_kind = opts.kind.trim()
+    let f_status = opts.status.trim()
+    let pages: Vec<PageSummary> = []
+    for rel in list_domain_md_rel(root) {
+        if has_symlink_component(root, rel) { continue }
+        let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let dom = first_path_segment(rel)
+        let pid = file_stem_md(rel)
+        let title = pid.clone()
+        let kind = ""
+        let status = ""
+        let conf = ""
+        let obs = ""
+        let upd = ""
+        let tags: Vec<str> = []
+        if parse_frontmatter(txt).fm is .Some(fm) {
+            if fm.get_str("id") is .Some(v) { pid = v }
+            if fm.get_str("title") is .Some(v) { title = v }
+            if fm.get_str("domain") is .Some(v) { dom = v }
+            kind = fm.get_str("kind") ?? ""
+            status = fm.get_str("status") ?? ""
+            conf = fm.get_str("confidence") ?? ""
+            obs = fm.get_str("observed_at") ?? ""
+            upd = fm.get_str("updated") ?? ""
+            if fm.get_list("tags") is .Some(ts) { tags = ts }
+        }
+        if f_dom.len() > 0 && dom != f_dom { continue }
+        if f_kind.len() > 0 && kind != f_kind { continue }
+        if f_status.len() > 0 && status != f_status { continue }
+        pages.push(PageSummary {
+            id: pid, path: rel.clone(), title, kind, domain: dom,
+            status, confidence: conf, observed_at: obs, updated: upd, tags,
+        })
+    }
+    let total = pages.len()
+    ListPagesResult { ok: true, total, pages }
+}
+
+priv fn is_valid_log_verb(verb: str) -> bool {
+    match verb {
+        "ingest" => true,
+        "query" => true,
+        "lint" => true,
+        _ => false,
+    }
+}
+
+/// Append a validated operation entry to `log.md` under the exclusive write lock.
+pub fn append_log_entry(root: str, req: LogAppendRequest) -> LogAppendResult needs { std.sys.Fs, std.sys.Clock } {
+    let verb = req.verb.trim()
+    if !is_valid_log_verb(verb) {
+        return log_err("invalid log verb '${verb}': expected ingest, query, or lint")
+    }
+    let summary = req.summary.trim()
+    if summary.len() == 0 || has_crlf(summary) {
+        return log_err("log summary must be non-empty and single-line")
+    }
+    if scan_secrets_in_text(summary).len() > 0 {
+        return log_err("secret detected in log summary")
+    }
+    for d in req.details {
+        if scan_secrets_in_text(d).len() > 0 {
+            return log_err("secret detected in log details")
+        }
+    }
+    if has_symlink_component(root, "log.md") {
+        return log_err("log.md: symlink rejected")
+    }
+    let lock_fd = match open_write_lock(root) {
+        .Ok(fd) => fd,
+        .Err(msg) => return log_err(msg),
+    }
+    let abs = join_rel(root, "log.md")
+    let exists = fs_exists(abs)
+    let current = "# Wiki operation log\n"
+    if exists {
+        let st_res = try { std.sys.Fs.lstat(abs)? }
+        let ok_file = match st_res { .Ok(st) => st.kind is .File, .Err(_) => false }
+        if !ok_file {
+            let _ = close_lock_fd(move lock_fd)
+            return log_err("log.md is not a regular file")
+        }
+        let read_opt: Option<str> = try { std.sys.Fs.read_text(abs)? }
+        match read_opt {
+            .Some(t) => current = t,
+            .None => {
+                let _ = close_lock_fd(move lock_fd)
+                return log_err("failed to read log.md")
+            },
+        }
+    }
+    let today = today_utc_date().format()
+    let heading = "## [${today}] ${verb} | ${summary}"
+    let out = std.bytes.Bytes.with_capacity(current.len() + heading.len() + 128)
+    out.push_str(current)
+    if current.len() > 0 && !current.ends_with("\n") { out.push_byte(10u8) }
+    out.push_str("\n${heading}\n\n")
+    if req.details.len() == 0 {
+        out.push_str("- Logged via kura.\n")
+    } else {
+        for raw_d in req.details {
+            let clean = sanitize_single_line(raw_d, "")
+            if clean.len() > 0 { out.push_str("- ${clean}\n") }
+        }
+    }
+    let next_bytes = out.to_str() ?? ""
+    let wr_ok = try { std.sys.Fs.write_atomic(abs, next_bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = close_lock_fd(move lock_fd)
+    if !wr_ok { return log_err("failed to write log.md") }
+    LogAppendResult { ok: true, path: "log.md", heading, sha256: sha256_hex(next_bytes), err: "" }
+}

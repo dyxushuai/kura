@@ -26,6 +26,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("kura ${kura_core.version()} - pure-Blood Markdown wiki engine & stdio MCP server\n\n")
     out.push_str("Usage: kura <command> [options]\n\n")
     out.push_str("Commands:\n")
+    out.push_str("  init [--root DIR] [--title TITLE] [--json]\n")
+    out.push_str("  list [--root DIR] [--domain D] [--kind K] [--status S] [--json]\n")
+    out.push_str("  log --verb <ingest|query|lint> --summary TEXT [--detail LINE] [--root DIR] [--json]\n")
     out.push_str("  search <query> [--root DIR] [--domain D] [--top N] [--min-score F] [--active-only] [--rebuild] [--no-cache] [--json]\n")
     out.push_str("  read <id-or-path> [--root DIR] [--json]\n")
     out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--root DIR]\n")
@@ -34,7 +37,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
     out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--json]\n")
     out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
-    out.push_str("  mcp [--root DIR]\n")
+    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
+    out.push_str("  mcp [--root DIR] [--http] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
     let _ = write_stdout(out.to_str() ?? "")
 }
 
@@ -385,53 +389,6 @@ priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_timer(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 2 || args[1] != "render" {
-        write_stderr("usage: kura timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]")
-        return 2u8
-    }
-    let root = root0.clone()
-    let bin_path = "%h/.local/bin/kura"
-    let name = ""
-    let on_calendar = "*-*-* 04:00:00"
-    let randomized_delay = "10m"
-    let stale_days: i64 = 90
-    let inbox_warn_days: i64 = 7
-    let optimize = true
-    let out_dir = ""
-    let i: u64 = 2
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--bin" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; bin_path = v },
-            "--name" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; name = v },
-            "--on-calendar" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; on_calendar = v },
-            "--delay" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; randomized_delay = v },
-            "--stale-days" => { i += 1; let .Some(v) = parse_i64_opt(args, i, a) else { return 2u8 }; stale_days = v },
-            "--inbox-warn-days" => { i += 1; let .Some(v) = parse_i64_opt(args, i, a) else { return 2u8 }; inbox_warn_days = v },
-            "--no-optimize" => optimize = false,
-            "--out-dir" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; out_dir = v },
-            _ => { write_stderr("ERROR: unknown timer option: ${a}"); return 2u8 },
-        }
-        i += 1
-    }
-    let cfg = kura_core.TimerConfig { root, bin_path, name, on_calendar, randomized_delay, stale_days, inbox_warn_days, optimize }
-    if out_dir.len() > 0 {
-        match kura_core.write_timer_units(cfg, out_dir) {
-            .Ok(units) => {
-                let _ = write_stdout("OK: wrote ${units.service_name} and ${units.timer_name} to ${out_dir}\n")
-                return 0u8
-            },
-            .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
-        }
-    }
-    let rendered = kura_core.render_timer_units(cfg)
-    if !rendered.ok { write_stderr("ERROR: ${rendered.err}"); return 1u8 }
-    let _ = write_stdout("# ${rendered.service_name}\n${rendered.service_content}\n# ${rendered.timer_name}\n${rendered.timer_content}")
-    0u8
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -441,6 +398,9 @@ pub fn main() -> u8 {
             "--help" => { print_usage(); 0u8 },
             "-h" => { print_usage(); 0u8 },
             "--version" => { let _ = write_stdout("kura ${kura_core.version()}\n"); 0u8 },
+            "init" => cmd_init(args, root),
+            "list" => cmd_list(args, root),
+            "log" => cmd_log(args, root),
             "search" => cmd_search(args, root),
             "read" => cmd_read(args, root),
             "write" => cmd_write(args, root),
@@ -449,22 +409,8 @@ pub fn main() -> u8 {
             "sync-index" => cmd_sync_index(args, root),
             "maintain" => cmd_maintain(args, root),
             "timer" => cmd_timer(args, root),
-            "mcp" => {
-                let r = root
-                let i: u64 = 1
-                while i < args.len() {
-                    if args[i] == "--root" {
-                        i += 1
-                        let .Some(v) = opt_val(args, i, "--root") else { return 2u8 }
-                        r = v
-                    } else {
-                        write_stderr("ERROR: unknown mcp option: ${args[i]}")
-                        return 2u8
-                    }
-                    i += 1
-                }
-                run_mcp_stdio(r)
-            },
+            "serve" => cmd_serve(args, root),
+            "mcp" => cmd_mcp(args, root),
             _ => {
                 write_stderr("unknown command: ${args[0]}")
                 print_usage()

@@ -1,0 +1,128 @@
+namespace kura_cli
+
+test "parse_ipv4_host, loopback check, and localhost origin allowlist" {
+    assert parse_ipv4_host("127.0.0.1") is .Some(2130706433u32)
+    assert parse_ipv4_host("localhost") is .Some(2130706433u32)
+    assert parse_ipv4_host("0.0.0.0") is .Some(0u32)
+    assert parse_ipv4_host("999.0.0.1") is .None
+    assert parse_ipv4_host("not-an-ip") is .None
+    assert is_loopback_u32(2130706433u32)
+    assert !is_loopback_u32(0u32)
+    assert is_allowed_localhost_origin("http://localhost:3000")
+    assert is_allowed_localhost_origin("http://127.0.0.1:7331")
+    assert is_allowed_localhost_origin("https://[::1]:8443")
+    assert !is_allowed_localhost_origin("https://evil.example.com")
+    assert !is_allowed_localhost_origin("http://localhost.evil.com")
+    assert !is_allowed_localhost_origin("javascript:alert(1)")
+}
+
+test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = kura_core.init_wiki("h1", "HTTP Test")
+        let note = "---\nid: alpha-note\ntitle: Alpha HTTP\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [http]\n---\n\nHTTP body.\n"
+        assert (kura_core.write_page_cas("h1", kura_core.WriteRequest { path: "notes/alpha-note.md", content: note, sync_index: false })) is .Ok
+
+        provide { KuraHttpApp("h1", "secret-tok") } {
+            // Health requires no token.
+            let h = http.call_req(http.TestReq.get("/health"))
+            assert h.status == 200u16
+            assert (h.body_text()?).contains("\"service\":\"kura\"")
+
+            // Missing or wrong bearer returns 401.
+            let u1 = http.call_req(http.TestReq.post("/mcp").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+            assert u1.status == 401u16
+            let u2 = http.call_req(http.TestReq.post("/mcp").bearer("wrong").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+            assert u2.status == 401u16
+
+            // JSON MCP reply.
+            let r_init = http.call_req(
+                http.TestReq.post("/mcp")
+                    .bearer("secret-tok")
+                    .header("Accept", "application/json")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"),
+            )
+            assert r_init.status == 200u16
+            assert (r_init.content_type() ?? "").contains("application/json")
+            assert (r_init.body_text()?).contains("\"resources\":{}")
+
+            // SSE-only Accept emits text/event-stream frame.
+            let r_sse = http.call_req(
+                http.TestReq.post("/mcp")
+                    .bearer("secret-tok")
+                    .header("Accept", "text/event-stream")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"),
+            )
+            assert r_sse.status == 200u16
+            assert (r_sse.content_type() ?? "").contains("text/event-stream")
+            assert (r_sse.body_text()?).starts_with("event: message\ndata: ")
+
+            // Unacceptable Accept returns 406.
+            let r_406 = http.call_req(
+                http.TestReq.post("/mcp")
+                    .bearer("secret-tok")
+                    .header("Accept", "text/xml")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}"),
+            )
+            assert r_406.status == 406u16
+
+            // Notification returns 202 empty.
+            let r_n = http.call_req(
+                http.TestReq.post("/mcp")
+                    .bearer("secret-tok")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"),
+            )
+            assert r_n.status == 202u16
+
+            // Bad JSON and batch [] return 400.
+            let r_bad = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").body_json("{bad"))
+            assert r_bad.status == 400u16 && (r_bad.body_text()?).contains("-32700")
+            let r_bat = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").body_json("[]"))
+            assert r_bat.status == 400u16 && (r_bat.body_text()?).contains("-32600")
+
+            // GET /mcp -> 405, DELETE /mcp -> 204.
+            assert http.call_req(http.TestReq.get("/mcp").bearer("secret-tok")).status == 405u16
+            assert http.call_req(http.TestReq.delete("/mcp").bearer("secret-tok")).status == 204u16
+
+            // REST endpoints.
+            let r_ls = http.call_req(http.TestReq.get("/api/pages?domain=notes").bearer("secret-tok"))
+            assert r_ls.status == 200u16 && (r_ls.body_text()?).contains("alpha-note")
+            let r_pg = http.call_req(http.TestReq.get("/api/page?target=alpha-note").bearer("secret-tok"))
+            assert r_pg.status == 200u16 && (r_pg.body_text()?).contains("Alpha HTTP")
+            let r_404 = http.call_req(http.TestReq.get("/api/page?target=missing").bearer("secret-tok"))
+            assert r_404.status == 404u16
+            let r_q400 = http.call_req(http.TestReq.get("/api/search").bearer("secret-tok"))
+            assert r_q400.status == 400u16
+            let r_log = http.call_req(
+                http.TestReq.post("/api/log")
+                    .bearer("secret-tok")
+                    .body_json("{\"verb\":\"lint\",\"summary\":\"rest log\"}"),
+            )
+            assert r_log.status == 200u16 && (r_log.body_text()?).contains("rest log")
+            let r_in = http.call_req(
+                http.TestReq.post("/api/inbox")
+                    .bearer("secret-tok")
+                    .body_json("{\"slug\":\"rest-drop\",\"content\":\"draft\"}"),
+            )
+            assert r_in.status == 200u16 && (r_in.body_text()?).contains("inbox/")
+        }
+
+        // Unauthenticated localhost mode blocks untrusted Origin.
+        provide { KuraHttpApp("h1", "") } {
+            let r_bad_orig = http.call_req(
+                http.TestReq.post("/mcp")
+                    .header("Origin", "https://attacker.example")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"),
+            )
+            assert r_bad_orig.status == 403u16
+            let r_ok_orig = http.call_req(
+                http.TestReq.post("/mcp")
+                    .header("Origin", "http://localhost:3000")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"),
+            )
+            assert r_ok_orig.status == 200u16
+            let r_opt = http.call_req(http.TestReq.options("/mcp").header("Origin", "http://127.0.0.1:7331"))
+            assert r_opt.status == 204u16
+            assert (r_opt.header("Access-Control-Allow-Origin") ?? "") == "http://127.0.0.1:7331"
+        }
+    }
+}

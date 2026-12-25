@@ -61,7 +61,31 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         let .Some(r_esc) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"\\u006eame\":\"wiki_read\",\"\\u0061rguments\":{\"target\":\"demo-note\"}}}") else { assert false }
         assert r_esc.contains("Demo v1") && r_esc.contains("\"isError\":false")
 
-        // 10. initialize reports kura version()
+        // 10. initialize reports kura version() and resources capability
         assert r_init.contains("\"version\":\"${version()}\"")
+        assert r_init.contains("\"resources\":{}")
+
+        // 11. wiki_list and wiki_log_append tools
+        let .Some(r_wl) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_list\",\"arguments\":{\"domain\":\"notes\"}}}") else { assert false }
+        assert r_wl.contains("demo-note") && r_wl.contains("\"isError\":false")
+        let .Some(r_log) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_log_append\",\"arguments\":{\"verb\":\"lint\",\"summary\":\"mcp log entry\",\"details\":[\"ok\"]}}}") else { assert false }
+        assert r_log.contains("\\\"ok\\\":true") && r_log.contains("\"isError\":false")
+
+        // 12. resources/list and resources/read
+        let .Some(r_rl) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"resources/list\"}") else { assert false }
+        assert r_rl.contains("kura://index") && r_rl.contains("kura://log") && r_rl.contains("kura://page/demo-note")
+        let .Some(r_rr) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/demo-note\"}}") else { assert false }
+        assert r_rr.contains("Demo v1") && r_rr.contains("text/markdown")
+        let .Some(r_ridx) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://index\"}}") else { assert false }
+        assert r_ridx.contains("demo-note")
+        let .Some(r_rlog) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://log\"}}") else { assert false }
+        assert r_rlog.contains("mcp log entry")
+        let .Some(r_rmiss) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/missing\"}}") else { assert false }
+        assert r_rmiss.contains("-32002")
+
+        // 13. handle_mcp_outcome classifies Reply, Accepted, and BadRequest
+        assert (handle_mcp_outcome(root, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) is .Accepted
+        assert (handle_mcp_outcome(root, "[]")) is .BadRequest
+        assert (handle_mcp_outcome(root, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"ping\"}")) is .Reply
     }
 }

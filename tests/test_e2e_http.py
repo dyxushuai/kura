@@ -1,0 +1,226 @@
+"""End-to-end tests for kura init/list/log CLI and live Streamable HTTP MCP server."""
+
+from __future__ import annotations
+
+import json
+import re
+import signal
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+import unittest
+from pathlib import Path
+
+from e2e_helpers import make_note_md, resolve_kura_bin, run_cmd
+
+
+def _http_req(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], str]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()}
+        return exc.code, hdrs, exc.read().decode("utf-8")
+
+
+def _spawn_http_server(argv: list[str]) -> tuple[subprocess.Popen[str], str]:
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.stderr is not None
+    line = proc.stderr.readline()
+    m = re.search(r"http://([^:\s]+):(\d+)/mcp", line)
+    if not m:
+        rest = proc.stderr.read()
+        proc.kill()
+        raise AssertionError(f"failed to parse bound URL from stderr: {line!r} {rest!r}")
+    return proc, f"http://{m.group(1)}:{m.group(2)}"
+
+
+class KuraHttpAndCatalogE2ETests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bin = resolve_kura_bin()
+
+    def test_init_write_list_log_validate_cli_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-init-") as td:
+            root = Path(td) / "wiki"
+            r_init = run_cmd([str(self.bin), "init", "--root", str(root), "--title", "Standalone Wiki", "--json"])
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            self.assertTrue(json.loads(r_init.stdout)["ok"])
+            self.assertEqual(run_cmd([str(self.bin), "validate", "--root", str(root), "--strict-graph"]).returncode, 0)
+
+            draft = Path(td) / "draft.md"
+            draft.write_text(make_note_md("first-note", "First Note", "Standalone body.\n"), encoding="utf-8")
+            r_wr = run_cmd([str(self.bin), "write", "notes/first-note.md", "--file", str(draft), "--root", str(root)])
+            self.assertEqual(r_wr.returncode, 0, r_wr.stderr)
+
+            r_ls = run_cmd([str(self.bin), "list", "--root", str(root), "--domain", "notes", "--json"])
+            self.assertEqual(r_ls.returncode, 0, r_ls.stderr)
+            ls_data = json.loads(r_ls.stdout)
+            self.assertEqual(ls_data["total"], 1)
+            self.assertEqual(ls_data["pages"][0]["id"], "first-note")
+
+            r_log = run_cmd([
+                str(self.bin), "log", "--root", str(root),
+                "--verb", "ingest", "--summary", "added first-note", "--detail", "CLI lifecycle check", "--json",
+            ])
+            self.assertEqual(r_log.returncode, 0, r_log.stderr)
+            self.assertTrue(json.loads(r_log.stdout)["ok"])
+
+            r_val = run_cmd([str(self.bin), "validate", "--root", str(root), "--no-strict-graph"])
+            self.assertEqual(r_val.returncode, 0, r_val.stderr)
+
+    def test_serve_non_loopback_refused_without_token(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-refuse-") as td:
+            r1 = run_cmd([str(self.bin), "serve", "--root", td, "--host", "0.0.0.0", "--port", "0"])
+            self.assertEqual(r1.returncode, 2)
+            r2 = run_cmd([str(self.bin), "mcp", "--root", td, "--port", "9999"])
+            self.assertEqual(r2.returncode, 2)
+
+    def test_live_serve_streamable_http_mcp_auth_and_rest_api(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-http-") as td:
+            root = Path(td) / "wiki"
+            self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(root)]).returncode, 0)
+            tok = "test-bearer-token-123"
+            proc, base = _spawn_http_server([
+                str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0", "--token", tok,
+            ])
+            try:
+                auth = {"Authorization": f"Bearer {tok}"}
+
+                # Health endpoint is public.
+                st, _, body = _http_req(f"{base}/health")
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(body)["ok"])
+
+                # Auth enforced on /mcp and /api/*.
+                st, _, _ = _http_req(f"{base}/mcp", method="POST", body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}', headers={"Content-Type": "application/json"})
+                self.assertEqual(st, 401)
+                st, _, _ = _http_req(f"{base}/api/pages")
+                self.assertEqual(st, 401)
+
+                # Streamable HTTP MCP: initialize (JSON), ping (SSE), notification (202), GET (405), DELETE (204), bad JSON (400).
+                st, hdrs, body = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+                    headers={**auth, "Content-Type": "application/json", "Accept": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                self.assertIn("application/json", hdrs.get("content-type", ""))
+                self.assertIn("resources", json.loads(body)["result"]["capabilities"])
+
+                st, hdrs, body = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","id":2,"method":"ping"}',
+                    headers={**auth, "Content-Type": "application/json", "Accept": "text/event-stream"},
+                )
+                self.assertEqual(st, 200)
+                self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+                self.assertTrue(body.startswith("event: message\ndata: "))
+
+                st, _, _ = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                    headers={**auth, "Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 202)
+                self.assertEqual(_http_req(f"{base}/mcp", method="GET", headers=auth)[0], 405)
+                self.assertEqual(_http_req(f"{base}/mcp", method="DELETE", headers=auth)[0], 204)
+                st, _, body = _http_req(f"{base}/mcp", method="POST", body=b"[]", headers={**auth, "Content-Type": "application/json"})
+                self.assertEqual(st, 400)
+                self.assertEqual(json.loads(body)["error"]["code"], -32600)
+
+                # REST write (two notes so rare term has positive IDF) -> list -> search -> read -> resources/read -> log -> inbox.
+                doc = make_note_md("http-note", "HTTP Note", "UniqueTokenQuokka body.\n")
+                st, _, body = _http_req(
+                    f"{base}/api/write", method="POST",
+                    body=json.dumps({"path": "notes/http-note.md", "content": doc}).encode("utf-8"),
+                    headers={**auth, "Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200, body)
+                sha1 = json.loads(body)["new_sha256"]
+
+                for idx_i in range(3):
+                    od = make_note_md(f"filler-{idx_i}", f"Filler {idx_i}", "Unrelated filler text.\n")
+                    st_f, _, _ = _http_req(
+                        f"{base}/api/write", method="POST",
+                        body=json.dumps({"path": f"notes/filler-{idx_i}.md", "content": od}).encode("utf-8"),
+                        headers={**auth, "Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st_f, 200)
+
+                # Stale CAS returns 409.
+                st, _, _ = _http_req(
+                    f"{base}/api/write", method="POST",
+                    body=json.dumps({"path": "notes/http-note.md", "content": doc, "expected_sha256": "0" * 64}).encode("utf-8"),
+                    headers={**auth, "Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 409)
+
+                st, _, body = _http_req(f"{base}/api/search?q=UniqueTokenQuokka", headers=auth)
+                self.assertEqual(st, 200, body)
+                self.assertEqual(json.loads(body)["results"][0]["id"], "http-note")
+
+                st, _, body = _http_req(f"{base}/api/page?target=http-note", headers=auth)
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(body)["sha256"], sha1)
+
+                st, _, body = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"kura://page/http-note"}}',
+                    headers={**auth, "Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                self.assertIn("UniqueTokenQuokka", json.loads(body)["result"]["contents"][0]["text"])
+
+                st, _, body = _http_req(
+                    f"{base}/api/log", method="POST",
+                    body=json.dumps({"verb": "query", "summary": "http smoke"}).encode("utf-8"),
+                    headers={**auth, "Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=5.0)
+                self.assertEqual(rc, 0)
+
+    def test_live_mcp_http_mode_origin_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-mcph-") as td:
+            root = Path(td) / "wiki"
+            self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(root)]).returncode, 0)
+            proc, base = _spawn_http_server([
+                str(self.bin), "mcp", "--http", "--root", str(root), "--port", "0",
+            ])
+            try:
+                st, _, _ = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                )
+                self.assertEqual(st, 403)
+                st, _, _ = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                    headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:1234"},
+                )
+                self.assertEqual(st, 200)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=5.0), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

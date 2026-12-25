@@ -69,6 +69,51 @@ priv struct MaintainArgs {
 }
 
 @derive(std.Json)
+priv struct ListArgs {
+    domain: Option<str> = .None,
+    kind: Option<str> = .None,
+    status: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct LogAppendArgs {
+    verb: str,
+    summary: str,
+    details: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+priv struct McpResourceEntry {
+    uri: str,
+    name: str,
+    description: str,
+    mimeType: str = "text/markdown",
+}
+
+@derive(std.Json)
+priv struct McpResourcesList {
+    resources: Vec<McpResourceEntry>,
+}
+
+@derive(std.Json)
+priv struct McpResourceContent {
+    uri: str,
+    mimeType: str = "text/markdown",
+    text: str,
+}
+
+@derive(std.Json)
+priv struct McpResourceRead {
+    contents: Vec<McpResourceContent>,
+}
+
+pub enum McpOutcome {
+    Reply(str),
+    Accepted,
+    BadRequest(str),
+}
+
+@derive(std.Json)
 priv struct WriteOkPayload {
     status: str,
     path: str,
@@ -150,7 +195,9 @@ priv fn tools_list_json() -> str {
     out.push_str("{\"name\":\"wiki_inbox_drop\",\"description\":\"Write a collision-free timestamped staging note into inbox/.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}},\"required\":[\"slug\",\"content\"]}},")
     out.push_str("{\"name\":\"wiki_validate\",\"description\":\"Validate schema, bi-temporal dates, active-wallet uniqueness, manifests, links, log.md, atomicity, and secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"strict_graph\":{\"type\":\"boolean\"},\"stale_days\":{\"type\":\"integer\"}}}},")
     out.push_str("{\"name\":\"wiki_sync_index\",\"description\":\"Incrementally sync/optimize the bsqlite FTS5 index and optionally verify or regenerate index.md.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"optimize\":{\"type\":\"boolean\"},\"check_index_md\":{\"type\":\"boolean\"}}}},")
-    out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance (validation, FTS5 sync, inbox backlog, unlinked mentions, superseded links, unreferenced sources, scaling health).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"}}}}")
+    out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance (validation, FTS5 sync, inbox backlog, unlinked mentions, superseded links, unreferenced sources, scaling health).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"}}}},")
+    out.push_str("{\"name\":\"wiki_list\",\"description\":\"List domain wiki pages with optional domain, kind, and status filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"domain\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}}}},")
+    out.push_str("{\"name\":\"wiki_log_append\",\"description\":\"Append a validated operation entry (ingest, query, or lint) to log.md under the exclusive write lock.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"verb\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"verb\",\"summary\"]}}")
     out.push_str("]}")
     out.to_str() ?? "{\"tools\":[]}"
 }
@@ -228,6 +275,16 @@ priv fn dispatch_tool_call(root: str, name: str, args_json: str) -> Result<str, 
             })
             .Ok(tool_json(std.json.encode(rep), !rep.ok))
         },
+        "wiki_list" => {
+            let .Ok(args) = (try { std.json.decode<ListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
+            let res = list_pages(root, ListOptions { domain: args.domain ?? "", kind: args.kind ?? "", status: args.status ?? "" })
+            .Ok(tool_json(std.json.encode(res), !res.ok))
+        },
+        "wiki_log_append" => {
+            let .Ok(args) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
+            let res = append_log_entry(root, LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] })
+            .Ok(tool_json(std.json.encode(res), !res.ok))
+        },
         _ => .Err(jsonrpc.RpcError.method_not_found_name(name)),
     }
 }
@@ -259,10 +316,45 @@ priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.F
                 "2025-11-25" => "2025-11-25",
                 _ => "2025-06-18",
             }
-            encode_resp_ok(req.id, "{\"protocolVersion\":\"${negotiated}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kura\",\"version\":\"${version()}\"}}")
+            encode_resp_ok(req.id, "{\"protocolVersion\":\"${negotiated}\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"kura\",\"version\":\"${version()}\"}}")
         },
         "ping" => encode_resp_ok(req.id, "{}"),
         "tools/list" => encode_resp_ok(req.id, tools_list_json()),
+        "resources/list" => {
+            let entries: Vec<McpResourceEntry> = [
+                McpResourceEntry { uri: "kura://index", name: "index", description: "Global wiki index (index.md)" },
+                McpResourceEntry { uri: "kura://log", name: "log", description: "Append-only operation log (log.md)" },
+            ]
+            for p in list_pages(root, ListOptions {}).pages {
+                entries.push(McpResourceEntry { uri: "kura://page/${p.id}", name: p.id.clone(), description: p.title.clone() })
+            }
+            encode_resp_ok(req.id, std.json.encode(McpResourcesList { resources: entries }))
+        },
+        "resources/read" => {
+            let .Some(uri) = json_str_field(req.params ?? "", "uri") else {
+                return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing resource uri"))
+            }
+            let target = if uri == "kura://index" {
+                "index.md"
+            } else if uri == "kura://log" {
+                "log.md"
+            } else if uri.starts_with("kura://page/") {
+                let id_part = uri[12..uri.len()].clone()
+                if id_part.len() == 0 || id_part.contains("/") || id_part.contains("..") {
+                    return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
+                }
+                id_part
+            } else {
+                return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
+            }
+            let r = read_page(root, target)
+            if !r.ok {
+                return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
+            }
+            encode_resp_ok(req.id, std.json.encode(McpResourceRead {
+                contents: [McpResourceContent { uri, text: r.content }],
+            }))
+        },
         "tools/call" => {
             let params_json = req.params ?? ""
             let .Some(tname) = json_str_field(params_json, "name") else {
@@ -287,25 +379,34 @@ priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
     raw[start..end]
 }
 
-/// Process one raw byte frame for MCP stdio transport (rejects invalid UTF-8 with -32700).
-pub fn handle_mcp_bytes(root: str, raw: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+/// Process one raw byte frame for MCP stdio or Streamable HTTP transport.
+pub fn handle_mcp_outcome(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
     let trimmed = trim_ascii_ws(raw)
-    if trimmed.len == 0 { return .None }
+    if trimmed.len == 0 { return .Accepted }
     if (try std.bytes.validate_utf8(trimmed)) is .Err(_) {
-        return .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error()))
+        return .BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error()))
     }
     let parsed = try { jsonrpc.parse_incoming_bytes(trimmed)? }
     let incoming = match parsed {
         .Ok(inc) => inc,
-        .Err(e) => return .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.new(e.code, e.message.clone()))),
+        .Err(e) => return .BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.new(e.code, e.message.clone()))),
     }
     match incoming {
         .Single { item } => match item {
-            .Request { request } => .Some(handle_request(root, request)),
-            .Notification { .. } => .None,
-            .Invalid { id, error } => .Some(encode_resp_err(id, error)),
+            .Request { request } => .Reply(handle_request(root, request)),
+            .Notification { .. } => .Accepted,
+            .Invalid { id, error } => .BadRequest(encode_resp_err(id, error)),
         },
-        .Batch { .. } => .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"))),
+        .Batch { .. } => .BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"))),
+    }
+}
+
+/// Process one raw byte frame for MCP stdio transport (rejects invalid UTF-8 with -32700).
+pub fn handle_mcp_bytes(root: str, raw: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    match handle_mcp_outcome(root, raw) {
+        .Reply(s) => .Some(s),
+        .BadRequest(s) => .Some(s),
+        .Accepted => .None,
     }
 }
 

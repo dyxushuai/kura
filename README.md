@@ -1,8 +1,8 @@
 # kura
 
-Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine and stdio MCP server.
+Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine with stdio MCP, Streamable HTTP MCP, and a REST JSON API.
 
-`kura` operates on any Markdown wiki directory containing `index.md`, `log.md`, `sources/`, and atomic domain pages (`markets/`, `systems/`, `ops/`, `notes/`). It keeps the engine completely decoupled from your personal knowledge repository.
+`kura` operates on any Markdown wiki directory containing `index.md`, `log.md`, `sources/`, and atomic domain pages (`markets/`, `systems/`, `ops/`, `notes/`). It keeps the engine completely decoupled from your personal knowledge repository and runs standalone or behind Magpie.
 
 ## Features
 
@@ -13,7 +13,7 @@ Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine and stdio 
   2. Partial update when `index.md` contains `<!-- kura:catalog:start -->` and `<!-- kura:catalog:end -->` (preserves surrounding prose).
   3. Preserve-only check when `index.md` has no markers (never overwrites; reports missing page links in `diff_text`).
 - **Incremental `bsqlite` FTS5 hybrid search (`wiki_search`)**: WAL-backed `.cache/kura.sqlite` (schema v3) with `mtime`/`ctime`/`inode`/`size`/`tok_count` incremental sync, read-only `:memory:` fallback, Lucene-smoothed IDF from `term_df`, BM25+, a pure-Blood Okapi BM25 tiebreaker matching SQLite FTS5 `bm25()`, and verified vs `## 尚未验证` section weighting.
-- **Stdio MCP server (`mcp`)**: newline-delimited JSON-RPC 2.0 via `pkg/jsonrpc` (rejects invalid UTF-8 with `-32700`, preserves `-32600` for batch `[]`, caps frame size at `16 MiB`, supports Unicode-escaped keys), supporting MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, normalizing omitted/`null` arguments to `{}`, and exposing 7 tools:
+- **MCP server (`mcp`, `mcp --http`, `serve`)**: supports both newline-delimited JSON-RPC 2.0 over stdio and Streamable HTTP (`POST /mcp` JSON/SSE, `202` notifications, `DELETE /mcp` `204`, `GET /mcp` `405`, `OPTIONS /mcp` localhost CORS) via `pkg/http` and `pkg/jsonrpc` (rejects invalid UTF-8 with `-32700`, preserves `-32600` for batch `[]`, caps frame size at `16 MiB`, supports Unicode-escaped keys), MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, normalizing omitted/`null` arguments to `{}`, exposing `resources/list` and `resources/read` (`kura://index`, `kura://log`, `kura://page/<id>`), and 9 tools:
   - `wiki_search`
   - `wiki_read`
   - `wiki_write`
@@ -21,6 +21,9 @@ Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine and stdio 
   - `wiki_validate`
   - `wiki_sync_index`
   - `wiki_maintain`
+  - `wiki_list`
+  - `wiki_log_append`
+- **Wiki lifecycle & REST API**: `kura init`, `kura list`, `kura log`, plus `/health` and `/api/{pages,search,page,write,inbox,log,validate,maintain}` on `kura serve`. Non-loopback binds refuse to start without `--token` (`$KURA_TOKEN`) or `--allow-unauthenticated`; unauthenticated loopback mode rejects non-localhost `Origin` headers with `403`.
 
 ## Build, lint, test, and install
 
@@ -35,7 +38,7 @@ blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-All dependencies (`bsqlite`, `jsonrpc`, `diff`) are pinned in `package.lock`. `diff` declares `allow_ffi`/`allow_callbacks` strictly for its optional C-ABI export metadata (0 C sources, 0 linked libraries).
+All dependencies (`bsqlite`, `jsonrpc`, `diff`, `http`, `schedule`, `tls`, `tls.io`) are pinned in `package.lock`. `diff` declares `allow_ffi`/`allow_callbacks` strictly for its optional C-ABI export metadata (0 C sources, 0 linked libraries). `kura_core` stays network-free (`caps: [.Clock, .Fs, .Stdio]`).
 
 ## Root resolution and CLI
 
@@ -43,12 +46,17 @@ All dependencies (`bsqlite`, `jsonrpc`, `diff`) are pinned in `package.lock`. `d
 
 ```sh
 kura --version
+kura init --root /path/to/wiki --title "My Wiki"
+kura list --root /path/to/wiki --domain notes --json
+kura log --root /path/to/wiki --verb ingest --summary "added page" --detail "source checked"
 kura validate --root /path/to/wiki --strict-graph
 kura maintain --root /path/to/wiki --optimize --write-report
 kura timer render --root /path/to/wiki
 kura search "keyword" --root /path/to/wiki --json
 kura read page-id --root /path/to/wiki --json
 kura mcp --root /path/to/wiki
+kura serve --root /path/to/wiki --host 127.0.0.1 --port 7331
+kura mcp --http --root /path/to/wiki --host 127.0.0.1 --port 7331 --token "$KURA_TOKEN"
 ```
 
 ## Scheduled maintenance (`systemd --user`)
@@ -70,12 +78,20 @@ python3 scripts/run_e2e.py -v
 python3 scripts/run_e2e.py --parity-root /path/to/wiki -v
 ```
 
-The default suite (`test_e2e_kura.py` and `test_e2e_security.py`) runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies 22-query retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json` and `scripts/query_wiki.py`.
+The default suite (`test_e2e_kura.py`, `test_e2e_security.py`, and `test_e2e_http.py`) runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies 22-query retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json` and `scripts/query_wiki.py`.
 
 ## Magpie MCP registration
 
+Stdio (default, managed by Magpie):
+
 ```sh
 magpie library mcp add wiki "$HOME/.local/bin/kura" agents=agy,claude,codex --local -- mcp --root /path/to/wiki
+```
+
+Or Streamable HTTP (pointing Magpie at a running `kura serve` instance):
+
+```sh
+magpie library mcp add wiki http://127.0.0.1:7331/mcp agents=agy,claude,codex --local
 ```
 
 ## Current limits

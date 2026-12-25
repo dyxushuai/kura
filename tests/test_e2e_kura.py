@@ -36,6 +36,8 @@ EXPECTED_TOOLS = {
     "wiki_validate",
     "wiki_sync_index",
     "wiki_maintain",
+    "wiki_list",
+    "wiki_log_append",
 }
 
 
