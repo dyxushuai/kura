@@ -19,14 +19,14 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf_corpus as pc  # noqa: E402
+from perf_mcp import measure_stdio_mcp  # noqa: E402
 
-GATES_1K = {
-    "warm_persistent_p50_ms": 15.0,
-    "warm_persistent_p95_ms": 35.0,
-    "incremental_sync_p50_ms": 50.0,
-    "cold_rebuild_p50_ms": 1500.0,
-    "peak_rss_mb": 32.0,
-}
+os.environ.setdefault("KURA_NO_TELEMETRY", "1")
+GATES_1K = {"warm_persistent_p50_ms": 15.0, "warm_persistent_p95_ms": 35.0, "incremental_sync_p50_ms": 50.0, "cold_rebuild_p50_ms": 1500.0, "peak_rss_mb": 32.0}
+
+
+def _no_tel_env() -> dict[str, str]:
+    return {**os.environ, "KURA_NO_TELEMETRY": os.environ.get("KURA_NO_TELEMETRY", "1")}
 
 
 def measure_cold_rebuilds(bin_path: str, root: Path, timeout_s: float, runs: int = 3) -> dict[str, Any]:
@@ -114,7 +114,7 @@ def _http_call(conn: http.client.HTTPConnection, method: str, path: str, body_ob
 
 
 def measure_persistent_serve(bin_path: str, root: Path, meta: dict[str, Any], scale: int) -> dict[str, Any]:
-    proc = subprocess.Popen([bin_path, "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    proc = subprocess.Popen([bin_path, "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=_no_tel_env())
     assert proc.stderr is not None
     bound_line = proc.stderr.readline()
     m = re.search(r"http://([^:\s]+):(\d+)/mcp", bound_line)
@@ -205,17 +205,18 @@ def measure_cli_cold(bin_path: str, root: Path, meta: dict[str, Any], scale: int
 def _worker_cmd(barrier: Any, argv: list[str], wid: int, out_q: Any) -> None:
     barrier.wait()
     t0 = time.perf_counter()
-    p = subprocess.run(argv, capture_output=True, text=True, check=False)
+    p = subprocess.run(argv, capture_output=True, text=True, check=False, env=_no_tel_env())
     out_q.put((wid, p.returncode, (time.perf_counter() - t0) * 1000.0, p.stdout, p.stderr))
 
 
 def _worker_mem_storm(barrier: Any, bin_path: str, root_str: str, wid: int, out_q: Any) -> None:
     barrier.wait()
     ok, bad, times = 0, 0, []
+    env = _no_tel_env()
     for seq in range(10):
         txt = f"stormbatch w{wid}s{seq} tok{wid}_{seq} alpha{wid}{seq} beta{wid}{seq} gamma{wid}{seq}"
         t0 = time.perf_counter()
-        p = subprocess.run([bin_path, "memory", "save", "--root", root_str, "--scope", "global", "--kind", "fact", "--text", txt, "--json"], capture_output=True, text=True, check=False)
+        p = subprocess.run([bin_path, "memory", "save", "--root", root_str, "--scope", "global", "--kind", "fact", "--text", txt, "--json"], capture_output=True, text=True, check=False, env=env)
         times.append((time.perf_counter() - t0) * 1000.0)
         if p.returncode == 0 and json.loads(p.stdout).get("status") == "ok":
             ok += 1
@@ -421,6 +422,7 @@ def evaluate_gates_1k(s1k: dict[str, Any] | None, cas: dict[str, Any]) -> dict[s
     if not s1k:
         return {"evaluated": False}
     pers, inc, reb_m = s1k["persistent_serve"]["aggregate"], s1k["incremental_sync"], s1k["cold_rebuild"]["maintain_rebuild"]
+    mcp = s1k["stdio_mcp"]["aggregate"]
     peak_rss = max(reb_m.get("peak_rss_mb", 0.0), s1k["persistent_serve"]["rss"]["peak_hwm_mb"])
     cas_ok = cas["test_a_wiki_write_race"]["passed"] and cas["test_a_memory_cas_race"]["passed"] and cas["test_b_multi_writer_storm"]["passed"]
     checks = {
@@ -431,6 +433,9 @@ def evaluate_gates_1k(s1k: dict[str, Any] | None, cas: dict[str, Any]) -> dict[s
         "cold_rebuild_maintain_le_1500ms": (not reb_m.get("timed_out", False)) and reb_m.get("p50_ms", 999999.0) <= GATES_1K["cold_rebuild_p50_ms"],
         "peak_rss_le_32mb": peak_rss <= GATES_1K["peak_rss_mb"],
         "cas_8proc_zero_corruption": cas_ok,
+        "stdio_mcp_p50_le_15ms": mcp.get("p50_ms", 9999.0) <= GATES_1K["warm_persistent_p50_ms"],
+        "stdio_mcp_p95_le_35ms": mcp.get("p95_ms", 9999.0) <= GATES_1K["warm_persistent_p95_ms"],
+        "stdio_mcp_zero_errors": mcp.get("errors", 1) == 0,
     }
     return {"evaluated": True, "all_passed": all(checks.values()), "checks": checks}
 
@@ -440,11 +445,11 @@ def benchmark_scale(bin_path: str, scale: int, timeout_s: float) -> dict[str, An
         root = Path(td) / "wiki"
         t0 = time.perf_counter()
         meta = pc.generate_corpus(root, scale, seed=42)
-        gen_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
-            "scale": scale, "corpus_gen_ms": gen_ms,
+            "scale": scale, "corpus_gen_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "cold_rebuild": measure_cold_rebuilds(bin_path, root, timeout_s, runs=3),
             "persistent_serve": measure_persistent_serve(bin_path, root, meta, scale),
+            "stdio_mcp": measure_stdio_mcp(bin_path, root, meta, scale),
             "cli_cold": measure_cli_cold(bin_path, root, meta, scale, timeout_s),
             "incremental_sync": measure_incremental_sync(bin_path, root, meta, timeout_s, runs=5),
         }
@@ -477,9 +482,9 @@ def main() -> int:
         print(encoded)
     else:
         for sc_key, res in results_by_scale.items():
-            p, c = res["persistent_serve"]["aggregate"], res["cli_cold"]["aggregate"]
+            p, m_mcp, c = res["persistent_serve"]["aggregate"], res["stdio_mcp"]["aggregate"], res["cli_cold"]["aggregate"]
             m, s = res["cold_rebuild"]["maintain_rebuild"], res["cold_rebuild"]["sync_index_rebuild"]
-            print(f"[scale={sc_key}] serve p50={p.get('p50_ms')}ms p95={p.get('p95_ms')}ms | cli p50={c.get('p50_ms')}ms | sync_rebuild p50={s.get('p50_ms')}ms | maintain_rebuild p50={m.get('p50_ms')}ms rss={m.get('peak_rss_mb')}MB")
+            print(f"[scale={sc_key}] serve p50={p.get('p50_ms')}ms p95={p.get('p95_ms')}ms | mcp p50={m_mcp.get('p50_ms')}ms p95={m_mcp.get('p95_ms')}ms | cli p50={c.get('p50_ms')}ms | sync_reb={s.get('p50_ms')}ms | maint_reb={m.get('p50_ms')}ms rss={m.get('peak_rss_mb')}MB")
         print(f"[cas_8proc] wiki_race={cas['test_a_wiki_write_race']['passed']} mem_race={cas['test_a_memory_cas_race']['passed']} storm={cas['test_b_multi_writer_storm']['passed']}")
         print(f"[gates_1k] {report['gates_1k']}")
     return 0

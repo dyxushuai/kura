@@ -14,8 +14,9 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KURA_BIN = REPO_ROOT / "kura"
-TODAY = dt.date.today().isoformat()
-YESTERDAY = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+UTC_TODAY = dt.datetime.now(dt.timezone.utc).date()
+TODAY = UTC_TODAY.isoformat()
+YESTERDAY = (UTC_TODAY - dt.timedelta(days=1)).isoformat()
 
 
 def resolve_kura_bin() -> Path:
@@ -24,11 +25,16 @@ def resolve_kura_bin() -> Path:
     cand = Path(override) if override else DEFAULT_KURA_BIN
     if not (cand.is_file() and os.access(cand, os.X_OK)):
         raise FileNotFoundError(f"kura binary not found or not executable: {cand}")
-    return cand
+    return cand.resolve()
 
 
-def run_cmd(argv: list[str], cwd: Path | None = None, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+def run_cmd(
+    argv: list[str],
+    cwd: Path | None = None,
+    timeout: float = 30.0,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -192,10 +198,20 @@ def seed_synthetic_wiki(dest: Path) -> Path:
 class McpStdioClient:
     """Line-delimited JSON-RPC 2.0 client over stdio for kura."""
 
-    def __init__(self, bin_path: Path, root: Path, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        bin_path: Path,
+        root: Path,
+        timeout: float = 15.0,
+        *,
+        extra_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
         self.bin_path = bin_path
         self.root = root
         self.timeout = timeout
+        self.extra_args = list(extra_args or [])
+        self.env = env
         self._next_id = 1
         self._lines: queue.Queue[str | None] = queue.Queue()
         self.proc: subprocess.Popen[str] | None = None
@@ -203,13 +219,14 @@ class McpStdioClient:
 
     def __enter__(self) -> McpStdioClient:
         self.proc = subprocess.Popen(
-            [str(self.bin_path), "mcp", "--root", str(self.root)],
+            [str(self.bin_path), "mcp", "--root", str(self.root), *self.extra_args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             bufsize=1,
+            env=self.env,
         )
 
         def _pump() -> None:

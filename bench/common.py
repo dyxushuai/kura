@@ -35,7 +35,7 @@ def resolve_kura_bin(explicit: str | None = None) -> Path:
     candidates.append(REPO_ROOT / "kura")
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+            return cand.resolve()
     raise FileNotFoundError(f"kura binary not found or not executable in {candidates}")
 
 
@@ -47,12 +47,15 @@ def run_kura_cli(
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Run kura CLI subprocess and optionally raise on non-zero exit."""
+    env = os.environ.copy()
+    env.setdefault("KURA_NO_TELEMETRY", "1")
     proc = subprocess.run(
         [str(bin_path), *args],
         capture_output=True,
         text=True,
         timeout=timeout,
         check=False,
+        env=env,
     )
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -113,7 +116,8 @@ class KuraServer:
         self._conn: http.client.HTTPConnection | None = None
 
     def __enter__(self) -> KuraServer:
-        env = {**os.environ, **self.extra_env} if self.extra_env else None
+        env = {**os.environ, **self.extra_env}
+        env.setdefault("KURA_NO_TELEMETRY", "1")
         self.proc = subprocess.Popen(
             [str(self.bin_path), "serve", "--root", str(self.root), "--host", "127.0.0.1", "--port", "0"],
             stdout=subprocess.PIPE,

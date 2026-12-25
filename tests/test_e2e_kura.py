@@ -18,6 +18,8 @@ if str(TESTS_DIR) not in sys.path:
 
 from e2e_helpers import (  # noqa: E402
     McpStdioClient,
+    TODAY,
+    YESTERDAY,
     make_entity_md,
     make_note_md,
     make_synthetic_evm_secret,
@@ -299,8 +301,8 @@ class TestKuraE2E(unittest.TestCase):
             self.assertEqual(q_alias["results"][0]["id"], "alpha-trader")
             q_wallet = json.loads(run_cmd([str(self.kura_bin), "search", "0x1111111111111111111111111111111111111111", "--root", str(root), "--json"]).stdout)
             self.assertEqual(q_wallet["results"][0]["id"], "alpha-trader")
-            q_date = json.loads(run_cmd([str(self.kura_bin), "search", "2026-12-24", "--root", str(root), "--json"]).stdout)
-            self.assertEqual(q_date["results"][0]["id"], "2026-12-24-sample-case")
+            q_date = json.loads(run_cmd([str(self.kura_bin), "search", YESTERDAY, "--root", str(root), "--json"]).stdout)
+            self.assertEqual(q_date["results"][0]["id"], f"{YESTERDAY}-sample-case")
             q_neg = json.loads(run_cmd([str(self.kura_bin), "search", "kubernetes ingress nginx tls", "--root", str(root), "--json"]).stdout)
             self.assertEqual(q_neg["results"], [])
 
@@ -371,12 +373,12 @@ class TestKuraE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kura-e2e-curated-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
             curated = (
-                "---\nid: index\ntitle: Curated Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n"
+                f"---\nid: index\ntitle: Curated Index\nkind: index\ndomain: root\nupdated: {TODAY}\n---\n\n"
                 "# Hand Curated Index\n\nCustom section prose that must never be clobbered.\n\n"
                 "- [Alpha Trader](markets/entities/alpha-trader.md)\n"
                 "- [Beta Trader](markets/entities/beta-trader.md)\n"
                 "- [Order Queue Concept](markets/concepts/order-queue.md)\n"
-                "- [Sample Case](markets/cases/2026-12-24-sample-case.md)\n"
+                f"- [Sample Case](markets/cases/{YESTERDAY}-sample-case.md)\n"
             )
             (root / "index.md").write_text(curated, encoding="utf-8")
             with McpStdioClient(self.kura_bin, root) as client:
@@ -393,12 +395,31 @@ class TestKuraE2E(unittest.TestCase):
                 self.assertIn("notes/curated-check.md", sy["index_md_diff"])
                 self.assertEqual((root / "index.md").read_text(encoding="utf-8"), curated)
 
+    def test_mcp_stdio_session_cache_reuse(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-stdio-cache-") as td:
+            root = seed_synthetic_wiki(Path(td) / "wiki")
+            with McpStdioClient(self.kura_bin, root) as client:
+                client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+                client.notify("notifications/initialized")
+                _, r1, e1 = client.call_tool("wiki_search", {"query": "松风"})
+                self.assertFalse(e1)
+                self.assertEqual(r1["index"]["mode"], "disk")
+                self.assertGreater(r1["index"]["indexed"], 0)
+                self.assertEqual(r1["results"][0]["id"], "alpha-trader")
+
+                _, r2, e2 = client.call_tool("wiki_search", {"query": "松风"})
+                self.assertFalse(e2)
+                self.assertEqual(r2["index"]["mode"], "disk")
+                self.assertEqual(r2["index"]["indexed"], 0)
+                self.assertEqual(r2["results"][0]["id"], "alpha-trader")
+
     def test_optional_external_parity_root(self) -> None:
         parity_raw = os.environ.get("KURA_PARITY_ROOT", "").strip()
         if not parity_raw:
             self.skipTest("set KURA_PARITY_ROOT to run optional cross-repo Tier 1 evaluation")
         parity_root = Path(parity_raw)
-        val = run_cmd([str(self.kura_bin), "validate", "--root", str(parity_root), "--strict-graph"])
+        no_tel_env = {**os.environ, "KURA_NO_TELEMETRY": "1"}
+        val = run_cmd([str(self.kura_bin), "validate", "--root", str(parity_root), "--strict-graph"], env=no_tel_env)
         self.assertEqual(val.returncode, 0, msg=val.stdout + val.stderr)
         eval_data = json.loads((parity_root / "tests" / "retrieval_eval.json").read_text(encoding="utf-8"))
         pos_total = pos_r1 = pos_r3 = 0
@@ -406,7 +427,7 @@ class TestKuraE2E(unittest.TestCase):
         multi_total = multi_pass = 0
         neg_total = neg_pass = 0
         for q in eval_data["queries"]:
-            kr = run_cmd([str(self.kura_bin), "search", q["query"], "--root", str(parity_root), "--top", "5", "--no-cache", "--json"])
+            kr = run_cmd([str(self.kura_bin), "search", q["query"], "--root", str(parity_root), "--top", "5", "--no-cache", "--json"], env=no_tel_env)
             self.assertEqual(kr.returncode, 0, msg=f"{q['id']}: {kr.stderr}")
             k_ids = [h["id"] for h in json.loads(kr.stdout)["results"]]
             if q["kind"] == "positive":

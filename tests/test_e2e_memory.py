@@ -316,3 +316,111 @@ class TestKuraMemoryE2E(unittest.TestCase):
             finally:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait(timeout=5.0)
+
+    def test_memory_promote_cas_conflict_preval_and_crash_resume(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-prom-edge-") as td:
+            root = seed_synthetic_wiki(Path(td) / "wiki")
+            sv = json.loads(run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "fact", "--force", "--json",
+                "--text", "Promote edge-case verification for prevalidation, CAS conflict, and crash resume.",
+            ]).stdout)
+            mid = sv["id"]
+            idx_before = (root / "index.md").read_text(encoding="utf-8")
+
+            # 1. Pre-validation aborts on secret in pointer summary BEFORE touching L2 or index.md.
+            good_doc = make_note_md("preval-target", "Preval Target", "Durable L2 body.\n", tags=["e2e"])
+            preval_file = Path(td) / "preval.md"
+            preval_file.write_text(good_doc, encoding="utf-8")
+            r_sec = run_cmd([
+                str(self.kura_bin), "memory", "promote", "--root", str(root),
+                "--id", mid, "--wiki-path", "notes/preval-target.md",
+                "--file", str(preval_file),
+                "--summary", f"Leak {make_synthetic_pat_secret()}", "--json",
+            ])
+            self.assertNotEqual(r_sec.returncode, 0)
+            self.assertFalse((root / "notes/preval-target.md").exists())
+            self.assertEqual((root / "index.md").read_text(encoding="utf-8"), idx_before)
+            mem_chk = json.loads(run_cmd([str(self.kura_bin), "memory", "read", mid, "--root", str(root), "--json"]).stdout)
+            self.assertEqual(mem_chk["memory"]["kind"], "fact")
+
+            # 2. L2 CAS conflict & dry_run via MCP memory_promote leave existing L2, index.md, and L1 intact.
+            existing_doc = make_note_md("existing-cas", "Existing CAS", "Original CAS body v1.\n", tags=["cas"])
+            preval_file.write_text(existing_doc, encoding="utf-8")
+            w_ex = run_cmd([str(self.kura_bin), "write", "notes/existing-cas.md", "--file", str(preval_file), "--root", str(root)])
+            self.assertEqual(w_ex.returncode, 0, w_ex.stderr)
+            idx_with_ex = (root / "index.md").read_text(encoding="utf-8")
+
+            with McpStdioClient(self.kura_bin, root) as client:
+                client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+                client.notify("notifications/initialized")
+
+                _, cas_err, is_err = client.call_tool("memory_promote", {
+                    "memory_id": mid,
+                    "wiki_path": "notes/existing-cas.md",
+                    "wiki_content": make_note_md("existing-cas", "Existing CAS", "Overwritten v2.\n", tags=["cas"]),
+                    "wiki_expected_sha256": "0000000000000000",
+                    "pointer_summary": "CAS conflict pointer.",
+                })
+                self.assertTrue(is_err, cas_err)
+                self.assertIn("conflict", cas_err.get("err", "").lower())
+                self.assertEqual((root / "notes/existing-cas.md").read_text(encoding="utf-8"), existing_doc)
+                self.assertEqual((root / "index.md").read_text(encoding="utf-8"), idx_with_ex)
+
+                _, dry_res, dry_err = client.call_tool("memory_promote", {
+                    "memory_id": mid,
+                    "wiki_path": "notes/dry-promote.md",
+                    "wiki_content": make_note_md("dry-promote", "Dry Promote", "Dry body.\n", tags=["dry"]),
+                    "pointer_summary": "Dry pointer.",
+                    "dry_run": True,
+                })
+                self.assertFalse(dry_err, dry_res)
+                self.assertTrue(dry_res["ok"] and dry_res["dry_run"])
+                self.assertFalse((root / "notes/dry-promote.md").exists())
+
+            # 3. Crash-resume after L2 write before L1 shrink/index sync + idempotent retry.
+            crash_doc = make_note_md("crash-resume", "Crash Resume", "Durable L2 written before crash.\n", tags=["resume"])
+            crash_file = Path(td) / "crash.md"
+            crash_file.write_text(crash_doc, encoding="utf-8")
+            w_crash = run_cmd([
+                str(self.kura_bin), "write", "notes/crash-resume.md",
+                "--file", str(crash_file), "--no-sync-index", "--root", str(root),
+            ])
+            self.assertEqual(w_crash.returncode, 0, w_crash.stderr)
+            self.assertNotIn("notes/crash-resume.md", (root / "index.md").read_text(encoding="utf-8"))
+
+            r_res = run_cmd([
+                str(self.kura_bin), "memory", "promote", "--root", str(root),
+                "--id", mid, "--wiki-path", "notes/crash-resume.md",
+                "--file", str(crash_file), "--summary", "Crash resume pointer.", "--json",
+            ])
+            self.assertEqual(r_res.returncode, 0, r_res.stderr)
+            res_data = json.loads(r_res.stdout)
+            self.assertTrue(res_data["ok"])
+            self.assertIn("notes/crash-resume.md", (root / "index.md").read_text(encoding="utf-8"))
+            mem_after = json.loads(run_cmd([str(self.kura_bin), "memory", "read", mid, "--root", str(root), "--json"]).stdout)
+            self.assertEqual(mem_after["memory"]["kind"], "wiki_pointer")
+            self.assertEqual(mem_after["memory"]["wiki_target"], "crash-resume")
+
+            with McpStdioClient(self.kura_bin, root) as client:
+                client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+                client.notify("notifications/initialized")
+
+                _, idem, idem_err = client.call_tool("memory_promote", {
+                    "memory_id": mid,
+                    "wiki_path": "notes/crash-resume.md",
+                    "wiki_content": crash_doc,
+                    "pointer_summary": "Crash resume pointer.",
+                })
+                self.assertFalse(idem_err, idem)
+                self.assertTrue(idem["ok"])
+                self.assertEqual(idem["wiki_sha256"], res_data["wiki_sha256"])
+                self.assertEqual(idem["memory_sha256"], res_data["memory_sha256"])
+
+                _, mismatch, mm_err = client.call_tool("memory_promote", {
+                    "memory_id": mid,
+                    "wiki_path": "notes/crash-resume.md",
+                    "wiki_content": crash_doc + "\nExtra drifted line.\n",
+                })
+                self.assertTrue(mm_err, mismatch)
+                self.assertIn("already a wiki_pointer", mismatch.get("err", ""))

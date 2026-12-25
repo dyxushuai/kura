@@ -77,7 +77,7 @@ python3 scripts/run_e2e.py -v
 python3 scripts/run_e2e.py --parity-root /path/to/wiki -v
 ```
 
-The default suite (`test_e2e_kura.py`, `test_e2e_security.py`, `test_e2e_http.py`, `test_e2e_memory.py`, `test_e2e_ranking.py`, and `test_e2e_hybrid.py`) runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json` and `scripts/query_wiki.py`.
+The default suite (`test_e2e_kura.py`, `test_e2e_security.py`, `test_e2e_http.py`, `test_e2e_memory.py`, `test_e2e_ranking.py`, and `test_e2e_hybrid.py`) runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json`.
 
 ## Benchmarks (`bench/`)
 

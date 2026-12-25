@@ -12,6 +12,8 @@ from pathlib import Path
 from e2e_helpers import (
     McpStdioClient,
     REPO_ROOT,
+    TODAY,
+    YESTERDAY,
     make_note_md,
     resolve_kura_bin,
     run_cmd,
@@ -27,7 +29,7 @@ class KuraSecurityE2ETests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kura-cjk-") as td:
             root = seed_synthetic_wiki(Path(td) / "w")
             (root / "log.md").write_text("# Log\n\n## [2026年12月25日] lint | cjk\n\n- ok\n", encoding="utf-8")
-            (root / "sources" / "2026-12-24-sample" / "MANIFEST.sha256").write_text(
+            (root / "sources" / f"{YESTERDAY}-sample" / "MANIFEST.sha256").write_text(
                 "中文标题测试行超过六十七个字节中文标题测试行超过六十七个字节中文\n",
                 encoding="utf-8",
             )
@@ -199,7 +201,7 @@ class KuraSecurityE2ETests(unittest.TestCase):
             # A stray catalog:end before catalog:start must not corrupt index.md.
             idx = root / "index.md"
             idx_text = (
-                "---\nid: index\ntitle: Marked\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n"
+                f"---\nid: index\ntitle: Marked\nkind: index\ndomain: root\nupdated: {TODAY}\n---\n\n"
                 "<!-- kura:catalog:end -->\nKeep header.\n"
                 "<!-- kura:catalog:start -->\nold\n<!-- kura:catalog:end -->\nKeep footer.\n"
             )

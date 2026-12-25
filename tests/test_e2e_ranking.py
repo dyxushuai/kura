@@ -7,11 +7,13 @@ import re
 import signal
 import subprocess
 import tempfile
+import urllib.error
 import urllib.request
 import unittest
 from pathlib import Path
 
 from e2e_helpers import (
+    McpStdioClient,
     make_entity_md,
     make_note_md,
     resolve_kura_bin,
@@ -24,8 +26,11 @@ def _http_json(url: str, *, method: str = "GET", payload: dict | None = None) ->
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=10.0) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def _spawn_serve(bin_path: Path, root: Path) -> tuple[subprocess.Popen[str], str]:
@@ -269,6 +274,85 @@ class TestKuraRankingAndFreshness(unittest.TestCase):
             self.assertLessEqual(rec["used_bytes"], 1)
             self.assertTrue(rec["truncated"])
             self.assertEqual(rec["memories"], [])
+
+    def test_search_mode_strict_vs_recall_and_invalid_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-mode-") as td:
+            root = seed_synthetic_wiki(Path(td) / "wiki")
+            (root / "notes" / "alpha-weather.md").write_text(
+                make_note_md("alpha-weather", "Weather Signal Notes", "Alpha weather forecasting notes.\n", tags=["alpha", "weather"]),
+                encoding="utf-8",
+            )
+            mem_sv = json.loads(run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "fact", "--force", "--json",
+                "--text", "Alpha weather forecasting calibration guideline.",
+            ]).stdout)
+            mid = mem_sv["id"]
+            q_partial = "alpha quantum topology cosmology"
+
+            # CLI: strict abstains, recall surfaces partial matches, invalid mode exits 2.
+            for subcmd, extra, key in (
+                (["search", q_partial], [], "results"),
+                (["memory", "search", q_partial], [], "results"),
+                (["recall", q_partial], ["--budget", "4096"], "memories"),
+            ):
+                r_st = run_cmd([str(self.kura_bin), *subcmd, "--root", str(root), "--mode", "strict", *extra, "--json"])
+                self.assertEqual(r_st.returncode, 0, r_st.stderr)
+                self.assertEqual(json.loads(r_st.stdout)[key], [])
+
+                r_rc = run_cmd([str(self.kura_bin), *subcmd, "--root", str(root), "--mode", "recall", *extra, "--json"])
+                self.assertEqual(r_rc.returncode, 0, r_rc.stderr)
+                self.assertGreaterEqual(len(json.loads(r_rc.stdout)[key]), 1)
+
+                r_bad = run_cmd([str(self.kura_bin), *subcmd, "--root", str(root), "--mode", "bogus", *extra, "--json"])
+                self.assertEqual(r_bad.returncode, 2)
+
+            # HTTP: strict vs recall + 400 on invalid mode.
+            proc, base = _spawn_serve(self.kura_bin, root)
+            try:
+                q_enc = q_partial.replace(" ", "+")
+                st, d_st = _http_json(f"{base}/api/search?q={q_enc}&mode=strict")
+                self.assertEqual((st, d_st["results"]), (200, []))
+                st, d_rc = _http_json(f"{base}/api/search?q={q_enc}&mode=recall")
+                self.assertEqual(st, 200)
+                self.assertEqual(d_rc["results"][0]["id"], "alpha-weather")
+                st, _ = _http_json(f"{base}/api/search?q={q_enc}&mode=bogus")
+                self.assertEqual(st, 400)
+
+                st, m_st = _http_json(f"{base}/api/memory/search", method="POST", payload={"query": q_partial, "mode": "strict"})
+                self.assertEqual((st, m_st["results"]), (200, []))
+                st, m_rc = _http_json(f"{base}/api/memory/search", method="POST", payload={"query": q_partial, "mode": "recall"})
+                self.assertEqual(st, 200)
+                self.assertEqual(m_rc["results"][0]["id"], mid)
+                st, _ = _http_json(f"{base}/api/memory/search", method="POST", payload={"query": q_partial, "mode": "bogus"})
+                self.assertEqual(st, 400)
+
+                st, rec_st = _http_json(f"{base}/api/recall", method="POST", payload={"query": q_partial, "mode": "strict"})
+                self.assertEqual((st, rec_st["memories"], rec_st["wiki_hits"]), (200, [], []))
+                st, rec_rc = _http_json(f"{base}/api/recall", method="POST", payload={"query": q_partial, "mode": "recall"})
+                self.assertEqual(st, 200)
+                self.assertGreaterEqual(len(rec_rc["memories"]), 1)
+                self.assertGreaterEqual(len(rec_rc["wiki_hits"]), 1)
+                st, _ = _http_json(f"{base}/api/recall", method="POST", payload={"query": q_partial, "mode": "bogus"})
+                self.assertEqual(st, 400)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=5.0), 0)
+
+            # MCP stdio: strict vs recall + -32602 on invalid mode.
+            with McpStdioClient(self.kura_bin, root) as client:
+                client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+                client.notify("notifications/initialized")
+                for tool, k in (("wiki_search", "results"), ("memory_search", "results"), ("kura_recall", "memories")):
+                    _, r_s, e_s = client.call_tool(tool, {"query": q_partial, "mode": "strict"})
+                    self.assertFalse(e_s, r_s)
+                    self.assertEqual(r_s[k], [])
+                    _, r_r, e_r = client.call_tool(tool, {"query": q_partial, "mode": "recall"})
+                    self.assertFalse(e_r, r_r)
+                    self.assertGreaterEqual(len(r_r[k]), 1)
+                    raw_bad, err_bad, is_err = client.call_tool(tool, {"query": q_partial, "mode": "bogus"})
+                    self.assertTrue(is_err, raw_bad)
+                    self.assertEqual(err_bad.get("code"), -32602)
 
 
 if __name__ == "__main__":
