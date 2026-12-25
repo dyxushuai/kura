@@ -127,22 +127,34 @@ test "delete_vector_item handles missing db as no-op and deletes existing rows" 
         assert r0 is .Ok(false)
         assert !fs_exists(vdb)
 
+        let .Saved { id: m1, new_sha256: s1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Aurora telemetry storage runs on NVMe nodes.",
+        }) else { assert false; return }
+        let .Saved { id: m2, new_sha256: s2, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Zephyr backup scheduler rotates cold archives weekly.",
+        }) else { assert false; return }
+        let _ = init_wiki(root, "Del Doc Wiki")
+        let p_d1 = "---\nid: d1\ntitle: Doc One\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [del]\n---\n\nDoc one body.\n"
+        assert (write_page_cas(root, WriteRequest { path: "systems/d1.md", content: p_d1, sync_index: false })) is .Ok
+        let d_missing = list_missing_vector_items(root, "doc")
+        assert d_missing.len() == 1
+
         assert (upsert_vector_batch(root, "mem", [
-            VectorUpsertEntry { item_id: "m1", content_sha: "sha1", vec: [1.0, 0.0, 0.0, 0.0] },
-            VectorUpsertEntry { item_id: "m2", content_sha: "sha2", vec: [0.0, 1.0, 0.0, 0.0] },
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1, vec: [1.0, 0.0, 0.0, 0.0] },
+            VectorUpsertEntry { item_id: m2.clone(), content_sha: s2, vec: [0.0, 1.0, 0.0, 0.0] },
         ])) is .Ok(2)
         assert (upsert_vector_batch(root, "doc", [
-            VectorUpsertEntry { item_id: "m1", content_sha: "shd1", vec: [0.0, 0.0, 1.0, 0.0] },
+            VectorUpsertEntry { item_id: d_missing[0].item_id.clone(), content_sha: d_missing[0].content_sha.clone(), vec: [0.0, 0.0, 1.0, 0.0] },
         ])) is .Ok(1)
 
         assert delete_vector_item(root, "mem", "missing") is .Ok(false)
-        assert delete_vector_item(root, "mem", "m1") is .Ok(true)
-        assert delete_vector_item(root, "mem", "m1") is .Ok(false)
+        assert delete_vector_item(root, "mem", m1) is .Ok(true)
+        assert delete_vector_item(root, "mem", m1) is .Ok(false)
 
         let mems = load_vectors_for_kind(root, "mem")
         let docs = load_vectors_for_kind(root, "doc")
-        assert mems.len() == 1 && !mems.contains("m1") && mems.contains("m2")
-        assert docs.len() == 1 && docs.contains("m1")
+        assert mems.len() == 1 && !mems.contains(m1) && mems.contains(m2)
+        assert docs.len() == 1 && docs.contains("d1")
     }
 }
 
@@ -204,7 +216,7 @@ test "gc_vectors cleans archived, stale, and missing mem vectors while keeping l
     }
 }
 
-test "gc_vectors cleans orphaned doc vectors and treats missing db as no-op" {
+test "gc_vectors cleans orphaned and stale doc vectors while keeping live and unsynced" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-vec-gcdoc-")?
         defer { let _ = try tmp.close() }
@@ -217,19 +229,39 @@ test "gc_vectors cleans orphaned doc vectors and treats missing db as no-op" {
         let _ = init_wiki(root, "GC Doc Wiki")
         let p_keep = "---\nid: keep-doc\ntitle: Keep Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [keep]\n---\n\nKept document body.\n"
         let p_drop = "---\nid: drop-doc\ntitle: Drop Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [drop]\n---\n\nDropped document body.\n"
+        let p_stale = "---\nid: stale-doc\ntitle: Stale Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [stale]\n---\n\nInitial stale body.\n"
         assert (write_page_cas(root, WriteRequest { path: "systems/keep-doc.md", content: p_keep, sync_index: false })) is .Ok
         assert (write_page_cas(root, WriteRequest { path: "systems/drop-doc.md", content: p_drop, sync_index: false })) is .Ok
+        assert (write_page_cas(root, WriteRequest { path: "systems/stale-doc.md", content: p_stale, sync_index: false })) is .Ok
 
-        assert (upsert_vector_batch(root, "doc", [
-            VectorUpsertEntry { item_id: "keep-doc", content_sha: "s1", vec: [1.0, 0.0, 0.0, 0.0] },
-            VectorUpsertEntry { item_id: "drop-doc", content_sha: "s2", vec: [0.0, 1.0, 0.0, 0.0] },
-            VectorUpsertEntry { item_id: "ghost-doc", content_sha: "s3", vec: [0.0, 0.0, 1.0, 0.0] },
-        ])) is .Ok(3)
+        let entries: Vec<VectorUpsertEntry> = [VectorUpsertEntry { item_id: "ghost-doc", content_sha: "s3", vec: [0.0, 0.0, 1.0, 0.0] }]
+        for m in list_missing_vector_items(root, "doc") {
+            let sha = if m.item_id == "stale-doc" { "stale-mismatch-sha" } else { m.content_sha.clone() }
+            entries.push(VectorUpsertEntry { item_id: m.item_id.clone(), content_sha: sha, vec: [1.0, 0.0, 0.0, 0.0] })
+        }
+        assert (upsert_vector_batch(root, "doc", entries)) is .Ok(4)
+
+        // load_vectors_for_kind filters stale-doc and ghost-doc before GC even runs.
+        let pre = load_vectors_for_kind(root, "doc")
+        assert pre.len() == 2 && pre.contains("keep-doc") && pre.contains("drop-doc")
+        assert !pre.contains("stale-doc") && !pre.contains("ghost-doc")
 
         let _ = try std.sys.Fs.remove(join_rel(root, "systems/drop-doc.md"))
-        assert gc_vectors(root, "doc") is .Ok(2)
+        assert gc_vectors(root, "doc") is .Ok(3)
         let kept = load_vectors_for_kind(root, "doc")
         assert kept.len() == 1 && kept.contains("keep-doc")
+
+        // Newly written unsynced doc with matching real SHA is still visible before index sync.
+        let p_new = "---\nid: new-unsynced\ntitle: New Unsynced\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [new]\n---\n\nUnsynced body text.\n"
+        assert (write_page_cas(root, WriteRequest { path: "systems/new-unsynced.md", content: p_new.clone(), sync_index: false })) is .Ok
+        let .Some(nfm) = parse_frontmatter(p_new).fm else { assert false; return }
+        let (nbv, nbu) = split_verified_body(strip_md_link_targets_keep_label(strip_fenced_code(nfm.body)))
+        let n_sha = compute_doc_vec_sha("New Unsynced", nbv, nbu)
+        assert (upsert_vector_batch(root, "doc", [
+            VectorUpsertEntry { item_id: "new-unsynced", content_sha: n_sha, vec: [0.0, 1.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+        let post = load_vectors_for_kind(root, "doc")
+        assert post.len() == 2 && post.contains("keep-doc") && post.contains("new-unsynced")
     }
 }
 
@@ -241,7 +273,7 @@ test "KuraSessionCache caches vectors, invalidates cleanly, and single-scan sync
         let _ = init_wiki(root, "Cache Wiki")
 
         let p_a = "---\nid: alpha-node\ntitle: Alpha Node\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [alpha]\n---\n\nAlpha mesh routing details.\n"
-        assert (write_page_cas(root, WriteRequest { path: "systems/alpha-node.md", content: p_a, sync_index: false })) is .Ok
+        assert (write_page_cas(root, WriteRequest { path: "systems/alpha-node.md", content: p_a.clone(), sync_index: false })) is .Ok
         let .Saved { id: m1, new_sha256: m1_sha, .. } = save_memory(root, SaveMemoryRequest {
             scope: "global", kind: "fact",
             text: "Alpha node serves cached reads.",
@@ -264,8 +296,11 @@ test "KuraSessionCache caches vectors, invalidates cleanly, and single-scan sync
         assert cache.l2_vec_valid && cache.l2_vecs.len() == 0
         assert cache.l1_vec_valid && cache.l1_vecs.len() == 0
 
+        let .Some(afm) = parse_frontmatter(p_a).fm else { assert false; return }
+        let (abv, abu) = split_verified_body(strip_md_link_targets_keep_label(strip_fenced_code(afm.body)))
+        let alpha_sha = compute_doc_vec_sha("Alpha Node", abv, abu)
         assert (upsert_vector_batch(root, "doc", [
-            VectorUpsertEntry { item_id: "alpha-node", content_sha: "d1", vec: [1.0, 0.0, 0.0, 0.0] },
+            VectorUpsertEntry { item_id: "alpha-node", content_sha: alpha_sha, vec: [1.0, 0.0, 0.0, 0.0] },
         ])) is .Ok(1)
         assert (upsert_vector_batch(root, "mem", [
             VectorUpsertEntry { item_id: m1.clone(), content_sha: m1_sha, vec: [0.0, 1.0, 0.0, 0.0] },
@@ -357,4 +392,40 @@ test "fuse_rrf_rank_mode and query_*_hybrid_with_vecs honor SearchMode and prelo
         let mh = mres?
         assert mh.len() == 1 && mh[0].id == m1
     }
+}
+
+test "load_vectors_for_kind filters stale mem SHA and pack_recall_response tracks JSON bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-vec-stale-pack-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let .Saved { id: m1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Live memory body for SHA check.",
+        }) else { assert false; return }
+        assert (upsert_vector_batch(root, "mem", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: "wrong-old-sha", vec: [1.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+        assert !load_vectors_for_kind(root, "mem").contains(m1)
+        assert gc_vectors(root, "mem") is .Ok(1)
+    }
+
+    let mem_hit = MemorySearchHit {
+        id: "mem-1", path: "memories/global/mem-1.md", scope: "global", kind: "fact",
+        state: "active", observed_at: "2026-12-25", updated: "2026-12-25", wiki_target: "",
+        score: 1.5, text: "Quoted \"value\" body", why: "Because of metadata overhead",
+    }
+    let wiki_hit = SearchHit {
+        id: "doc-1", title: "Title", path: "systems/doc-1.md", domain: "systems",
+        kind: "note", status: "active", confidence: "high", observed_at: "2026-12-25",
+        score: 2.1, reasons: ["bm25", "vec-rrf"], snippet: "Snippet with \"quotes\"",
+    }
+    let full = pack_recall_response("q", 4096, [mem_hit.clone()], [wiki_hit.clone()])
+    let real_bytes = std.json.encode(mem_hit).len() + std.json.encode(wiki_hit).len()
+    assert !full.truncated && full.memories.len() == 1 && full.wiki_hits.len() == 1
+    assert full.used_bytes >= real_bytes
+
+    let tight_budget = std.json.encode(mem_hit).len() + 10
+    let tight = pack_recall_response("q", tight_budget, [mem_hit], [wiki_hit])
+    assert tight.truncated && tight.memories.len() == 1 && tight.wiki_hits.len() == 0
 }

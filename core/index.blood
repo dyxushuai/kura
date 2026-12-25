@@ -111,7 +111,7 @@ priv fn delete_doc_by_id_delta(mut db: bsqlite.Database, doc_id: str, mut df_del
     let _ = db.exec_params("DELETE FROM docs WHERE doc_id = ?", pd.view_of())?
 }
 
-priv fn strip_md_link_targets_keep_label(s: str) -> str {
+pub fn strip_md_link_targets_keep_label(s: str) -> str {
     let b: [u8] = s
     let out = std.bytes.Bytes.with_capacity(b.len)
     let i: u64 = 0
@@ -257,11 +257,11 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
         to_process.push((idx, prev_id))
     }
 
-    let deleted: u64 = to_delete.len()
+    let actual_deleted: u64 = to_delete.len()
     let indexed: u64 = 0
     let fresh_db = existing.len() == 0
     let seen_ids: Set<str> = Set.new()
-    if deleted > 0 || to_process.len() > 0 {
+    if actual_deleted > 0 || to_process.len() > 0 {
         let _ = db.exec("BEGIN IMMEDIATE")?
         let tx_res = try {
             let df_deltas: Map<str, i64> = Map.new()
@@ -270,7 +270,10 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
                 let sf = cur_sigs[item.0]
                 let prev_id = item.1
                 let .Some(pd) = parse_scanned_doc(root, sf) else {
-                    if prev_id.len() > 0 { delete_doc_by_id_delta(mut db, prev_id, mut df_deltas)? }
+                    if prev_id.len() > 0 {
+                        delete_doc_by_id_delta(mut db, prev_id, mut df_deltas)?
+                        actual_deleted += 1
+                    }
                     continue
                 }
                 if prev_id.len() > 0 && prev_id != pd.doc_id {
@@ -280,8 +283,10 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
                 insert_parsed_doc_delta(mut db, pd, mut df_deltas, check_dup)?
                 indexed += 1
             }
-            flush_df_deltas(mut db, "term_df", df_deltas)?
-            bump_user_version(mut db)?
+            if indexed > 0 || actual_deleted > 0 {
+                flush_df_deltas(mut db, "term_df", df_deltas)?
+                bump_user_version(mut db)?
+            }
         }
         if tx_res is .Err(e) {
             match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
@@ -294,7 +299,7 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
         let c_ok = (try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Ok
         opt_done = m_ok && c_ok
     }
-    (cur_sigs.len, indexed, skipped, deleted, opt_done)
+    (cur_sigs.len, indexed, skipped, actual_deleted, opt_done)
 }
 
 pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {

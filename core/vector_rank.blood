@@ -121,38 +121,20 @@ pub fn query_mem_db_hybrid_with_vecs(
     let qv_i8 = quantize_l2_i8(query_vec)
     let (q_vals, q_norm) = unpack_i8_norm(qv_i8.view_of())
     let sql = if !opts.include_candidates && !opts.include_archived {
-        "SELECT mem_id, path, scope, kind, state, observed_at, updated, why, wiki_target, text_body FROM memories WHERE state = 'active'"
+        "SELECT mem_id, scope, kind, state FROM memories WHERE state = 'active'"
     } else {
-        "SELECT mem_id, path, scope, kind, state, observed_at, updated, why, wiki_target, text_body FROM memories"
+        "SELECT mem_id, scope, kind, state FROM memories"
     }
     let all_rows = db.query(sql)?
     let vec_cands: Vec<(str, f64)> = []
     for r in all_rows.rows {
         let mid = cell_str(r, 0)
-        let scope = cell_str(r, 2)
-        let kind = cell_str(r, 3)
-        let state = cell_str(r, 4)
-        if !mem_scope_allowed(scope, opts, norm_proj) { continue }
-        if !mem_state_allowed(state, opts) { continue }
-        if kind_filter.len() > 0 && kind != kind_filter { continue }
+        if !mem_scope_allowed(cell_str(r, 1), opts, norm_proj) { continue }
+        if !mem_state_allowed(cell_str(r, 3), opts) { continue }
+        if kind_filter.len() > 0 && cell_str(r, 2) != kind_filter { continue }
         let .Some(d_qvec) = vec_map.lookup(mid) else { continue }
         let cos = qvec_cosine(q_vals.view_of(), q_norm, d_qvec.view_of())
         vec_cands.push((mid.clone(), cos))
-        if !hit_map.contains(mid) {
-            hit_map.insert(mid.clone(), MemorySearchHit {
-                id: mid,
-                path: cell_str(r, 1),
-                scope,
-                kind,
-                state,
-                observed_at: cell_str(r, 5),
-                updated: cell_str(r, 6),
-                wiki_target: cell_str(r, 8),
-                score: 0.0,
-                text: cell_str(r, 9),
-                why: cell_str(r, 7),
-            })
-        }
     }
     vec_cands.sort_by { a, b =>
         if a.1 > b.1 { Ordering.Less }
@@ -167,19 +149,24 @@ pub fn query_mem_db_hybrid_with_vecs(
     let fused = fuse_rrf_rank_mode(lex_ids, vec_top, strict_ids, enforce_strict, opts.min_score, 0.65, opts.top)
     let out: Vec<MemorySearchHit> = Vec.with_capacity(fused.len())
     for item in fused {
-        let .Some(base) = hit_map.lookup(item.0) else { continue }
+        if hit_map.lookup(item.0) is .Some(base) {
+            out.push(MemorySearchHit {
+                id: base.id.clone(), path: base.path.clone(), scope: base.scope.clone(),
+                kind: base.kind.clone(), state: base.state.clone(), observed_at: base.observed_at.clone(),
+                updated: base.updated.clone(), wiki_target: base.wiki_target.clone(),
+                score: item.1, text: base.text.clone(), why: base.why.clone(),
+            })
+            continue
+        }
+        let hp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item.0)]
+        let hr = db.query_params("SELECT mem_id, path, scope, kind, state, observed_at, updated, why, wiki_target, text_body FROM memories WHERE mem_id = ?", hp.view_of())?
+        if hr.len() == 0 { continue }
+        let r = hr.rows[0]
         out.push(MemorySearchHit {
-            id: base.id.clone(),
-            path: base.path.clone(),
-            scope: base.scope.clone(),
-            kind: base.kind.clone(),
-            state: base.state.clone(),
-            observed_at: base.observed_at.clone(),
-            updated: base.updated.clone(),
-            wiki_target: base.wiki_target.clone(),
-            score: item.1,
-            text: base.text.clone(),
-            why: base.why.clone(),
+            id: cell_str(r, 0), path: cell_str(r, 1), scope: cell_str(r, 2),
+            kind: cell_str(r, 3), state: cell_str(r, 4), observed_at: cell_str(r, 5),
+            updated: cell_str(r, 6), wiki_target: cell_str(r, 8),
+            score: item.1, text: cell_str(r, 9), why: cell_str(r, 7),
         })
     }
     out
@@ -257,7 +244,7 @@ pub fn query_wiki_db_hybrid_with_vecs(
 
     let top_cand = std.num.max(opts.top * 10, 64)
     let max_lex = std.num.max(400, top_cand * 40)
-    let (cand_docs, df_map) = fetch_wiki_cand_pool_with_df(mut db, query, n_docs, max_lex)?
+    let (cand_docs, df_map) = fetch_wiki_cand_pool_with_df_opts(mut db, query, n_docs, max_lex, opts)?
     let opts_lex = SearchOptions {
         domain: opts.domain.clone(),
         top: top_cand,
@@ -281,36 +268,15 @@ pub fn query_wiki_db_hybrid_with_vecs(
 
     let qv_i8 = quantize_l2_i8(query_vec)
     let (q_vals, q_norm) = unpack_i8_norm(qv_i8.view_of())
-    let raw_toks = tokenize(query)
-    let doc_rows = db.query("SELECT doc_id, path, title, domain, kind, status, confidence, observed_at, body_verified, body_unverified FROM docs")?
+    let doc_rows = db.query("SELECT doc_id, domain, status FROM docs")?
     let vec_cands: Vec<(str, f64)> = []
     for r in doc_rows.rows {
         let did = cell_str(r, 0)
-        let dom = cell_str(r, 3)
-        let st = cell_str(r, 5)
-        if opts.domain.len() > 0 && dom != opts.domain { continue }
-        if opts.active_only && st != "active" { continue }
+        if opts.domain.len() > 0 && cell_str(r, 1) != opts.domain { continue }
+        if opts.active_only && cell_str(r, 2) != "active" { continue }
         let .Some(d_qvec) = vec_map.lookup(did) else { continue }
         let cos = qvec_cosine(q_vals.view_of(), q_norm, d_qvec.view_of())
         vec_cands.push((did.clone(), cos))
-        if !hit_map.contains(did) {
-            let bv = cell_str(r, 8)
-            let bu = cell_str(r, 9)
-            let snip_src = if bv.trim().len() > 0 { bv } else { bu }
-            hit_map.insert(did.clone(), SearchHit {
-                id: did,
-                title: cell_str(r, 2),
-                path: cell_str(r, 1),
-                domain: dom,
-                kind: cell_str(r, 4),
-                status: st,
-                confidence: cell_str(r, 6),
-                observed_at: cell_str(r, 7),
-                score: 0.0,
-                reasons: [],
-                snippet: best_snippet(snip_src, raw_toks),
-            })
-        }
     }
     vec_cands.sort_by { a, b =>
         if a.1 > b.1 { Ordering.Less }
@@ -323,17 +289,34 @@ pub fn query_wiki_db_hybrid_with_vecs(
 
     let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
     let fused = fuse_rrf_rank_mode(lex_ids, vec_top, strict_ids, enforce_strict, opts.min_score, 0.65, opts.top)
+    let raw_toks = tokenize(query)
     let out: Vec<SearchHit> = Vec.with_capacity(fused.len())
     for item in fused {
-        let .Some(base) = hit_map.lookup(item.0) else { continue }
-        let rs: Vec<str> = []
-        for r in base.reasons { rs.push(r.clone()) }
-        if item.3 > 0 { rs.push("vec-rrf") }
+        if hit_map.lookup(item.0) is .Some(base) {
+            let rs: Vec<str> = []
+            for r in base.reasons { rs.push(r.clone()) }
+            if item.3 > 0 { rs.push("vec-rrf") }
+            out.push(SearchHit {
+                id: base.id.clone(), title: base.title.clone(), path: base.path.clone(),
+                domain: base.domain.clone(), kind: base.kind.clone(), status: base.status.clone(),
+                confidence: base.confidence.clone(), observed_at: base.observed_at.clone(),
+                score: item.1, reasons: rs, snippet: base.snippet.clone(),
+            })
+            continue
+        }
+        let hp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item.0)]
+        let hr = db.query_params("SELECT doc_id, path, title, domain, kind, status, confidence, observed_at, body_verified, body_unverified FROM docs WHERE doc_id = ?", hp.view_of())?
+        if hr.len() == 0 { continue }
+        let r = hr.rows[0]
+        let bv = cell_str(r, 8)
+        let bu = cell_str(r, 9)
+        let snip_src = if bv.trim().len() > 0 { bv } else { bu }
+        let rs: Vec<str> = if item.3 > 0 { ["vec-rrf"] } else { [] }
         out.push(SearchHit {
-            id: base.id.clone(), title: base.title.clone(), path: base.path.clone(),
-            domain: base.domain.clone(), kind: base.kind.clone(), status: base.status.clone(),
-            confidence: base.confidence.clone(), observed_at: base.observed_at.clone(),
-            score: item.1, reasons: rs, snippet: base.snippet.clone(),
+            id: cell_str(r, 0), title: cell_str(r, 2), path: cell_str(r, 1),
+            domain: cell_str(r, 3), kind: cell_str(r, 4), status: cell_str(r, 5),
+            confidence: cell_str(r, 6), observed_at: cell_str(r, 7),
+            score: item.1, reasons: rs, snippet: best_snippet(snip_src, raw_toks),
         })
     }
     out
@@ -405,7 +388,7 @@ pub fn pack_recall_response(
     let truncated = false
     let kept_mems: Vec<MemorySearchHit> = []
     for m in mem_results {
-        let est = m.id.len() + m.scope.len() + m.kind.len() + m.text.len() + m.why.len() + 32
+        let est = std.json.encode(m).len() + 1
         if used + est > budget {
             truncated = true
             break
@@ -415,7 +398,7 @@ pub fn pack_recall_response(
     }
     let kept_wiki: Vec<SearchHit> = []
     for w in wiki_results {
-        let est = w.id.len() + w.path.len() + w.title.len() + w.snippet.len() + 32
+        let est = std.json.encode(w).len() + 1
         if used + est > budget {
             truncated = true
             break

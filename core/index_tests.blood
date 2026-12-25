@@ -131,3 +131,78 @@ test "bsqlite FTS5 handles doc_id swap without ghost rows or losing docs" {
         assert sync_and_search(root, "UniqueZebra", SearchOptions {}, IndexOptions {}).results.len() == 0
     }
 }
+
+priv fn test_read_uv(root: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(join_rel(root, ".cache/kura.sqlite"))?
+    let res = try { read_user_version(mut db)? }
+    bsqlite.Database.close(move db)
+    res?
+}
+
+test "persistent malformed markdown does not bump user_version on repeat syncs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-malformed-uv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let ok_path = join_rel(root, "notes/valid.md")
+        let bad_path = join_rel(root, "notes/broken.md")
+        idx_write(ok_path, "---\nid: valid-doc\ntitle: Valid\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [ok]\n---\n\nValid body.\n")?
+        idx_write(bad_path, "no frontmatter here at all\n")?
+
+        let s1 = sync_index_only(root, IndexOptions {})
+        assert s1.indexed == 1 && s1.deleted == 0
+        let uv1 = test_read_uv(root)?
+
+        // Repeat sync with unchanged malformed file must not bump user_version.
+        let s2 = sync_index_only(root, IndexOptions {})
+        assert s2.indexed == 0 && s2.deleted == 0
+        assert test_read_uv(root)? == uv1
+
+        // Updating the malformed file (still malformed) must not bump user_version either.
+        idx_write(bad_path, "still missing frontmatter with longer content now\n")?
+        let s3 = sync_index_only(root, IndexOptions {})
+        assert s3.indexed == 0 && s3.deleted == 0
+        assert test_read_uv(root)? == uv1
+
+        // Turning a previously valid doc malformed deletes its row and bumps user_version.
+        idx_write(ok_path, "corrupted frontmatter removed\n")?
+        let s4 = sync_index_only(root, IndexOptions {})
+        assert s4.indexed == 0 && s4.deleted == 1
+        assert test_read_uv(root)? > uv1
+    }
+}
+
+test "L2 pre-filter prevents >400 other-domain or superseded docs from evicting matches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-l2-prefilter-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        for i in 0..410 {
+            idx_write(
+                join_rel(root, "markets/d-${i}.md"),
+                "---\nid: other-${i}\ntitle: Other ${i}\nkind: note\ndomain: markets\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [o]\n---\n\nContains sharedterm payload.\n",
+            )?
+            idx_write(
+                join_rel(root, "notes/s-${i}.md"),
+                "---\nid: sup-${i}\ntitle: Superseded ${i}\nkind: note\ndomain: notes\nstatus: superseded\nconfidence: low\nupdated: 2026-12-25\ntags: [m]\n---\n\nContains actterm payload.\n",
+            )?
+        }
+        let s_pre = sync_index_only(root, IndexOptions {})
+        assert s_pre.indexed == 820
+
+        // Insert targets AFTER the 410 distractors so unfiltered rowid-tie truncation would drop them.
+        idx_write(
+            join_rel(root, "systems/winner.md"),
+            "---\nid: target-doc\ntitle: Target Winner\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t]\n---\n\nContains sharedterm payload.\n",
+        )?
+        idx_write(
+            join_rel(root, "notes/active.md"),
+            "---\nid: active-doc\ntitle: Active Winner\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [m]\n---\n\nContains actterm payload.\n",
+        )?
+        let r_dom = sync_and_search(root, "sharedterm", SearchOptions { domain: "systems", top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {})
+        assert r_dom.results.len() == 1 && r_dom.results[0].id == "target-doc"
+        let r_act = sync_and_search(root, "actterm", SearchOptions { domain: "notes", active_only: true, top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {})
+        assert r_act.results.len() == 1 && r_act.results[0].id == "active-doc"
+    }
+}

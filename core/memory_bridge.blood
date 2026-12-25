@@ -45,6 +45,35 @@ pub struct RecallResponse {
     pub truncated: bool,
     pub memories: Vec<MemorySearchHit>,
     pub wiki_hits: Vec<SearchHit>,
+    pub ok: bool = true,
+    pub err: str = "",
+}
+
+pub fn finalize_recall_response(res: RecallResponse, mem_idx: IndexSyncStats, wiki_idx: IndexSyncStats) -> RecallResponse {
+    let errs: Vec<str> = []
+    if mem_idx.mode == "error" {
+        let m = if mem_idx.err.trim().len() > 0 { mem_idx.err.trim() } else { "memory index error" }
+        errs.push("memory: ${m}")
+    }
+    if wiki_idx.mode == "error" {
+        let w = if wiki_idx.err.trim().len() > 0 { wiki_idx.err.trim() } else { "wiki index error" }
+        errs.push("wiki: ${w}")
+    }
+    if errs.len() == 0 {
+        return res.clone()
+    }
+    let joined = std.text.join(errs, "; ")
+    let combined = if res.err.trim().len() > 0 { "${res.err}; ${joined}" } else { joined }
+    RecallResponse {
+        query: res.query.clone(),
+        budget_bytes: res.budget_bytes,
+        used_bytes: res.used_bytes,
+        truncated: res.truncated,
+        memories: res.memories.clone(),
+        wiki_hits: res.wiki_hits.clone(),
+        ok: false,
+        err: combined,
+    }
 }
 
 priv fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
@@ -59,6 +88,15 @@ priv fn promote_err(id: str, path: str, dry_run: bool, msg: str) -> PromoteMemor
     PromoteMemoryResult {
         ok: false, memory_id: id.clone(), wiki_path: path.clone(), wiki_page_id: "",
         wiki_sha256: "", memory_sha256: "", pointer_text: "", dry_run, err: msg.clone(),
+    }
+}
+
+priv fn format_rollback_status(w_path: str, w_rb: Result<(), str>, i_rb: Result<(), str>) -> str {
+    match (w_rb, i_rb) {
+        (.Ok(_), .Ok(_)) => "rolled back ${w_path} and index.md",
+        (.Err(we), .Ok(_)) => "rollback partial (wiki restore failed: ${we})",
+        (.Ok(_), .Err(ie)) => "rollback partial (index.md restore failed: ${ie})",
+        (.Err(we), .Err(ie)) => "rollback failed (wiki: ${we}; index.md: ${ie})",
     }
 }
 
@@ -142,9 +180,7 @@ priv fn promote_memory_inner(
         .Err(msg) => return promote_err(rec.id, wiki_rel, req.dry_run, "wiki io error: ${msg}"),
     }
 
-    let exp_wiki = req.wiki_expected_sha256.trim()
-    let is_create_wiki = exp_wiki.len() == 0 || exp_wiki == "new"
-    let l2_already_written = is_create_wiki && wiki_snap.exists && wiki_snap.sha256 == req_wiki_sha
+    let l2_already_written = wiki_snap.exists && wiki_snap.sha256 == req_wiki_sha
     if l2_already_written {
         let cand_errs = validate_single_page_candidate(root, wiki_rel, req.wiki_content, today_utc_date())
         if cand_errs.len() > 0 {
@@ -177,9 +213,10 @@ priv fn promote_memory_inner(
     let (w_path, w_sha) = if l2_already_written {
         if req.sync_index {
             let sres = sync_index_unlocked(root, false)
-            if !sres.ok {
+            if !sres.ok || !sres.in_sync {
                 let _ = restore_snapshot_if_changed(root, idx_snap)
-                return promote_err(rec.id, wiki_rel, false, "wiki io error: ${sres.err}")
+                let sync_err = if sres.err.trim().len() > 0 { sres.err.trim() } else { "index.md not in sync" }
+                return promote_err(rec.id, wiki_rel, false, "wiki index sync failed: ${sync_err}")
             }
         }
         (wiki_rel.clone(), req_wiki_sha.clone())
@@ -192,7 +229,15 @@ priv fn promote_memory_inner(
             sync_index: req.sync_index,
         })
         match w_out {
-            .Ok { path, new_sha256, .. } => (path, new_sha256),
+            .Ok { path, new_sha256, index_synced, .. } => {
+                if req.sync_index && !index_synced {
+                    let w_rb = restore_snapshot_if_changed(root, wiki_snap)
+                    let i_rb = restore_snapshot_if_changed(root, idx_snap)
+                    let rb_msg = format_rollback_status(path, w_rb, i_rb)
+                    return promote_err(rec.id, path, false, "wiki index sync failed; ${rb_msg}")
+                }
+                (path, new_sha256)
+            },
             .Conflict { path, message, .. } => return promote_err(rec.id, path, false, "wiki conflict: ${message}"),
             .Invalid { path, errors } => return promote_err(rec.id, path, false, "wiki invalid: ${std.text.join(errors, "; ")}"),
             .NotFound { path, message } => return promote_err(rec.id, path, false, "wiki not found: ${message}"),
@@ -231,12 +276,7 @@ priv fn promote_memory_inner(
             }
             let w_rb = restore_snapshot_if_changed(root, wiki_snap)
             let i_rb: Result<(), str> = if req.sync_index { restore_snapshot_if_changed(root, idx_snap) } else { .Ok(()) }
-            let rb_msg = match (w_rb, i_rb) {
-                (.Ok(_), .Ok(_)) => "rolled back ${w_path} and index.md",
-                (.Err(we), .Ok(_)) => "rollback partial (wiki restore failed: ${we})",
-                (.Ok(_), .Err(ie)) => "rollback partial (index.md restore failed: ${ie})",
-                (.Err(we), .Err(ie)) => "rollback failed (wiki: ${we}; index.md: ${ie})",
-            }
+            let rb_msg = format_rollback_status(w_path, w_rb, i_rb)
             promote_err(rec.id, w_path, false, "${l1_err}; ${rb_msg}")
         },
     }
@@ -272,6 +312,20 @@ pub fn promote_memory(root: str, req: PromoteMemoryRequest) -> PromoteMemoryResu
 }
 
 pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    if req.project.trim().len() > 0 {
+        if normalize_project_key(req.project) is .Err(msg) {
+            return RecallResponse {
+                query: req.query.clone(),
+                budget_bytes: req.budget_bytes,
+                used_bytes: 0,
+                truncated: false,
+                memories: [],
+                wiki_hits: [],
+                ok: false,
+                err: msg,
+            }
+        }
+    }
     let eff_mode = match parse_search_mode(req.mode) {
         .Ok(m) => m,
         .Err(_) => SearchMode.Strict,
@@ -294,7 +348,11 @@ pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { s
         mode: mode_str,
     }, IndexOptions {})
 
-    pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
+    finalize_recall_response(
+        pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
+        mem_resp.index,
+        wiki_resp.index,
+    )
 }
 
 priv fn load_wiki_status_by_id(root: str) -> Map<str, str> needs { std.sys.Fs } {

@@ -74,6 +74,24 @@ pub fn is_loopback_u32(addr: u32) -> bool {
     (addr >> 24) == 127u32
 }
 
+pub fn is_allowed_localhost_host(host: str) -> bool {
+    let low = kura_core.ascii_lower(host.trim())
+    let rest = if low.starts_with("localhost") || low.starts_with("127.0.0.1") {
+        low[9..low.len()].clone()
+    } else if low.starts_with("[::1]") {
+        low[5..low.len()].clone()
+    } else {
+        return false
+    }
+    if rest.len() == 0 { return true }
+    if !rest.starts_with(":") || rest.len() == 1 { return false }
+    let pb: [u8] = rest[1..rest.len()]
+    for ch in pb {
+        if !kura_core.is_ascii_digit(ch) { return false }
+    }
+    true
+}
+
 pub fn is_allowed_localhost_origin(origin: str) -> bool {
     let low = kura_core.ascii_lower(origin.trim())
     let rest = if low.starts_with("http://") {
@@ -83,22 +101,8 @@ pub fn is_allowed_localhost_origin(origin: str) -> bool {
     } else {
         return false
     }
-    let host_part = if rest.starts_with("localhost") {
-        rest[9..rest.len()].clone()
-    } else if rest.starts_with("127.0.0.1") {
-        rest[9..rest.len()].clone()
-    } else if rest.starts_with("[::1]") {
-        rest[5..rest.len()].clone()
-    } else {
-        return false
-    }
-    if host_part.len() == 0 { return true }
-    if !host_part.starts_with(":") || host_part.len() == 1 { return false }
-    let pb: [u8] = host_part[1..host_part.len()]
-    for ch in pb {
-        if !kura_core.is_ascii_digit(ch) { return false }
-    }
-    true
+    if rest.len() == 0 || rest.trim().len() != rest.len() { return false }
+    is_allowed_localhost_host(rest)
 }
 
 priv fn json_raw_resp(status: u16, move body: str) -> http.Response {
@@ -118,6 +122,11 @@ priv fn check_http_guard(req: http.Request, token: str) -> Option<http.Response>
             return .Some(json_err_resp(401u16, "unauthorized").with_header("WWW-Authenticate", "Bearer"))
         }
         return .None
+    }
+    if req.header("Host") is .Some(host) {
+        if !is_allowed_localhost_host(host) {
+            return .Some(json_err_resp(403u16, "host not allowed"))
+        }
     }
     if req.header("Origin") is .Some(orig) {
         if !is_allowed_localhost_origin(orig) {
