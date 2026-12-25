@@ -435,7 +435,11 @@ pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str,
         active_only: req.active_only_wiki,
         mode: mode_str,
     }, IndexOptions {}, query_vec)
-    pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
+    finalize_recall_response(
+        pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
+        mem_resp.index,
+        wiki_resp.index,
+    )
 }
 
 pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {

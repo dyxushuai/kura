@@ -417,6 +417,11 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
 
 pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core.MemorySearchOptions, query_vec: [f64]) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
     let as_of_days = kura_core.today_utc_date().to_epoch_days()
+    if opts.project.trim().len() > 0 {
+        if kura_core.normalize_project_key(opts.project) is .Err(msg) {
+            return kura_core.MemorySearchResponse { query: query.clone(), index: kura_core.IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg }, results: [] }
+        }
+    }
     if kura_core.has_symlink_component(c.root, ".cache") || kura_core.has_symlink_component(c.root, ".cache/kura-memory.sqlite") {
         c.invalidate_l1()
         return kura_core.search_memories_hybrid(c.root, query, opts, kura_core.IndexOptions {}, query_vec)
@@ -481,5 +486,5 @@ pub fn KuraHttpCache.recall(c: KuraHttpCache, req: kura_core.RecallRequest, quer
         active_only: req.active_only_wiki,
         mode: mode_str,
     }, kura_core.IndexOptions {}, query_vec)
-    kura_core.pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
+    kura_core.finalize_recall_response(kura_core.pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results), mem_resp.index, wiki_resp.index)
 }

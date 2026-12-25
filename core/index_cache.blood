@@ -236,6 +236,11 @@ pub fn KuraSessionCache.search_memory(mut c: KuraSessionCache, query: str, opts:
 }
 
 pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, opts: MemorySearchOptions, query_vec: [f64]) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    if opts.project.trim().len() > 0 {
+        if normalize_project_key(opts.project) is .Err(msg) {
+            return MemorySearchResponse { query: query.clone(), index: IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg }, results: [] }
+        }
+    }
     let as_of_days = today_utc_date().to_epoch_days()
     let db_path = join_rel(join_rel(c.root, ".cache"), "kura-memory.sqlite")
     if has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura-memory.sqlite") {
@@ -340,5 +345,9 @@ pub fn KuraSessionCache.recall_vec(mut c: KuraSessionCache, req: RecallRequest, 
         active_only: req.active_only_wiki,
         mode: mode_str,
     }, IndexOptions {}, query_vec)
-    pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results)
+    finalize_recall_response(
+        pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
+        mem_resp.index,
+        wiki_resp.index,
+    )
 }
