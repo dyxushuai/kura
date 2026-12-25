@@ -1,0 +1,358 @@
+/// Stdio MCP (JSON-RPC 2.0) dispatcher reusing pkg/jsonrpc and typed std.Json payloads.
+namespace kura_core
+
+@derive(std.Json)
+priv struct McpTextContent {
+    r#type: str = "text",
+    text: str,
+}
+
+@derive(std.Json)
+priv struct McpToolResult {
+    content: Vec<McpTextContent>,
+    isError: bool,
+}
+
+@derive(std.Json)
+priv struct ToolCallParams {
+    name: str,
+    arguments: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SearchArgs {
+    query: str,
+    domain: Option<str> = .None,
+    top: Option<u64> = .None,
+    min_score: Option<f64> = .None,
+    active_only: Option<bool> = .None,
+    rebuild: Option<bool> = .None,
+    no_cache: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct ReadArgs {
+    target: str,
+}
+
+@derive(std.Json)
+priv struct WriteArgs {
+    path: str,
+    content: str,
+    expected_sha256: Option<str> = .None,
+    dry_run: Option<bool> = .None,
+    sync_index: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct InboxArgs {
+    slug: str,
+    content: str,
+    agent: Option<str> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct ValidateArgs {
+    strict_graph: Option<bool> = .None,
+    stale_days: Option<i64> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct SyncIndexArgs {
+    rebuild: Option<bool> = .None,
+    no_cache: Option<bool> = .None,
+    optimize: Option<bool> = .None,
+    check_index_md: Option<bool> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct MaintainArgs {
+    stale_days: Option<i64> = .None,
+    inbox_warn_days: Option<i64> = .None,
+    optimize: Option<bool> = .None,
+    rebuild: Option<bool> = .None,
+    no_cache: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct ReadPayload {
+    ok: bool,
+    err: str,
+    path: str,
+    id: str,
+    title: str,
+    kind: str,
+    domain: str,
+    status: str,
+    confidence: str,
+    observed_at: str,
+    updated: str,
+    sha256: str,
+    bytes_len: u64,
+    lines: u64,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct WriteOkPayload {
+    status: str,
+    path: str,
+    old_sha256: str,
+    new_sha256: str,
+    bytes_written: u64,
+    index_synced: bool,
+    diff: str,
+}
+
+@derive(std.Json)
+priv struct WriteConflictPayload {
+    status: str,
+    path: str,
+    expected_sha256: str,
+    current_sha256: str,
+    message: str,
+    diff: str,
+}
+
+@derive(std.Json)
+priv struct WriteErrPayload {
+    status: str,
+    path: str,
+    errors: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct InboxPayload {
+    ok: bool,
+    path: str,
+    sha256: str,
+    bytes_written: u64,
+    err: str,
+}
+
+@derive(std.Json)
+priv struct ValidatePayload {
+    ok: bool,
+    pages: u64,
+    domain_pages: u64,
+    links: u64,
+    log_entries: u64,
+    manifests_ok: u64,
+    inbound_connected: u64,
+    secret_hits: u64,
+    stale_warnings: u64,
+    errors: Vec<str>,
+    warnings: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct SyncPayload {
+    fts5: IndexSyncStats,
+    index_md_ok: bool,
+    index_md_in_sync: bool,
+    index_md_pages: u64,
+    index_md_diff: str,
+}
+
+priv fn tool_json(text: str, is_error: bool) -> str {
+    std.json.encode(McpToolResult {
+        content: [McpTextContent { text: text.clone() }],
+        isError: is_error,
+    })
+}
+
+priv fn json_raw_field(obj_json: str, key: str) -> Option<str> {
+    let pull = std.json.Pull.with_surrogates(obj_json, .Reject)
+    if (try pull.enter_object()) is .Err(_) { return .None }
+    loop {
+        let next_k: Option<[u8]> = match (try { pull.next_field_key()? }) {
+            .Ok(k) => k,
+            .Err(_) => return .None,
+        }
+        let .Some(kb) = next_k else { return .None }
+        let kstr = std.text.from_utf8_slice(kb) ?? ""
+        if kstr == key {
+            let raw_res = try { pull.read_raw()? }
+            return match raw_res {
+                .Ok(rb) => .Some(std.text.from_utf8_slice(rb) ?? ""),
+                .Err(_) => .None,
+            }
+        }
+        if (try pull.skip_value()) is .Err(_) { return .None }
+    }
+}
+
+priv fn json_str_field(obj_json: str, key: str) -> Option<str> {
+    let raw = json_raw_field(obj_json, key) ?? ""
+    if raw.len() == 0 { return .None }
+    match (try { std.json.decode<str>(raw)? }) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn tools_list_json() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tools\":[")
+    out.push_str("{\"name\":\"wiki_search\",\"description\":\"Hybrid SQLite FTS5 + BM25+ search across wiki pages (wallets, aliases, event_date, CJK/ASCII).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"active_only\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}},")
+    out.push_str("{\"name\":\"wiki_read\",\"description\":\"Read a wiki page by id or relative path and return its content, metadata, and exact SHA-256 for CAS writes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}},")
+    out.push_str("{\"name\":\"wiki_write\",\"description\":\"Atomically create or update a wiki page using CAS optimistic locking (expected_sha256) with advisory flock, pre-publish validation, and deterministic index.md sync. Returns unified diff on conflict.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}},")
+    out.push_str("{\"name\":\"wiki_inbox_drop\",\"description\":\"Write a collision-free timestamped staging note into inbox/.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}},\"required\":[\"slug\",\"content\"]}},")
+    out.push_str("{\"name\":\"wiki_validate\",\"description\":\"Validate schema, bi-temporal dates, active-wallet uniqueness, manifests, links, log.md, atomicity, and secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"strict_graph\":{\"type\":\"boolean\"},\"stale_days\":{\"type\":\"integer\"}}}},")
+    out.push_str("{\"name\":\"wiki_sync_index\",\"description\":\"Incrementally sync/optimize the bsqlite FTS5 index and optionally verify or regenerate index.md.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"optimize\":{\"type\":\"boolean\"},\"check_index_md\":{\"type\":\"boolean\"}}}},")
+    out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance (validation, FTS5 sync, inbox backlog, unlinked mentions, superseded links, unreferenced sources, scaling health).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"}}}}")
+    out.push_str("]}")
+    out.to_str() ?? "{\"tools\":[]}"
+}
+
+priv fn dispatch_tool_call(root: str, name: str, args_json: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    match name {
+        "wiki_search" => {
+            let .Ok(args) = (try { std.json.decode<SearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_search arguments")) }
+            let opts = SearchOptions {
+                domain: args.domain ?? "",
+                top: args.top ?? 5,
+                min_score: args.min_score ?? 1.2,
+                active_only: args.active_only ?? false,
+            }
+            let resp = sync_and_search(root, args.query, opts, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: false })
+            .Ok(tool_json(std.json.encode(resp), false))
+        },
+        "wiki_read" => {
+            let .Ok(args) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
+            let r = read_page(root, args.target)
+            let p = ReadPayload {
+                ok: r.ok, err: r.err, path: r.path, id: r.id, title: r.title, kind: r.kind,
+                domain: r.domain, status: r.status, confidence: r.confidence, observed_at: r.observed_at,
+                updated: r.updated, sha256: r.sha256, bytes_len: r.bytes_len, lines: r.lines, content: r.content,
+            }
+            .Ok(tool_json(std.json.encode(p), !r.ok))
+        },
+        "wiki_write" => {
+            let .Ok(args) = (try { std.json.decode<WriteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_write arguments")) }
+            let out = write_page_cas(root, WriteRequest {
+                path: args.path,
+                content: args.content,
+                expected_sha256: args.expected_sha256 ?? "",
+                dry_run: args.dry_run ?? false,
+                sync_index: args.sync_index ?? true,
+            })
+            match out {
+                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } => {
+                    .Ok(tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }), false))
+                },
+                .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => {
+                    .Ok(tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true))
+                },
+                .Invalid { path, errors } => {
+                    .Ok(tool_json(std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true))
+                },
+                .NotFound { path, message } => {
+                    .Ok(tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true))
+                },
+                .IoError { path, message } => {
+                    .Ok(tool_json(std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true))
+                },
+            }
+        },
+        "wiki_inbox_drop" => {
+            let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
+            let res = inbox_drop(root, InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "agent" })
+            .Ok(tool_json(std.json.encode(InboxPayload { ok: res.ok, path: res.path, sha256: res.sha256, bytes_written: res.bytes_written, err: res.err }), !res.ok))
+        },
+        "wiki_validate" => {
+            let .Ok(args) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
+            let rep = validate_wiki(root, ValidateOptions { strict_graph: args.strict_graph ?? true, stale_days: args.stale_days ?? 90 })
+            let p = ValidatePayload {
+                ok: rep.ok, pages: rep.pages, domain_pages: rep.domain_pages, links: rep.links,
+                log_entries: rep.log_entries, manifests_ok: rep.manifests_ok, inbound_connected: rep.inbound_connected,
+                secret_hits: rep.secret_hits, stale_warnings: rep.stale_warnings, errors: rep.errors, warnings: rep.warnings,
+            }
+            .Ok(tool_json(std.json.encode(p), !rep.ok))
+        },
+        "wiki_sync_index" => {
+            let .Ok(args) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
+            let fts = sync_index_only(root, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: args.optimize ?? false })
+            let idx = sync_index(root, args.check_index_md ?? true)
+            .Ok(tool_json(std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), !idx.ok))
+        },
+        "wiki_maintain" => {
+            let .Ok(args) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
+            let rep = run_maintain(root, MaintainOptions {
+                stale_days: args.stale_days ?? 90,
+                inbox_warn_days: args.inbox_warn_days ?? 7,
+                optimize: args.optimize ?? false,
+                rebuild: args.rebuild ?? false,
+                in_memory: args.no_cache ?? false,
+            })
+            .Ok(tool_json(std.json.encode(rep), !rep.ok))
+        },
+        _ => .Err(jsonrpc.RpcError.method_not_found_name(name)),
+    }
+}
+
+priv fn encode_resp_ok(id: jsonrpc.Id, raw_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_result_raw_into(id, raw_json, mut out)) is .Err(_) {
+        let eout = std.bytes.Bytes.new()
+        jsonrpc.encode_error_into(id, jsonrpc.RpcError.internal_error("failed to encode response"), mut eout)
+        return eout.to_str() ?? ""
+    }
+    out.to_str() ?? ""
+}
+
+priv fn encode_resp_err(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, err, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match req.method {
+        "initialize" => {
+            let requested = json_str_field(req.params ?? "", "protocolVersion") ?? "2025-06-18"
+            let negotiated = match requested {
+                "2024-11-05" => "2024-11-05",
+                "2025-03-26" => "2025-03-26",
+                "2025-06-18" => "2025-06-18",
+                "2025-11-25" => "2025-11-25",
+                _ => "2025-06-18",
+            }
+            encode_resp_ok(req.id, "{\"protocolVersion\":\"${negotiated}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kura\",\"version\":\"0.1.0\"}}")
+        },
+        "ping" => encode_resp_ok(req.id, "{}"),
+        "tools/list" => encode_resp_ok(req.id, tools_list_json()),
+        "tools/call" => {
+            let params_json = req.params ?? ""
+            let .Some(tname) = json_str_field(params_json, "name") else {
+                return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
+            }
+            let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
+            let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
+            match dispatch_tool_call(root, tname, args_json) {
+                .Ok(raw) => encode_resp_ok(req.id, raw),
+                .Err(e) => encode_resp_err(req.id, e),
+            }
+        },
+        _ => encode_resp_err(req.id, jsonrpc.RpcError.method_not_found_name(req.method)),
+    }
+}
+
+/// Process one newline-delimited JSON-RPC 2.0 line for MCP stdio transport.
+/// Returns `.None` for notifications (no response should be emitted).
+pub fn handle_mcp_line(root: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 { return .None }
+    let parsed = try { jsonrpc.parse_incoming_bytes(trimmed)? }
+    let .Ok(incoming) = parsed else {
+        return .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error()))
+    }
+    match incoming {
+        .Single { item } => match item {
+            .Request { request } => .Some(handle_request(root, request)),
+            .Notification { .. } => .None,
+            .Invalid { id, error } => .Some(encode_resp_err(id, error)),
+        },
+        .Batch { .. } => .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"))),
+    }
+}

@@ -1,0 +1,136 @@
+/// Source manifest SHA-256 verification and append-only log.md validation.
+namespace kura_core
+
+pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let src_root = join_rel(root, "sources")
+    if !fs_exists(src_root) { return 0 }
+    let manifests_ok: u64 = 0
+    let all_src: Vec<str> = []
+    walk_files_rel(root, "sources", mut all_src)
+    for rel in all_src {
+        if rel.ends_with(".json") {
+            let abs = join_rel(root, rel)
+            let bytes = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => { errors.push("${rel}: unreadable JSON"); continue } }
+            if !is_valid_json_bytes(bytes.view_of()) {
+                errors.push("${rel}: invalid JSON")
+            }
+        }
+    }
+    let dirs = try { std.sys.Fs.list(src_root)? } catch { std.sys.IoError { .. } => [] }
+    for d in dirs {
+        if !(d.kind is .Dir) { continue }
+        let sub_rel = join_rel("sources", d.name)
+        let sub_files: Vec<str> = []
+        walk_files_rel(root, sub_rel, mut sub_files)
+        let payloads: Set<str> = Set.new()
+        let prefix = "${sub_rel}/"
+        for f in sub_files {
+            if f.starts_with(prefix) {
+                let inner = f[prefix.len()..f.len()].clone()
+                if inner != "MANIFEST.sha256" { payloads.insert(inner) }
+            }
+        }
+        if payloads.len() == 0 { continue }
+        let m_rel = join_rel(sub_rel, "MANIFEST.sha256")
+        let m_abs = join_rel(root, m_rel)
+        if !fs_exists(m_abs) {
+            errors.push("${sub_rel}: missing MANIFEST.sha256")
+            continue
+        }
+        let m_text = try { std.sys.Fs.read_text(m_abs)? } catch {
+            std.sys.IoError { .. } => { errors.push("${m_rel}: unreadable manifest"); continue },
+            std.Malformed { .. } => { errors.push("${m_rel}: invalid UTF-8 in manifest"); continue },
+        }
+        let recorded: Map<str, str> = Map.new()
+        let bad = false
+        let line_no: u64 = 0
+        for raw_line in m_text.lines() {
+            line_no += 1
+            let line = raw_line.trim()
+            if line.len() == 0 { continue }
+            if line.len() < 67 || line[64..66] != "  " {
+                errors.push("${m_rel}:${line_no}: malformed sha256 line")
+                bad = true
+                continue
+            }
+            let digest = line[0..64].clone()
+            let fname = line[66..line.len()].trim()
+            if !is_valid_sha256_hex(digest) {
+                errors.push("${m_rel}:${line_no}: invalid sha256 digest")
+                bad = true
+                continue
+            }
+            if recorded.contains(fname) {
+                errors.push("${m_rel}:${line_no}: duplicate manifest entry '${fname}'")
+                bad = true
+                continue
+            }
+            recorded.insert(fname, digest)
+        }
+        for name in payloads.items_view() {
+            if !recorded.contains(name) {
+                errors.push("${m_rel}: unrecorded file '${name}'")
+                bad = true
+            }
+        }
+        for name in recorded.keys_view() {
+            let .Some(norm_inner) = normalize_rel_inside(sub_rel, name) else {
+                errors.push("${m_rel}: path escapes subdir '${name}'")
+                bad = true
+                continue
+            }
+            let target_abs = join_rel(root, norm_inner)
+            if !fs_exists(target_abs) {
+                errors.push("${m_rel}: missing listed file '${name}'")
+                bad = true
+                continue
+            }
+            let fbytes = try { std.sys.Fs.read(target_abs)? } catch { std.sys.IoError { .. } => { bad = true; continue } }
+            let got = sha256_hex(fbytes.view_of())
+            let exp = recorded.get(name) ?? ""
+            if got != exp {
+                errors.push("${m_rel}: sha256 mismatch for '${name}'")
+                bad = true
+            }
+        }
+        if !bad { manifests_ok += 1 }
+    }
+    manifests_ok
+}
+
+pub fn validate_log(root: str, max_allowed_days: i64, mut errors: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let abs = join_rel(root, "log.md")
+    if !fs_exists(abs) {
+        errors.push("missing required file: log.md")
+        return 0
+    }
+    let text = try { std.sys.Fs.read_text(abs)? } catch {
+        std.sys.IoError { .. } => { errors.push("log.md: unreadable"); return 0 },
+        std.Malformed { .. } => { errors.push("log.md: invalid UTF-8"); return 0 },
+    }
+    let cleaned = strip_code_and_comments(text)
+    let count: u64 = 0
+    let line_no: u64 = 0
+    for line in cleaned.lines() {
+        line_no += 1
+        let t = line.trim()
+        if !t.starts_with("## ") { continue }
+        let .Some(ds) = is_valid_log_heading(t) else {
+            errors.push("log.md:${line_no}: malformed log heading '${t}'")
+            continue
+        }
+        let .Some(parsed) = validate_iso_date(ds) else {
+            errors.push("log.md:${line_no}: invalid log entry date '${ds}'")
+            continue
+        }
+        if parsed.to_epoch_days() > max_allowed_days {
+            errors.push("log.md:${line_no}: future log entry date '${ds}'")
+            continue
+        }
+        count += 1
+    }
+    if count == 0 && errors.len() == 0 {
+        errors.push("log.md: must contain at least one valid log entry heading")
+    }
+    count
+}

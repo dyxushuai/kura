@@ -1,0 +1,68 @@
+# kura
+
+Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine and stdio MCP server.
+
+`kura` operates on any Markdown wiki directory containing `index.md`, `log.md`, `sources/`, and atomic domain pages (`markets/`, `systems/`, `ops/`, `notes/`). It keeps the engine completely decoupled from your personal knowledge repository.
+
+## Features
+
+- **CAS optimistic locking (`wiki_write`)**: requires `expected_sha256` on updates (`""` or `"new"` for creates), serializes writes under an exclusive advisory `flock` (`.cache/kura-write.lock`), validates frontmatter/secrets/global uniqueness (including duplicate `wallets` across `active` `entity` pages) before touching disk, and returns a unified diff (`pkg/diff`) on conflict.
+- **Collision-free staging (`wiki_inbox_drop`)**: writes `inbox/<YYYYMMDD-HHMMSS>-<agent>-<slug>.md` with `O_CREAT|O_EXCL` and suffix retries (`-2`, `-3`, ...).
+- **Deterministic catalog generation (`sync-index`)**: regenerates `index.md` from domain frontmatter sorted by `(domain, kind, id)`.
+- **Incremental `bsqlite` FTS5 hybrid search (`wiki_search`)**: WAL-backed `.cache/kura.sqlite` with mtime/size incremental sync, read-only `:memory:` fallback, Lucene-smoothed IDF from `term_df`, BM25+, and verified vs `## 尚未验证` section weighting.
+- **Stdio MCP server (`mcp`)**: newline-delimited JSON-RPC 2.0 via `pkg/jsonrpc`, supporting MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, normalizing omitted/`null` arguments to `{}`, and exposing 7 tools:
+  - `wiki_search`
+  - `wiki_read`
+  - `wiki_write`
+  - `wiki_inbox_drop`
+  - `wiki_validate`
+  - `wiki_sync_index`
+  - `wiki_maintain`
+
+## Build, lint, test, and install
+
+Requires Blood `0.0.22` (`~/.blood/bin/blood`):
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood check --all-errors
+blood lint core/ app/
+blood test
+blood build kura_cli.main -o ./kura
+install -m 0755 ./kura ~/.local/bin/kura
+```
+
+All dependencies (`bsqlite`, `jsonrpc`, `diff`) are pinned in `package.lock`. `diff` declares `allow_ffi`/`allow_callbacks` strictly for its optional C-ABI export metadata (0 C sources, 0 linked libraries).
+
+## Root resolution and CLI
+
+`kura` resolves the wiki root in order: `--root DIR`, `$KURA_ROOT`, `$WIKI_ROOT`, then `.`.
+
+```sh
+kura --version
+kura validate --root /path/to/wiki --strict-graph
+kura maintain --root /path/to/wiki --optimize
+kura search "keyword" --root /path/to/wiki --json
+kura read page-id --root /path/to/wiki --json
+kura mcp --root /path/to/wiki
+```
+
+## End-to-end tests
+
+```sh
+python3 scripts/run_e2e.py -v
+python3 scripts/run_e2e.py --parity-root /path/to/wiki -v
+```
+
+The default suite runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies 22-query retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json` and `scripts/query_wiki.py`.
+
+## Magpie MCP registration
+
+```sh
+magpie library mcp add wiki "$HOME/.local/bin/kura" agents=agy,claude,codex --local -- mcp --root /path/to/wiki
+```
+
+## Current limits
+
+- `bsqlite` FTS5 does not support `OR` in `MATCH`, so multi-term candidate discovery issues one quoted single-term `MATCH` per unique token.
+- When `bsqlite` cannot execute FTS5 `'merge'` or `PRAGMA wal_checkpoint(TRUNCATE)` over SQL, `kura` reports `optimized=false` instead of masking the failure.

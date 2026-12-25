@@ -1,0 +1,136 @@
+namespace kura_core
+
+priv fn write_fixture_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn write_valid_manifest(dir: str, rel_file: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fpath = join_rel(dir, rel_file)
+    write_fixture_file(fpath, content)?
+    let digest = sha256_hex(content)
+    write_fixture_file(join_rel(dir, "MANIFEST.sha256"), "${digest}  ${rel_file}\n")?
+}
+
+priv fn seed_clean_wiki(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_valid_manifest(join_rel(root, "sources/sample"), "raw.json", "{}\n")?
+    write_fixture_file(
+        join_rel(root, "index.md"),
+        "---\nid: index\ntitle: Fixture index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n- [Sample](markets/entities/sample-entity.md)\n- [Case](markets/cases/sample-case.md)\n",
+    )?
+    write_fixture_file(
+        join_rel(root, "log.md"),
+        "# Wiki log\n\n## [2026-12-25] ingest | sample fixture\n\n- Seeded fixture.\n",
+    )?
+    write_fixture_file(
+        join_rel(root, "markets/entities/sample-entity.md"),
+        "---\nid: sample-entity\ntitle: Sample entity\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket, sample]\naliases: [SampleAlias]\nwallets:\n  - 0x1111111111111111111111111111111111111111\nsources:\n  - sources/sample/raw.json\n---\n\n<!-- [ignored](missing.md) -->\nSee [case](../cases/sample-case.md) and [raw](../../sources/sample/raw.json \"raw title\").\n",
+    )?
+    write_fixture_file(
+        join_rel(root, "markets/cases/sample-case.md"),
+        "---\nid: sample-case\ntitle: Sample case\nkind: case\ndomain: markets\nstatus: active\nconfidence: medium\nevent_date: 2026-12-24\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket, case]\naliases: [CaseAlias]\nsources:\n  - sources/sample/raw.json\n---\n\nInvolves [[sample-entity]].\n",
+    )?
+}
+
+priv fn has_err(rep: ValidateReport, needle: str) -> bool {
+    for e in rep.errors {
+        if e.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn test_opts() -> ValidateOptions {
+    ValidateOptions { as_of: validate_iso_date("2026-12-25") }
+}
+
+priv fn test_as_of() -> IsoDate {
+    let .Some(d) = validate_iso_date("2026-12-25") else { return IsoDate { year: 2026, month: 12u32, day: 25u32 } }
+    d
+}
+
+test "validate clean MemFs fixture passes with zero errors and warnings" {
+    provide { std.sys.MemFs } {
+        seed_clean_wiki("w")?
+        let rep = validate_wiki_at("w", test_opts(), test_as_of())
+        assert rep.ok
+        assert rep.errors.len() == 0
+        assert rep.warnings.len() == 0
+        assert rep.pages == 3
+        assert rep.manifests_ok == 1
+        assert rep.inbound_connected == 2
+    }
+}
+
+test "validate rejects duplicate active wallets across entities" {
+    provide { std.sys.MemFs } {
+        seed_clean_wiki("w")?
+        write_fixture_file(
+            "w/markets/entities/second-entity.md",
+            "---\nid: second-entity\ntitle: Second\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [sample]\nwallets:\n  - 0x1111111111111111111111111111111111111111\nsources:\n  - sources/sample/raw.json\n---\n\nSee [[sample-entity]].\n",
+        )?
+        let rep = validate_wiki_at("w", test_opts(), test_as_of())
+        assert !rep.ok
+        assert has_err(rep, "duplicate active wallet")
+    }
+}
+
+test "validate rejects schema, date order, alias, link, orphan, manifest, log, and secret faults" {
+    provide { std.sys.MemFs } {
+        // Missing title
+        seed_clean_wiki("m1")?
+        let e1 = std.sys.Fs.read_text("m1/markets/entities/sample-entity.md")?
+        write_fixture_file("m1/markets/entities/sample-entity.md", e1.replace("title: Sample entity\n", ""))?
+        assert has_err(validate_wiki_at("m1", test_opts(), test_as_of()), "frontmatter key 'title'")
+
+        // observed_at after updated
+        seed_clean_wiki("m2")?
+        let e2 = std.sys.Fs.read_text("m2/markets/entities/sample-entity.md")?
+        write_fixture_file("m2/markets/entities/sample-entity.md", e2.replace("observed_at: 2026-12-25", "observed_at: 2026-12-26"))?
+        assert has_err(validate_wiki_at("m2", test_opts(), test_as_of()), "is after updated")
+
+        // Duplicate alias (case-insensitive)
+        seed_clean_wiki("m3")?
+        let c3 = std.sys.Fs.read_text("m3/markets/cases/sample-case.md")?
+        write_fixture_file("m3/markets/cases/sample-case.md", c3.replace("aliases: [CaseAlias]", "aliases: [samplealias]"))?
+        assert has_err(validate_wiki_at("m3", test_opts(), test_as_of()), "duplicate alias")
+
+        // Broken wikilink
+        seed_clean_wiki("m4")?
+        let e4 = std.sys.Fs.read_text("m4/markets/entities/sample-entity.md")?
+        write_fixture_file("m4/markets/entities/sample-entity.md", "${e4}\nSee [[missing-page]].\n")?
+        assert has_err(validate_wiki_at("m4", test_opts(), test_as_of()), "broken wikilink")
+
+        // Orphan page + non-kebab filename
+        seed_clean_wiki("m5")?
+        write_fixture_file(
+            "m5/markets/entities/Bad_Name.md",
+            "---\nid: Bad_Name\ntitle: Bad\nkind: entity\ndomain: markets\nstatus: draft\nconfidence: low\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [bad]\n---\n\nSee [[sample-entity]].\n",
+        )?
+        let r5 = validate_wiki_at("m5", test_opts(), test_as_of())
+        assert has_err(r5, "kebab-case")
+        assert has_err(r5, "orphan page")
+
+        // Tampered source manifest
+        seed_clean_wiki("m6")?
+        write_fixture_file("m6/sources/sample/raw.json", "{\"tampered\": true}\n")?
+        assert has_err(validate_wiki_at("m6", test_opts(), test_as_of()), "sha256 mismatch")
+
+        // Future log date
+        seed_clean_wiki("m7")?
+        write_fixture_file("m7/log.md", "# Log\n\n## [2099-01-01] lint | future\n\n- Bad.\n")?
+        assert has_err(validate_wiki_at("m7", test_opts(), test_as_of()), "future log entry date")
+
+        // Runtime-assembled secret token (keeps this test file clean for repo secret scanner)
+        seed_clean_wiki("m8")?
+        let leak = "PRIVATE_"
+        leak.push("KEY=0x")
+        for _ in 0..64 { leak.push("f") }
+        write_fixture_file("m8/inbox/leak.txt", "${leak}\n")?
+        assert has_err(validate_wiki_at("m8", test_opts(), test_as_of()), "evm_private_key_assignment")
+    }
+}

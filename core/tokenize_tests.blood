@@ -1,0 +1,45 @@
+namespace kura_core
+
+test "tokenize splits CJK stopwords and folds temperature units" {
+    let toks = tokenize("松风的位 12°C")
+    assert !toks.contains("木的")
+    assert !toks.contains("的位")
+    assert toks.contains("松风")
+    assert toks.contains("12c")
+    assert !toks.contains("c")
+}
+
+test "tokenize normalizes thousands commas, handles, and hex prefixes" {
+    let toks = tokenize("12,345 fills @sample_handle 0xabcdef1234567890abcdef1234567890abcdef12")
+    assert toks.contains("12345")
+    assert toks.contains("@sample_handle")
+    assert toks.contains("sample_handle")
+    assert toks.contains("0xabcdef12345678")
+    assert toks.contains("0xabcdef1234567890abcdef1234567890abcdef12")
+}
+
+test "split_verified_body separates unverified gaps until next heading" {
+    let body = "# Title\n\nVerified claim.\n\n## 尚未验证\n\n- Pending EOA.\n\n## 后记\n\nBack to verified.\n"
+    let (ver, unver) = split_verified_body(body)
+    assert ver.contains("Verified claim.")
+    assert ver.contains("Back to verified.")
+    assert !ver.contains("Pending EOA.")
+    assert unver.contains("Pending EOA.")
+    assert !unver.contains("Back to verified.")
+}
+
+test "extract_concepts extracts ASCII and CJK segments" {
+    let cs = extract_concepts("polymarket 杭州的 12°C 盘口")
+    assert cs.len() == 4
+    assert cs[0].label == "polymarket"
+    assert cs[1].label == "杭州"
+    assert cs[2].label == "12c"
+    assert cs[3].label == "盘口"
+}
+
+test "is_high_signal_token rejects single ASCII and single CJK chars" {
+    assert !is_high_signal_token("a")
+    assert !is_high_signal_token("杉")
+    assert is_high_signal_token("松风")
+    assert is_high_signal_token("eoa")
+}

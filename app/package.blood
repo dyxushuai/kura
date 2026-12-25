@@ -1,0 +1,10 @@
+Package {
+    name: "kura"
+    src: "."
+    entry: "kura_cli.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "kura_core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

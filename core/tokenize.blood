@@ -1,0 +1,325 @@
+/// Text normalization, fenced-code stripping, section splitting, and CJK/ASCII tokenizer.
+namespace kura_core
+
+pub struct Concept {
+    pub label: str,
+    pub alts: Vec<str>,
+}
+
+priv fn is_ascii_stopword(tok: str) -> bool {
+    match tok {
+        "the" => true,
+        "and" => true,
+        "for" => true,
+        "with" => true,
+        "from" => true,
+        "that" => true,
+        "this" => true,
+        "are" => true,
+        "was" => true,
+        "were" => true,
+        "is" => true,
+        "in" => true,
+        "on" => true,
+        "at" => true,
+        "of" => true,
+        "to" => true,
+        "or" => true,
+        "be" => true,
+        "by" => true,
+        "as" => true,
+        "an" => true,
+        "it" => true,
+        "why" => true,
+        "how" => true,
+        _ => false,
+    }
+}
+
+priv fn is_cjk_stopword_cp(cp: u32) -> bool {
+    match cp {
+        0x7684u32 => true, // 的
+        0x4e86u32 => true, // 了
+        0x5728u32 => true, // 在
+        0x662fu32 => true, // 是
+        0x548cu32 => true, // 和
+        0x4e0eu32 => true, // 与
+        0x6216u32 => true, // 或
+        0x6709u32 => true, // 有
+        0x4e2au32 => true, // 个
+        0x628au32 => true, // 把
+        0x88abu32 => true, // 被
+        0x5c06u32 => true, // 将
+        0x5bf9u32 => true, // 对
+        0x4e2du32 => true, // 中
+        0x91ccu32 => true, // 里
+        0x8c01u32 => true, // 谁
+        0x4f1au32 => true, // 会
+        0x8fd9u32 => true, // 这
+        0x90a3u32 => true, // 那
+        0x5417u32 => true, // 吗
+        0x5462u32 => true, // 呢
+        0x4e3au32 => true, // 为
+        0x4ec0u32 => true, // 什
+        0x4e48u32 => true, // 么
+        _ => false,
+    }
+}
+
+priv fn is_cjk_cp(cp: u32) -> bool {
+    cp >= 0x4e00u32 && cp <= 0x9fffu32
+}
+
+priv fn is_ascii_tok_char(b: u8) -> bool {
+    is_ascii_lower_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8
+}
+
+priv fn is_hex_prefix_tok(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len < 10 || b[0] != 48u8 || b[1] != 120u8 { return false }
+    for i in 2..b.len {
+        let c = b[i]
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn trim_tok_punct(tok: str) -> str {
+    let b: [u8] = tok
+    let lo: u64 = 0
+    let hi: u64 = b.len
+    while lo < hi && (b[lo] == 46u8 || b[lo] == 95u8 || b[lo] == 45u8) { lo += 1 }
+    while hi > lo && (b[hi - 1] == 46u8 || b[hi - 1] == 95u8 || b[hi - 1] == 45u8) { hi -= 1 }
+    if lo == 0 && hi == b.len { tok.clone() } else { tok[lo..hi].clone() }
+}
+
+/// Normalize ASCII case, strip thousands commas, and fold `12°C` -> `12c`.
+pub fn norm_text(text: str) -> str {
+    let low = ascii_lower(text)
+    let b: [u8] = low
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == 44u8 && i > 0 && is_ascii_digit(b[i - 1]) && i + 3 < b.len {
+            let d1 = is_ascii_digit(b[i + 1])
+            let d2 = is_ascii_digit(b[i + 2])
+            let d3 = is_ascii_digit(b[i + 3])
+            let boundary = (i + 4 == b.len) || !is_ascii_lower_alnum(b[i + 4])
+            if d1 && d2 && d3 && boundary {
+                i += 1
+                continue
+            }
+        }
+        if is_ascii_digit(b[i]) {
+            out.push_byte(b[i])
+            let j: u64 = i + 1
+            while j < b.len && (b[j] == 32u8 || b[j] == 9u8) { j += 1 }
+            if j + 1 < b.len && b[j] == 0xc2u8 && b[j + 1] == 0xb0u8 {
+                let k: u64 = j + 2
+                while k < b.len && (b[k] == 32u8 || b[k] == 9u8) { k += 1 }
+                if k < b.len && (b[k] == 99u8 || b[k] == 102u8) {
+                    let after_ok = (k + 1 == b.len) || !is_ascii_lower_alnum(b[k + 1])
+                    if after_ok {
+                        out.push_byte(b[k])
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? low
+}
+
+/// Drop fenced code blocks while replacing inline backticks with spaces.
+pub fn strip_fenced_code(markdown: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(markdown.len())
+    let fence: u8 = 0u8
+    for line in markdown.lines() {
+        let trimmed = line.trim()
+        let tb: [u8] = trimmed
+        if fence == 0u8 {
+            if tb.len >= 3 && ((tb[0] == 96u8 && tb[1] == 96u8 && tb[2] == 96u8) || (tb[0] == 126u8 && tb[1] == 126u8 && tb[2] == 126u8)) {
+                fence = tb[0]
+            } else {
+                let lb: [u8] = line
+                for k in 0..lb.len {
+                    out.push_byte(if lb[k] == 96u8 { 32u8 } else { lb[k] })
+                }
+                out.push_byte(10u8)
+            }
+        } else if tb.len >= 3 && tb[0] == fence && tb[1] == fence && tb[2] == fence {
+            fence = 0u8
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_unverified_heading(trimmed: str) -> bool {
+    if !trimmed.starts_with("## ") { return false }
+    let rest = trimmed[3..trimmed.len()].trim()
+    let low = ascii_lower(rest)
+    rest.starts_with("尚未验证") || low.starts_with("unverified gaps") || low.starts_with("unverified  gaps")
+}
+
+/// Split cleaned body into `(verified, unverified)` halves.
+pub fn split_verified_body(clean_body: str) -> (str, str) {
+    let ver = std.bytes.Bytes.with_capacity(clean_body.len())
+    let unver = std.bytes.Bytes.new()
+    let in_unver = false
+    for line in clean_body.lines() {
+        let t = line.trim()
+        if is_unverified_heading(t) {
+            in_unver = true
+            unver.push_str(line)
+            unver.push_byte(10u8)
+        } else if in_unver && t.starts_with("## ") {
+            in_unver = false
+            ver.push_str(line)
+            ver.push_byte(10u8)
+        } else if in_unver {
+            unver.push_str(line)
+            unver.push_byte(10u8)
+        } else {
+            ver.push_str(line)
+            ver.push_byte(10u8)
+        }
+    }
+    (ver.to_str() ?? "", unver.to_str() ?? "")
+}
+
+priv fn decode_utf8_3(b: [u8], i: u64) -> Option<u32> {
+    if i + 2 >= b.len { return .None }
+    let b0 = b[i]
+    let b1 = b[i + 1]
+    let b2 = b[i + 2]
+    if b0 < 0xe0u8 || b0 > 0xefu8 { return .None }
+    if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 { return .None }
+    let cp: u32 = ((b0 & 0x0fu8).to_u32() << 12) | ((b1 & 0x3fu8).to_u32() << 6) | (b2 & 0x3fu8).to_u32()
+    .Some(cp)
+}
+
+priv fn emit_cjk_segment(seg_bytes: [u8], seg_starts: Vec<u64>, seg_lens: Vec<u64>, mut tokens: Vec<str>) {
+    let n = seg_starts.len()
+    if n == 0 { return }
+    for i in 0..n {
+        let s = seg_starts[i]
+        let l = seg_lens[i]
+        let uni = std.text.from_utf8_slice(seg_bytes[s..(s + l)]) ?? ""
+        if uni.len() > 0 { tokens.push(uni) }
+    }
+    if n >= 2 {
+        for i in 0..(n - 1) {
+            let s0 = seg_starts[i]
+            let end1 = seg_starts[i + 1] + seg_lens[i + 1]
+            let bi = std.text.from_utf8_slice(seg_bytes[s0..end1]) ?? ""
+            if bi.len() > 0 { tokens.push(bi) }
+        }
+    }
+}
+
+priv fn flush_cjk(b: [u8], seg_starts: Vec<u64>, seg_lens: Vec<u64>, mut tokens: Vec<str>, mut concepts: Vec<Concept>, mut seen: Set<str>, emit_concepts: bool) {
+    if !emit_concepts {
+        emit_cjk_segment(b, seg_starts, seg_lens, mut tokens)
+        return
+    }
+    if seg_starts.len() < 2 { return }
+    let s0 = seg_starts[0]
+    let last = seg_starts.len() - 1
+    let end_l = seg_starts[last] + seg_lens[last]
+    let label = std.text.from_utf8_slice(b[s0..end_l]) ?? ""
+    if label.len() == 0 || seen.contains(label) { return }
+    seen.insert(label.clone())
+    let alts: Vec<str> = []
+    for k in 0..last {
+        let ks = seg_starts[k]
+        let ke = seg_starts[k + 1] + seg_lens[k + 1]
+        alts.push(std.text.from_utf8_slice(b[ks..ke]) ?? "")
+    }
+    concepts.push(Concept { label, alts })
+}
+
+priv fn tokenize_into(normalized: str, mut tokens: Vec<str>, mut concepts: Vec<Concept>, emit_concepts: bool) {
+    let b: [u8] = normalized
+    let seen_concepts: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < b.len {
+        let ch = b[i]
+        if (ch == 64u8 && i + 1 < b.len && is_ascii_tok_char(b[i + 1])) || is_ascii_lower_alnum(ch) {
+            let start = i
+            i += 1
+            while i < b.len && is_ascii_tok_char(b[i]) { i += 1 }
+            let raw = std.text.from_utf8_slice(b[start..i]) ?? ""
+            let tok = trim_tok_punct(raw)
+            if tok.len() == 0 || is_ascii_stopword(tok) { continue }
+            if !emit_concepts {
+                tokens.push(tok.clone())
+                if tok.starts_with("@") && tok.len() > 1 {
+                    tokens.push(tok[1..tok.len()].clone())
+                }
+                if is_hex_prefix_tok(tok) && tok.len() >= 16 {
+                    tokens.push(tok[0..16].clone())
+                }
+            } else if tok.len() > 1 {
+                let key = if tok.starts_with("@") { tok[1..tok.len()].clone() } else { tok.clone() }
+                if !seen_concepts.contains(key) {
+                    seen_concepts.insert(key.clone())
+                    let alts: Vec<str> = if tok.starts_with("@") { [tok.clone(), key.clone()] } else { [tok.clone()] }
+                    concepts.push(Concept { label: key, alts })
+                }
+            }
+            continue
+        }
+        if decode_utf8_3(b, i) is .Some(cp) {
+            if is_cjk_cp(cp) {
+                let seg_starts: Vec<u64> = []
+                let seg_lens: Vec<u64> = []
+                while i < b.len {
+                    let .Some(cur) = decode_utf8_3(b, i) else { break }
+                    if !is_cjk_cp(cur) { break }
+                    if is_cjk_stopword_cp(cur) {
+                        flush_cjk(b, seg_starts, seg_lens, mut tokens, mut concepts, mut seen_concepts, emit_concepts)
+                        seg_starts.clear()
+                        seg_lens.clear()
+                    } else {
+                        seg_starts.push(i)
+                        seg_lens.push(3)
+                    }
+                    i += 3
+                }
+                flush_cjk(b, seg_starts, seg_lens, mut tokens, mut concepts, mut seen_concepts, emit_concepts)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn tokenize(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let concepts: Vec<Concept> = []
+    tokenize_into(norm_text(text), mut tokens, mut concepts, false)
+    tokens
+}
+
+pub fn extract_concepts(query: str) -> Vec<Concept> {
+    let tokens: Vec<str> = []
+    let concepts: Vec<Concept> = []
+    tokenize_into(norm_text(query), mut tokens, mut concepts, true)
+    concepts
+}
+
+pub fn is_high_signal_token(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len == 1 { return false }
+    if b.len == 3 {
+        if decode_utf8_3(b, 0) is .Some(cp) {
+            if is_cjk_cp(cp) { return false }
+        }
+    }
+    true
+}

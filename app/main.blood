@@ -1,0 +1,337 @@
+/// CLI and stdio MCP server entrypoint for dyxushuai/wiki.
+namespace kura_cli
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed") }
+}
+
+priv fn write_stderr(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn default_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("KURA_ROOT") is .Some(v) {
+        if v.trim().len() > 0 { return v.trim() }
+    }
+    if std.sys.Env.var("WIKI_ROOT") is .Some(v) {
+        if v.trim().len() > 0 { return v.trim() }
+    }
+    "."
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("kura ${kura_core.version()} - pure-Blood Markdown wiki engine & stdio MCP server\n\n")
+    out.push_str("Usage: kura <command> [options]\n\n")
+    out.push_str("Commands:\n")
+    out.push_str("  search <query> [--root DIR] [--domain D] [--top N] [--min-score F] [--active-only] [--rebuild] [--no-cache] [--json]\n")
+    out.push_str("  read <id-or-path> [--root DIR] [--json]\n")
+    out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--root DIR]\n")
+    out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n")
+    out.push_str("  validate [--root DIR] [--strict-graph] [--stale-days N] [--json]\n")
+    out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
+    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--json]\n")
+    out.push_str("  mcp [--root DIR]\n")
+    write_stdout(out.to_str() ?? "")
+}
+
+priv fn run_mcp_stdio(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n_res = try { std.sys.Stdio.read_in(mut buf)? }
+        let .Ok(n) = n_res else { return 1u8 }
+        if n == 0 {
+            if pending.len() > 0 {
+                let tail = pending.to_str() ?? ""
+                if kura_core.handle_mcp_line(root, tail) is .Some(resp) {
+                    write_stdout("${resp}\n")
+                }
+            }
+            return 0u8
+        }
+        let chunk = buf.view_of()
+        for ch in chunk {
+            if ch == 10u8 {
+                let line = pending.to_str() ?? ""
+                pending.clear()
+                if kura_core.handle_mcp_line(root, line) is .Some(resp) {
+                    write_stdout("${resp}\n")
+                }
+            } else if ch != 13u8 {
+                pending.push_byte(ch)
+            }
+        }
+    }
+}
+
+priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = root0.clone()
+    let domain = ""
+    let top: u64 = 5
+    let min_score: f64 = 1.2
+    let active_only = false
+    let rebuild = false
+    let no_cache = false
+    let as_json = false
+    let query = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { write_stderr("missing --root value"); return 2u8 }; root = args[i].clone() },
+            "--domain" => { i += 1; if i >= args.len() { write_stderr("missing --domain value"); return 2u8 }; domain = args[i].clone() },
+            "--top" => { i += 1; if i >= args.len() { write_stderr("missing --top value"); return 2u8 }; top = std.num.parse_u64(args[i]) ?? 5 },
+            "--min-score" => { i += 1; if i >= args.len() { write_stderr("missing --min-score value"); return 2u8 }; min_score = std.num.parse_f64(args[i]) ?? 1.2 },
+            "--active-only" => active_only = true,
+            "--rebuild" => rebuild = true,
+            "--no-cache" => no_cache = true,
+            "--json" => as_json = true,
+            _ => {
+                if query.len() > 0 { query.push(" ") }
+                query.push(a)
+            },
+        }
+        i += 1
+    }
+    if query.trim().len() == 0 { write_stderr("search requires <query>"); return 2u8 }
+    let resp = kura_core.sync_and_search(root, query, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false })
+    if as_json {
+        write_stdout("${std.json.encode(resp)}\n")
+        return 0u8
+    }
+    if resp.results.len() == 0 {
+        write_stdout("No matches for '${query}' across ${resp.index.total} pages.\n")
+        return 0u8
+    }
+    for k in 0..resp.results.len() {
+        let h = resp.results[k]
+        write_stdout("${k + 1}. [${h.score}] ${h.id} (${h.path}) [${h.status}/${h.confidence}]\n   ${h.title}\n")
+        if h.snippet.len() > 0 { write_stdout("   > ${h.snippet}\n") }
+    }
+    0u8
+}
+
+priv fn cmd_read(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = root0.clone()
+    let target = ""
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { write_stderr("missing --root value"); return 2u8 }; root = args[i].clone() },
+            "--json" => as_json = true,
+            _ => target = a.clone(),
+        }
+        i += 1
+    }
+    if target.len() == 0 { write_stderr("read requires <id-or-path>"); return 2u8 }
+    let r = kura_core.read_page(root, target)
+    if !r.ok { write_stderr("ERROR: ${r.err}"); return 1u8 }
+    if as_json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"path\":${std.json.encode(r.path)},\"id\":${std.json.encode(r.id)},\"sha256\":${std.json.encode(r.sha256)},\"bytes_len\":${r.bytes_len},\"lines\":${r.lines},\"content\":${std.json.encode(r.content)}}\n")
+        write_stdout(out.to_str() ?? "")
+    } else {
+        write_stdout("path: ${r.path}\nid: ${r.id}\nsha256: ${r.sha256}\n---\n${r.content}")
+    }
+    0u8
+}
+
+priv fn cmd_write(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let path = ""
+    let file_in = ""
+    let expected = ""
+    let dry_run = false
+    let sync_idx = true
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { return 2u8 }; root = args[i].clone() },
+            "--file" => { i += 1; if i >= args.len() { return 2u8 }; file_in = args[i].clone() },
+            "--expected-sha256" => { i += 1; if i >= args.len() { return 2u8 }; expected = args[i].clone() },
+            "--dry-run" => dry_run = true,
+            "--no-sync-index" => sync_idx = false,
+            _ => path = a.clone(),
+        }
+        i += 1
+    }
+    if path.len() == 0 || file_in.len() == 0 { write_stderr("write requires <rel-path> --file PATH"); return 2u8 }
+    let content = try { std.sys.Fs.read_text(file_in)? } catch {
+        std.sys.IoError { .. } => { write_stderr("failed to read input file"); return 1u8 },
+        std.Malformed { .. } => { write_stderr("input file is not valid UTF-8"); return 1u8 },
+    }
+    match kura_core.write_page_cas(root, kura_core.WriteRequest { path, content, expected_sha256: expected, dry_run, sync_index: sync_idx }) {
+        .Ok { path: p, new_sha256, bytes_written, index_synced, .. } => {
+            write_stdout("OK: ${p} sha256=${new_sha256} bytes=${bytes_written} index_synced=${index_synced}\n")
+            0u8
+        },
+        .Conflict { path: p, current_sha256, unified_diff, message, .. } => {
+            write_stderr("CONFLICT: ${p} (${message}, current_sha256=${current_sha256})\n${unified_diff}")
+            3u8
+        },
+        .Invalid { path: p, errors } => {
+            write_stderr("INVALID: ${p}")
+            for e in errors { write_stderr("  - ${e}") }
+            1u8
+        },
+        .NotFound { path: p, message } => { write_stderr("NOT_FOUND: ${p} (${message})"); 1u8 },
+        .IoError { path: p, message } => { write_stderr("IO_ERROR: ${p} (${message})"); 1u8 },
+    }
+}
+
+priv fn cmd_inbox(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let slug = ""
+    let file_in = ""
+    let agent = "cli"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { return 2u8 }; root = args[i].clone() },
+            "--file" => { i += 1; if i >= args.len() { return 2u8 }; file_in = args[i].clone() },
+            "--agent" => { i += 1; if i >= args.len() { return 2u8 }; agent = args[i].clone() },
+            _ => slug = a.clone(),
+        }
+        i += 1
+    }
+    if slug.len() == 0 || file_in.len() == 0 { write_stderr("inbox requires <slug> --file PATH"); return 2u8 }
+    let content = try { std.sys.Fs.read_text(file_in)? } catch {
+        std.sys.IoError { .. } => { write_stderr("failed to read input file"); return 1u8 },
+        std.Malformed { .. } => { write_stderr("input file is not valid UTF-8"); return 1u8 },
+    }
+    let res = kura_core.inbox_drop(root, kura_core.InboxDropRequest { slug, content, agent })
+    if !res.ok { write_stderr("ERROR: ${res.err}"); return 1u8 }
+    write_stdout("OK: ${res.path} sha256=${res.sha256} bytes=${res.bytes_written}\n")
+    0u8
+}
+
+priv fn cmd_validate(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let strict = true
+    let stale_days: i64 = 90
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { return 2u8 }; root = args[i].clone() },
+            "--strict-graph" => strict = true,
+            "--no-strict-graph" => strict = false,
+            "--stale-days" => { i += 1; if i >= args.len() { return 2u8 }; stale_days = std.num.parse_i64(args[i]) ?? 90i64 },
+            "--json" => as_json = true,
+            _ => (),
+        }
+        i += 1
+    }
+    let rep = kura_core.validate_wiki(root, kura_core.ValidateOptions { strict_graph: strict, stale_days })
+    if as_json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":${rep.ok},\"pages\":${rep.pages},\"domain_pages\":${rep.domain_pages},\"links\":${rep.links},\"log_entries\":${rep.log_entries},\"manifests_ok\":${rep.manifests_ok},\"inbound_connected\":${rep.inbound_connected},\"errors\":${std.json.encode(rep.errors)},\"warnings\":${std.json.encode(rep.warnings)}}\n")
+        write_stdout(out.to_str() ?? "")
+    } else {
+        for w in rep.warnings { write_stderr("WARN: ${w}") }
+        if !rep.ok {
+            for e in rep.errors { write_stderr("ERROR: ${e}") }
+            write_stderr("FAIL: ${rep.errors.len()} error(s), ${rep.warnings.len()} warning(s).")
+        } else {
+            write_stdout("OK: validated ${rep.pages} wiki pages, ${rep.links} links, ${rep.log_entries} log entries, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked, ${rep.warnings.len()} warnings, 0 errors.\n")
+        }
+    }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let rebuild = false
+    let no_cache = false
+    let optimize = false
+    let write_idx = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { return 2u8 }; root = args[i].clone() },
+            "--rebuild" => rebuild = true,
+            "--no-cache" => no_cache = true,
+            "--optimize" => optimize = true,
+            "--sync-index" => write_idx = true,
+            _ => (),
+        }
+        i += 1
+    }
+    let st = kura_core.sync_index_only(root, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize })
+    let idx = kura_core.sync_index(root, !write_idx)
+    write_stdout("OK: fts5 mode=${st.mode} total=${st.total} indexed=${st.indexed} skipped=${st.skipped} deleted=${st.deleted} optimized=${st.optimized} db_bytes=${st.db_bytes} index_md_in_sync=${idx.in_sync}\n")
+    if idx.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let stale_days: i64 = 90
+    let inbox_days: i64 = 7
+    let optimize = false
+    let rebuild = false
+    let no_cache = false
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { return 2u8 }; root = args[i].clone() },
+            "--stale-days" => { i += 1; if i >= args.len() { return 2u8 }; stale_days = std.num.parse_i64(args[i]) ?? 90i64 },
+            "--inbox-warn-days" => { i += 1; if i >= args.len() { return 2u8 }; inbox_days = std.num.parse_i64(args[i]) ?? 7i64 },
+            "--optimize" => optimize = true,
+            "--rebuild" => rebuild = true,
+            "--no-cache" => no_cache = true,
+            "--json" => as_json = true,
+            _ => (),
+        }
+        i += 1
+    }
+    let rep = kura_core.run_maintain(root, kura_core.MaintainOptions { stale_days, inbox_warn_days: inbox_days, optimize, rebuild, in_memory: no_cache })
+    if as_json { write_stdout("${std.json.encode(rep)}\n") } else { write_stdout(kura_core.render_maintain_markdown(rep)) }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let root = default_root()
+        if args.len() == 0 { print_usage(); return 0u8 }
+        match args[0] {
+            "--help" => { print_usage(); 0u8 },
+            "-h" => { print_usage(); 0u8 },
+            "--version" => { write_stdout("kura ${kura_core.version()}\n"); 0u8 },
+            "search" => cmd_search(args, root),
+            "read" => cmd_read(args, root),
+            "write" => cmd_write(args, root),
+            "inbox" => cmd_inbox(args, root),
+            "validate" => cmd_validate(args, root),
+            "sync-index" => cmd_sync_index(args, root),
+            "maintain" => cmd_maintain(args, root),
+            "mcp" => {
+                let r = root
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--root" && i + 1 < args.len() {
+                        i += 1
+                        r = args[i].clone()
+                    }
+                    i += 1
+                }
+                run_mcp_stdio(r)
+            },
+            _ => {
+                write_stderr("unknown command: ${args[0]}")
+                print_usage()
+                2u8
+            },
+        }
+    }
+}

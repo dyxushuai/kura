@@ -1,0 +1,59 @@
+namespace kura_core
+
+test "parse valid frontmatter with scalars, flow list, and block list" {
+    let doc = "---\nid: sample-entity\ntitle: \"Sample: Entity\"\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket, weather]\naliases: [\"松风\", SampleAlias]\nwallets:\n  - 0x1111111111111111111111111111111111111111\n---\n\nBody text.\n"
+    let res = parse_frontmatter(doc)
+    assert res.err == ""
+    let .Some(fm) = res.fm else { assert false }
+    assert (fm.get_str("id") ?? "") == "sample-entity"
+    assert (fm.get_str("title") ?? "") == "Sample: Entity"
+    let .Some(tags) = fm.get_list("tags") else { assert false }
+    assert tags.len() == 2
+    assert tags[0] == "polymarket"
+    assert tags[1] == "weather"
+    let .Some(wallets) = fm.get_list("wallets") else { assert false }
+    assert wallets.len() == 1
+    assert wallets[0] == "0x1111111111111111111111111111111111111111"
+    assert fm.body.contains("Body text.")
+}
+
+test "reject duplicate keys, inline comments, block scalars, and nested maps" {
+    let dup = "---\nid: a\nstatus: active\nstatus: draft\n---\n"
+    assert parse_frontmatter(dup).err.contains("duplicate key")
+
+    let ic = "---\nid: a\nstatus: active # comment\n---\n"
+    assert parse_frontmatter(ic).err.contains("inline comment")
+
+    let lic = "---\nid: a\ntags: [x, y] # comment\n---\n"
+    assert parse_frontmatter(lic).err.contains("inline comment")
+
+    let bs = "---\nid: a\ntitle: |\n  hi\n---\n"
+    assert parse_frontmatter(bs).err.contains("block scalar")
+
+    let nested = "---\nid: a\nmeta:\n  sub: val\n---\n"
+    assert parse_frontmatter(nested).err.contains("nested map")
+}
+
+test "iso date validation and epoch day roundtrip" {
+    let .Some(d1) = validate_iso_date("2024-02-29") else { assert false }
+    assert d1.format() == "2024-02-29"
+    assert iso_date_from_epoch_days(d1.to_epoch_days()) == d1
+    assert validate_iso_date("2025-02-29") is .None
+    assert validate_iso_date("2026-13-01") is .None
+    assert validate_iso_date("2026-12-25") is .Some
+}
+
+test "sha256_hex matches known empty digest" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "strip_code_and_comments removes fences, inline code, and html comments" {
+    let src = "Before <!-- hidden [bad](x.md) --> `inline [no](y.md)` after\n```md\n[fenced](z.md)\n```\nEnd\n"
+    let cleaned = strip_code_and_comments(src)
+    assert cleaned.contains("Before")
+    assert cleaned.contains("after")
+    assert cleaned.contains("End")
+    assert !cleaned.contains("x.md")
+    assert !cleaned.contains("y.md")
+    assert !cleaned.contains("z.md")
+}

@@ -1,0 +1,98 @@
+namespace kura_core
+
+priv fn idx_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn seed_search_wiki(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    idx_write(
+        join_rel(root, "markets/entities/alpha-trader.md"),
+        "---\nid: alpha-trader\ntitle: Alpha alpha-trader\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket, weather]\naliases: [阿尔法, AlphaBot99]\nwallets:\n  - 0xabcdef1234567890abcdef1234567890abcdef12\n---\n\nTracks temperature order flow across 12,345 fills. Signer EOA verified.\n\n```python\nimport asyncio\n```\n",
+    )?
+    idx_write(
+        join_rel(root, "markets/entities/alpha-old.md"),
+        "---\nid: alpha-old\ntitle: Alpha alpha-old\nkind: entity\ndomain: markets\nstatus: superseded\nconfidence: low\nobserved_at: 2026-12-25\nupdated: 2026-12-25\nsuperseded_by: alpha-trader\ntags: [polymarket, weather]\naliases: [旧阿尔法]\n---\n\nTracks temperature order flow across 12,345 fills.\n",
+    )?
+    idx_write(
+        join_rel(root, "markets/entities/beta-unverified.md"),
+        "---\nid: beta-unverified\ntitle: Beta trader\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket, weather]\naliases: [BetaBot]\n---\n\nTracks temperature order flow.\n\n## 尚未验证\n\n- 尚未提取该地址背后的真实签名 EOA。\n",
+    )?
+    idx_write(
+        join_rel(root, "markets/cases/2026-12-24-sample-case.md"),
+        "---\nid: 2026-12-24-sample-case\ntitle: Sample case\nkind: case\ndomain: markets\nstatus: active\nconfidence: high\nevent_date: 2026-12-24\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket, case]\n---\n\nCase notes.\n",
+    )?
+    idx_write(
+        join_rel(root, "systems/epoll-notes.md"),
+        "---\nid: epoll-notes\ntitle: Linux epoll notes\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [linux, networking]\naliases: [epoll]\n---\n\nEdge-triggered event loop notes for sockets.\n",
+    )?
+}
+
+test "bsqlite FTS5 incremental sync, hybrid search, section weighting, and negative rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wiki-idx-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        seed_search_wiki(root)?
+
+        let s1 = sync_index_only(root, IndexOptions { optimize: true })
+        assert s1.mode == "disk"
+        assert s1.total == 5
+        assert s1.indexed == 5
+        assert s1.skipped == 0
+
+        // Warm sync skips all unchanged files.
+        let s2 = sync_index_only(root, IndexOptions {})
+        assert s2.indexed == 0
+        assert s2.skipped == 5
+        assert s2.deleted == 0
+
+        // Wallet exact & 16-hex prefix
+        let h_w = sync_and_search(root, "0xabcdef1234567890abcdef1234567890abcdef12", SearchOptions {}, IndexOptions {})
+        assert h_w.results.len() > 0 && h_w.results[0].id == "alpha-trader"
+        let h_wp = sync_and_search(root, "0xabcdef12345678", SearchOptions {}, IndexOptions {})
+        assert h_wp.results.len() > 0 && h_wp.results[0].id == "alpha-trader"
+
+        // CJK alias, handle prefix, event_date, verified EOA > unverified EOA
+        let h_cjk = sync_and_search(root, "阿尔法", SearchOptions {}, IndexOptions {})
+        assert h_cjk.results.len() > 0 && h_cjk.results[0].id == "alpha-trader"
+        let h_pre = sync_and_search(root, "alphabot", SearchOptions {}, IndexOptions {})
+        assert h_pre.results.len() > 0 && h_pre.results[0].id == "alpha-trader"
+        let h_ev = sync_and_search(root, "2026-12-24", SearchOptions {}, IndexOptions {})
+        assert h_ev.results.len() > 0 && h_ev.results[0].id == "2026-12-24-sample-case"
+        let h_eoa = sync_and_search(root, "EOA", SearchOptions { min_score: 0.1 }, IndexOptions {})
+        assert h_eoa.results.len() >= 1 && h_eoa.results[0].id == "alpha-trader"
+        if h_eoa.results.len() >= 2 { assert h_eoa.results[0].score > h_eoa.results[1].score }
+
+        // Code block stripped and in-domain negatives rejected
+        assert sync_and_search(root, "python asyncio", SearchOptions {}, IndexOptions {}).results.len() == 0
+        assert sync_and_search(root, "polymarket weather maker fee", SearchOptions {}, IndexOptions {}).results.len() == 0
+        assert sync_and_search(root, "kubernetes ingress nginx tls", SearchOptions {}, IndexOptions {}).results.len() == 0
+
+        // Active-only filter hides superseded doc
+        let h_act = sync_and_search(root, "temperature order flow 12,345", SearchOptions { active_only: true }, IndexOptions {})
+        for item in h_act.results { assert item.id != "alpha-old" }
+
+        // Incremental edit re-indexes 1 file; delete removes it from FTS5.
+        let ep_path = join_rel(root, "systems/epoll-notes.md")
+        let ep_txt = std.sys.Fs.read_text(ep_path)?
+        idx_write(ep_path, "${ep_txt}\nSupports kqueue comparison.\n")?
+        let s3 = sync_index_only(root, IndexOptions {})
+        assert s3.indexed == 1 && s3.skipped == 4
+        let h_kq = sync_and_search(root, "kqueue comparison", SearchOptions {}, IndexOptions {})
+        assert h_kq.results.len() > 0 && h_kq.results[0].id == "epoll-notes"
+
+        std.sys.Fs.remove(ep_path)?
+        let s4 = sync_index_only(root, IndexOptions {})
+        assert s4.deleted == 1
+        assert sync_and_search(root, "kqueue comparison", SearchOptions {}, IndexOptions {}).results.len() == 0
+
+        // Explicit in-memory fallback works with no disk writes.
+        let h_mem = sync_and_search(root, "阿尔法", SearchOptions {}, IndexOptions { in_memory: true })
+        assert h_mem.index.mode == "memory"
+        assert h_mem.results.len() > 0 && h_mem.results[0].id == "alpha-trader"
+    }
+}

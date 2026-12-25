@@ -1,0 +1,468 @@
+/// Strict YAML frontmatter parser, ISO date math, SHA-256 hex, and markdown stripping.
+namespace kura_core
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct IsoDate {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+}
+
+@derive(std.Eq)
+pub enum FmValue {
+    Scalar(str),
+    List(Vec<str>),
+}
+
+pub struct Frontmatter {
+    pub values: Map<str, FmValue>,
+    pub keys: Vec<str>,
+    pub body: str,
+}
+
+pub struct FmResult {
+    pub fm: Option<Frontmatter>,
+    pub err: str,
+}
+
+pub fn Frontmatter.get_str(fm: Frontmatter, key: str) -> Option<str> {
+    match fm.values.get_view(key) {
+        .Some(v) => match v {
+            .Scalar(s) => .Some(s.clone()),
+            .List(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn Frontmatter.get_list(fm: Frontmatter, key: str) -> Option<Vec<str>> {
+    match fm.values.get_view(key) {
+        .Some(v) => match v {
+            .Scalar(_) => .None,
+            .List(xs) => {
+                let out: Vec<str> = []
+                for item in xs {
+                    out.push(item.clone())
+                }
+                .Some(out)
+            },
+        },
+        .None => .None,
+    }
+}
+
+pub fn Frontmatter.has(fm: Frontmatter, key: str) -> bool {
+    fm.values.contains(key)
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ascii_lower_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    for b in raw {
+        out.push_byte(ascii_lower_byte(b))
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    let hex_chars: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte_val: u64 = digest[i].to_u64()
+        out.push_byte(hex_chars[(byte_val >> 4) & 15u64])
+        out.push_byte(hex_chars[byte_val & 15u64])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1u32 => 31u32,
+        2u32 => if is_leap_year(year) { 29u32 } else { 28u32 },
+        3u32 => 31u32,
+        4u32 => 30u32,
+        5u32 => 31u32,
+        6u32 => 30u32,
+        7u32 => 31u32,
+        8u32 => 31u32,
+        9u32 => 30u32,
+        10u32 => 31u32,
+        11u32 => 30u32,
+        12u32 => 31u32,
+        _ => 0u32,
+    }
+}
+
+pub fn validate_iso_date(s: str) -> Option<IsoDate> {
+    let b: [u8] = s
+    if b.len != 10 { return .None }
+    if b[4] != 45u8 || b[7] != 45u8 { return .None }
+    for i in 0..10 {
+        if i == 4 || i == 7 { continue }
+        if !is_ascii_digit(b[i]) { return .None }
+    }
+    let y = std.num.parse_u64(s[0..4]) ?? 0
+    let m = std.num.parse_u64(s[5..7]) ?? 0
+    let d = std.num.parse_u64(s[8..10]) ?? 0
+    if y < 1 || y > 9999 || m < 1 || m > 12 { return .None }
+    let max_d = days_in_month(y.to_i32(), m.to_u32()).to_u64()
+    if d < 1 || d > max_d { return .None }
+    .Some(IsoDate { year: y.to_i32(), month: m.to_u32(), day: d.to_u32() })
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+pub fn IsoDate.to_epoch_days(d: IsoDate) -> i64 {
+    let y: i64 = d.year.to_i64() - (if d.month <= 2u32 { 1i64 } else { 0i64 })
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let m: i64 = d.month.to_i64()
+    let mp: i64 = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d.day.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn iso_date_from_epoch_days(z: i64) -> IsoDate {
+    let shifted: i64 = z + 719468i64
+    let era: i64 = (if shifted >= 0i64 { shifted } else { shifted - 146096i64 }) / 146097i64
+    let doe: i64 = shifted - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year_out: i64 = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    IsoDate { year: year_out.to_i32(), month: m.to_u32(), day: d.to_u32() }
+}
+
+pub fn IsoDate.format(d: IsoDate) -> str {
+    let out = std.bytes.Bytes.with_capacity(10)
+    let y = d.year.to_u64()
+    let m = d.month.to_u64()
+    let day = d.day.to_u64()
+    out.push_byte((48u64 + (y / 1000) % 10).to_u8())
+    out.push_byte((48u64 + (y / 100) % 10).to_u8())
+    out.push_byte((48u64 + (y / 10) % 10).to_u8())
+    out.push_byte((48u64 + y % 10).to_u8())
+    out.push_byte(45u8)
+    out.push_byte((48u64 + (m / 10) % 10).to_u8())
+    out.push_byte((48u64 + m % 10).to_u8())
+    out.push_byte(45u8)
+    out.push_byte((48u64 + (day / 10) % 10).to_u8())
+    out.push_byte((48u64 + day % 10).to_u8())
+    out.to_str() ?? ""
+}
+
+pub fn today_utc_date() -> IsoDate needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    let secs: i64 = ns / 1_000_000_000i64
+    let days: i64 = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+    iso_date_from_epoch_days(days)
+}
+
+pub fn utc_compact_stamp() -> str needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    let secs: i64 = ns / 1_000_000_000i64
+    let days: i64 = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+    let sod: i64 = secs - days * 86400i64
+    let d = iso_date_from_epoch_days(days)
+    let hh: u64 = (sod / 3600i64).to_u64()
+    let mm: u64 = ((sod % 3600i64) / 60i64).to_u64()
+    let ss: u64 = (sod % 60i64).to_u64()
+    let y = d.year.to_u64()
+    let mo = d.month.to_u64()
+    let dy = d.day.to_u64()
+    let out = std.bytes.Bytes.with_capacity(15)
+    out.push_byte((48u64 + (y / 1000) % 10).to_u8())
+    out.push_byte((48u64 + (y / 100) % 10).to_u8())
+    out.push_byte((48u64 + (y / 10) % 10).to_u8())
+    out.push_byte((48u64 + y % 10).to_u8())
+    out.push_byte((48u64 + (mo / 10) % 10).to_u8())
+    out.push_byte((48u64 + mo % 10).to_u8())
+    out.push_byte((48u64 + (dy / 10) % 10).to_u8())
+    out.push_byte((48u64 + dy % 10).to_u8())
+    out.push_byte(45u8)
+    out.push_byte((48u64 + (hh / 10) % 10).to_u8())
+    out.push_byte((48u64 + hh % 10).to_u8())
+    out.push_byte((48u64 + (mm / 10) % 10).to_u8())
+    out.push_byte((48u64 + mm % 10).to_u8())
+    out.push_byte((48u64 + (ss / 10) % 10).to_u8())
+    out.push_byte((48u64 + ss % 10).to_u8())
+    out.to_str() ?? ""
+}
+
+priv fn has_inline_comment(val: str) -> bool {
+    let b: [u8] = val
+    let quote: u8 = 0u8
+    let escaped = false
+    for i in 0..b.len {
+        let ch = b[i]
+        if quote != 0u8 {
+            if quote == 34u8 && ch == 92u8 && !escaped {
+                escaped = true
+                continue
+            }
+            if ch == quote && !escaped {
+                quote = 0u8
+            }
+            escaped = false
+            continue
+        }
+        if ch == 34u8 || ch == 39u8 {
+            quote = ch
+        } else if ch == 35u8 {
+            if i == 0 || b[i - 1] == 32u8 || b[i - 1] == 9u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn unquote_scalar(raw: str) -> (str, str) {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len == 0 { return ("", "") }
+    if b[0] == 34u8 || b[0] == 39u8 {
+        if b.len < 2 || b[b.len - 1] != b[0] {
+            return ("", "unterminated quoted scalar")
+        }
+        return (s[1..(b.len - 1)].clone(), "")
+    }
+    if s == "|" || s == ">" || s == "|-" || s == ">-" || s == "|+" || s == ">+" {
+        return ("", "unsupported YAML block scalar")
+    }
+    (s.clone(), "")
+}
+
+priv fn parse_flow_list(raw: str) -> (Vec<str>, str) {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len < 2 || b[0] != 91u8 || b[b.len - 1] != 93u8 {
+        return ([], "malformed flow list")
+    }
+    let inner = s[1..(b.len - 1)].trim()
+    let out: Vec<str> = []
+    if inner.len() == 0 { return (out, "") }
+    let ib: [u8] = inner
+    let start: u64 = 0
+    let quote: u8 = 0u8
+    for i in 0..=ib.len {
+        let at_end = i == ib.len
+        let ch: u8 = if at_end { 44u8 } else { ib[i] }
+        if !at_end {
+            if quote != 0u8 {
+                if ch == quote { quote = 0u8 }
+                continue
+            }
+            if ch == 34u8 || ch == 39u8 {
+                quote = ch
+                continue
+            }
+        }
+        if ch == 44u8 {
+            let part = inner[start..i].trim()
+            if part.len() == 0 && !at_end { return ([], "empty flow list item") }
+            if part.len() > 0 {
+                let (val, err) = unquote_scalar(part)
+                if err.len() > 0 { return ([], err) }
+                out.push(val)
+            }
+            start = i + 1
+        }
+    }
+    if quote != 0u8 { return ([], "unterminated quote in flow list") }
+    (out, "")
+}
+
+priv fn fm_err(msg: str) -> FmResult {
+    FmResult { fm: .None, err: msg.clone() }
+}
+
+priv fn strip_leading_cr(s: str) -> str {
+    let b: [u8] = s
+    if b.len > 0 && b[b.len - 1] == 13u8 {
+        s[0..(b.len - 1)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn parse_frontmatter(text: str) -> FmResult {
+    let raw_lines = text.lines()
+    if raw_lines.len() == 0 { return fm_err("missing YAML frontmatter") }
+    if strip_leading_cr(raw_lines[0]) != "---" {
+        return fm_err("missing YAML frontmatter opening '---'")
+    }
+    let end_idx: Option<u64> = .None
+    for i in 1..raw_lines.len() {
+        if strip_leading_cr(raw_lines[i]) == "---" {
+            end_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(close_at) = end_idx else {
+        return fm_err("unterminated YAML frontmatter closing '---'")
+    }
+    let values: Map<str, FmValue> = Map.new()
+    let keys: Vec<str> = []
+    let active_list_key = ""
+    let active_list: Vec<str> = []
+
+    for i in 1..close_at {
+        let line = strip_leading_cr(raw_lines[i])
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
+        let lb: [u8] = line
+        if lb[0] == 32u8 || lb[0] == 9u8 {
+            if trimmed.starts_with("- ") || trimmed == "-" {
+                if active_list_key.len() == 0 {
+                    return fm_err("frontmatter line ${i + 1}: unexpected list item without key")
+                }
+                let item_raw = if trimmed.len() > 2 { trimmed[2..trimmed.len()].trim() } else { "" }
+                if has_inline_comment(item_raw) {
+                    return fm_err("frontmatter line ${i + 1}: unsupported inline comment")
+                }
+                let (item_val, uerr) = unquote_scalar(item_raw)
+                if uerr.len() > 0 { return fm_err("frontmatter line ${i + 1}: $uerr") }
+                active_list.push(item_val)
+                continue
+            }
+            return fm_err("frontmatter line ${i + 1}: unsupported nested map or indentation")
+        }
+        if active_list_key.len() > 0 {
+            values.insert(active_list_key.clone(), FmValue.List(move active_list))
+            active_list = []
+            active_list_key = ""
+        }
+        let .Ok(colon) = (try line.find(":")) else {
+            return fm_err("frontmatter line ${i + 1}: expected 'key: value'")
+        }
+        let key = line[0..colon].trim()
+        if key.len() == 0 { return fm_err("frontmatter line ${i + 1}: empty key") }
+        if values.contains(key) { return fm_err("frontmatter line ${i + 1}: duplicate key '$key'") }
+        let rest = line[(colon + 1)..line.len()].trim()
+        if rest.len() == 0 {
+            active_list_key = key.clone()
+            keys.push(key)
+            active_list = []
+            continue
+        }
+        if has_inline_comment(rest) {
+            return fm_err("frontmatter line ${i + 1}: unsupported inline comment")
+        }
+        if rest.starts_with("[") {
+            let (items, lerr) = parse_flow_list(rest)
+            if lerr.len() > 0 { return fm_err("frontmatter line ${i + 1}: $lerr") }
+            values.insert(key.clone(), FmValue.List(move items))
+            keys.push(key)
+            continue
+        }
+        let (val, serr) = unquote_scalar(rest)
+        if serr.len() > 0 { return fm_err("frontmatter line ${i + 1}: $serr") }
+        values.insert(key.clone(), FmValue.Scalar(val))
+        keys.push(key)
+    }
+    if active_list_key.len() > 0 {
+        values.insert(active_list_key, FmValue.List(move active_list))
+    }
+    let body_out = std.bytes.Bytes.new()
+    for i in (close_at + 1)..raw_lines.len() {
+        body_out.push_str(raw_lines[i])
+        body_out.push_byte(10u8)
+    }
+    FmResult {
+        fm: .Some(Frontmatter { values, keys, body: body_out.to_str() ?? "" }),
+        err: "",
+    }
+}
+
+pub fn strip_html_comments(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        if i + 3 < b.len && b[i] == 60u8 && b[i + 1] == 33u8 && b[i + 2] == 45u8 && b[i + 3] == 45u8 {
+            let j: u64 = i + 4
+            let found = false
+            while j + 2 < b.len {
+                if b[j] == 45u8 && b[j + 1] == 45u8 && b[j + 2] == 62u8 {
+                    i = j + 3
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if !found { break }
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Strip fenced code blocks, inline backtick spans, and HTML comments for link validation.
+pub fn strip_code_and_comments(markdown: str) -> str {
+    let no_comments = strip_html_comments(markdown)
+    let out = std.bytes.Bytes.with_capacity(no_comments.len())
+    let fence_char: u8 = 0u8
+    for line in no_comments.lines() {
+        let trimmed = line.trim()
+        let tb: [u8] = trimmed
+        if fence_char == 0u8 {
+            if tb.len >= 3 && ((tb[0] == 96u8 && tb[1] == 96u8 && tb[2] == 96u8) || (tb[0] == 126u8 && tb[1] == 126u8 && tb[2] == 126u8)) {
+                fence_char = tb[0]
+                out.push_byte(10u8)
+                continue
+            }
+            let lb: [u8] = line
+            let in_tick = false
+            for k in 0..lb.len {
+                if lb[k] == 96u8 {
+                    in_tick = !in_tick
+                    out.push_byte(32u8)
+                } else if !in_tick {
+                    out.push_byte(lb[k])
+                }
+            }
+            out.push_byte(10u8)
+        } else {
+            if tb.len >= 3 && tb[0] == fence_char && tb[1] == fence_char && tb[2] == fence_char {
+                fence_char = 0u8
+            }
+            out.push_byte(10u8)
+        }
+    }
+    out.to_str() ?? ""
+}

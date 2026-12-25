@@ -1,0 +1,78 @@
+namespace kura_core
+
+priv fn sample_entity_md(title: str, wallet: str) -> str {
+    "---\nid: alpha-trader\ntitle: ${title}\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket, weather]\naliases: [AlphaAlias]\nwallets:\n  - ${wallet}\n---\n\nTrader notes.\n"
+}
+
+test "CAS write creates, detects duplicate create, updates with matching sha, and returns conflict diff" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let w1 = "0x1111111111111111111111111111111111111111"
+        let doc1 = sample_entity_md("Alpha v1", w1)
+        let r1 = write_page_cas("s", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc1.clone() })
+        let .Ok { new_sha256: sha1, index_synced, .. } = r1 else { assert false }
+        assert index_synced
+        assert sha1.len() == 64
+
+        // Duplicate create must conflict without overwriting.
+        let r_dup = write_page_cas("s", WriteRequest { path: "markets/entities/alpha-trader.md", content: sample_entity_md("Alpha dup", w1) })
+        assert r_dup is .Conflict
+
+        // Read returns matching sha256.
+        let rd = read_page("s", "alpha-trader")
+        assert rd.ok
+        assert rd.sha256 == sha1
+        assert rd.title == "Alpha v1"
+
+        // Update with matching sha succeeds.
+        let doc2 = sample_entity_md("Alpha v2", w1)
+        let r2 = write_page_cas("s", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc2.clone(), expected_sha256: sha1.clone() })
+        let .Ok { new_sha256: sha2, .. } = r2 else { assert false }
+        assert sha2 != sha1
+
+        // Stale sha returns Conflict with unified diff and preserves v2 on disk.
+        let doc3 = sample_entity_md("Alpha stale", w1)
+        let r_stale = write_page_cas("s", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc3, expected_sha256: sha1 })
+        let .Conflict { current_sha256, unified_diff, .. } = r_stale else { assert false }
+        assert current_sha256 == sha2
+        assert unified_diff.contains("-title: Alpha v2")
+        assert unified_diff.contains("+title: Alpha stale")
+        assert read_page("s", "alpha-trader").title == "Alpha v2"
+    }
+}
+
+test "CAS write rejects duplicate active wallets and secrets before touching disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let w1 = "0x2222222222222222222222222222222222222222"
+        let r1 = write_page_cas("s2", WriteRequest { path: "markets/entities/alpha-trader.md", content: sample_entity_md("Alpha", w1) })
+        assert r1 is .Ok
+
+        let other = "---\nid: beta-trader\ntitle: Beta\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [polymarket]\nwallets:\n  - ${w1}\n---\n\nDup wallet.\n"
+        let r_dup_w = write_page_cas("s2", WriteRequest { path: "markets/entities/beta-trader.md", content: other })
+        let .Invalid { errors, .. } = r_dup_w else { assert false }
+        assert errors.len() > 0
+        assert !fs_exists("s2/markets/entities/beta-trader.md")
+
+        let leak = "PRIVATE_"
+        leak.push("KEY=0x")
+        for _ in 0..64 { leak.push("a") }
+        let bad_md = "---\nid: gamma-note\ntitle: Gamma\nkind: note\ndomain: notes\nstatus: draft\nconfidence: low\nupdated: 2026-12-25\ntags: [test]\n---\n\n${leak}\n"
+        let r_sec = write_page_cas("s2", WriteRequest { path: "notes/gamma-note.md", content: bad_md })
+        assert r_sec is .Invalid
+        assert !fs_exists("s2/notes/gamma-note.md")
+    }
+}
+
+test "inbox_drop creates unique collision-free files and sync_index stays deterministic" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d1 = inbox_drop("s3", InboxDropRequest { slug: "idea one", content: "first draft\n", agent: "Agent A" })
+        let d2 = inbox_drop("s3", InboxDropRequest { slug: "idea one", content: "second draft\n", agent: "Agent A" })
+        assert d1.ok && d2.ok
+        assert d1.path != d2.path
+        assert d1.path.starts_with("inbox/")
+        assert d2.path.ends_with("-2.md")
+
+        let _ = write_page_cas("s3", WriteRequest { path: "markets/entities/alpha-trader.md", content: sample_entity_md("Alpha", "0x3333333333333333333333333333333333333333") })
+        let s1 = sync_index("s3", true)
+        assert s1.ok && s1.in_sync && s1.pages == 1
+    }
+}

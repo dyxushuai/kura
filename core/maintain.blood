@@ -1,0 +1,356 @@
+/// Deterministic periodic maintenance runner, hygiene scanners, and report renderer.
+namespace kura_core
+
+@derive(std.Json)
+pub struct InboxItem {
+    pub path: str,
+    pub size_bytes: u64,
+    pub age_days: i64,
+    pub urgent: bool,
+}
+
+@derive(std.Json)
+pub struct ActionItem {
+    pub severity: str,
+    pub category: str,
+    pub path: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct MaintainReport {
+    pub ok: bool,
+    pub as_of: str,
+    pub pages: u64,
+    pub domain_pages: u64,
+    pub links: u64,
+    pub manifests_ok: u64,
+    pub inbound_connected: u64,
+    pub index_chars: u64,
+    pub index_sync: IndexSyncStats,
+    pub hard_errors: Vec<str>,
+    pub action_items: Vec<ActionItem>,
+}
+
+@derive(Copy)
+pub struct MaintainOptions {
+    pub stale_days: i64 = 90,
+    pub inbox_warn_days: i64 = 7,
+    pub optimize: bool = false,
+    pub rebuild: bool = false,
+    pub in_memory: bool = false,
+    pub max_lines: u64 = 350,
+    pub max_bytes: u64 = 16384,
+}
+
+priv fn scan_inbox_items(root: str, as_of_days: i64, warn_days: i64) -> Vec<InboxItem> needs { std.sys.Fs } {
+    let items: Vec<InboxItem> = []
+    let all: Vec<str> = []
+    walk_files_rel(root, "inbox", mut all)
+    all.sort()
+    for rel in all {
+        let leaf = path_leaf(rel)
+        if leaf.starts_with(".") { continue }
+        let abs = join_rel(root, rel)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let (size_b, age_d): (u64, i64) = match st_opt {
+            .Some(st) => {
+                let secs = st.modified.ns / 1_000_000_000i64
+                let m_days = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+                let diff = as_of_days - m_days
+                (st.len, if diff > 0i64 { diff } else { 0i64 })
+            },
+            .None => (0, 0i64),
+        }
+        items.push(InboxItem { path: rel.clone(), size_bytes: size_b, age_days: age_d, urgent: age_d >= warn_days })
+    }
+    items
+}
+
+priv fn strip_urls_and_link_targets(body: str) -> str {
+    let no_code = strip_fenced_code(body)
+    let no_com = strip_html_comments(no_code)
+    let b: [u8] = no_com
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        // Skip markdown link target `(url)` after `]`.
+        if b[i] == 93u8 && i + 1 < b.len && b[i + 1] == 40u8 {
+            let j = i + 2
+            while j < b.len && b[j] != 41u8 && b[j] != 10u8 { j += 1 }
+            if j < b.len && b[j] == 41u8 {
+                out.push_byte(93u8)
+                i = j + 1
+                continue
+            }
+        }
+        // Skip http:// or https:// bare URLs.
+        if i + 7 < b.len && b[i] == 104u8 && b[i + 1] == 116u8 && b[i + 2] == 116u8 && b[i + 3] == 112u8 {
+            let rest = std.text.from_utf8_slice(b[i..std.num.min(i + 8, b.len)]) ?? ""
+            if rest.starts_with("http://") || rest.starts_with("https://") {
+                while i < b.len && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 41u8 { i += 1 }
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    let (ver, _) = split_verified_body(out.to_str() ?? "")
+    ver
+}
+
+priv fn is_ascii_only(s: str) -> bool {
+    let b: [u8] = s
+    for ch in b {
+        if ch >= 128u8 { return false }
+    }
+    true
+}
+
+priv fn term_mentioned(verified_low: str, term: str) -> bool {
+    let t = term.trim()
+    if t.len() == 0 { return false }
+    if is_ascii_only(t) {
+        if t.len() < 4 { return false }
+        let tl = ascii_lower(t)
+        let hb: [u8] = verified_low
+        let nb: [u8] = tl
+        if hb.len < nb.len { return false }
+        let i: u64 = 0
+        while i + nb.len <= hb.len {
+            let ok = for k in 0..nb.len {
+                if hb[i + k] != nb[k] { break false }
+            } else { true }
+            if ok {
+                let l_ok = i == 0 || !(is_ascii_lower_alnum(hb[i - 1]) || hb[i - 1] == 95u8)
+                let r_ok = (i + nb.len == hb.len) || !(is_ascii_lower_alnum(hb[i + nb.len]) || hb[i + nb.len] == 95u8)
+                if l_ok && r_ok { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+    t.len() >= 6 && verified_low.contains(t)
+}
+
+priv fn scan_hygiene_actions(
+    root: str,
+    dom_pages: Vec<str>,
+    opts: MaintainOptions,
+    as_of_days: i64,
+    val_warnings: Vec<str>,
+    mut actions: Vec<ActionItem>,
+) needs { std.sys.Fs } {
+    for w in val_warnings {
+        if w.contains("stale active entity") {
+            let p = match (try w.find(":")) {
+                .Ok(idx) => w[0..idx].clone(),
+                .Err(_) => "",
+            }
+            actions.push(ActionItem { severity: "medium", category: "stale_entity", path: p, message: w.clone() })
+        }
+    }
+    for item in scan_inbox_items(root, as_of_days, opts.inbox_warn_days) {
+        actions.push(ActionItem {
+            severity: if item.urgent { "high" } else { "medium" },
+            category: "inbox",
+            path: item.path.clone(),
+            message: "pending inbox item (${item.size_bytes}B, age=${item.age_days}d)",
+        })
+    }
+
+    let id_to_rel: Map<str, str> = Map.new()
+    let status_by_rel: Map<str, str> = Map.new()
+    let sup_by_rel: Map<str, str> = Map.new()
+    let aliases_by_rel: Map<str, Vec<str>> = Map.new()
+    let outbound_by_rel: Map<str, Set<str>> = Map.new()
+    let ver_text_by_rel: Map<str, str> = Map.new()
+    let cited_slugs: Set<str> = Set.new()
+    let line_warn = (opts.max_lines * 8) / 10
+    let byte_warn = (opts.max_bytes * 8) / 10
+
+    for rel in dom_pages {
+        let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue }
+        let txt = std.text.from_utf8_slice(raw.view_of()) ?? ""
+        let lcount = count_lines(txt)
+        if (lcount >= line_warn && lcount <= opts.max_lines) || (raw.len() >= byte_warn && raw.len() <= opts.max_bytes) {
+            actions.push(ActionItem {
+                severity: "low",
+                category: "approaching_oversize",
+                path: rel.clone(),
+                message: "approaching atomic limit (${lcount}/${opts.max_lines}L, ${raw.len()}/${opts.max_bytes}B)",
+            })
+        }
+        let .Some(fm) = parse_frontmatter(txt).fm else { continue }
+        let pid = fm.get_str("id") ?? file_stem_md(rel)
+        id_to_rel.insert(pid.clone(), rel.clone())
+        status_by_rel.insert(rel.clone(), fm.get_str("status") ?? "")
+        if fm.get_str("superseded_by") is .Some(sb) { sup_by_rel.insert(rel.clone(), sb) }
+        let terms: Vec<str> = [pid]
+        if fm.get_list("aliases") is .Some(als) {
+            for a in als { terms.push(a.clone()) }
+        }
+        aliases_by_rel.insert(rel.clone(), move terms)
+        if fm.get_list("sources") is .Some(srcs) {
+            for s in srcs {
+                if normalize_rel_inside("", s) is .Some(ns) {
+                    if first_path_segment(ns) == "sources" {
+                        let rest = if ns.len() > 8 { ns[8..ns.len()].clone() } else { "" }
+                        let slug = first_path_segment(rest)
+                        if slug.len() > 0 { cited_slugs.insert(slug) }
+                    }
+                }
+            }
+        }
+        ver_text_by_rel.insert(rel.clone(), ascii_lower(strip_urls_and_link_targets(fm.body)))
+    }
+
+    let dom_set: Set<str> = Set.new()
+    for rel in dom_pages { dom_set.insert(rel.clone()) }
+    for rel in dom_pages {
+        let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let cleaned = strip_code_and_comments(txt)
+        let out_set: Set<str> = Set.new()
+        let base = path_parent_rel(rel)
+        let targets = extract_md_links(cleaned)
+        for rt in extract_ref_links(cleaned) { targets.push(rt.clone()) }
+        for t in targets {
+            if is_external_link(t) { continue }
+            let nf = strip_fragment(t)
+            if normalize_rel_inside(base, nf) is .Some(nr) {
+                if dom_set.contains(nr) && nr != rel { out_set.insert(nr) }
+            }
+        }
+        for wid in extract_wikilinks(cleaned) {
+            if id_to_rel.lookup(wid) is .Some(tr) {
+                if tr != rel { out_set.insert(tr) }
+            }
+        }
+        outbound_by_rel.insert(rel.clone(), move out_set)
+    }
+
+    for src in dom_pages {
+        let st = status_by_rel.get(src) ?? ""
+        let out_s = outbound_by_rel.get(src) ?? Set.new()
+        if st == "active" {
+            for tgt in out_s.items_view() {
+                if (status_by_rel.get(tgt) ?? "") == "superseded" {
+                    if sup_by_rel.lookup(tgt) is .Some(repl_id) {
+                        if id_to_rel.lookup(repl_id) is .Some(repl_rel) {
+                            if repl_rel != src && !out_s.contains(repl_rel) {
+                                actions.push(ActionItem {
+                                    severity: "medium",
+                                    category: "superseded_link",
+                                    path: src.clone(),
+                                    message: "links to superseded '${file_stem_md(tgt)}' without linking '${repl_id}'",
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if st == "superseded" { continue }
+        let ver_low = ver_text_by_rel.get(src) ?? ""
+        for tgt in dom_pages {
+            if tgt == src || out_s.contains(tgt) { continue }
+            if aliases_by_rel.get_view(tgt) is .Some(terms) {
+                let matched: Vec<str> = []
+                for term in terms.view_of() {
+                    if term_mentioned(ver_low, term) { matched.push(term.clone()) }
+                }
+                if matched.len() > 0 {
+                    actions.push(ActionItem {
+                        severity: "low",
+                        category: "unlinked_mention",
+                        path: src.clone(),
+                        message: "mentions '${file_stem_md(tgt)}' (${std.text.join(matched, ", ")}) without linking ${tgt}",
+                    })
+                }
+            }
+        }
+    }
+
+    let src_dir = join_rel(root, "sources")
+    if fs_exists(src_dir) {
+        let dirs = try { std.sys.Fs.list(src_dir)? } catch { std.sys.IoError { .. } => [] }
+        for d in dirs {
+            if !(d.kind is .Dir) { continue }
+            let sub_files: Vec<str> = []
+            walk_files_rel(root, join_rel("sources", d.name), mut sub_files)
+            let has_payload = for f in sub_files {
+                if path_leaf(f) != "MANIFEST.sha256" { break true }
+            } else { false }
+            if has_payload && !cited_slugs.contains(d.name) {
+                actions.push(ActionItem {
+                    severity: "medium",
+                    category: "unreferenced_source",
+                    path: join_rel("sources", d.name),
+                    message: "source snapshot directory not cited in any page frontmatter",
+                })
+            }
+        }
+    }
+}
+
+pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { std.sys.Fs, std.sys.Clock } {
+    let as_of_date = today_utc_date()
+    let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, as_of: .Some(as_of_date) }, as_of_date)
+    let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
+    let dom_pages = list_domain_md_rel(root)
+    let actions: Vec<ActionItem> = []
+    scan_hygiene_actions(root, dom_pages, opts, as_of_date.to_epoch_days(), val.warnings, mut actions)
+
+    let idx_opt: Option<str> = try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let idx_chars: u64 = match idx_opt { .Some(s) => s.len(), .None => 0 }
+    if dom_pages.len() >= 80 {
+        actions.push(ActionItem { severity: "medium", category: "scaling", path: "index.md", message: "domain page count ${dom_pages.len()} approaching split threshold 100" })
+    }
+    if idx_chars >= 3200 {
+        actions.push(ActionItem { severity: "low", category: "scaling", path: "index.md", message: "index.md footprint ${idx_chars}/4000 chars" })
+    }
+    MaintainReport {
+        ok: val.ok,
+        as_of: as_of_date.format(),
+        pages: val.pages,
+        domain_pages: val.domain_pages,
+        links: val.links,
+        manifests_ok: val.manifests_ok,
+        inbound_connected: val.inbound_connected,
+        index_chars: idx_chars,
+        index_sync: idx_stats,
+        hard_errors: val.errors,
+        action_items: actions,
+    }
+}
+
+pub fn render_maintain_markdown(rep: MaintainReport) -> str {
+    let out = std.bytes.Bytes.new()
+    let st = if rep.ok { "PASS" } else { "FAIL" }
+    out.push_str("# Wiki maintenance report (${rep.as_of})\n\n")
+    out.push_str("- Status: **${st}**\n")
+    out.push_str("- Pages: ${rep.pages} total (${rep.domain_pages} domain), ${rep.links} links, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked\n")
+    out.push_str("- FTS5 index (bsqlite): mode=`${rep.index_sync.mode}`, total=${rep.index_sync.total}, indexed=${rep.index_sync.indexed}, skipped=${rep.index_sync.skipped}, deleted=${rep.index_sync.deleted}, optimized=${rep.index_sync.optimized}, db_bytes=${rep.index_sync.db_bytes}\n")
+    out.push_str("- Scaling: index.md ${rep.index_chars}/4000 chars, domain pages ${rep.domain_pages}/100\n\n")
+    out.push_str("## Hard errors (${rep.hard_errors.len()})\n\n")
+    if rep.hard_errors.len() == 0 {
+        out.push_str("- None.\n")
+    } else {
+        for e in rep.hard_errors { out.push_str("- ${e}\n") }
+    }
+    out.push_str("\n## Action items (${rep.action_items.len()})\n\n")
+    if rep.action_items.len() == 0 {
+        out.push_str("- None. Wiki is clean.\n")
+    } else {
+        for a in rep.action_items {
+            out.push_str("- [${a.severity}] `${a.category}` (${a.path}): ${a.message}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
