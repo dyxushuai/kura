@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -345,9 +346,44 @@ class TestKuraE2E(unittest.TestCase):
             self.assertIn("--write-report", svc)
             self.assertIn(f"WorkingDirectory={root}", svc)
             self.assertIn("OnCalendar=*-*-* 04:00:00", tmr)
+            if shutil.which("systemd-analyze"):
+                ver = run_cmd([
+                    "systemd-analyze",
+                    "--user",
+                    "verify",
+                    str(out_dir / "kura-maintain-sample.service"),
+                    str(out_dir / "kura-maintain-sample.timer"),
+                ])
+                self.assertEqual(ver.returncode, 0, msg=ver.stdout + ver.stderr)
 
             bad = run_cmd([str(self.kura_bin), "timer", "render", "--root", str(root), "--name", "Bad_Name"])
             self.assertNotEqual(bad.returncode, 0)
+
+    def test_curated_index_md_is_preserved_by_wiki_write(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-curated-") as td:
+            root = seed_synthetic_wiki(Path(td) / "wiki")
+            curated = (
+                "---\nid: index\ntitle: Curated Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n"
+                "# Hand Curated Index\n\nCustom section prose that must never be clobbered.\n\n"
+                "- [Alpha Trader](markets/entities/alpha-trader.md)\n"
+                "- [Beta Trader](markets/entities/beta-trader.md)\n"
+                "- [Order Queue Concept](markets/concepts/order-queue.md)\n"
+                "- [Sample Case](markets/cases/2026-12-24-sample-case.md)\n"
+            )
+            (root / "index.md").write_text(curated, encoding="utf-8")
+            with McpStdioClient(self.kura_bin, root) as client:
+                doc = make_note_md("curated-check", "Curated Check", "Preserves index.\n")
+                _, w, w_err = client.call_tool("wiki_write", {"path": "notes/curated-check.md", "content": doc})
+                self.assertFalse(w_err, msg=w)
+                self.assertEqual(w["status"], "ok")
+                self.assertFalse(w["index_synced"])
+                self.assertEqual((root / "index.md").read_text(encoding="utf-8"), curated)
+
+                _, sy, sy_err = client.call_tool("wiki_sync_index", {"check_index_md": False})
+                self.assertFalse(sy_err, msg=sy)
+                self.assertFalse(sy["index_md_in_sync"])
+                self.assertIn("notes/curated-check.md", sy["index_md_diff"])
+                self.assertEqual((root / "index.md").read_text(encoding="utf-8"), curated)
 
     def test_optional_external_parity_root(self) -> None:
         parity_raw = os.environ.get("KURA_PARITY_ROOT", "").strip()

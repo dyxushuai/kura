@@ -1,0 +1,181 @@
+/// Safe 3-mode index.md sync: auto-generated, bounded catalog markers, and hand-curated preservation.
+namespace kura_core
+
+pub const GENERATED_INDEX_MARKER: str = "<!-- kura:generated-index -->"
+pub const LEGACY_GENERATED_HINT: str = "Deterministic catalog generated from domain page frontmatter."
+pub const CATALOG_START_MARKER: str = "<!-- kura:catalog:start -->"
+pub const CATALOG_END_MARKER: str = "<!-- kura:catalog:end -->"
+
+pub struct SyncIndexResult {
+    pub ok: bool,
+    pub in_sync: bool,
+    pub pages: u64,
+    pub updated: str,
+    pub diff_text: str,
+    pub err: str,
+}
+
+priv fn kind_sort_order(kind: str) -> u8 {
+    match kind {
+        "entity" => 0u8,
+        "concept" => 1u8,
+        "case" => 2u8,
+        "note" => 3u8,
+        "reference" => 4u8,
+        _ => 9u8,
+    }
+}
+
+priv fn collect_domain_entries(root: str) -> (Vec<(u8, u8, str, str, str, str)>, str) needs { std.sys.Fs, std.sys.Clock } {
+    let entries: Vec<(u8, u8, str, str, str, str)> = []
+    let max_updated = ""
+    let doms = domain_names()
+    for di in 0..doms.len() {
+        let dom = doms[di].clone()
+        let all: Vec<str> = []
+        walk_files_rel(root, dom, mut all)
+        all.sort()
+        for rel in all {
+            if !rel.ends_with(".md") { continue }
+            let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let .Some(fm) = parse_frontmatter(txt).fm else { continue }
+            let pid = fm.get_str("id") ?? file_stem_md(rel)
+            let title = fm.get_str("title") ?? pid
+            let kind = fm.get_str("kind") ?? "note"
+            let upd = fm.get_str("updated") ?? ""
+            if upd > max_updated { max_updated = upd }
+            entries.push((di.to_u8(), kind_sort_order(kind), pid, title, rel.clone(), kind))
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) }
+        else if a.1 != b.1 { a.1.cmp(b.1) }
+        else { a.2.cmp(b.2) }
+    }
+    let updated_val = if max_updated.len() == 10 { max_updated } else { today_utc_date().format() }
+    (entries, updated_val)
+}
+
+priv fn format_catalog_sections(entries: Vec<(u8, u8, str, str, str, str)>) -> str {
+    let doms = domain_names()
+    let out = std.bytes.Bytes.new()
+    let cur_dom: u8 = 255u8
+    for e in entries {
+        if e.0 != cur_dom {
+            if cur_dom != 255u8 { out.push_byte(10u8) }
+            cur_dom = e.0
+            let dname = doms[cur_dom.to_u64()].clone()
+            out.push_str("## ${dname}\n\n")
+        }
+        out.push_str("- [${e.3}](${e.4}) (`${e.5}`)\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn render_index_md(root: str) -> (str, u64, str) needs { std.sys.Fs, std.sys.Clock } {
+    let (entries, updated_val) = collect_domain_entries(root)
+    let count = entries.len()
+    let body = format_catalog_sections(entries)
+    let out = std.bytes.Bytes.new()
+    out.push_str("---\nid: index\ntitle: Global wiki index\nkind: index\ndomain: root\nupdated: ${updated_val}\n---\n\n")
+    out.push_str("# Global wiki index\n\n")
+    out.push_str("${GENERATED_INDEX_MARKER}\n\n")
+    out.push_str("${LEGACY_GENERATED_HINT}\n")
+    if body.len() > 0 {
+        out.push_byte(10u8)
+        out.push_str(body)
+    }
+    (out.to_str() ?? "", count, updated_val)
+}
+
+priv fn find_missing_curated_entries(current: str, entries: Vec<(u8, u8, str, str, str, str)>) -> Vec<str> {
+    let cleaned = strip_code_and_comments(current)
+    let linked_rels: Set<str> = Set.new()
+    let linked_ids: Set<str> = Set.new()
+    let md_targets = extract_md_links(cleaned)
+    for rt in extract_ref_links(cleaned) { md_targets.push(rt.clone()) }
+    for target in md_targets {
+        if is_external_link(target) { continue }
+        let no_frag = strip_fragment(target)
+        if no_frag.len() == 0 { continue }
+        if normalize_rel_inside("", no_frag) is .Some(norm) {
+            linked_rels.insert(norm)
+        }
+    }
+    for wid in extract_wikilinks(cleaned) { linked_ids.insert(wid.clone()) }
+
+    let missing: Vec<str> = []
+    for e in entries {
+        if !linked_rels.contains(e.4) && !linked_ids.contains(e.2) {
+            missing.push(e.4.clone())
+        }
+    }
+    missing
+}
+
+priv fn write_index_checked(abs: str, content: str, count: u64, upd: str, diff_text: str) -> SyncIndexResult needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(abs, content)? } catch { std.sys.IoError { .. } => {
+        return SyncIndexResult { ok: false, in_sync: false, pages: count, updated: upd.clone(), diff_text: diff_text.clone(), err: "failed to write index.md" }
+    } }
+    SyncIndexResult { ok: true, in_sync: true, pages: count, updated: upd.clone(), diff_text: diff_text.clone(), err: "" }
+}
+
+pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+    let abs = join_rel(root, "index.md")
+    let exists = fs_exists(abs)
+    let current = if exists {
+        try { std.sys.Fs.read_text(abs)? } catch {
+            std.sys.IoError { .. } => return SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: "failed to read index.md" },
+            std.Malformed { .. } => return SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: "invalid UTF-8 in index.md" },
+        }
+    } else { "" }
+
+    // Mode 1: auto-managed index (missing or explicitly marked generated).
+    if !exists || current.contains(GENERATED_INDEX_MARKER) || current.contains(LEGACY_GENERATED_HINT) {
+        let (generated, count, upd) = render_index_md(root)
+        let in_sync = exists && current == generated
+        let diff_text = if in_sync { "" } else { diff.format_unified(current, generated, "index.md (disk)", "index.md (generated)", 3).to_str() ?? "" }
+        if !check_only && !in_sync {
+            return write_index_checked(abs, generated, count, upd, diff_text)
+        }
+        return SyncIndexResult { ok: true, in_sync, pages: count, updated: upd, diff_text, err: "" }
+    }
+
+    let (entries, upd) = collect_domain_entries(root)
+    let count = entries.len()
+
+    // Mode 2: bounded catalog markers inside a curated index.md.
+    let s_res = try { current.find(CATALOG_START_MARKER)? }
+    let e_res = try { current.find(CATALOG_END_MARKER)? }
+    if s_res is .Ok(s_pos) && e_res is .Ok(e_pos) {
+        let after_start = s_pos + CATALOG_START_MARKER.len()
+        if e_pos >= after_start {
+            let body = format_catalog_sections(entries)
+            let updated_doc = std.bytes.Bytes.new()
+            updated_doc.push_str(current[0..after_start])
+            updated_doc.push_byte(10u8)
+            updated_doc.push_str(body)
+            updated_doc.push_str(current[e_pos..current.len()])
+            let next_text = updated_doc.to_str() ?? current.clone()
+            let in_sync = current == next_text
+            let diff_text = if in_sync { "" } else { diff.format_unified(current, next_text, "index.md (disk)", "index.md (catalog)", 3).to_str() ?? "" }
+            if !check_only && !in_sync {
+                return write_index_checked(abs, next_text, count, upd, diff_text)
+            }
+            return SyncIndexResult { ok: true, in_sync, pages: count, updated: upd, diff_text, err: "" }
+        }
+    }
+
+    // Mode 3: hand-curated index.md without markers (never overwrite).
+    let missing = find_missing_curated_entries(current, entries)
+    if missing.len() == 0 {
+        return SyncIndexResult { ok: true, in_sync: true, pages: count, updated: upd, diff_text: "", err: "" }
+    }
+    let note = std.bytes.Bytes.new()
+    note.push_str("curated index.md preserved; missing entries:\n")
+    for rel in missing { note.push_str("- ${rel}\n") }
+    SyncIndexResult { ok: true, in_sync: false, pages: count, updated: upd, diff_text: note.to_str() ?? "", err: "" }
+}

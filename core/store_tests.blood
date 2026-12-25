@@ -74,5 +74,33 @@ test "inbox_drop creates unique collision-free files and sync_index stays determ
         let _ = write_page_cas("s3", WriteRequest { path: "markets/entities/alpha-trader.md", content: sample_entity_md("Alpha", "0x3333333333333333333333333333333333333333") })
         let s1 = sync_index("s3", true)
         assert s1.ok && s1.in_sync && s1.pages == 1
+        assert (std.sys.Fs.read_text("s3/index.md")?).contains(GENERATED_INDEX_MARKER)
+    }
+}
+
+test "sync_index preserves curated index.md and updates only bounded catalog markers" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let w = "0x4444444444444444444444444444444444444444"
+        let doc = sample_entity_md("Alpha", w)
+        let _ = write_page_cas("c1", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc.clone(), sync_index: false })
+        let curated = "---\nid: index\ntitle: Curated\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n# Hand Curated\n\nKeep this prose.\n"
+        std.sys.write_text("c1/index.md", curated)?
+        let r_miss = sync_index("c1", false)
+        assert r_miss.ok && !r_miss.in_sync
+        assert r_miss.diff_text.contains("markets/entities/alpha-trader.md")
+        assert (std.sys.Fs.read_text("c1/index.md")?) == curated
+
+        std.sys.write_text("c1/index.md", "${curated}\n- [Alpha](markets/entities/alpha-trader.md)\n")?
+        let r_hit = sync_index("c1", false)
+        assert r_hit.ok && r_hit.in_sync && r_hit.diff_text == ""
+
+        let _ = write_page_cas("c2", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc, sync_index: false })
+        let marked = "---\nid: index\ntitle: Marked\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n# Intro\n\n${CATALOG_START_MARKER}\nold\n${CATALOG_END_MARKER}\n\nFooter kept.\n"
+        std.sys.write_text("c2/index.md", marked)?
+        let r_mark = sync_index("c2", false)
+        assert r_mark.ok && r_mark.in_sync
+        let after = std.sys.Fs.read_text("c2/index.md")?
+        assert after.contains("# Intro") && after.contains("Footer kept.")
+        assert after.contains("markets/entities/alpha-trader.md") && !after.contains("\nold\n")
     }
 }

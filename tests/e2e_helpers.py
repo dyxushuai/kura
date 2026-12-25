@@ -174,7 +174,7 @@ def seed_synthetic_wiki(dest: Path) -> Path:
         encoding="utf-8",
     )
     (dest / "index.md").write_text(
-        "---\nid: index\ntitle: Synthetic wiki index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n# Synthetic wiki index\n\n- [Alpha Trader](markets/entities/alpha-trader.md)\n- [Beta Trader](markets/entities/beta-trader.md)\n- [Order Queue Concept](markets/concepts/order-queue.md)\n- [Sample Case](markets/cases/2026-12-24-sample-case.md)\n",
+        "---\nid: index\ntitle: Synthetic wiki index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n# Synthetic wiki index\n\n<!-- kura:generated-index -->\n\n- [Alpha Trader](markets/entities/alpha-trader.md)\n- [Beta Trader](markets/entities/beta-trader.md)\n- [Order Queue Concept](markets/concepts/order-queue.md)\n- [Sample Case](markets/cases/2026-12-24-sample-case.md)\n",
         encoding="utf-8",
     )
     (dest / "log.md").write_text(

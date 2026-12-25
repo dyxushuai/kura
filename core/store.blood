@@ -68,15 +68,6 @@ pub struct InboxDropResult {
     pub err: str,
 }
 
-pub struct SyncIndexResult {
-    pub ok: bool,
-    pub in_sync: bool,
-    pub pages: u64,
-    pub updated: str,
-    pub diff_text: str,
-    pub err: str,
-}
-
 priv fn has_nul(s: str) -> bool {
     let b: [u8] = s
     for ch in b {
@@ -286,80 +277,6 @@ priv fn validate_candidate_page(root: str, rel: str, content: str) -> Vec<str> n
     errs
 }
 
-priv fn kind_sort_order(kind: str) -> u8 {
-    match kind {
-        "entity" => 0u8,
-        "concept" => 1u8,
-        "case" => 2u8,
-        "note" => 3u8,
-        "reference" => 4u8,
-        _ => 9u8,
-    }
-}
-
-priv fn render_index_md(root: str) -> (str, u64, str) needs { std.sys.Fs, std.sys.Clock } {
-    let entries: Vec<(u8, u8, str, str, str, str)> = []
-    let max_updated = ""
-    let doms = domain_names()
-    for di in 0..doms.len() {
-        let dom = doms[di].clone()
-        let all: Vec<str> = []
-        walk_files_rel(root, dom, mut all)
-        all.sort()
-        for rel in all {
-            if !rel.ends_with(".md") { continue }
-            let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
-            let .Some(fm) = parse_frontmatter(txt).fm else { continue }
-            let pid = fm.get_str("id") ?? file_stem_md(rel)
-            let title = fm.get_str("title") ?? pid
-            let kind = fm.get_str("kind") ?? "note"
-            let upd = fm.get_str("updated") ?? ""
-            if upd > max_updated { max_updated = upd }
-            entries.push((di.to_u8(), kind_sort_order(kind), pid, title, rel.clone(), kind))
-        }
-    }
-    entries.sort_by { a, b =>
-        if a.0 != b.0 { a.0.cmp(b.0) }
-        else if a.1 != b.1 { a.1.cmp(b.1) }
-        else { a.2.cmp(b.2) }
-    }
-    let updated_val = if max_updated.len() == 10 { max_updated } else { today_utc_date().format() }
-    let out = std.bytes.Bytes.new()
-    out.push_str("---\nid: index\ntitle: Global wiki index\nkind: index\ndomain: root\nupdated: ${updated_val}\n---\n\n")
-    out.push_str("# Global wiki index\n\n")
-    out.push_str("Deterministic catalog generated from domain page frontmatter.\n")
-    let cur_dom: u8 = 255u8
-    for e in entries {
-        if e.0 != cur_dom {
-            cur_dom = e.0
-            let dname = doms[cur_dom.to_u64()].clone()
-            out.push_str("\n## ${dname}\n\n")
-        }
-        out.push_str("- [${e.3}](${e.4}) (`${e.5}`)\n")
-    }
-    (out.to_str() ?? "", entries.len(), updated_val)
-}
-
-pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
-    let (generated, count, upd) = render_index_md(root)
-    let abs = join_rel(root, "index.md")
-    let current = if fs_exists(abs) {
-        try { std.sys.Fs.read_text(abs)? } catch {
-            std.sys.IoError { .. } => return SyncIndexResult { ok: false, in_sync: false, pages: count, updated: upd, diff_text: "", err: "failed to read index.md" },
-            std.Malformed { .. } => return SyncIndexResult { ok: false, in_sync: false, pages: count, updated: upd, diff_text: "", err: "invalid UTF-8 in index.md" },
-        }
-    } else { "" }
-    let in_sync = current == generated
-    let diff_text = if in_sync { "" } else { diff.format_unified(current, generated, "index.md (disk)", "index.md (generated)", 3).to_str() ?? "" }
-    if !check_only && !in_sync {
-        let wr = try { std.sys.Fs.write_atomic(abs, generated)? } catch { std.sys.IoError { .. } => {
-            return SyncIndexResult { ok: false, in_sync: false, pages: count, updated: upd, diff_text, err: "failed to write index.md" }
-        } }
-        let _ = wr
-    }
-    SyncIndexResult { ok: true, in_sync, pages: count, updated: upd, diff_text, err: "" }
-}
-
 priv fn close_lock_opt(move lock_opt: Option<std.os.Fd>) -> bool needs { std.sys.Fs } {
     match lock_opt {
         .Some(lfd) => try { std.sys.Fs.close(move lfd)?; true } catch { std.sys.IoError { .. } => false },
@@ -417,7 +334,7 @@ priv fn write_page_cas_inner(root: str, req: WriteRequest) -> WriteOutcome needs
             }
             let wr = try { std.sys.Fs.write_atomic(abs, req.content)? }
             if wr is .Err(_) { return WriteOutcome.IoError { path: rel, message: "atomic write failed" } }
-            if req.sync_index && is_domain_rel(rel) { idx_synced = sync_index(root, false).ok }
+            if req.sync_index && is_domain_rel(rel) { idx_synced = sync_index(root, false).in_sync }
         }
         return WriteOutcome.Ok {
             path: rel, old_sha256: "", new_sha256: new_sha,
@@ -449,7 +366,7 @@ priv fn write_page_cas_inner(root: str, req: WriteRequest) -> WriteOutcome needs
     if !req.dry_run {
         let wr = try { std.sys.Fs.write_atomic(abs, req.content)? }
         if wr is .Err(_) { return WriteOutcome.IoError { path: rel, message: "atomic write failed" } }
-        if req.sync_index && is_domain_rel(rel) { idx_synced = sync_index(root, false).ok }
+        if req.sync_index && is_domain_rel(rel) { idx_synced = sync_index(root, false).in_sync }
     }
     WriteOutcome.Ok {
         path: rel, old_sha256: old_sha, new_sha256: new_sha,

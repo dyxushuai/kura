@@ -8,7 +8,10 @@ Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine and stdio 
 
 - **CAS optimistic locking (`wiki_write`)**: requires `expected_sha256` on updates (`""` or `"new"` for creates), serializes writes under an exclusive advisory `flock` (`.cache/kura-write.lock`), validates frontmatter/secrets/global uniqueness (including duplicate `wallets` across `active` `entity` pages) before touching disk, and returns a unified diff (`pkg/diff`) on conflict.
 - **Collision-free staging (`wiki_inbox_drop`)**: writes `inbox/<YYYYMMDD-HHMMSS>-<agent>-<slug>.md` with `O_CREAT|O_EXCL` and suffix retries (`-2`, `-3`, ...).
-- **Deterministic catalog generation (`sync-index`)**: regenerates `index.md` from domain frontmatter sorted by `(domain, kind, id)`.
+- **Safe `index.md` sync (`sync-index`)**: supports 3 modes so hand-curated catalogs are never overwritten:
+  1. Auto-generated when `index.md` is missing or contains `<!-- kura:generated-index -->` (sorted by `(domain, kind, id)`).
+  2. Partial update when `index.md` contains `<!-- kura:catalog:start -->` and `<!-- kura:catalog:end -->` (preserves surrounding prose).
+  3. Preserve-only check when `index.md` has no markers (never overwrites; reports missing page links in `diff_text`).
 - **Incremental `bsqlite` FTS5 hybrid search (`wiki_search`)**: WAL-backed `.cache/kura.sqlite` with mtime/size incremental sync, read-only `:memory:` fallback, Lucene-smoothed IDF from `term_df`, BM25+, and verified vs `## 尚未验证` section weighting.
 - **Stdio MCP server (`mcp`)**: newline-delimited JSON-RPC 2.0 via `pkg/jsonrpc`, supporting MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, normalizing omitted/`null` arguments to `{}`, and exposing 7 tools:
   - `wiki_search`
