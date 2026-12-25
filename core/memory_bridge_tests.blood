@@ -294,3 +294,116 @@ test "memory_promote_idempotency_and_memory_cas" {
         let _ = try tmp.close()
     }
 }
+
+test "memory_promote_cas_update_resume_and_index_sync_rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-cas-res-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "CAS Resume Test")
+
+        let .Saved { id: mid, new_sha256: mem_sha, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "CAS update promotion crash resume across L2 overwrite.",
+            tags: ["cas"],
+        }) else { assert false; return }
+
+        let doc_a = "---\nid: cas-resume\ntitle: CAS Version A\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [cas]\n---\n\nVersion A body.\n"
+        let doc_b = "---\nid: cas-resume\ntitle: CAS Version B\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [cas]\n---\n\nVersion B body.\n"
+        let .Ok { new_sha256: sha_a, .. } = write_page_cas(root, WriteRequest {
+            path: "notes/cas-resume.md",
+            content: doc_a,
+            sync_index: true,
+        }) else { assert false; return }
+
+        // Simulate interrupted A -> B promotion: L2 already has B, index.md still has A, L1 is still fact.
+        let .Ok { new_sha256: sha_b, .. } = write_page_cas(root, WriteRequest {
+            path: "notes/cas-resume.md",
+            content: doc_b.clone(),
+            expected_sha256: sha_a.clone(),
+            sync_index: false,
+        }) else { assert false; return }
+
+        // MCP schema exposes memory_expected_sha256 and forwards it (mismatch rejected).
+        assert memory_tools_schema_entries().contains("memory_expected_sha256")
+        let mcp_bad = exec_memory_tool_stateless(
+            root, false, "memory_promote",
+            "{\"memory_id\":\"${mid}\",\"wiki_path\":\"notes/cas-resume.md\",\"wiki_content\":\"x\",\"memory_expected_sha256\":\"deadbeef\"}",
+            0u64,
+        )
+        let .Ok((mcp_bad_raw, _, _)) = mcp_bad else { assert false; return }
+        assert mcp_bad_raw.contains("memory CAS conflict")
+
+        // Retry with original wiki_expected_sha256=A resumes cleanly to B and syncs index.md.
+        let r_res = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/cas-resume.md",
+            wiki_content: doc_b,
+            pointer_summary: "CAS resumed to version B.",
+            wiki_expected_sha256: sha_a,
+            memory_expected_sha256: mem_sha,
+            sync_index: true,
+        })
+        assert r_res.ok
+        assert r_res.wiki_sha256 == sha_b
+        assert test_read_text(join_rel(root, "index.md")).contains("CAS Version B")
+        let .Some(rec) = read_memory(root, mid).memory else { assert false; return }
+        assert rec.kind == "wiki_pointer" && rec.wiki_target == "cas-resume"
+
+        // Hand-curated index.md causes index_synced=false; promote rolls back L2 and keeps L1 intact.
+        let .Saved { id: mid2, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Should stay fact when index sync cannot complete.",
+            tags: ["rollback"],
+        }) else { assert false; return }
+        let curated_idx = "# Curated Index\n\nManually maintained without catalog markers.\n"
+        std.sys.Fs.write(join_rel(root, "index.md"), std.bytes.of_str(curated_idx))?
+        let doc_c = "---\nid: sync-fail\ntitle: Sync Fail\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [rollback]\n---\n\nShould be rolled back.\n"
+        let r_sync_fail = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid2.clone(),
+            wiki_path: "notes/sync-fail.md",
+            wiki_content: doc_c,
+            pointer_summary: "Sync fail rollback.",
+            sync_index: true,
+        })
+        assert !r_sync_fail.ok
+        assert r_sync_fail.err.contains("wiki index sync failed")
+        assert !fs_exists(join_rel(root, "notes/sync-fail.md"))
+        let .Some(rec2) = read_memory(root, mid2).memory else { assert false; return }
+        assert rec2.kind == "fact"
+    }
+}
+
+test "recall_surfaces_errors_and_invalid_project" {
+    let ok_idx = IndexSyncStats { mode: "disk", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0 }
+    let mem_err = IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "mem db locked" }
+    let wiki_err = IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "wiki db corrupt" }
+
+    let base_ok = RecallResponse { query: "q", budget_bytes: 512, used_bytes: 0, truncated: false, memories: [], wiki_hits: [] }
+    let r_ok = finalize_recall_response(base_ok, ok_idx, ok_idx)
+    assert r_ok.ok && r_ok.err == ""
+
+    let base_m = RecallResponse { query: "q", budget_bytes: 512, used_bytes: 0, truncated: false, memories: [], wiki_hits: [] }
+    let r_m = finalize_recall_response(base_m, mem_err, ok_idx)
+    assert !r_m.ok && r_m.err.contains("memory: mem db locked")
+
+    let base_b = RecallResponse { query: "q", budget_bytes: 512, used_bytes: 0, truncated: false, memories: [], wiki_hits: [] }
+    let r_b = finalize_recall_response(base_b, mem_err, wiki_err)
+    assert !r_b.ok && r_b.err.contains("memory: mem db locked") && r_b.err.contains("wiki: wiki db corrupt")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-recall-err-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "Recall Error Test")
+        let rc = recall_context(root, RecallRequest { query: "alpha", project: "not-a-repo", budget_bytes: 1024 })
+        assert !rc.ok
+        assert rc.err.len() > 0
+        assert rc.budget_bytes == 1024
+        assert rc.used_bytes == 0
+        assert !rc.truncated
+        assert rc.memories.len() == 0 && rc.wiki_hits.len() == 0
+    }
+}

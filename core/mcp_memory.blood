@@ -56,6 +56,7 @@ priv struct MemPromoteArgs {
     wiki_content: str,
     pointer_summary: Option<str> = .None,
     wiki_expected_sha256: Option<str> = .None,
+    memory_expected_sha256: Option<str> = .None,
     dry_run: Option<bool> = .None,
     sync_index: Option<bool> = .None,
 }
@@ -138,7 +139,7 @@ pub fn memory_tools_schema_entries() -> str {
     out.push_str(",{\"name\":\"memory_save\",\"description\":\"Create or update a typed L1 memory under memories/ with secret scanning, byte caps, scope normalization, write-time similarity guard, and CAS.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"wiki_target\":{\"type\":\"string\"},\"origin\":{\"type\":\"string\"},\"candidate\":{\"type\":\"boolean\"},\"source_agent\":{\"type\":\"string\"},\"source_session\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}}")
     out.push_str(",{\"name\":\"memory_forget\",\"description\":\"Soft-archive an L1 memory by id with optional CAS check.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}},\"required\":[\"id\"]}}")
     out.push_str(",{\"name\":\"memory_list\",\"description\":\"List L1 memories with optional scope, project, agent, kind, and state filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"scope\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"include_inactive\":{\"type\":\"boolean\"}}}}")
-    out.push_str(",{\"name\":\"memory_promote\",\"description\":\"Compile an L1 memory into an L2 wiki page and shrink the original memory into a typed wiki_pointer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"memory_id\":{\"type\":\"string\"},\"wiki_path\":{\"type\":\"string\"},\"wiki_content\":{\"type\":\"string\"},\"pointer_summary\":{\"type\":\"string\"},\"wiki_expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"memory_id\",\"wiki_path\",\"wiki_content\"]}}")
+    out.push_str(",{\"name\":\"memory_promote\",\"description\":\"Compile an L1 memory into an L2 wiki page and shrink the original memory into a typed wiki_pointer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"memory_id\":{\"type\":\"string\"},\"wiki_path\":{\"type\":\"string\"},\"wiki_content\":{\"type\":\"string\"},\"pointer_summary\":{\"type\":\"string\"},\"wiki_expected_sha256\":{\"type\":\"string\"},\"memory_expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"memory_id\",\"wiki_path\",\"wiki_content\"]}}")
     out.push_str(",{\"name\":\"kura_recall\",\"description\":\"Budgeted unified recall returning matching L1 memories first, then L2 wiki hits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"},\"budget_bytes\":{\"type\":\"integer\"},\"top_memories\":{\"type\":\"integer\"},\"top_wiki\":{\"type\":\"integer\"},\"include_candidates\":{\"type\":\"boolean\"},\"active_only_wiki\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"]}},\"required\":[\"query\"]}}")
     out.to_str() ?? ""
 }
@@ -196,6 +197,7 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
         "memory_save" => {
             let .Ok(args) = (try { std.json.decode<MemSaveArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_save arguments")) }
             let scope_str = args.scope ?? "global"
+            let is_dry = args.dry_run ?? false
             let out = save_memory(root, SaveMemoryRequest {
                 id: args.id ?? "",
                 scope: scope_str.clone(),
@@ -210,9 +212,9 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
                 source_session: args.source_session ?? "",
                 expected_sha256: args.expected_sha256 ?? "",
                 force: args.force ?? false,
-                dry_run: args.dry_run ?? false,
+                dry_run: is_dry,
             })
-            if telemetry_enabled {
+            if telemetry_enabled && !is_dry {
                 record_mem_save_telemetry(root, "mcp", scope_str, out, t0)
             }
             let (payload, is_err) = encode_save_memory_outcome(out)
@@ -246,6 +248,7 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
                 wiki_content: args.wiki_content,
                 pointer_summary: args.pointer_summary ?? "",
                 wiki_expected_sha256: args.wiki_expected_sha256 ?? "",
+                memory_expected_sha256: args.memory_expected_sha256 ?? "",
                 dry_run: args.dry_run ?? false,
                 sync_index: args.sync_index ?? true,
             })
@@ -278,7 +281,7 @@ pub fn dispatch_memory_tool_call_cached(mut c: KuraSessionCache, name: str, args
             if c.telemetry_enabled {
                 record_recall_telemetry(c.root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res)
             }
-            .Ok(tool_json(std.json.encode(res), false))
+            .Ok(tool_json(std.json.encode(res), !res.ok))
         },
         _ => {
             let (raw, inv_l2, inv_l1) = exec_memory_tool_stateless(c.root, c.telemetry_enabled, name, args_json, t0)?
