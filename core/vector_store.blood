@@ -139,6 +139,15 @@ priv fn read_existing_vec_shas(root: str, kind: str) -> Map<str, str> needs { st
     out
 }
 
+priv fn doc_vec_text(title: str, bv: str, bu: str) -> str {
+    let body = if bv.trim().len() > 0 { bv } else { bu }
+    if body.trim().len() > 0 { "${title}\n${body}" } else { title.clone() }
+}
+
+pub fn compute_doc_vec_sha(title: str, bv: str, bu: str) -> str {
+    sha256_hex(doc_vec_text(title, bv, bu))
+}
+
 /// Lists active/candidate memories or indexed wiki docs whose `(kind, item_id, content_sha)` is missing or stale.
 pub fn list_missing_vector_items(root: str, kind: str) -> Vec<MissingVectorItem> needs { std.sys.Fs } {
     let out: Vec<MissingVectorItem> = []
@@ -166,12 +175,11 @@ pub fn list_missing_vector_items(root: str, kind: str) -> Vec<MissingVectorItem>
                     let title = cell_str(r, 1)
                     let bv = cell_str(r, 2)
                     let bu = cell_str(r, 3)
-                    let body = if bv.trim().len() > 0 { bv } else { bu }
-                    let text = if body.trim().len() > 0 { "${title}\n${body}" } else { title }
-                    let sha = sha256_hex(text)
+                    let sha = compute_doc_vec_sha(title, bv, bu)
                     if existing.lookup(did) is .Some(old_sha) {
                         if old_sha == sha { continue }
                     }
+                    let text = doc_vec_text(title, bv, bu)
                     out.push(MissingVectorItem { item_id: did, content_sha: sha, text })
                 }
             }
@@ -233,26 +241,62 @@ pub fn upsert_vector_batch(root: str, kind: str, entries: Vec<VectorUpsertEntry>
     }
 }
 
-/// Loads all quantized vectors for `kind` from `.cache/kura-vectors.sqlite` (empty if absent).
+/// Loads live SHA-matching quantized vectors for `kind` from `.cache/kura-vectors.sqlite`.
 pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } {
     let out: Map<str, Vec<u8>> = Map.new()
+    if kind != "mem" && kind != "doc" { return out }
     let db_path = vectors_db_path(root)
     if !fs_exists(db_path) { return out }
     if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
         return out
     }
+    let raw: Vec<(str, str, Vec<u8>)> = []
     if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
         let rr = try {
             let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
-            let rs = db.query_params("SELECT item_id, qvec FROM vec_items WHERE kind = ?", p.view_of())?
+            let rs = db.query_params("SELECT item_id, content_sha, qvec FROM vec_items WHERE kind = ?", p.view_of())?
             for r in rs.rows {
                 let iid = cell_str(r, 0)
-                let qv = cell_blob_bytes(r, 1)
-                if iid.len() > 0 && qv.len() > 0 { out.insert(iid, move qv) }
+                let sha = cell_str(r, 1)
+                let qv = cell_blob_bytes(r, 2)
+                if iid.len() > 0 && sha.len() > 0 && qv.len() > 0 { raw.push((iid, sha, move qv)) }
             }
         }
         bsqlite.Database.close(move db)
         let _ = rr
+    }
+    if raw.len() == 0 { return out }
+
+    if kind == "mem" {
+        let live: Map<str, str> = Map.new()
+        for m in load_all_memories(root) {
+            if m.state == "active" || m.state == "candidate" {
+                live.insert(m.id.clone(), m.sha256.clone())
+            }
+        }
+        for row in raw {
+            if live.lookup(row.0) is .Some(cur_sha) {
+                if cur_sha == row.1 { out.insert(row.0.clone(), row.2.clone()) }
+            }
+        }
+        return out
+    }
+
+    let live_docs = live_doc_vec_shas(root)
+    let disk_loaded = false
+    let disk_docs: Map<str, str> = Map.new()
+    for row in raw {
+        if live_docs.lookup(row.0) is .Some(cur_sha) {
+            if cur_sha == row.1 { out.insert(row.0.clone(), row.2.clone()) }
+            continue
+        }
+        if !disk_loaded {
+            disk_docs = disk_doc_vec_shas(root)
+            disk_loaded = true
+        }
+        if disk_docs.lookup(row.0) is .Some(d_sha) {
+            if d_sha == row.1 { out.insert(row.0.clone(), row.2.clone()) }
+        }
     }
     out
 }
@@ -283,8 +327,28 @@ pub fn delete_vector_item(root: str, kind: str, item_id: str) -> Result<bool, st
     }
 }
 
-priv fn live_doc_ids(root: str) -> Set<str> needs { std.sys.Fs } {
-    let live: Set<str> = Set.new()
+priv fn live_doc_vec_shas(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura.sqlite") {
+        return out
+    }
+    let kdb = join_rel(join_rel(root, ".cache"), "kura.sqlite")
+    if !fs_exists(kdb) { return out }
+    if (try { bsqlite.Database.open(kdb)? }) is .Ok(db) {
+        let rr = try {
+            let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs")?
+            for r in rs.rows {
+                out.insert(cell_str(r, 0), compute_doc_vec_sha(cell_str(r, 1), cell_str(r, 2), cell_str(r, 3)))
+            }
+        }
+        bsqlite.Database.close(move db)
+        let _ = rr
+    }
+    out
+}
+
+priv fn disk_doc_vec_shas(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let live: Map<str, str> = Map.new()
     for rel in list_domain_md_rel(root) {
         if path_leaf(rel).starts_with(".") { continue }
         if has_symlink_component(root, rel) || !is_regular_file_nofollow(root, rel) { continue }
@@ -294,7 +358,10 @@ priv fn live_doc_ids(root: str) -> Set<str> needs { std.sys.Fs } {
         }
         let .Some(fm) = parse_frontmatter(txt).fm else { continue }
         let did = fm.get_str("id") ?? file_stem_md(rel)
-        live.insert(did)
+        let title = fm.get_str("title") ?? file_stem_md(rel)
+        let clean_body = strip_md_link_targets_keep_label(strip_fenced_code(fm.body))
+        let (bv, bu) = split_verified_body(clean_body)
+        live.insert(did, compute_doc_vec_sha(title, bv, bu))
     }
     live
 }
@@ -308,16 +375,16 @@ pub fn gc_vectors(root: str, kind: str) -> Result<u64, str> needs { std.sys.Fs }
     let db_path = vectors_db_path(root)
     if !fs_exists(db_path) { return .Ok(0) }
 
-    let live_mem_shas: Map<str, str> = Map.new()
-    let live_docs: Set<str> = Set.new()
+    let live_shas: Map<str, str> = Map.new()
     if kind == "mem" {
         for m in load_all_memories(root) {
             if m.state == "active" || m.state == "candidate" {
-                live_mem_shas.insert(m.id.clone(), m.sha256.clone())
+                live_shas.insert(m.id.clone(), m.sha256.clone())
             }
         }
     } else {
-        live_docs = live_doc_ids(root)
+        let _ = sync_index_only(root, IndexOptions {})
+        live_shas = live_doc_vec_shas(root)
     }
 
     let db = match (try { bsqlite.Database.open_rw(db_path)? }) {
@@ -335,15 +402,11 @@ pub fn gc_vectors(root: str, kind: str) -> Result<u64, str> needs { std.sys.Fs }
             for r in rs.rows {
                 let iid = cell_str(r, 0)
                 let sha = cell_str(r, 1)
-                if kind == "mem" {
-                    let keep = match live_mem_shas.lookup(iid) {
-                        .Some(cur_sha) => cur_sha == sha,
-                        .None => false,
-                    }
-                    if !keep { to_delete.push(iid) }
-                } else {
-                    if !live_docs.contains(iid) { to_delete.push(iid) }
+                let keep = match live_shas.lookup(iid) {
+                    .Some(cur_sha) => cur_sha == sha,
+                    .None => false,
                 }
+                if !keep { to_delete.push(iid) }
             }
             if to_delete.len() > 0 {
                 let _ = db.exec("BEGIN IMMEDIATE")?

@@ -43,7 +43,7 @@ priv fn fetch_doc_records_by_rowids(mut db: bsqlite.Database, rowids: Vec<i64>) 
     docs
 }
 
-pub fn fetch_wiki_cand_pool_with_df(mut db: bsqlite.Database, query: str, n_docs: u64, max_lex: u64) -> (Vec<DocRecord>, Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn fetch_wiki_cand_pool_with_df_opts(mut db: bsqlite.Database, query: str, n_docs: u64, max_lex: u64, opts: SearchOptions) -> (Vec<DocRecord>, Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let empty_df: Map<str, u64> = Map.new()
     if query.trim().len() == 0 || n_docs == 0 { return ([], empty_df) }
     let q_norm = norm_text(query.trim())
@@ -98,12 +98,27 @@ pub fn fetch_wiki_cand_pool_with_df(mut db: bsqlite.Database, query: str, n_docs
     for nt in needed_set.items_view() { needed_vec.push(nt.clone()) }
     let df_map = batch_fetch_df(mut db, "term_df", needed_vec)?
 
-    // Query FTS5 rowids directly (no join) and fetch via `WHERE id = ?` (bsqlite DirectRead RowidSeek).
+    // Query FTS5 rowids directly when unfiltered, or pre-filter domain/status before capping at max_lex.
+    let has_domain = opts.domain.len() > 0
+    let active_only = opts.active_only
+    let fts_sql = if has_domain && active_only {
+        "SELECT docs.id FROM docs JOIN docs_fts ON docs.id = docs_fts.rowid WHERE docs_fts MATCH ? AND docs.domain = ? AND docs.status = 'active'"
+    } else if has_domain {
+        "SELECT docs.id FROM docs JOIN docs_fts ON docs.id = docs_fts.rowid WHERE docs_fts MATCH ? AND docs.domain = ?"
+    } else if active_only {
+        "SELECT docs.id FROM docs JOIN docs_fts ON docs.id = docs_fts.rowid WHERE docs_fts MATCH ? AND docs.status = 'active'"
+    } else {
+        "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?"
+    }
     let lex_scores: Map<i64, f64> = Map.new()
     for t in uniq_q {
         let tidf = lucene_idf(n_docs, df_map.get(t) ?? 0)
-        let mp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fts_quote_term(t))]
-        let mrows = db.query_params("SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?", mp.view_of())?
+        let mp: Vec<bsqlite.OwnedVal> = if has_domain {
+            [bsqlite.OwnedVal.text(fts_quote_term(t)), bsqlite.OwnedVal.text(opts.domain)]
+        } else {
+            [bsqlite.OwnedVal.text(fts_quote_term(t))]
+        }
+        let mrows = db.query_params(fts_sql, mp.view_of())?
         for r in mrows.rows {
             let rid = cell_i64(r, 0)
             let prev = lex_scores.get(rid) ?? 0.0
@@ -143,9 +158,13 @@ pub fn fetch_wiki_cand_pool_with_df(mut db: bsqlite.Database, query: str, n_docs
     (docs, df_map)
 }
 
+pub fn fetch_wiki_cand_pool_with_df(mut db: bsqlite.Database, query: str, n_docs: u64, max_lex: u64) -> (Vec<DocRecord>, Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    fetch_wiki_cand_pool_with_df_opts(mut db, query, n_docs, max_lex, SearchOptions {})?
+}
+
 pub fn query_candidates_with_stats(mut db: bsqlite.Database, query: str, opts: SearchOptions, n_docs: u64, avgdl: f64) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
     let max_lex = std.num.max(400, opts.top * 40)
-    let (docs, df_map) = fetch_wiki_cand_pool_with_df(mut db, query, n_docs, max_lex)?
+    let (docs, df_map) = fetch_wiki_cand_pool_with_df_opts(mut db, query, n_docs, max_lex, opts)?
     if docs.len() == 0 { return [] }
     rank_candidates_with_avgdl(query, n_docs, avgdl, docs, df_map, opts)
 }
