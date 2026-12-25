@@ -139,6 +139,22 @@ priv fn subtract_mem_df_for_path(mut db: bsqlite.Database, rel: str, mut df_delt
     }
 }
 
+priv fn evict_mem_path(mut db: bsqlite.Database, rel: str, mut df_deltas: Map<str, i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    subtract_mem_df_for_path(mut db, rel, mut df_deltas)?
+    let pp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel)]
+    let _ = db.exec_params("DELETE FROM memories WHERE path = ?", pp.view_of())?
+}
+
+priv fn read_valid_memory_for_index(root: str, rel: str) -> Option<MemoryRecord> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) { return .None }
+    let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => return .None }
+    let .Ok(txt) = (try std.text.from_utf8_slice(raw.view_of())) else { return .None }
+    match parse_memory_markdown(rel, txt, sha256_hex(raw.view_of())) {
+        .Ok(rec) => .Some(rec),
+        .Err(_) => .None,
+    }
+}
+
 pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_path: str, cur_sigs: [FileSig], opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } fails { bsqlite.Error } {
     let ver_ok = if opts.rebuild { false } else {
         match (try {
@@ -181,29 +197,32 @@ pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_
     }
 
     let indexed: u64 = 0
+    let actual_deleted: u64 = to_del.len()
     if to_del.len() > 0 || to_upsert.len() > 0 {
         let _ = db.exec("BEGIN IMMEDIATE")?
         let tx_res = try {
             let df_deltas: Map<str, i64> = Map.new()
             for dp in to_del {
-                subtract_mem_df_for_path(mut db, dp, mut df_deltas)?
-                let pp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(dp)]
-                let _ = db.exec_params("DELETE FROM memories WHERE path = ?", pp.view_of())?
+                evict_mem_path(mut db, dp, mut df_deltas)?
             }
             for item in to_upsert {
                 let rel = item.0
                 let existed = item.5
-                if has_symlink_component(root, rel) { continue }
-                let abs = join_rel(root, rel)
-                let raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => continue }
-                let .Ok(txt) = (try std.text.from_utf8_slice(raw.view_of())) else { continue }
-                let .Ok(rec) = parse_memory_markdown(rel, txt, sha256_hex(raw.view_of())) else { continue }
+                let .Some(rec) = read_valid_memory_for_index(root, rel) else {
+                    if existed {
+                        evict_mem_path(mut db, rel, mut df_deltas)?
+                        actual_deleted += 1
+                    }
+                    continue
+                }
                 if existed { subtract_mem_df_for_path(mut db, rel, mut df_deltas)? }
                 let tags_toks = tokenize(std.text.join(rec.tags, " "))
                 let why_toks = tokenize(rec.why)
                 let text_toks = tokenize(rec.text)
                 let tok_count = (tags_toks.len() + why_toks.len() + text_toks.len()).to_i64()
                 add_df_delta(mut df_deltas, collect_unique_tokens_3(tags_toks, why_toks, text_toks), 1i64)
+                let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(rec.id)]
+                let _ = db.exec_params("DELETE FROM memories WHERE path = ? OR mem_id = ?", del_p.view_of())?
                 let params: Vec<bsqlite.OwnedVal> = [
                     bsqlite.OwnedVal.text(rec.id), bsqlite.OwnedVal.text(rel),
                     bsqlite.OwnedVal.Int(item.1), bsqlite.OwnedVal.Int(item.2),
@@ -218,11 +237,11 @@ pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_
                     bsqlite.OwnedVal.text(std.text.join(why_toks, " ")),
                     bsqlite.OwnedVal.text(std.text.join(text_toks, " ")),
                 ]
-                let _ = db.exec_params("INSERT OR REPLACE INTO memories(mem_id, path, mtime_ns, ctime_ns, inode, size_bytes, tok_count, scope, kind, state, origin, observed_at, updated, tags_json, why, wiki_target, text_body, tags_toks, why_toks, text_toks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+                let _ = db.exec_params("INSERT INTO memories(mem_id, path, mtime_ns, ctime_ns, inode, size_bytes, tok_count, scope, kind, state, origin, observed_at, updated, tags_json, why, wiki_target, text_body, tags_toks, why_toks, text_toks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
                 indexed += 1
             }
             flush_df_deltas(mut db, "mem_term_df", df_deltas)?
-            bump_user_version(mut db)?
+            if indexed > 0 || actual_deleted > 0 { bump_user_version(mut db)? }
             let _ = db.exec("COMMIT")?
         }
         if tx_res is .Err(e) {
@@ -240,7 +259,7 @@ pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_
     }
     IndexSyncStats {
         mode: mode.clone(), db_path: db_path.clone(), total: cur_sigs.len, indexed, skipped,
-        deleted: to_del.len(), optimized, db_bytes: if mode == "disk" { db_file_size(db_path) } else { 0 },
+        deleted: actual_deleted, optimized, db_bytes: if mode == "disk" { db_file_size(db_path) } else { 0 },
     }
 }
 
@@ -303,16 +322,41 @@ pub fn fetch_mem_cand_pool_with_df(mut db: bsqlite.Database, query: str, opts: M
     for nt in needed_set.items_view() { needed_vec.push(nt.clone()) }
     let df_map = batch_fetch_df(mut db, "mem_term_df", needed_vec)?
 
-    let state_filter = if !opts.include_candidates && !opts.include_archived { " AND m.state = 'active'" } else { "" }
-    let match_sql = if state_filter.len() > 0 {
-        "SELECT m.id FROM memories m JOIN memories_fts f ON m.id = f.rowid WHERE memories_fts MATCH ? AND m.state = 'active'"
-    } else {
-        "SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?"
+    let extra_sql = ""
+    let extra_vals: Vec<str> = []
+    if !opts.all_scopes {
+        let sc = "m.scope = 'global'"
+        if norm_proj.len() > 0 {
+            sc = "${sc} OR m.scope = ?"
+            extra_vals.push("project:${norm_proj}")
+        }
+        let ag = opts.agent.trim()
+        if ag.len() > 0 {
+            sc = "${sc} OR m.scope = ?"
+            extra_vals.push("agent:${ag}")
+        }
+        extra_sql = "${extra_sql} AND (${sc})"
     }
+    let kind_filter = ascii_lower(opts.kind.trim())
+    if kind_filter.len() > 0 {
+        extra_sql = "${extra_sql} AND m.kind = ?"
+        extra_vals.push(kind_filter)
+    }
+    if opts.include_candidates && opts.include_archived {
+        ()
+    } else if opts.include_candidates {
+        extra_sql = "${extra_sql} AND (m.state = 'active' OR m.state = 'candidate')"
+    } else if opts.include_archived {
+        extra_sql = "${extra_sql} AND (m.state = 'active' OR m.state = 'archived' OR m.state = 'superseded')"
+    } else {
+        extra_sql = "${extra_sql} AND m.state = 'active'"
+    }
+    let match_sql = "SELECT m.id FROM memories m JOIN memories_fts f ON m.id = f.rowid WHERE memories_fts MATCH ?${extra_sql}"
     let lex_scores: Map<i64, f64> = Map.new()
     for t in uniq_q {
         let tidf = lucene_idf(n_docs, df_map.lookup(t) ?? 0)
         let mp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fts_quote_term(t))]
+        for ev in extra_vals { mp.push(bsqlite.OwnedVal.text(ev)) }
         let rs = db.query_params(match_sql, mp.view_of())?
         for r in rs.rows {
             let rid = cell_i64(r, 0)
@@ -386,6 +430,15 @@ pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs 
 }
 
 pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opts: IndexOptions) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    if opts.project.trim().len() > 0 {
+        if normalize_project_key(opts.project) is .Err(msg) {
+            return MemorySearchResponse {
+                query: query.clone(),
+                index: IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg },
+                results: [],
+            }
+        }
+    }
     let as_of_days = today_utc_date().to_epoch_days()
     if !idx_opts.in_memory {
         if ensure_real_dir(root, ".cache") is .Ok(_) {

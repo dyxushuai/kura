@@ -76,3 +76,83 @@ test "memory_store_save_dedup_cas_forget" {
         let _ = try tmp.close()
     }
 }
+
+test "memory_store_malformed_collision_source_secrets_and_cas_required" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-safety-")?
+        let root = tmp.path()
+
+        // (a) Malformed file at first minted id must not be overwritten on create.
+        let col_text = "Collision safety check payload for malformed markdown."
+        let base_hex = sha256_hex("global\nfact\n${col_text}")
+        let bad_id = "m_${base_hex[0..12]}"
+        let bad_rel = "memories/global/${bad_id}.md"
+        let bad_abs = join_rel(root, bad_rel)
+        let _ = try std.sys.Fs.make_dir_all(join_rel(root, "memories/global"))
+        let corrupt = "<<<CORRUPT-MARKDOWN>>>"
+        let _ = try std.sys.Fs.write_atomic(bad_abs, corrupt)
+        assert memory_id_file_exists(root, bad_id)
+        let .Saved { id: new_id, created: is_new, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: col_text,
+        }) else { assert false; return }
+        assert is_new && new_id != bad_id
+        let .Ok(raw_pres) = (try { std.sys.Fs.read(bad_abs)? }) else { assert false; return }
+        let .Ok(preserved) = (try std.text.from_utf8_slice(raw_pres.view_of())) else { assert false; return }
+        assert preserved == corrupt
+
+        // (b) Secret scanning rejects secrets in source_agent and source_session.
+        let pfx = "gh"
+        let fake_tok = "${pfx}p_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let sa_err = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Valid memory body for source agent secret test.",
+            source_agent: "agent-${fake_tok}",
+        })
+        assert sa_err is .Invalid { .. }
+        let ss_err = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Valid memory body for source session secret test.",
+            source_session: "sess-${fake_tok}",
+        })
+        assert ss_err is .Invalid { .. }
+
+        // (c) Update without expected_sha256 fails closed unless force=true.
+        let .Saved { id: cid, new_sha256: sha1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "rule",
+            text: "Initial CAS-required rule text.",
+        }) else { assert false; return }
+        let missing_cas = save_memory(root, SaveMemoryRequest {
+            id: cid.clone(),
+            scope: "global",
+            kind: "rule",
+            text: "Unverified overwrite attempt.",
+        })
+        let .Conflict { expected_sha256: ce, current_sha256: cc, message: cm, .. } = missing_cas else { assert false; return }
+        assert ce == "" && cc == sha1 && cm.contains("expected_sha256")
+
+        let .Saved { new_sha256: sha2, .. } = save_memory(root, SaveMemoryRequest {
+            id: cid.clone(),
+            scope: "global",
+            kind: "rule",
+            text: "Forced update succeeds explicitly.",
+            force: true,
+        }) else { assert false; return }
+        assert sha2 != sha1
+
+        let .Saved { new_sha256: sha3, .. } = save_memory(root, SaveMemoryRequest {
+            id: cid.clone(),
+            scope: "global",
+            kind: "rule",
+            text: "CAS update with valid hash succeeds.",
+            expected_sha256: sha2.clone(),
+        }) else { assert false; return }
+        assert sha3 != sha2
+
+        let _ = try tmp.close()
+    }
+}

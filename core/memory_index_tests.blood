@@ -58,3 +58,106 @@ test "memory_index_isolation_state_and_abstention" {
         let _ = try tmp.close()
     }
 }
+
+test "memory_index_evict_malformed_no_fts_orphans_invalid_proj_and_prefilter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-idx-fix-")?
+        let root = tmp.path()
+
+        // (a) Malformed edit evicts the stale indexed row.
+        let .Saved { id: ep_id, path: ep_rel, new_sha256: ep_sha, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact",
+            text: "Initial payload with ephemeraltoken before corruption.",
+        }) else { assert false; return }
+        let r_before = search_memories(root, "ephemeraltoken", MemorySearchOptions {}, IndexOptions {})
+        assert r_before.results.len() == 1 && r_before.results[0].id == ep_id
+
+        // (b) Updating a memory removes old tokens from memories_fts (zero orphan rows).
+        let .Saved { new_sha256: upd_sha, .. } = save_memory(root, SaveMemoryRequest {
+            id: ep_id.clone(), scope: "global", kind: "fact",
+            text: "Updated payload with freshreplacedtoken only.",
+            expected_sha256: ep_sha,
+        }) else { assert false; return }
+        let _ = upd_sha
+        let r_old = search_memories(root, "ephemeraltoken", MemorySearchOptions {}, IndexOptions {})
+        assert r_old.results.len() == 0
+        let r_new = search_memories(root, "freshreplacedtoken", MemorySearchOptions {}, IndexOptions {})
+        assert r_new.results.len() == 1 && r_new.results[0].id == ep_id
+
+        let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
+        let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { assert false; return }
+        let old_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("\"ephemeraltoken\"")]
+        let old_fts = match (try { db.query_params("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", old_p.view_of())? }) {
+            .Ok(r) => r,
+            .Err(_) => { bsqlite.Database.close(move db); assert false; return },
+        }
+        let new_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("\"freshreplacedtoken\"")]
+        let new_fts = match (try { db.query_params("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", new_p.view_of())? }) {
+            .Ok(r) => r,
+            .Err(_) => { bsqlite.Database.close(move db); assert false; return },
+        }
+        bsqlite.Database.close(move db)
+        assert old_fts.len() == 0 && new_fts.len() == 1
+
+        // Corrupt the indexed file and verify eviction removes row + FTS entry.
+        let _ = try std.sys.Fs.write_atomic(join_rel(root, ep_rel), "not valid frontmatter")
+        let r_corrupt = search_memories(root, "freshreplacedtoken", MemorySearchOptions {}, IndexOptions {})
+        assert r_corrupt.results.len() == 0 && r_corrupt.index.deleted >= 1
+
+        let .Ok(db2) = (try { bsqlite.Database.open_rw(db_path)? }) else { assert false; return }
+        let rp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ep_rel)]
+        let mem_left = match (try { db2.query_params("SELECT id FROM memories WHERE path = ?", rp.view_of())? }) {
+            .Ok(r) => r,
+            .Err(_) => { bsqlite.Database.close(move db2); assert false; return },
+        }
+        let fts_left = match (try { db2.query_params("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", new_p.view_of())? }) {
+            .Ok(r) => r,
+            .Err(_) => { bsqlite.Database.close(move db2); assert false; return },
+        }
+        bsqlite.Database.close(move db2)
+        assert mem_left.len() == 0 && fts_left.len() == 0
+
+        // (c) Invalid project returns index.mode == "error".
+        let r_bad_proj = search_memories(root, "anything", MemorySearchOptions { project: "bad/project" }, IndexOptions {})
+        assert r_bad_proj.index.mode == "error" && r_bad_proj.index.err.len() > 0 && r_bad_proj.results.len() == 0
+
+        // (d) >400 active memories in an unrelated project cannot evict target project match.
+        let noise_dir = join_rel(root, "memories/projects/github.com__acme__noise")
+        let _ = try std.sys.Fs.make_dir_all(noise_dir)
+        for i in 0..410u64 {
+            let nid = "m_noise_${i}"
+            let md = render_memory_markdown(MemoryRecord {
+                id: nid.clone(),
+                scope: "project:github.com/acme/noise",
+                kind: "fact",
+                state: "active",
+                origin: "agent",
+                observed_at: "2026-12-25",
+                updated: "2026-12-25",
+                tags: ["noise"],
+                why: "",
+                wiki_target: "",
+                superseded_by: "",
+                source_agent: "",
+                source_session: "",
+                text: "Noise entry ${i} targetneedle boosteritem filler.",
+                rel_path: "memories/projects/github.com__acme__noise/${nid}.md",
+                sha256: "",
+            })
+            let _ = try std.sys.Fs.write_atomic(join_rel(noise_dir, "${nid}.md"), md)
+        }
+        let .Saved { id: focus_id, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/acme/focus", kind: "fact",
+            text: "Focus entry containing targetneedle for scoped retrieval.",
+        }) else { assert false; return }
+        let r_focus = search_memories(
+            root,
+            "targetneedle boosteritem",
+            MemorySearchOptions { project: "github.com/acme/focus", min_score: 0.0 },
+            IndexOptions {},
+        )
+        assert r_focus.results.len() == 1 && r_focus.results[0].id == focus_id
+
+        let _ = try tmp.close()
+    }
+}

@@ -178,16 +178,25 @@ pub fn list_memories(root: str, opts: MemoryListOptions) -> MemoryListResult nee
     MemoryListResult { ok: true, memories: out }
 }
 
+pub fn memory_id_file_exists(root: str, mem_id: str) -> bool needs { std.sys.Fs } {
+    let wanted = mem_id.trim()
+    if wanted.len() == 0 { return false }
+    for rel in list_memory_files_rel(root) {
+        if file_stem_md(rel) == wanted { return true }
+    }
+    false
+}
+
 priv fn mint_memory_id(root: str, scope: Scope, kind: MemoryKind, text: str) -> str needs { std.sys.Fs } {
     let scope_str = scope_format(scope)
     let kind_str = memory_kind_str(kind)
     let base_hex = sha256_hex("${scope_str}\n${kind_str}\n${text.trim()}")
     let candidate = "m_${base_hex[0..12]}"
-    if find_memory_by_id(root, candidate) is .None { return candidate }
+    if !memory_id_file_exists(root, candidate) { return candidate }
     for n in 2..1000u64 {
         let alt_hex = sha256_hex("${scope_str}\n${kind_str}\n${text.trim()}\n#${n}")
         let alt = "m_${alt_hex[0..12]}"
-        if find_memory_by_id(root, alt) is .None { return alt }
+        if !memory_id_file_exists(root, alt) { return alt }
     }
     "m_${base_hex[0..16]}"
 }
@@ -265,6 +274,12 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
         return SaveMemoryOutcome.Invalid { errors: ["invalid origin '${req.origin}'"] }
     }
     let errs = validate_memory_payload(root, kind_val, req.text, req.why, req.wiki_target)
+    for sk in scan_secrets_in_text(req.source_agent) {
+        errs.push("potential secret detected in memory source_agent (${sk})")
+    }
+    for sk in scan_secrets_in_text(req.source_session) {
+        errs.push("potential secret detected in memory source_session (${sk})")
+    }
     if errs.len() > 0 { return SaveMemoryOutcome.Invalid { errors: errs } }
 
     let scope_str = scope_format(scope_val)
@@ -303,6 +318,13 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
             return SaveMemoryOutcome.Invalid { errors: ["cannot change memory scope from '${existing.scope}' to '${scope_str}'; forget and recreate instead"] }
         }
         let exp = req.expected_sha256.trim()
+        if exp.len() == 0 && !req.force {
+            let cdiff = diff.format_unified(existing_raw, req.text.trim(), "disk", "incoming", 3).to_str() ?? ""
+            return SaveMemoryOutcome.Conflict {
+                id: req_id, expected_sha256: "", current_sha256: existing.sha256,
+                diff: cdiff, message: "expected_sha256 is required to update an existing memory (or pass force=true)",
+            }
+        }
         if exp.len() > 0 && exp != existing.sha256 {
             let cdiff = diff.format_unified(existing_raw, req.text.trim(), "disk", "incoming", 3).to_str() ?? ""
             return SaveMemoryOutcome.Conflict {
@@ -345,6 +367,9 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
     let new_sha = sha256_hex(md)
     let udiff = diff.format_unified(old_text, md, "disk", "incoming", 3).to_str() ?? ""
     if !req.dry_run {
+        if is_create && fs_exists(join_rel(root, final_rel)) {
+            return SaveMemoryOutcome.IoError { message: "memory file already exists on disk: ${final_rel}" }
+        }
         match write_memory_file_atomic(root, final_rel, md) {
             .Ok(_) => (),
             .Err(msg) => return SaveMemoryOutcome.IoError { message: msg },
