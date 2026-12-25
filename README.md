@@ -1,6 +1,6 @@
 # kura
 
-Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine with stdio MCP, Streamable HTTP MCP, and a REST JSON API.
+Pure-Blood (`0.0.23`), zero-`unsafe`, zero-C-FFI Markdown wiki engine with stdio MCP, Streamable HTTP MCP, and a REST JSON API.
 
 `kura` operates on any Markdown wiki directory containing `index.md`, `log.md`, `sources/`, and atomic domain pages (`markets/`, `systems/`, `ops/`, `notes/`). It keeps the engine completely decoupled from your personal knowledge repository and runs standalone or behind Magpie.
 
@@ -27,7 +27,7 @@ Pure-Blood (`0.0.22`), zero-`unsafe`, zero-C-FFI Markdown wiki engine with stdio
 
 ## Build, lint, test, and install
 
-Requires Blood `0.0.22` (`~/.blood/bin/blood`):
+Requires Blood `0.0.23` (`~/.blood/bin/blood`; workspace stores live in `<cache>/v1/ws/`):
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -38,7 +38,7 @@ blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-All dependencies (`bsqlite`, `jsonrpc`, `diff`, `http`, `schedule`, `tls`, `tls.io`) are pinned in `package.lock`. `diff` declares `allow_ffi`/`allow_callbacks` strictly for its optional C-ABI export metadata (0 C sources, 0 linked libraries). `kura_core` stays network-free (`caps: [.Clock, .Fs, .Stdio]`).
+All dependencies (`bsqlite`, `jsonrpc`, `diff`, `html`, `http`, `schedule`, `tls`, `tls.io`) are pinned in `package.lock`. `diff` declares `allow_ffi`/`allow_callbacks` strictly for its optional C-ABI export metadata (0 C sources, 0 linked libraries). `kura_core` stays network-free (`caps: [.Clock, .Fs, .Stdio]`).
 
 ## Root resolution and CLI
 
