@@ -398,7 +398,7 @@ priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.F
             }
             let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
             let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
-            match dispatch_tool_call(root, tname, args_json) {
+            match timed_mcp_tool_call(root, tname, args_json) {
                 .Ok(raw) => encode_resp_ok(req.id, raw),
                 .Err(e) => encode_resp_err(req.id, e),
             }
@@ -423,7 +423,7 @@ priv fn handle_request_cached(mut c: KuraSessionCache, req: jsonrpc.Request, que
         }
         let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
         let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
-        return match dispatch_tool_call_cached(mut c, tname, args_json, query_vec) {
+        return match timed_mcp_tool_call_cached(mut c, tname, args_json, query_vec) {
             .Ok(raw) => encode_resp_ok(req.id, raw),
             .Err(e) => encode_resp_err(req.id, e),
         }

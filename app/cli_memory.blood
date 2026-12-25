@@ -55,10 +55,13 @@ priv fn cmd_mem_save(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
         write_stderr("ERROR: memory save requires --text TEXT")
         return 2u8
     }
+    let t0 = std.sys.Clock.now()
+    let scope_log = scope.clone()
     let out = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
         id, scope, kind, text, why, tags, wiki_target, origin, candidate,
         source_agent, source_session, expected_sha256: expected, force, dry_run,
     })
+    kura_core.record_mem_save_telemetry(root, "cli", scope_log, out, t0)
     if !dry_run {
         if out is .Saved { id: saved_id, .. } {
             embed_saved_memory_if_enabled(root, saved_id)
@@ -111,10 +114,13 @@ priv fn cmd_mem_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
         }
         i += 1
     }
+    let t0 = std.sys.Clock.now()
     let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: query.clone(), url_override: embed_url })
+    let proj_log = project.clone()
     let resp = kura_core.search_memories_hybrid(root, query, kura_core.MemorySearchOptions {
         project, agent, kind, include_candidates, include_archived, all_scopes, top, min_score,
     }, kura_core.IndexOptions {}, qvec.view_of())
+    kura_core.record_memory_search_telemetry(root, kura_core.MemSearchTelMeta { transport: "cli", query: query.clone(), scope: proj_log, start_ns: t0 }, resp)
     if as_json {
         let _ = write_stdout("${std.json.encode(resp)}\n")
     } else {
@@ -309,8 +315,12 @@ priv fn cmd_recall(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys
         }
         i += 1
     }
+    let t0 = std.sys.Clock.now()
     let qvec = embed_query_for_recall(root, query, embed_url)
+    let q_log = query.clone()
+    let p_log = project.clone()
     let res = kura_core.recall_context_hybrid(root, kura_core.RecallRequest { query, project, agent, budget_bytes: budget }, qvec.view_of())
+    kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "cli", query: q_log, scope: p_log, start_ns: t0 }, res)
     if as_json {
         let _ = write_stdout("${std.json.encode(res)}\n")
         return 0u8

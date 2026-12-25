@@ -31,6 +31,7 @@ pub struct MaintainReport {
     pub index_sync: IndexSyncStats,
     pub hard_errors: Vec<str>,
     pub action_items: Vec<ActionItem>,
+    pub telemetry_7d: TelemetryStats,
 }
 
 @derive(Copy)
@@ -346,6 +347,8 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
     if idx_chars >= 3200 {
         actions.push(ActionItem { severity: "low", category: "scaling", path: "index.md", message: "index.md footprint ${idx_chars}/4000 chars" })
     }
+    let tel_now_ms = as_of_date.to_epoch_days() * 86_400_000i64 + 86_399_999i64
+    let tel = compute_telemetry_stats_at(root, 7i64, tel_now_ms)
     MaintainReport {
         ok: val.ok && idx_stats.mode != "error",
         as_of: as_of_date.format(),
@@ -359,6 +362,7 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
         index_sync: idx_stats,
         hard_errors,
         action_items: actions,
+        telemetry_7d: tel,
     }
 }
 
@@ -389,6 +393,22 @@ pub fn render_maintain_markdown(rep: MaintainReport) -> str {
         for a in rep.action_items {
             out.push_str("- [${a.severity}] `${a.category}` (${a.path}): ${a.message}\n")
         }
+    }
+    let t = rep.telemetry_7d
+    out.push_str("\n## Telemetry (last 7d)\n\n")
+    out.push_str("- Events: ${t.total_events}, searches: ${t.search_calls}, zero-hit: ${t.zero_hit_calls} (${t.zero_hit_rate}), recall truncated: ${t.recall_truncated}\n")
+    out.push_str("- Write friction: similar=${t.write_similar}, conflict=${t.write_conflicts}, invalid=${t.write_invalid}, fallbacks=${t.memory_fallbacks}\n")
+    if t.hot_memories.len() > 0 {
+        out.push_str("- Hot memories: ")
+        let lim = std.num.min(t.hot_memories.len(), 5)
+        for i in 0..lim {
+            if i > 0 { out.push_str(", ") }
+            out.push_str("`${t.hot_memories[i].id}`(${t.hot_memories[i].hits})")
+        }
+        out.push_str("\n")
+    }
+    if t.cold_memories.len() > 0 {
+        out.push_str("- Cold active memories: ${t.cold_memories.len()}\n")
     }
     out.to_str() ?? ""
 }

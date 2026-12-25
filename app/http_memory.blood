@@ -86,10 +86,12 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: std.sync.S
     let .Ok(args) = (try { std.json.decode<MemSearchApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory search JSON body")
     }
+    let t0 = std.sys.Clock.now()
     let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: args.query.clone(), url_override: "" })
+    let proj_str = args.project ?? ""
     let resp = std.sync.Shared.with_mutex<kura_core.KuraSessionCache, kura_core.MemorySearchResponse>(cache, |mut st: kura_core.KuraSessionCache| -> kura_core.MemorySearchResponse {
         st.search_memory_vec(args.query, kura_core.MemorySearchOptions {
-            project: args.project ?? "",
+            project: proj_str.clone(),
             agent: args.agent ?? "",
             kind: args.kind ?? "",
             include_candidates: args.include_candidates ?? false,
@@ -99,6 +101,7 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: std.sync.S
             min_score: args.min_score ?? 0.5,
         }, qvec.view_of())
     })
+    kura_core.record_memory_search_telemetry(root, kura_core.MemSearchTelMeta { transport: "http", query: args.query.clone(), scope: proj_str, start_ns: t0 }, resp)
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
 
@@ -108,9 +111,11 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: std.sync.Sha
     let .Ok(args) = (try { std.json.decode<MemSaveApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory save JSON body")
     }
+    let t0 = std.sys.Clock.now()
+    let scope_str = args.scope ?? "global"
     let out = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
         id: args.id ?? "",
-        scope: args.scope ?? "global",
+        scope: scope_str.clone(),
         kind: args.kind ?? "fact",
         text: args.text,
         why: args.why ?? "",
@@ -124,6 +129,7 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: std.sync.Sha
         force: args.force ?? false,
         dry_run: args.dry_run ?? false,
     })
+    kura_core.record_mem_save_telemetry(root, "http", scope_str, out, t0)
     let status: u16 = match out {
         .Saved { .. } => 200u16,
         .SimilarExists { .. } => 409u16,
@@ -182,11 +188,14 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: std.sync.Shared<s
     let .Ok(args) = (try { std.json.decode<RecallApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid recall JSON body")
     }
+    let t0 = std.sys.Clock.now()
+    let proj_str = args.project ?? ""
+    let q_log = args.query.clone()
     let qvec = embed_query_for_recall(root, args.query, "")
     let res = std.sync.Shared.with_mutex<kura_core.KuraSessionCache, kura_core.RecallResponse>(cache, |mut st: kura_core.KuraSessionCache| -> kura_core.RecallResponse {
         st.recall_vec(kura_core.RecallRequest {
             query: args.query,
-            project: args.project ?? "",
+            project: proj_str.clone(),
             agent: args.agent ?? "",
             budget_bytes: args.budget_bytes ?? 8192,
             top_memories: args.top_memories ?? 6,
@@ -195,6 +204,7 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: std.sync.Shared<s
             active_only_wiki: args.active_only_wiki ?? true,
         }, qvec.view_of())
     })
+    kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "http", query: q_log, scope: proj_str, start_ns: t0 }, res)
     json_raw_resp(200u16, std.json.encode(res))
 }
 
@@ -212,4 +222,14 @@ priv fn handle_api_embed_sync(req: http.Request, root: str) -> http.Response
     }
     let res = sync_embeddings(root, args.kind ?? "all", args.embed_url ?? "")
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
+}
+
+priv fn handle_api_stats(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+    let d_opt: Option<i64> = match http.Form.get_cloned(pairs.view_of(), "days") {
+        .Some(s) => try { std.num.parse_i64(s)? },
+        .None => .Some(7i64),
+    }
+    let st = kura_core.compute_telemetry_stats(root, d_opt ?? 7i64)
+    json_raw_resp(200u16, std.json.encode(st))
 }

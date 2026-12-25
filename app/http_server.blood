@@ -215,12 +215,14 @@ priv fn handle_api_write(req: http.Request, root: str) -> http.Response needs { 
     let .Ok(args) = (try { std.json.decode<WriteApiArgs>(raw)? }) else {
         return json_err_resp(400u16, "invalid write JSON body")
     }
+    let t0 = std.sys.Clock.now()
     let out = kura_core.write_page_cas(root, kura_core.WriteRequest {
         path: args.path, content: args.content,
         expected_sha256: args.expected_sha256 ?? "",
         dry_run: args.dry_run ?? false,
         sync_index: args.sync_index ?? true,
     })
+    kura_core.record_write_telemetry(root, "http", out, t0)
     match out {
         .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } => {
             json_raw_resp(200u16, std.json.encode(WriteOkJson { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }))
@@ -253,7 +255,7 @@ priv fn handle_api_log(req: http.Request, root: str) -> http.Response needs { st
 }
 
 priv fn handle_api_search(req: http.Request, root: str, cache: std.sync.Shared<std.sync.Mutex<kura_core.KuraSessionCache>>) -> http.Response
-    needs { std.sys.Fs, KuraEmbedder }
+    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
 {
     let qstr = std.text.from_utf8_slice(req.query()) ?? ""
     let pairs = http.Form.parse(qstr)
@@ -273,10 +275,12 @@ priv fn handle_api_search(req: http.Request, root: str, cache: std.sync.Shared<s
     let active_only = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "active_only") ?? "")
     let rebuild = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "rebuild") ?? "")
     let no_cache = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "no_cache") ?? "")
+    let t0 = std.sys.Clock.now()
     let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: q.clone(), url_override: "" })
     let resp = std.sync.Shared.with_mutex<kura_core.KuraSessionCache, kura_core.SearchResponse>(cache, |mut st: kura_core.KuraSessionCache| -> kura_core.SearchResponse {
         st.search_wiki_vec(q, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false }, qvec.view_of())
     })
+    kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0)
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
 
@@ -308,6 +312,7 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
         b.add(.Post, "/api/memory/promote", 24u32, big)?
         b.add(.Post, "/api/recall", 25u32)?
         b.add(.Post, "/api/embed/sync", 26u32)?
+        b.add(.Get, "/api/stats", 27u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -396,6 +401,7 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
             24u32 => handle_api_memory_promote(req, root, cache),
             25u32 => handle_api_recall(req, root, cache),
             26u32 => handle_api_embed_sync(req, root),
+            27u32 => handle_api_stats(req, root),
             _ => http.Response.status(404u16),
         }
     }

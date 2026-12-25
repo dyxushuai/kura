@@ -40,6 +40,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
     out.push_str("  embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--json]\n")
     out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--json]\n")
+    out.push_str("  stats [--root DIR] [--days N] [--json]\n")
     out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
     out.push_str("  mcp [--root DIR] [--http] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
     let _ = write_stdout(out.to_str() ?? "")
@@ -123,7 +124,7 @@ priv fn run_mcp_stdio(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 }
 
-priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
     let root = root0.clone()
     let domain = ""
     let embed_url = ""
@@ -156,8 +157,10 @@ priv fn cmd_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys
         i += 1
     }
     if query.trim().len() == 0 { write_stderr("search requires <query>"); return 2u8 }
+    let t0 = std.sys.Clock.now()
     let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: query.clone(), url_override: embed_url })
     let resp = kura_core.search_wiki_hybrid(root, query, kura_core.SearchOptions { domain, top, min_score, active_only }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false }, qvec.view_of())
+    kura_core.record_wiki_search_telemetry(root, "cli", query, resp, t0)
     if as_json {
         let _ = write_stdout("${std.json.encode(resp)}\n")
         return if resp.index.mode == "error" { 1u8 } else { 0u8 }
@@ -234,7 +237,10 @@ priv fn cmd_write(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
         std.sys.IoError { .. } => { write_stderr("failed to read input file"); return 1u8 },
         std.Malformed { .. } => { write_stderr("input file is not valid UTF-8"); return 1u8 },
     }
-    match kura_core.write_page_cas(root, kura_core.WriteRequest { path, content, expected_sha256: expected, dry_run, sync_index: sync_idx }) {
+    let t0 = std.sys.Clock.now()
+    let w_out = kura_core.write_page_cas(root, kura_core.WriteRequest { path, content, expected_sha256: expected, dry_run, sync_index: sync_idx })
+    kura_core.record_write_telemetry(root, "cli", w_out, t0)
+    match w_out {
         .Ok { path: p, new_sha256, bytes_written, index_synced, .. } => {
             let _ = write_stdout("OK: ${p} sha256=${new_sha256} bytes=${bytes_written} index_synced=${index_synced}\n")
             0u8
@@ -419,6 +425,7 @@ pub fn main() -> u8 {
                 "memory" => cmd_memory(args, root),
                 "embed" => cmd_embed(args, root),
                 "recall" => cmd_recall(args, root),
+                "stats" => cmd_stats(args, root),
                 "serve" => cmd_serve(args, root),
                 "mcp" => cmd_mcp(args, root),
                 _ => {

@@ -271,6 +271,20 @@ pub fn dispatch_memory_tool_call_cached(mut c: KuraSessionCache, name: str, args
     }
 }
 
+pub fn timed_mcp_tool_call(root: str, name: str, args_json: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let raw = dispatch_tool_call(root, name, args_json)?
+    record_mcp_tool_telemetry(root, McpTelMeta { transport: "mcp", tool_name: name.clone(), args_json: args_json.clone(), result_json: raw.clone(), start_ns: t0 })
+    .Ok(raw)
+}
+
+pub fn timed_mcp_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let raw = dispatch_tool_call_cached(mut c, name, args_json, query_vec)?
+    record_mcp_tool_telemetry(c.root, McpTelMeta { transport: "mcp", tool_name: name.clone(), args_json: args_json.clone(), result_json: raw.clone(), start_ns: t0 })
+    .Ok(raw)
+}
+
 pub fn render_memories_resource(root: str) -> str needs { std.sys.Fs } {
     let res = list_memories(root, MemoryListOptions {})
     let out = std.bytes.Bytes.new()

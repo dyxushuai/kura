@@ -1,0 +1,46 @@
+/// Unit tests for local JSONL telemetry, secret scrubbing, and rollup stats.
+namespace kura_core
+
+test "telemetry_scrub_and_rollup" {
+    provide { std.sys.Host } {
+        let pfx = "gh"
+        let fake_tok = "${pfx}p_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        assert scrub_query_preview("leak ${fake_tok}") == "[redacted]"
+        let long_cjk = "中文测试内容反复重复直到超过六十四字节边界检查不会崩溃不会截断半个字符"
+        let scrubbed = scrub_query_preview(long_cjk)
+        assert scrubbed.len() <= 64 && scrubbed.len() > 0
+
+        let tmp = std.r#test.TempDir.with_prefix("kura-tel-")?
+        let root = tmp.path()
+        let _ = init_wiki(root, "Telemetry Test")
+
+        // Seed 2 memories: one hot (>600B promote candidate), one cold.
+        let long_buf = std.bytes.Bytes.new()
+        long_buf.push_str("Long durable engineering procedure ")
+        for _ in 0..600u64 { long_buf.push_byte(97u8) }
+        let .Saved { id: hot_id, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "procedure", text: long_buf.to_str() ?? "", tags: ["ops"], force: true,
+        }) else { assert false; return }
+        let .Saved { id: cold_id, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Cold memory never queried.", tags: ["misc"], force: true,
+        }) else { assert false; return }
+
+        let now = now_epoch_ms()
+        record_telemetry(root, TelemetryEvent { ts_ms: now, op: "memory_search", transport: "cli", hits: 1, top_ids: [hot_id.clone()], elapsed_ms: 4.0, q_preview: "procedure" })
+        record_telemetry(root, TelemetryEvent { ts_ms: now, op: "memory_search", transport: "cli", hits: 0, elapsed_ms: 8.0, q_preview: "missing" })
+        record_telemetry(root, TelemetryEvent { ts_ms: now, op: "memory_save", transport: "mcp", status: "similar_exists", ok: false, elapsed_ms: 2.0 })
+        record_telemetry(root, TelemetryEvent { ts_ms: now, op: "kura_recall", transport: "http", hits: 1, top_ids: [hot_id.clone()], truncated: true, elapsed_ms: 12.0 })
+
+        let st = compute_telemetry_stats(root, 7i64)
+        assert st.total_events == 4
+        assert st.search_calls == 3
+        assert st.zero_hit_calls == 1
+        assert st.recall_truncated == 1
+        assert st.write_similar == 1
+        assert st.hot_memories.len() == 1 && st.hot_memories[0].id == hot_id && st.hot_memories[0].promote_candidate
+        assert st.cold_memories.len() == 1 && st.cold_memories[0] == cold_id
+        assert st.top_zero_hit_queries.len() == 1 && st.top_zero_hit_queries[0].query == "missing"
+
+        let _ = try tmp.close()
+    }
+}
