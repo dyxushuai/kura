@@ -428,8 +428,10 @@ def evaluate_gates_1k(s1k: dict[str, Any] | None, cas: dict[str, Any]) -> dict[s
     checks = {
         "warm_persistent_p50_le_15ms": pers.get("p50_ms", 9999.0) <= GATES_1K["warm_persistent_p50_ms"],
         "warm_persistent_p95_le_35ms": pers.get("p95_ms", 9999.0) <= GATES_1K["warm_persistent_p95_ms"],
+        "warm_persistent_zero_errors": pers.get("errors", 1) == 0,
         "incremental_l2_sync_le_50ms": inc["l2_sync_index"].get("p50_ms", 9999.0) <= GATES_1K["incremental_sync_p50_ms"],
         "incremental_l1_sync_le_50ms": inc["l1_memory_sync_search"].get("p50_ms", 9999.0) <= GATES_1K["incremental_sync_p50_ms"],
+        "incremental_sync_zero_errors": inc["l2_sync_index"].get("errors", 0) == 0 and inc["l1_memory_sync_search"].get("errors", 0) == 0,
         "cold_rebuild_maintain_le_1500ms": (not reb_m.get("timed_out", False)) and reb_m.get("p50_ms", 999999.0) <= GATES_1K["cold_rebuild_p50_ms"],
         "peak_rss_le_32mb": peak_rss <= GATES_1K["peak_rss_mb"],
         "cas_8proc_zero_corruption": cas_ok,
@@ -440,10 +442,14 @@ def evaluate_gates_1k(s1k: dict[str, Any] | None, cas: dict[str, Any]) -> dict[s
     return {"evaluated": True, "all_passed": all(checks.values()), "checks": checks}
 
 
+def _default_bin_path() -> str:
+    repo_bin = Path(__file__).resolve().parent.parent / "kura"
+    return str(repo_bin) if os.access(repo_bin, os.X_OK) else str(Path.home() / ".local/bin/kura")
+
+
 def benchmark_scale(bin_path: str, scale: int, timeout_s: float) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"kura-perf-{scale}-") as td:
-        root = Path(td) / "wiki"
-        t0 = time.perf_counter()
+        root, t0 = Path(td) / "wiki", time.perf_counter()
         meta = pc.generate_corpus(root, scale, seed=42)
         return {
             "scale": scale, "corpus_gen_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -457,7 +463,7 @@ def benchmark_scale(bin_path: str, scale: int, timeout_s: float) -> dict[str, An
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Tier 3 performance & concurrency benchmark for kura.")
-    ap.add_argument("--bin", default=str(Path.home() / ".local/bin/kura"), help="Path to kura binary")
+    ap.add_argument("--bin", default=_default_bin_path(), help="Path to kura binary")
     ap.add_argument("--scales", default="100,1000,10000", help="Comma-separated corpus scales")
     ap.add_argument("--timeout", type=float, default=300.0, help="Per-command timeout in seconds")
     ap.add_argument("--json", action="store_true", help="Print JSON report to stdout")
@@ -470,10 +476,8 @@ def main() -> int:
     results_by_scale = {str(sc): benchmark_scale(bin_path, sc, args.timeout) for sc in scales}
     cas = run_cas_contention(bin_path)
     report = {
-        "benchmark": "kura_tier3_perf", "bin": bin_path, "scales": scales,
-        "results_by_scale": results_by_scale, "cas_contention": cas,
-        "gates_1k": evaluate_gates_1k(results_by_scale.get("1000"), cas),
-        "bottlenecks": identify_bottlenecks(results_by_scale),
+        "benchmark": "kura_tier3_perf", "bin": bin_path, "scales": scales, "results_by_scale": results_by_scale,
+        "cas_contention": cas, "gates_1k": evaluate_gates_1k(results_by_scale.get("1000"), cas), "bottlenecks": identify_bottlenecks(results_by_scale),
     }
     encoded = json.dumps(report, indent=2)
     if args.out:
@@ -487,7 +491,8 @@ def main() -> int:
             print(f"[scale={sc_key}] serve p50={p.get('p50_ms')}ms p95={p.get('p95_ms')}ms | mcp p50={m_mcp.get('p50_ms')}ms p95={m_mcp.get('p95_ms')}ms | cli p50={c.get('p50_ms')}ms | sync_reb={s.get('p50_ms')}ms | maint_reb={m.get('p50_ms')}ms rss={m.get('peak_rss_mb')}MB")
         print(f"[cas_8proc] wiki_race={cas['test_a_wiki_write_race']['passed']} mem_race={cas['test_a_memory_cas_race']['passed']} storm={cas['test_b_multi_writer_storm']['passed']}")
         print(f"[gates_1k] {report['gates_1k']}")
-    return 0
+    gates = report["gates_1k"]
+    return 1 if gates.get("evaluated") and not gates.get("all_passed") else 0
 
 
 if __name__ == "__main__":

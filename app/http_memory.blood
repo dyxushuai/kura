@@ -46,6 +46,7 @@ priv struct MemPromoteApiArgs {
     wiki_content: str,
     pointer_summary: Option<str> = .None,
     wiki_expected_sha256: Option<str> = .None,
+    memory_expected_sha256: Option<str> = .None,
     dry_run: Option<bool> = .None,
     sync_index: Option<bool> = .None,
 }
@@ -165,7 +166,11 @@ priv fn handle_api_memory_forget(req: http.Request, root: str, cache: KuraHttpCa
     let .Ok(args) = (try { std.json.decode<MemForgetApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory forget JSON body")
     }
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let res = kura_core.forget_memory(root, args.id, args.expected_sha256 ?? "")
+    if cache.telemetry_enabled {
+        kura_core.record_mem_forget_telemetry(root, "http", res.ok, t0)
+    }
     if res.ok {
         cache.invalidate_l1()
     }
@@ -177,15 +182,20 @@ priv fn handle_api_memory_promote(req: http.Request, root: str, cache: KuraHttpC
         return json_err_resp(400u16, "invalid memory promote JSON body")
     }
     let dry_run = args.dry_run ?? false
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let res = kura_core.promote_memory(root, kura_core.PromoteMemoryRequest {
         memory_id: args.memory_id,
         wiki_path: args.wiki_path,
         wiki_content: args.wiki_content,
         pointer_summary: args.pointer_summary ?? "",
         wiki_expected_sha256: args.wiki_expected_sha256 ?? "",
+        memory_expected_sha256: args.memory_expected_sha256 ?? "",
         dry_run,
         sync_index: args.sync_index ?? true,
     })
+    if cache.telemetry_enabled {
+        kura_core.record_mem_promote_telemetry(root, "http", res.ok, t0)
+    }
     if res.ok {
         cache.invalidate_l2()
         cache.invalidate_l1()

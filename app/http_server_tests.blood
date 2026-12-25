@@ -14,6 +14,22 @@ test "parse_ipv4_host, loopback check, and localhost origin allowlist" {
     assert !is_allowed_localhost_origin("https://evil.example.com")
     assert !is_allowed_localhost_origin("http://localhost.evil.com")
     assert !is_allowed_localhost_origin("javascript:alert(1)")
+    assert !is_allowed_localhost_origin("http:// localhost:3000")
+    assert is_allowed_localhost_host("localhost")
+    assert is_allowed_localhost_host("LOCALHOST:7331")
+    assert is_allowed_localhost_host("127.0.0.1")
+    assert is_allowed_localhost_host("127.0.0.1:7331")
+    assert is_allowed_localhost_host("[::1]")
+    assert is_allowed_localhost_host("[::1]:7331")
+    assert !is_allowed_localhost_host("")
+    assert !is_allowed_localhost_host("evil.example")
+    assert !is_allowed_localhost_host("127.0.0.1.evil.example")
+    assert !is_allowed_localhost_host("localhost:")
+    assert !is_allowed_localhost_host("localhost:abc")
+    assert !is_allowed_localhost_host("user@localhost")
+    assert !is_allowed_localhost_host("localhost:7331/path")
+    assert !is_allowed_localhost_host("localhost:7331@evil")
+    assert !is_allowed_localhost_host("http://localhost:7331")
 }
 
 test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API" {
@@ -123,6 +139,12 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
             let r_opt = http.call_req(http.TestReq.options("/mcp").header("Origin", "http://127.0.0.1:7331"))
             assert r_opt.status == 204u16
             assert (r_opt.header("Access-Control-Allow-Origin") ?? "") == "http://127.0.0.1:7331"
+            let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+            assert http.call_req(http.TestReq.post("/mcp").header("Host", "evil.example").body_json(ping)).status == 403u16
+            assert http.call_req(http.TestReq.post("/mcp").header("Host", "127.0.0.1.evil.example").body_json(ping)).status == 403u16
+            assert http.call_req(http.TestReq.post("/mcp").header("Host", "127.0.0.1:7331").body_json(ping)).status == 200u16
+            assert http.call_req(http.TestReq.post("/mcp").header("Host", "localhost").body_json(ping)).status == 200u16
+            assert http.call_req(http.TestReq.post("/mcp").header("Host", "[::1]:7331").body_json(ping)).status == 200u16
         }
     }
 }

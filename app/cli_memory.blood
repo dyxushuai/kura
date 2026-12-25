@@ -213,8 +213,9 @@ priv fn cmd_mem_read(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
     if r.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_mem_forget(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_mem_forget(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let root = root0.clone()
+    let tel_on = tel0
     let id = ""
     let expected = ""
     let as_json = false
@@ -224,6 +225,7 @@ priv fn cmd_mem_forget(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
         match a {
             "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
             "--expected-sha256" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; expected = v },
+            "--no-telemetry" => tel_on = false,
             "--json" => as_json = true,
             _ => {
                 if a.starts_with("-") { write_stderr("ERROR: unknown memory forget option: ${a}"); return 2u8 }
@@ -232,7 +234,9 @@ priv fn cmd_mem_forget(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
         }
         i += 1
     }
+    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let r = kura_core.forget_memory(root, id, expected)
+    if tel_on { kura_core.record_mem_forget_telemetry(root, "cli", r.ok, t0) }
     if as_json {
         let _ = write_stdout("${std.json.encode(r)}\n")
     } else if r.ok {
@@ -243,12 +247,14 @@ priv fn cmd_mem_forget(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
     if r.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_mem_promote(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_mem_promote(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
     let root = root0.clone()
+    let tel_on = tel0
     let mem_id = ""
     let wiki_path = ""
     let content_file = ""
     let summary = ""
+    let memory_expected = ""
     let dry_run = false
     let as_json = false
     let i: u64 = 2
@@ -260,8 +266,9 @@ priv fn cmd_mem_promote(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, st
             "--wiki-path" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; wiki_path = v },
             "--file" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; content_file = v },
             "--summary" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; summary = v },
+            "--memory-expected-sha256" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; memory_expected = v },
             "--dry-run" => dry_run = true,
-            "--no-telemetry" => (),
+            "--no-telemetry" => tel_on = false,
             "--json" => as_json = true,
             _ => { write_stderr("ERROR: unknown memory promote option: ${a}"); return 2u8 },
         }
@@ -275,9 +282,12 @@ priv fn cmd_mem_promote(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, st
         std.sys.IoError { .. } => { write_stderr("ERROR: failed to read ${content_file}"); return 1u8 },
         std.Malformed { .. } => { write_stderr("ERROR: invalid UTF-8 in ${content_file}"); return 1u8 },
     }
+    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let res = kura_core.promote_memory(root, kura_core.PromoteMemoryRequest {
-        memory_id: mem_id, wiki_path, wiki_content, pointer_summary: summary, dry_run,
+        memory_id: mem_id, wiki_path, wiki_content, pointer_summary: summary,
+        memory_expected_sha256: memory_expected, dry_run,
     })
+    if tel_on { kura_core.record_mem_promote_telemetry(root, "cli", res.ok, t0) }
     if res.ok && !dry_run {
         embed_saved_memory_if_enabled(root, res.memory_id)
         embed_written_page_if_enabled(root, res.wiki_page_id)
@@ -302,8 +312,8 @@ priv fn cmd_memory(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys
         "search" => cmd_mem_search(args, root0, tel0),
         "read" => cmd_mem_read(args, root0),
         "list" => cmd_mem_list(args, root0),
-        "forget" => cmd_mem_forget(args, root0),
-        "promote" => cmd_mem_promote(args, root0),
+        "forget" => cmd_mem_forget(args, root0, tel0),
+        "promote" => cmd_mem_promote(args, root0, tel0),
         _ => { write_stderr("ERROR: unknown memory subcommand: ${args[1]}"); 2u8 },
     }
 }

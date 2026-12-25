@@ -153,6 +153,11 @@ priv fn l1_snap_matches(
     true
 }
 
+priv fn end_read_tx(mut db: bsqlite.Database, commit: bool) -> bool needs { std.sys.Fs } {
+    if commit && (try db.exec("COMMIT")) is .Ok { return true }
+    match (try db.exec("ROLLBACK")) { .Ok(_) => false, .Err(_) => false }
+}
+
 priv fn query_l2_snap_unlocked(
     db_path: str,
     s: L2ReadSnap,
@@ -162,11 +167,10 @@ priv fn query_l2_snap_unlocked(
     move override_stats: Option<kura_core.IndexSyncStats>,
 ) -> Option<kura_core.SearchResponse> needs { std.sys.Fs } {
     let .Ok(db) = (try { bsqlite.Database.open(db_path)? }) else { return .None }
+    if (try db.exec("BEGIN DEFERRED")) is .Err(_) { bsqlite.Database.close(move db); return .None }
     let res = try {
         let uv = kura_core.read_user_version(mut db)?
-        if uv != s.user_ver {
-            Option<Vec<kura_core.SearchHit>>.None
-        } else {
+        if uv != s.user_ver { Option<Vec<kura_core.SearchHit>>.None } else {
             let hs = if query_vec.len > 0 && s.vecs_loaded && s.vecs.len() > 0 {
                 kura_core.query_wiki_db_hybrid_with_vecs(mut db, query, opts, s.n_docs, s.avgdl, query_vec, s.vecs)?
             } else {
@@ -175,8 +179,9 @@ priv fn query_l2_snap_unlocked(
             Option<Vec<kura_core.SearchHit>>.Some(hs)
         }
     }
+    let committed = end_read_tx(mut db, res is .Ok(.Some(_)))
     bsqlite.Database.close(move db)
-    if res is .Ok(.Some(hits)) {
+    if committed && res is .Ok(.Some(hits)) {
         let st = match move override_stats {
             .Some(ms) => move ms,
             .None => kura_core.IndexSyncStats {
@@ -200,11 +205,10 @@ priv fn query_l1_snap_unlocked(
     move override_stats: Option<kura_core.IndexSyncStats>,
 ) -> Option<kura_core.MemorySearchResponse> needs { std.sys.Fs } {
     let .Ok(db) = (try { bsqlite.Database.open(db_path)? }) else { return .None }
+    if (try db.exec("BEGIN DEFERRED")) is .Err(_) { bsqlite.Database.close(move db); return .None }
     let res = try {
         let uv = kura_core.read_user_version(mut db)?
-        if uv != s.user_ver {
-            Option<Vec<kura_core.MemorySearchHit>>.None
-        } else {
+        if uv != s.user_ver { Option<Vec<kura_core.MemorySearchHit>>.None } else {
             let hs = if query_vec.len > 0 && s.vecs_loaded && s.vecs.len() > 0 {
                 kura_core.query_mem_db_hybrid_with_vecs(mut db, query, opts, s.n_docs, s.avgdl, as_of_days, query_vec, s.vecs)?
             } else {
@@ -213,8 +217,9 @@ priv fn query_l1_snap_unlocked(
             Option<Vec<kura_core.MemorySearchHit>>.Some(hs)
         }
     }
+    let committed = end_read_tx(mut db, res is .Ok(.Some(_)))
     bsqlite.Database.close(move db)
-    if res is .Ok(.Some(hits)) {
+    if committed && res is .Ok(.Some(hits)) {
         let st = match move override_stats {
             .Some(ms) => move ms,
             .None => kura_core.IndexSyncStats {
