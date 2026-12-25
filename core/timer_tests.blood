@@ -27,6 +27,13 @@ test "render_timer_units generates default and named systemd user units" {
 
 test "render_timer_units rejects invalid slugs, empty root, and directive injection" {
     assert !render_timer_units(TimerConfig { root: "" }).ok
+    assert !render_timer_units(TimerConfig { root: "." }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/w\\bad" }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/w%u" }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/$$VAR" }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/w", bin_path: "kura" }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/w", bin_path: "%h/%u/kura" }).ok
+    assert render_timer_units(TimerConfig { root: "/tmp/w", bin_path: "%h/.local/bin/kura" }).ok
     assert !render_timer_units(TimerConfig { root: "/tmp/w", name: "Bad_Name" }).ok
     assert !render_timer_units(TimerConfig { root: "/tmp/w", name: "-bad" }).ok
     assert !render_timer_units(TimerConfig { root: "/tmp/w\nExecStart=/bin/sh" }).ok

@@ -99,29 +99,6 @@ priv fn is_ascii_word_alias(al: str) -> bool {
     true
 }
 
-priv fn is_ascii_word_byte(ch: u8) -> bool {
-    is_ascii_lower_alnum(ch) || ch == 95u8
-}
-
-priv fn contains_word_ci(hay: str, needle: str) -> bool {
-    let hb: [u8] = hay
-    let nb: [u8] = needle
-    if nb.len == 0 || hb.len < nb.len { return false }
-    let i: u64 = 0
-    while i + nb.len <= hb.len {
-        let ok = for k in 0..nb.len {
-            if hb[i + k] != nb[k] { break false }
-        } else { true }
-        if ok {
-            let left_ok = i == 0 || !is_ascii_word_byte(hb[i - 1])
-            let right_ok = (i + nb.len == hb.len) || !is_ascii_word_byte(hb[i + nb.len])
-            if left_ok && right_ok { return true }
-        }
-        i += 1
-    }
-    false
-}
-
 priv fn bm25_plus(
     tf: Map<str, u64>,
     q_weights: Vec<(str, f64)>,
@@ -236,27 +213,35 @@ pub fn rank_candidates(
         }
     }
 
+    let filtered_idx: Vec<u64> = []
+    for di in 0..candidates.len() {
+        let doc = candidates[di]
+        if opts.domain.len() > 0 && doc.domain != opts.domain { continue }
+        if opts.active_only && (doc.status == "superseded" || doc.status == "stale") { continue }
+        filtered_idx.push(di)
+    }
+    if filtered_idx.len() == 0 { return [] }
+
     let sum_t: u64 = 0
     let sum_m: u64 = 0
     let sum_b: u64 = 0
     let sum_u: u64 = 0
-    for d in candidates {
+    for di in filtered_idx {
+        let d = candidates[di]
         sum_t += d.title_toks.len()
         sum_m += d.meta_toks.len()
         sum_b += d.body_toks.len()
         sum_u += d.unverified_toks.len()
     }
-    let nc = candidates.len().to_f64()
+    let nc = filtered_idx.len().to_f64()
     let avg_t = std.num.max(1.0, sum_t.to_f64() / nc)
     let avg_m = std.num.max(1.0, sum_m.to_f64() / nc)
     let avg_b = std.num.max(1.0, sum_b.to_f64() / nc)
     let avg_u = std.num.max(1.0, sum_u.to_f64() / nc)
 
     let hits: Vec<SearchHit> = []
-    for doc in candidates {
-        if opts.domain.len() > 0 && doc.domain != opts.domain { continue }
-        if opts.active_only && (doc.status == "superseded" || doc.status == "stale") { continue }
-
+    for di in filtered_idx {
+        let doc = candidates[di]
         let t_tf = count_tf(doc.title_toks)
         let m_tf = count_tf(doc.meta_toks)
         let b_tf = count_tf(doc.body_toks)
@@ -266,21 +251,22 @@ pub fn rank_candidates(
         let reasons: Vec<str> = []
         let strong = false
 
+        let best_hx_len: u64 = 0
         for hx in q_hex {
             let matched_w = for w in doc.wallets {
                 if w == hx || w.starts_with(hx) { break true }
             } else { false }
-            if matched_w {
-                if hx.len() >= 16 {
-                    score += 25.0
-                    strong = true
-                    reasons.push("wallet")
-                } else {
-                    score += 4.0
-                    reasons.push("wallet-short")
-                }
-                break
+            if matched_w && hx.len() > best_hx_len {
+                best_hx_len = hx.len()
             }
+        }
+        if best_hx_len >= 16 {
+            score += 25.0
+            strong = true
+            reasons.push("wallet")
+        } else if best_hx_len > 0 {
+            score += 4.0
+            reasons.push("wallet-short")
         }
 
         if q_norm == ascii_lower(doc.doc_id) {

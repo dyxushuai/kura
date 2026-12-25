@@ -2,7 +2,7 @@ namespace kura_core
 
 test "tokenize splits CJK stopwords and folds temperature units" {
     let toks = tokenize("松风的位 12°C")
-    assert !toks.contains("木的")
+    assert !toks.contains("风的")
     assert !toks.contains("的位")
     assert toks.contains("松风")
     assert toks.contains("12c")

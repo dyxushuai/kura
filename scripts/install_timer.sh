@@ -27,20 +27,33 @@ Options:
 EOF
 }
 
+need_val() {
+  if [[ $# -lt 2 ]]; then
+    echo "ERROR: missing value for $1" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --root) ROOT="$2"; shift 2 ;;
-    --name) NAME="$2"; shift 2 ;;
-    --bin) BIN="$2"; shift 2 ;;
-    --on-calendar) ON_CALENDAR="$2"; shift 2 ;;
-    --delay) DELAY="$2"; shift 2 ;;
-    --stale-days) STALE_DAYS="$2"; shift 2 ;;
-    --inbox-warn-days) INBOX_WARN_DAYS="$2"; shift 2 ;;
+    --root) need_val "$@"; ROOT="$2"; shift 2 ;;
+    --name) need_val "$@"; NAME="$2"; shift 2 ;;
+    --bin) need_val "$@"; BIN="$2"; shift 2 ;;
+    --on-calendar) need_val "$@"; ON_CALENDAR="$2"; shift 2 ;;
+    --delay) need_val "$@"; DELAY="$2"; shift 2 ;;
+    --stale-days) need_val "$@"; STALE_DAYS="$2"; shift 2 ;;
+    --inbox-warn-days) need_val "$@"; INBOX_WARN_DAYS="$2"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ -n "$NAME" && ! "$NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+  echo "ERROR: invalid --name '$NAME': must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" >&2
+  exit 2
+fi
 
 UNIT_BASE="kura-maintain"
 if [[ -n "$NAME" ]]; then
@@ -69,25 +82,33 @@ if [[ ! -x "$BIN" ]]; then
   exit 1
 fi
 
-ABS_ROOT="$(cd "$ROOT" && pwd -P)"
-mkdir -p "$UNIT_DST"
+ABS_ROOT="$(cd -- "$ROOT" && pwd -P)"
+BIN_DIR="$(cd -- "$(dirname -- "$BIN")" && pwd -P)"
+ABS_BIN="${BIN_DIR}/$(basename -- "$BIN")"
+
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
 
 RENDER_ARGS=(
   timer render
   --root "$ABS_ROOT"
-  --bin "$BIN"
+  --bin "$ABS_BIN"
   --on-calendar "$ON_CALENDAR"
   --delay "$DELAY"
   --stale-days "$STALE_DAYS"
   --inbox-warn-days "$INBOX_WARN_DAYS"
-  --out-dir "$UNIT_DST"
+  --out-dir "$STAGE_DIR"
 )
 if [[ -n "$NAME" ]]; then
   RENDER_ARGS+=(--name "$NAME")
 fi
 
-"$BIN" "${RENDER_ARGS[@]}"
-systemd-analyze --user verify "${UNIT_DST}/${UNIT_BASE}.service" "${UNIT_DST}/${UNIT_BASE}.timer"
+"$ABS_BIN" "${RENDER_ARGS[@]}"
+systemd-analyze --user verify "${STAGE_DIR}/${UNIT_BASE}.service" "${STAGE_DIR}/${UNIT_BASE}.timer"
+
+mkdir -p "$UNIT_DST"
+install -m 0644 "${STAGE_DIR}/${UNIT_BASE}.service" "${UNIT_DST}/${UNIT_BASE}.service"
+install -m 0644 "${STAGE_DIR}/${UNIT_BASE}.timer" "${UNIT_DST}/${UNIT_BASE}.timer"
 systemctl --user daemon-reload
 systemctl --user enable --now "${UNIT_BASE}.timer"
 echo "OK: installed and enabled ${UNIT_BASE}.timer in ${UNIT_DST}"

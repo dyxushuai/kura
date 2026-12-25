@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -13,6 +14,8 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KURA_BIN = REPO_ROOT / "kura"
+TODAY = dt.date.today().isoformat()
+YESTERDAY = (dt.date.today() - dt.timedelta(days=1)).isoformat()
 
 
 def resolve_kura_bin() -> Path:
@@ -64,8 +67,8 @@ def make_entity_md(
     *,
     status: str = "active",
     confidence: str = "high",
-    observed_at: str = "2026-12-25",
-    updated: str = "2026-12-25",
+    observed_at: str = TODAY,
+    updated: str = TODAY,
     tags: list[str] | None = None,
     aliases: list[str] | None = None,
     wallets: list[str] | None = None,
@@ -103,7 +106,7 @@ def make_note_md(
     *,
     status: str = "active",
     confidence: str = "high",
-    updated: str = "2026-12-25",
+    updated: str = TODAY,
     tags: list[str] | None = None,
 ) -> str:
     lines = [
@@ -128,12 +131,12 @@ def seed_synthetic_wiki(dest: Path) -> Path:
     """Create a complete valid synthetic wiki fixture with zero personal data."""
     for dname in ("markets/entities", "markets/concepts", "markets/cases", "systems", "ops", "notes", "inbox"):
         (dest / dname).mkdir(parents=True, exist_ok=True)
-    snap = "2026-12-24-sample"
+    snap = f"{YESTERDAY}-sample"
     write_source_snapshot(
         dest,
         snap,
         {
-            "metadata.json": json.dumps({"source": "synthetic", "observed_at": "2026-12-25"}) + "\n",
+            "metadata.json": json.dumps({"source": "synthetic", "observed_at": TODAY}) + "\n",
             "records.json": json.dumps({"count": 2}) + "\n",
         },
     )
@@ -145,7 +148,7 @@ def seed_synthetic_wiki(dest: Path) -> Path:
             aliases=["松风", "AlphaBot"],
             wallets=["0x1111111111111111111111111111111111111111"],
             sources=[src_ref],
-            body="See [sample concept](../concepts/order-queue.md) and [sample case](../cases/2026-12-24-sample-case.md).\n",
+            body=f"See [sample concept](../concepts/order-queue.md) and [sample case](../cases/{YESTERDAY}-sample-case.md).\n",
         ),
         encoding="utf-8",
     )
@@ -162,23 +165,23 @@ def seed_synthetic_wiki(dest: Path) -> Path:
         encoding="utf-8",
     )
     (dest / "markets/concepts/order-queue.md").write_text(
-        "---\nid: order-queue\ntitle: Order Queue Concept\nkind: concept\ndomain: markets\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [market, queue]\nsources:\n  - "
+        f"---\nid: order-queue\ntitle: Order Queue Concept\nkind: concept\ndomain: markets\nstatus: active\nconfidence: high\nupdated: {TODAY}\ntags: [market, queue]\nsources:\n  - "
         + src_ref
         + "\n---\n\nTracks [alpha-trader](../entities/alpha-trader.md) queue priority.\n",
         encoding="utf-8",
     )
-    (dest / "markets/cases/2026-12-24-sample-case.md").write_text(
-        "---\nid: 2026-12-24-sample-case\ntitle: Sample Case 2026-12-24\nkind: case\ndomain: markets\nstatus: active\nconfidence: high\nevent_date: 2026-12-24\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [case, sample]\nsources:\n  - "
+    (dest / "markets/cases" / f"{YESTERDAY}-sample-case.md").write_text(
+        f"---\nid: {YESTERDAY}-sample-case\ntitle: Sample Case {YESTERDAY}\nkind: case\ndomain: markets\nstatus: active\nconfidence: high\nevent_date: {YESTERDAY}\nobserved_at: {TODAY}\nupdated: {TODAY}\ntags: [case, sample]\nsources:\n  - "
         + src_ref
         + "\n---\n\nCase comparing [alpha-trader](../entities/alpha-trader.md) and [beta-trader](../entities/beta-trader.md).\n",
         encoding="utf-8",
     )
     (dest / "index.md").write_text(
-        "---\nid: index\ntitle: Synthetic wiki index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n# Synthetic wiki index\n\n<!-- kura:generated-index -->\n\n- [Alpha Trader](markets/entities/alpha-trader.md)\n- [Beta Trader](markets/entities/beta-trader.md)\n- [Order Queue Concept](markets/concepts/order-queue.md)\n- [Sample Case](markets/cases/2026-12-24-sample-case.md)\n",
+        f"---\nid: index\ntitle: Synthetic wiki index\nkind: index\ndomain: root\nupdated: {TODAY}\n---\n\n# Synthetic wiki index\n\n<!-- kura:generated-index -->\n\n- [Alpha Trader](markets/entities/alpha-trader.md)\n- [Beta Trader](markets/entities/beta-trader.md)\n- [Order Queue Concept](markets/concepts/order-queue.md)\n- [Sample Case](markets/cases/{YESTERDAY}-sample-case.md)\n",
         encoding="utf-8",
     )
     (dest / "log.md").write_text(
-        "# Wiki operation log\n\n## [2026-12-25] ingest | synthetic fixture\n\n- Seeded synthetic wiki.\n",
+        f"# Wiki operation log\n\n## [{TODAY}] ingest | synthetic fixture\n\n- Seeded synthetic wiki.\n",
         encoding="utf-8",
     )
     (dest / "README.md").write_text("# Synthetic Wiki\n", encoding="utf-8")

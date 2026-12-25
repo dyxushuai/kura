@@ -48,12 +48,24 @@ test "sha256_hex matches known empty digest" {
 }
 
 test "strip_code_and_comments removes fences, inline code, and html comments" {
-    let src = "Before <!-- hidden [bad](x.md) --> `inline [no](y.md)` after\n```md\n[fenced](z.md)\n```\nEnd\n"
+    let src = "Before <!-- hidden [bad](x.md) --> `inline [no](y.md)` ``double `[no2](w.md)` end`` after\n```md\n[fenced](z.md)\n<!-- unclosed in fence\n```\nKeep [real](ok.md)\n<!-- unclosed outside\nStill [visible](keep.md)\n"
     let cleaned = strip_code_and_comments(src)
     assert cleaned.contains("Before")
     assert cleaned.contains("after")
-    assert cleaned.contains("End")
+    assert cleaned.contains("ok.md")
+    assert cleaned.contains("keep.md")
     assert !cleaned.contains("x.md")
     assert !cleaned.contains("y.md")
+    assert !cleaned.contains("w.md")
     assert !cleaned.contains("z.md")
+}
+
+test "parse_flow_list tracks escaped quotes inside double-quoted items" {
+    let doc = "---\nid: a\naliases: [\"foo\\\"bar,baz\", \"plain\"]\n---\n"
+    let res = parse_frontmatter(doc)
+    assert res.err == ""
+    let .Some(fm) = res.fm else { assert false }
+    let .Some(als) = fm.get_list("aliases") else { assert false }
+    assert als.len() == 2
+    assert als[1] == "plain"
 }

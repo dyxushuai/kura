@@ -1,0 +1,203 @@
+/// SQLite FTS5 candidate retrieval, LIKE escaping, and disk/memory mode runner.
+namespace kura_core
+
+priv fn decode_str_vec(s: str) -> Vec<str> {
+    try { std.json.decode<Vec<str>>(s)? } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn escape_like_prefix(s: str) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len + 4)
+    for b in sb {
+        if b == 92u8 || b == 37u8 || b == 95u8 { out.push_byte(92u8) }
+        out.push_byte(b)
+    }
+    out.push_byte(37u8)
+    out.to_str() ?? ""
+}
+
+priv fn fts_quote_term(tok: str) -> str {
+    let clean = tok.replace("\"", "\"\"")
+    "\"${clean}\""
+}
+
+priv fn query_candidates(mut db: bsqlite.Database, query: str, opts: SearchOptions) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if query.trim().len() == 0 { return [] }
+    // Always use unfiltered corpus doc count so IDF matches global term_df.
+    let cnt_rows = db.query("SELECT COUNT(*) FROM docs")?
+    let n_docs = if cnt_rows.len() > 0 { cell_i64(cnt_rows.rows[0], 0).to_u64() } else { 0 }
+    if n_docs == 0 { return [] }
+
+    let q_norm = norm_text(query.trim())
+    let raw_toks = tokenize(query)
+    if raw_toks.len() == 0 { return [] }
+    let seen_q: Set<str> = Set.new()
+    let uniq_q: Vec<str> = []
+    for t in raw_toks {
+        if !seen_q.contains(t) { seen_q.insert(t.clone()); uniq_q.push(t.clone()) }
+    }
+
+    let cands: Set<str> = Set.new()
+    for t in uniq_q {
+        if t.starts_with("0x") && t.len() >= 8 {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(escape_like_prefix(t))]
+            let rs = db.query_params("SELECT doc_id FROM doc_wallets WHERE wallet LIKE ? ESCAPE '\\'", p.view_of())?
+            for r in rs.rows { cands.insert(cell_str(r, 0)) }
+        }
+        if is_high_signal_token(t) && t.len() >= 5 && !t.starts_with("0x") {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(escape_like_prefix(t))]
+            let rs = db.query_params("SELECT doc_id FROM doc_aliases WHERE alias_norm LIKE ? ESCAPE '\\'", p.view_of())?
+            for r in rs.rows { cands.insert(cell_str(r, 0)) }
+        }
+        if validate_iso_date(t) is .Some(_) {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(t)]
+            let rs = db.query_params("SELECT doc_id FROM docs WHERE event_date = ?", p.view_of())?
+            for r in rs.rows { cands.insert(cell_str(r, 0)) }
+        }
+    }
+    let pa: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(q_norm)]
+    for r in (db.query_params("SELECT doc_id FROM doc_aliases WHERE alias_norm = ?", pa.view_of())?).rows {
+        cands.insert(cell_str(r, 0))
+    }
+    let pi: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(q_norm)]
+    for r in (db.query_params("SELECT doc_id FROM docs WHERE doc_id = ?", pi.view_of())?).rows {
+        cands.insert(cell_str(r, 0))
+    }
+
+    // bsqlite FTS5 rejects OR syntax; issue one quoted single-term MATCH per unique token.
+    for t in uniq_q {
+        let mp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fts_quote_term(t))]
+        let mrows = db.query_params("SELECT d.doc_id FROM docs d JOIN docs_fts f ON d.id = f.rowid WHERE docs_fts MATCH ?", mp.view_of())?
+        for r in mrows.rows { cands.insert(cell_str(r, 0)) }
+    }
+    if cands.len() == 0 { return [] }
+
+    let needed: Set<str> = Set.new()
+    for t in uniq_q { needed.insert(t.clone()) }
+    for c in extract_concepts(query) {
+        for alt in c.alts { needed.insert(alt.clone()) }
+    }
+    let df_map: Map<str, u64> = Map.new()
+    for term in needed.items_view() {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(term)]
+        let dr = db.query_params("SELECT df FROM term_df WHERE term = ?", p.view_of())?
+        if dr.len() > 0 { df_map.insert(term.clone(), cell_i64(dr.rows[0], 0).to_u64()) }
+    }
+
+    let docs: Vec<DocRecord> = []
+    for cid in cands.items_view() {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(cid)]
+        let dr = db.query_params("SELECT doc_id, path, title, kind, domain, status, confidence, event_date, observed_at, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified FROM docs WHERE doc_id = ?", p.view_of())?
+        if dr.len() == 0 { continue }
+        let r = dr.rows[0]
+        docs.push(DocRecord {
+            doc_id: cell_str(r, 0), path: cell_str(r, 1), title: cell_str(r, 2),
+            kind: cell_str(r, 3), domain: cell_str(r, 4), status: cell_str(r, 5),
+            confidence: cell_str(r, 6), event_date: cell_str(r, 7), observed_at: cell_str(r, 8),
+            tags: decode_str_vec(cell_str(r, 9)), aliases: decode_str_vec(cell_str(r, 10)),
+            wallets: decode_str_vec(cell_str(r, 11)), title_toks: split_spaces(cell_str(r, 12)),
+            meta_toks: split_spaces(cell_str(r, 13)), body_toks: split_spaces(cell_str(r, 14)),
+            unverified_toks: split_spaces(cell_str(r, 15)), body_verified: cell_str(r, 16),
+            body_unverified: cell_str(r, 17),
+        })
+    }
+    rank_candidates(query, n_docs, docs, df_map, opts)
+}
+
+priv fn db_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st_opt {
+        .Some(st) => st.len,
+        .None => 0,
+    }
+}
+
+priv fn err_response(query: str, mode: str, msg: str) -> SearchResponse {
+    SearchResponse {
+        query: query.clone(),
+        index: IndexSyncStats { mode: mode.clone(), db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg.clone() },
+        results: [],
+    }
+}
+
+priv fn run_with_mode(root: str, query: str, do_query: bool, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse needs { std.sys.Fs } {
+    let db_path = join_rel(root, ".cache/kura.sqlite")
+    if !idx_opts.in_memory {
+        if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura.sqlite") {
+            return err_response(query, "error", "index database path contains a symlink")
+        }
+        let mk_ok = try std.sys.Fs.make_dir_all(join_rel(root, ".cache"))
+        if mk_ok is .Ok {
+            let open_res = try { bsqlite.Database.open_rw(db_path)? }
+            match open_res {
+                .Ok(db) => {
+                    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+                    let sync_res = try {
+                        let _ = db.exec("PRAGMA journal_mode=WAL")?
+                        sync_into(mut db, root, idx_opts, true)?
+                    }
+                    match sync_res {
+                        .Ok(st) => {
+                            let hits: Vec<SearchHit> = []
+                            let q_err = ""
+                            if do_query {
+                                match (try { query_candidates(mut db, query, opts)? }) {
+                                    .Ok(hs) => hits = hs,
+                                    .Err(e) => q_err = "query failed: ${std.text.show(e)}",
+                                }
+                            }
+                            bsqlite.Database.close(move db)
+                            let mode_out = if q_err.len() > 0 { "error" } else { "disk" }
+                            return SearchResponse {
+                                query: query.clone(),
+                                index: IndexSyncStats {
+                                    mode: mode_out, db_path: db_path.clone(), total: st.0, indexed: st.1,
+                                    skipped: st.2, deleted: st.3, optimized: st.4, db_bytes: db_file_size(db_path), err: q_err,
+                                },
+                                results: hits,
+                            }
+                        },
+                        .Err(_) => bsqlite.Database.close(move db),
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+    // Read-only disk failure or explicit in-memory fallback.
+    let mem_res = try { bsqlite.Database.open_memory_rw()? }
+    match mem_res {
+        .Ok(mdb) => {
+            let mem_opts = IndexOptions { rebuild: true, in_memory: true, optimize: false }
+            let s_res = try { sync_into(mut mdb, root, mem_opts, false)? }
+            let .Ok(mst) = s_res else {
+                bsqlite.Database.close(move mdb)
+                return err_response(query, "error", "in-memory index sync failed")
+            }
+            let hits: Vec<SearchHit> = []
+            let q_err = ""
+            if do_query {
+                match (try { query_candidates(mut mdb, query, opts)? }) {
+                    .Ok(hs) => hits = hs,
+                    .Err(e) => q_err = "query failed: ${std.text.show(e)}",
+                }
+            }
+            bsqlite.Database.close(move mdb)
+            let mode_out = if q_err.len() > 0 { "error" } else { "memory" }
+            SearchResponse {
+                query: query.clone(),
+                index: IndexSyncStats { mode: mode_out, db_path: "", total: mst.0, indexed: mst.1, skipped: mst.2, deleted: mst.3, optimized: false, db_bytes: 0, err: q_err },
+                results: hits,
+            }
+        },
+        .Err(e) => err_response(query, "error", "failed to open in-memory database: ${std.text.show(e)}"),
+    }
+}
+
+pub fn sync_index_only(root: str, idx_opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } {
+    run_with_mode(root, "", false, SearchOptions {}, idx_opts).index
+}
+
+pub fn sync_and_search(root: str, query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse needs { std.sys.Fs } {
+    run_with_mode(root, query, true, opts, idx_opts)
+}

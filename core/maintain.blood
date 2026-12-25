@@ -51,9 +51,9 @@ priv fn scan_inbox_items(root: str, as_of_days: i64, warn_days: i64) -> Vec<Inbo
     all.sort()
     for rel in all {
         let leaf = path_leaf(rel)
-        if leaf.starts_with(".") { continue }
+        if leaf.starts_with(".") || has_symlink_component(root, rel) { continue }
         let abs = join_rel(root, rel)
-        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
         let (size_b, age_d): (u64, i64) = match st_opt {
             .Some(st) => {
                 let secs = st.modified.ns / 1_000_000_000i64
@@ -111,27 +111,11 @@ priv fn is_ascii_only(s: str) -> bool {
 priv fn term_mentioned(verified_low: str, term: str) -> bool {
     let t = term.trim()
     if t.len() == 0 { return false }
+    let tl = ascii_lower(t)
     if is_ascii_only(t) {
-        if t.len() < 4 { return false }
-        let tl = ascii_lower(t)
-        let hb: [u8] = verified_low
-        let nb: [u8] = tl
-        if hb.len < nb.len { return false }
-        let i: u64 = 0
-        while i + nb.len <= hb.len {
-            let ok = for k in 0..nb.len {
-                if hb[i + k] != nb[k] { break false }
-            } else { true }
-            if ok {
-                let l_ok = i == 0 || !(is_ascii_lower_alnum(hb[i - 1]) || hb[i - 1] == 95u8)
-                let r_ok = (i + nb.len == hb.len) || !(is_ascii_lower_alnum(hb[i + nb.len]) || hb[i + nb.len] == 95u8)
-                if l_ok && r_ok { return true }
-            }
-            i += 1
-        }
-        return false
+        return tl.len() >= 4 && contains_word_ci(verified_low, tl)
     }
-    t.len() >= 6 && verified_low.contains(t)
+    tl.len() >= 6 && verified_low.contains(tl)
 }
 
 priv fn scan_hygiene_actions(
@@ -171,6 +155,7 @@ priv fn scan_hygiene_actions(
     let byte_warn = (opts.max_bytes * 8) / 10
 
     for rel in dom_pages {
+        if has_symlink_component(root, rel) { continue }
         let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue }
         let txt = std.text.from_utf8_slice(raw.view_of()) ?? ""
         let lcount = count_lines(txt)
@@ -209,15 +194,16 @@ priv fn scan_hygiene_actions(
     let dom_set: Set<str> = Set.new()
     for rel in dom_pages { dom_set.insert(rel.clone()) }
     for rel in dom_pages {
+        if has_symlink_component(root, rel) { continue }
         let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
             std.sys.IoError { .. } => continue,
             std.Malformed { .. } => continue,
         }
-        let cleaned = strip_code_and_comments(txt)
+        let .Some(fm) = parse_frontmatter(txt).fm else { continue }
+        let cleaned = strip_code_and_comments(fm.body)
         let out_set: Set<str> = Set.new()
         let base = path_parent_rel(rel)
-        let targets = extract_md_links(cleaned)
-        for rt in extract_ref_links(cleaned) { targets.push(rt.clone()) }
+        let (targets, w_targets) = extract_internal_links(cleaned)
         for t in targets {
             if is_external_link(t) { continue }
             let nf = strip_fragment(t)
@@ -225,7 +211,7 @@ priv fn scan_hygiene_actions(
                 if dom_set.contains(nr) && nr != rel { out_set.insert(nr) }
             }
         }
-        for wid in extract_wikilinks(cleaned) {
+        for wid in w_targets {
             if id_to_rel.lookup(wid) is .Some(tr) {
                 if tr != rel { out_set.insert(tr) }
             }
@@ -258,6 +244,7 @@ priv fn scan_hygiene_actions(
         let ver_low = ver_text_by_rel.get(src) ?? ""
         for tgt in dom_pages {
             if tgt == src || out_s.contains(tgt) { continue }
+            if (status_by_rel.get(tgt) ?? "") == "superseded" { continue }
             if aliases_by_rel.get_view(tgt) is .Some(terms) {
                 let matched: Vec<str> = []
                 for term in terms.view_of() {
@@ -315,10 +302,11 @@ priv fn compute_wiki_fingerprint(root: str, dom_pages: Vec<str>) -> str needs { 
     paths.sort()
     let buf = std.bytes.Bytes.new()
     for rel in paths {
+        if has_symlink_component(root, rel) { continue }
         let abs = join_rel(root, rel)
-        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
-        let .Some(st) = st_opt else { continue }
-        buf.push_str("${rel}\t${st.len}\t${st.modified.ns}\n")
+        let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(bytes) = bytes_opt else { continue }
+        buf.push_str("${rel}\t${sha256_hex(bytes.view_of())}\n")
     }
     let full = sha256_hex(buf.view_of())
     if full.len() >= 16 { full[0..16].clone() } else { full }
@@ -368,18 +356,24 @@ pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str
     .Ok(latest_md)
 }
 
-pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { std.sys.Fs, std.sys.Clock } {
-    let as_of_date = today_utc_date()
+pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
     let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, as_of: .Some(as_of_date) }, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
+    let hard_errors = val.errors
+    if idx_stats.mode == "error" {
+        let msg = if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "fts5 index error" }
+        hard_errors.push("index: ${msg}")
+    }
     let dom_pages = list_domain_md_rel(root)
     let fp = compute_wiki_fingerprint(root, dom_pages)
     let actions: Vec<ActionItem> = []
     scan_hygiene_actions(root, dom_pages, opts, as_of_date.to_epoch_days(), val.warnings, mut actions)
 
-    let idx_opt: Option<str> = try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
+    let idx_opt: Option<str> = if has_symlink_component(root, "index.md") { .None } else {
+        try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
     }
     let idx_chars: u64 = match idx_opt { .Some(s) => s.len(), .None => 0 }
     if dom_pages.len() >= 80 {
@@ -389,7 +383,7 @@ pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { 
         actions.push(ActionItem { severity: "low", category: "scaling", path: "index.md", message: "index.md footprint ${idx_chars}/4000 chars" })
     }
     MaintainReport {
-        ok: val.ok,
+        ok: val.ok && idx_stats.mode != "error",
         as_of: as_of_date.format(),
         fingerprint: fp,
         pages: val.pages,
@@ -399,9 +393,13 @@ pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { 
         inbound_connected: val.inbound_connected,
         index_chars: idx_chars,
         index_sync: idx_stats,
-        hard_errors: val.errors,
+        hard_errors,
         action_items: actions,
     }
+}
+
+pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { std.sys.Fs, std.sys.Clock } {
+    run_maintain_at(root, opts, today_utc_date())
 }
 
 pub fn render_maintain_markdown(rep: MaintainReport) -> str {
@@ -411,7 +409,8 @@ pub fn render_maintain_markdown(rep: MaintainReport) -> str {
     out.push_str("- Status: **${st}**\n")
     out.push_str("- Fingerprint: `${rep.fingerprint}`\n")
     out.push_str("- Pages: ${rep.pages} total (${rep.domain_pages} domain), ${rep.links} links, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked\n")
-    out.push_str("- FTS5 index (bsqlite): mode=`${rep.index_sync.mode}`, total=${rep.index_sync.total}, indexed=${rep.index_sync.indexed}, skipped=${rep.index_sync.skipped}, deleted=${rep.index_sync.deleted}, optimized=${rep.index_sync.optimized}, db_bytes=${rep.index_sync.db_bytes}\n")
+    let err_part = if rep.index_sync.err.len() > 0 { ", err=`${rep.index_sync.err}`" } else { "" }
+    out.push_str("- FTS5 index (bsqlite): mode=`${rep.index_sync.mode}`, total=${rep.index_sync.total}, indexed=${rep.index_sync.indexed}, skipped=${rep.index_sync.skipped}, deleted=${rep.index_sync.deleted}, optimized=${rep.index_sync.optimized}, db_bytes=${rep.index_sync.db_bytes}${err_part}\n")
     out.push_str("- Scaling: index.md ${rep.index_chars}/4000 chars, domain pages ${rep.domain_pages}/100\n\n")
     out.push_str("## Hard errors (${rep.hard_errors.len()})\n\n")
     if rep.hard_errors.len() == 0 {

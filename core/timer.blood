@@ -25,7 +25,7 @@ pub struct RenderedTimerUnits {
 priv fn has_bad_unit_char(s: str) -> bool {
     let b: [u8] = s
     for ch in b {
-        if ch == 0u8 || ch == 10u8 || ch == 13u8 || ch == 34u8 { return true }
+        if ch < 32u8 || ch == 127u8 || ch == 34u8 || ch == 92u8 || ch == 36u8 || ch == 37u8 { return true }
     }
     false
 }
@@ -53,11 +53,12 @@ pub fn render_timer_units(cfg: TimerConfig) -> RenderedTimerUnits {
     let on_cal = cfg.on_calendar.trim()
     let delay = cfg.randomized_delay.trim()
 
-    if root.len() == 0 || has_bad_unit_char(root) {
-        return timer_err("invalid or empty --root path")
+    if root.len() == 0 || !root.starts_with("/") || has_bad_unit_char(root) {
+        return timer_err("--root must be an absolute path without control, quote, backslash, '$', or '%' characters")
     }
-    if bin_path.len() == 0 || has_bad_unit_char(bin_path) {
-        return timer_err("invalid or empty --bin path")
+    let bin_tail = if bin_path.starts_with("%h/") { bin_path[3..bin_path.len()].clone() } else { bin_path.clone() }
+    if bin_path.len() == 0 || !(bin_path.starts_with("/") || bin_path.starts_with("%h/")) || bin_tail.len() == 0 || has_bad_unit_char(bin_tail) {
+        return timer_err("--bin must start with '/' or '%h/' without control, quote, backslash, '$', or '%' characters")
     }
     if name.len() > 0 && !is_valid_instance_slug(name) {
         return timer_err("invalid --name '${name}': must be lowercase ASCII [a-z0-9-] without leading/trailing dash")

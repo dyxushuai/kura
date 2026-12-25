@@ -63,9 +63,9 @@ test "bsqlite FTS5 incremental sync, hybrid search, section weighting, and negat
         assert h_pre.results.len() > 0 && h_pre.results[0].id == "alpha-trader"
         let h_ev = sync_and_search(root, "2026-12-24", SearchOptions {}, IndexOptions {})
         assert h_ev.results.len() > 0 && h_ev.results[0].id == "2026-12-24-sample-case"
-        let h_eoa = sync_and_search(root, "EOA", SearchOptions { min_score: 0.1 }, IndexOptions {})
-        assert h_eoa.results.len() >= 1 && h_eoa.results[0].id == "alpha-trader"
-        if h_eoa.results.len() >= 2 { assert h_eoa.results[0].score > h_eoa.results[1].score }
+        let h_eoa = sync_and_search(root, "EOA", SearchOptions { min_score: 0.01 }, IndexOptions {})
+        assert h_eoa.results.len() >= 2 && h_eoa.results[0].id == "alpha-trader"
+        assert h_eoa.results[0].score > h_eoa.results[1].score
 
         // Code block stripped and in-domain negatives rejected
         assert sync_and_search(root, "python asyncio", SearchOptions {}, IndexOptions {}).results.len() == 0
@@ -94,5 +94,40 @@ test "bsqlite FTS5 incremental sync, hybrid search, section weighting, and negat
         let h_mem = sync_and_search(root, "阿尔法", SearchOptions {}, IndexOptions { in_memory: true })
         assert h_mem.index.mode == "memory"
         assert h_mem.results.len() > 0 && h_mem.results[0].id == "alpha-trader"
+    }
+}
+
+test "bsqlite FTS5 handles doc_id swap without ghost rows or losing docs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-swap-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        idx_write(
+            join_rel(root, "notes/one.md"),
+            "---\nid: id-alpha\ntitle: UniqueZebra\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t]\n---\n\nUniqueZebra token.\n",
+        )?
+        idx_write(
+            join_rel(root, "notes/two.md"),
+            "---\nid: id-beta\ntitle: UniqueGiraffe\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t]\n---\n\nUniqueGiraffe token.\n",
+        )?
+        let s1 = sync_index_only(root, IndexOptions {})
+        assert s1.total == 2 && s1.indexed == 2
+
+        // Swap doc_ids between the two files and bump content size so both re-index.
+        idx_write(
+            join_rel(root, "notes/one.md"),
+            "---\nid: id-beta\ntitle: UniqueZebraSwapped\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t]\n---\n\nUniqueZebraSwapped token.\n",
+        )?
+        idx_write(
+            join_rel(root, "notes/two.md"),
+            "---\nid: id-alpha\ntitle: UniqueGiraffeSwapped\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t]\n---\n\nUniqueGiraffeSwapped token.\n",
+        )?
+        let s2 = sync_index_only(root, IndexOptions {})
+        assert s2.total == 2 && s2.indexed == 2
+        let rz = sync_and_search(root, "UniqueZebraSwapped", SearchOptions {}, IndexOptions {})
+        let rg = sync_and_search(root, "UniqueGiraffeSwapped", SearchOptions {}, IndexOptions {})
+        assert rz.results.len() == 1 && rz.results[0].id == "id-beta"
+        assert rg.results.len() == 1 && rg.results[0].id == "id-alpha"
+        assert sync_and_search(root, "UniqueZebra", SearchOptions {}, IndexOptions {}).results.len() == 0
     }
 }

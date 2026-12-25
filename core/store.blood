@@ -2,6 +2,7 @@
 /// collision-free inbox drop, and deterministic index.md generation.
 namespace kura_core
 
+@derive(std.Json)
 pub struct ReadPageResult {
     pub ok: bool,
     pub err: str,
@@ -60,6 +61,7 @@ pub enum WriteOutcome {
 
 pub struct InboxDropRequest { pub slug: str, pub content: str, pub agent: str = "agent" }
 
+@derive(std.Json)
 pub struct InboxDropResult {
     pub ok: bool,
     pub path: str,
@@ -76,22 +78,26 @@ priv fn has_nul(s: str) -> bool {
     false
 }
 
-pub fn resolve_safe_write_rel(rel: str) -> Option<str> {
-    if has_nul(rel) { return .None }
-    let .Some(norm) = normalize_rel_inside("", rel) else { return .None }
-    if norm == "index.md" || norm == "log.md" { return .Some(norm) }
-    let first = first_path_segment(norm)
-    match first {
-        "markets" => .Some(norm),
-        "systems" => .Some(norm),
-        "ops" => .Some(norm),
-        "notes" => .Some(norm),
-        "inbox" => .Some(norm),
-        _ => .None,
+priv fn has_dot_segment(rel: str) -> bool {
+    for seg in rel.split("/") {
+        if seg.starts_with(".") { return true }
     }
+    false
 }
 
-priv fn sanitize_slug(raw: str, fallback: str) -> str {
+pub fn resolve_safe_write_rel(rel: str) -> Option<str> {
+    if has_nul(rel) || rel.ends_with("/") { return .None }
+    let .Some(norm) = normalize_rel_inside("", rel) else { return .None }
+    if has_dot_segment(norm) { return .None }
+    if norm == "index.md" || norm == "log.md" { return .Some(norm) }
+    let first = first_path_segment(norm)
+    if is_domain_name(first) && norm.len() > first.len() + 1 && norm.ends_with(".md") {
+        return .Some(norm)
+    }
+    .None
+}
+
+priv fn sanitize_slug(raw: str, fallback: str, max_len: u64) -> str {
     let low = ascii_lower(raw.trim())
     let b: [u8] = low
     let out = std.bytes.Bytes.with_capacity(b.len)
@@ -105,8 +111,8 @@ priv fn sanitize_slug(raw: str, fallback: str) -> str {
             prev_dash = true
         }
     }
-    let s = out.to_str() ?? ""
-    let trimmed = s
+    let trimmed = out.to_str() ?? ""
+    if trimmed.len() > max_len { trimmed = trimmed[0..max_len].clone() }
     while trimmed.ends_with("-") {
         trimmed = trimmed[0..(trimmed.len() - 1)].clone()
     }
@@ -114,12 +120,25 @@ priv fn sanitize_slug(raw: str, fallback: str) -> str {
 }
 
 priv fn is_domain_rel(rel: str) -> bool {
-    match first_path_segment(rel) {
-        "markets" => rel.ends_with(".md"),
-        "systems" => rel.ends_with(".md"),
-        "ops" => rel.ends_with(".md"),
-        "notes" => rel.ends_with(".md"),
-        _ => false,
+    let first = first_path_segment(rel)
+    is_domain_name(first) && rel.len() > first.len() + 1 && rel.ends_with(".md")
+}
+
+priv fn is_allowed_read_rel(norm: str) -> bool {
+    if has_dot_segment(norm) { return false }
+    if norm == "index.md" || norm == "log.md" || norm == "README.md" || norm == "AGENTS.md" || norm == "skills/wiki/SKILL.md" {
+        return true
+    }
+    let first = first_path_segment(norm)
+    is_domain_name(first) || first == "inbox" || first == "sources"
+}
+
+priv fn is_regular_file_nofollow(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) { return false }
+    let st_res = try { std.sys.Fs.lstat(join_rel(root, rel))? }
+    match st_res {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
     }
 }
 
@@ -134,12 +153,16 @@ priv fn read_err(msg: str) -> ReadPageResult {
 pub fn resolve_page_rel(root: str, target: str) -> Option<str> needs { std.sys.Fs } {
     if has_nul(target) { return .None }
     if normalize_rel_inside("", target) is .Some(norm) {
-        if fs_exists(join_rel(root, norm)) { return .Some(norm) }
+        if is_allowed_read_rel(norm) && is_regular_file_nofollow(root, norm) {
+            return .Some(norm)
+        }
     }
     let wanted = target.trim()
-    if wanted.ends_with(".md") { return .None }
+    if wanted.ends_with(".md") || wanted.contains("/") { return .None }
     for rel in list_domain_md_rel(root) {
-        if file_stem_md(rel) == wanted { return .Some(rel.clone()) }
+        if file_stem_md(rel) == wanted && is_regular_file_nofollow(root, rel) {
+            return .Some(rel.clone())
+        }
     }
     .None
 }
@@ -147,6 +170,9 @@ pub fn resolve_page_rel(root: str, target: str) -> Option<str> needs { std.sys.F
 pub fn read_page(root: str, target: str) -> ReadPageResult needs { std.sys.Fs } {
     let .Some(rel) = resolve_page_rel(root, target) else {
         return read_err("page not found: ${target}")
+    }
+    if !is_regular_file_nofollow(root, rel) {
+        return read_err("refusing symlink or non-file: ${rel}")
     }
     let abs = join_rel(root, rel)
     let raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => return read_err("failed to read ${rel}") }
@@ -179,194 +205,123 @@ pub fn read_page(root: str, target: str) -> ReadPageResult needs { std.sys.Fs } 
     }
 }
 
-priv fn validate_candidate_page(root: str, rel: str, content: str) -> Vec<str> needs { std.sys.Fs } {
-    let errs: Vec<str> = []
-    for sk in scan_secrets_in_text(content) {
-        errs.push("${rel}: potential secret detected (${sk})")
+pub fn close_lock_fd(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ensure_real_dir(root: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
+    if has_symlink_component(root, name) {
+        return .Err("${name} contains a symlink")
     }
-    if !is_domain_rel(rel) {
-        return errs
-    }
-    let leaf = path_leaf(rel)
-    let stem = file_stem_md(rel)
-    if !is_kebab_md(leaf) {
-        errs.push("${rel}: filename must be lowercase ASCII kebab-case (.md)")
-    }
-    if count_lines(content) > 350 {
-        errs.push("${rel}: exceeds atomic line limit (350)")
-    }
-    if content.len() > 16384 {
-        errs.push("${rel}: exceeds atomic byte limit (16384)")
-    }
-    let parsed = parse_frontmatter(content)
-    let .Some(fm) = parsed.fm else {
-        errs.push("${rel}: ${parsed.err}")
-        return errs
-    }
-    let cand_id = fm.get_str("id") ?? ""
-    if cand_id != stem { errs.push("${rel}: id '${cand_id}' must match stem '${stem}'") }
-    let cand_title = fm.get_str("title") ?? ""
-    if cand_title.trim().len() == 0 { errs.push("${rel}: missing 'title'") }
-    let cand_kind = fm.get_str("kind") ?? ""
-    if !is_valid_kind(cand_kind) { errs.push("${rel}: invalid 'kind' '${cand_kind}'") }
-    let cand_dom = fm.get_str("domain") ?? ""
-    if cand_dom != first_path_segment(rel) { errs.push("${rel}: invalid 'domain' '${cand_dom}'") }
-    let cand_status = fm.get_str("status") ?? ""
-    if !is_valid_status(cand_status) { errs.push("${rel}: invalid 'status' '${cand_status}'") }
-    let cand_conf = fm.get_str("confidence") ?? ""
-    if !is_valid_confidence(cand_conf) { errs.push("${rel}: invalid 'confidence' '${cand_conf}'") }
-    if (fm.get_str("updated") ?? "").len() == 0 || validate_iso_date(fm.get_str("updated") ?? "") is .None {
-        errs.push("${rel}: missing or invalid 'updated' date")
-    }
-    if cand_kind == "entity" || cand_kind == "case" {
-        if validate_iso_date(fm.get_str("observed_at") ?? "") is .None {
-            errs.push("${rel}: missing or invalid 'observed_at' date")
-        }
-    }
-    if cand_status == "superseded" && (fm.get_str("superseded_by") ?? "").trim().len() == 0 {
-        errs.push("${rel}: status is 'superseded' but missing 'superseded_by'")
-    }
-    match fm.get_list("tags") {
-        .None => errs.push("${rel}: missing or empty 'tags' list"),
-        .Some(tags) => {
-            if tags.len() == 0 { errs.push("${rel}: missing or empty 'tags' list") }
-            for t in tags {
-                if !is_valid_tag(t) { errs.push("${rel}: invalid tag '${t}'") }
+    let abs = join_rel(root, name)
+    let st_res = try { std.sys.Fs.lstat(abs)? }
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is .Dir) { return .Err("${name} exists and is not a directory") }
+            .Ok(())
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return .Err("failed to stat ${name}") }
+            try { std.sys.Fs.make_dir_all(abs)?; .Ok(()) } catch {
+                std.sys.IoError { .. } => .Err("failed to create ${name} directory"),
             }
         },
     }
-    let cand_aliases: Set<str> = Set.new()
-    if fm.get_list("aliases") is .Some(als) {
-        for a in als { cand_aliases.insert(ascii_lower(a.trim())) }
-    }
-    let cand_wallets: Set<str> = Set.new()
-    if fm.get_list("wallets") is .Some(ws) {
-        for w in ws {
-            if !is_valid_wallet(w) { errs.push("${rel}: invalid wallet '${w}'") }
-            else if cand_kind == "entity" && cand_status == "active" { cand_wallets.insert(ascii_lower(w)) }
-        }
-    }
-    // Check uniqueness against all other domain pages currently on disk.
-    for other_rel in list_domain_md_rel(root) {
-        if other_rel == rel { continue }
-        let otxt = try { std.sys.Fs.read_text(join_rel(root, other_rel))? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
-        let .Some(ofm) = parse_frontmatter(otxt).fm else { continue }
-        let oid = ofm.get_str("id") ?? ""
-        if oid == cand_id && cand_id.len() > 0 {
-            errs.push("${rel}: duplicate id '${cand_id}' (already used by ${other_rel})")
-        }
-        if ofm.get_list("aliases") is .Some(oals) {
-            for oa in oals {
-                let key = ascii_lower(oa.trim())
-                if cand_aliases.contains(key) {
-                    errs.push("${rel}: duplicate alias '${oa}' (already claimed by '${oid}')")
-                }
-            }
-        }
-        if (ofm.get_str("kind") ?? "") == "entity" && (ofm.get_str("status") ?? "") == "active" {
-            if ofm.get_list("wallets") is .Some(ows) {
-                for ow in ows {
-                    let wk = ascii_lower(ow)
-                    if cand_wallets.contains(wk) {
-                        errs.push("${rel}: duplicate active wallet '${ow}' (already claimed by '${oid}')")
-                    }
-                }
-            }
-        }
-    }
-    errs
 }
 
-priv fn close_lock_opt(move lock_opt: Option<std.os.Fd>) -> bool needs { std.sys.Fs } {
-    match lock_opt {
-        .Some(lfd) => try { std.sys.Fs.close(move lfd)?; true } catch { std.sys.IoError { .. } => false },
-        .None => true,
+pub fn open_write_lock(root: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    match ensure_real_dir(root, ".cache") {
+        .Ok(_) => (),
+        .Err(msg) => return .Err(msg),
     }
-}
-
-priv fn open_write_lock(root: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
-    let cache_dir = join_rel(root, ".cache")
-    let _ = try { std.sys.Fs.make_dir_all(cache_dir)? } catch { std.sys.IoError { .. } => return .None }
-    let lock_path = join_rel(cache_dir, "kura-write.lock")
-    let fd_res = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)? } catch { std.sys.IoError { .. } => return .None }
-    let lk = try { std.sys.Fs.lock(fd_res, std.os.FlockMode.Exclusive)? } catch { std.sys.IoError { .. } => {
-        let _ = close_lock_opt(.Some(move fd_res))
-        return .None
-    } }
-    let _ = lk
-    .Some(move fd_res)
+    if has_symlink_component(root, ".cache/kura-write.lock") {
+        return .Err("write lock path is a symlink")
+    }
+    let lock_path = join_rel(join_rel(root, ".cache"), "kura-write.lock")
+    let fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to open write lock"),
+    }
+    let st_res = try { std.sys.Fs.stat_fd(fd)? }
+    match st_res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                let _ = close_lock_fd(move fd)
+                return .Err("write lock is not a regular file")
+            }
+        },
+        .Err(_) => {
+            let _ = close_lock_fd(move fd)
+            return .Err("failed to stat write lock")
+        },
+    }
+    let lk = try { std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)? }
+    if lk is .Err(_) {
+        let _ = close_lock_fd(move fd)
+        return .Err("failed to acquire write lock")
+    }
+    .Ok(move fd)
 }
 
 priv fn write_page_cas_inner(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
     let .Some(rel) = resolve_safe_write_rel(req.path) else {
         return WriteOutcome.Invalid { path: req.path.clone(), errors: ["disallowed or unsafe path '${req.path}'"] }
     }
+    if has_symlink_component(root, rel) {
+        return WriteOutcome.Invalid { path: rel, errors: ["symlink path rejected"] }
+    }
     let abs = join_rel(root, rel)
     let exists = fs_exists(abs)
     let expected = req.expected_sha256.trim()
     let is_create = expected.len() == 0 || expected == "new"
 
-    if is_create {
-        if exists {
-            let disk_raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => {
-                return WriteOutcome.IoError { path: rel, message: "failed to read existing file" }
-            } }
-            let old_sha = sha256_hex(disk_raw.view_of())
-            let old_text = std.text.from_utf8_slice(disk_raw.view_of()) ?? ""
+    let old_sha = ""
+    let old_text = ""
+    if exists {
+        if !is_regular_file_nofollow(root, rel) {
+            return WriteOutcome.Invalid { path: rel, errors: ["target is not a regular file"] }
+        }
+        let disk_raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => {
+            return WriteOutcome.IoError { path: rel, message: "failed to read existing file" }
+        } }
+        old_sha = sha256_hex(disk_raw.view_of())
+        old_text = std.text.from_utf8_slice(disk_raw.view_of()) ?? ""
+        if is_create {
             return WriteOutcome.Conflict {
-                path: rel,
-                expected_sha256: "new",
-                current_sha256: old_sha,
+                path: rel, expected_sha256: "new", current_sha256: old_sha,
                 unified_diff: diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? "",
                 message: "file already exists; pass expected_sha256 to update",
             }
         }
-        let errs = validate_candidate_page(root, rel, req.content)
-        if errs.len() > 0 { return WriteOutcome.Invalid { path: rel, errors: errs } }
-        let new_sha = sha256_hex(req.content)
-        let d = diff.format_unified("", req.content, "disk", "incoming", 3).to_str() ?? ""
-        let idx_synced = false
-        if !req.dry_run {
-            let parent = path_parent_rel(abs)
-            if parent.len() > 0 {
-                let mk = try { std.sys.Fs.make_dir_all(parent)? }
-                if mk is .Err(_) { return WriteOutcome.IoError { path: rel, message: "failed to create parent directory" } }
+        if old_sha != expected {
+            return WriteOutcome.Conflict {
+                path: rel, expected_sha256: expected, current_sha256: old_sha,
+                unified_diff: diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? "",
+                message: "CAS hash mismatch; file changed concurrently",
             }
-            let wr = try { std.sys.Fs.write_atomic(abs, req.content)? }
-            if wr is .Err(_) { return WriteOutcome.IoError { path: rel, message: "atomic write failed" } }
-            if req.sync_index && is_domain_rel(rel) { idx_synced = sync_index(root, false).in_sync }
         }
-        return WriteOutcome.Ok {
-            path: rel, old_sha256: "", new_sha256: new_sha,
-            bytes_written: req.content.len(), index_synced: idx_synced, unified_diff: d,
-        }
-    }
-    if !exists {
+    } else if !is_create {
         return WriteOutcome.NotFound { path: rel, message: "file does not exist for CAS update" }
     }
-    let disk_raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => {
-        return WriteOutcome.IoError { path: rel, message: "failed to read existing file" }
-    } }
-    let old_sha = sha256_hex(disk_raw.view_of())
-    let old_text = std.text.from_utf8_slice(disk_raw.view_of()) ?? ""
-    if old_sha != expected {
-        return WriteOutcome.Conflict {
-            path: rel,
-            expected_sha256: expected,
-            current_sha256: old_sha,
-            unified_diff: diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? "",
-            message: "CAS hash mismatch; file changed concurrently",
-        }
-    }
-    let errs = validate_candidate_page(root, rel, req.content)
+
+    let errs = validate_single_page_candidate(root, rel, req.content, today_utc_date())
     if errs.len() > 0 { return WriteOutcome.Invalid { path: rel, errors: errs } }
     let new_sha = sha256_hex(req.content)
     let d = diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? ""
     let idx_synced = false
     if !req.dry_run {
+        if is_create {
+            let parent = path_parent_rel(abs)
+            if parent.len() > 0 {
+                let mk = try { std.sys.Fs.make_dir_all(parent)? }
+                if mk is .Err(_) { return WriteOutcome.IoError { path: rel, message: "failed to create parent directory" } }
+            }
+        }
         let wr = try { std.sys.Fs.write_atomic(abs, req.content)? }
         if wr is .Err(_) { return WriteOutcome.IoError { path: rel, message: "atomic write failed" } }
-        if req.sync_index && is_domain_rel(rel) { idx_synced = sync_index(root, false).in_sync }
+        if req.sync_index && is_domain_rel(rel) {
+            let sres = sync_index_unlocked(root, false)
+            idx_synced = sres.ok && sres.in_sync
+        }
     }
     WriteOutcome.Ok {
         path: rel, old_sha256: old_sha, new_sha256: new_sha,
@@ -375,27 +330,35 @@ priv fn write_page_cas_inner(root: str, req: WriteRequest) -> WriteOutcome needs
 }
 
 pub fn write_page_cas(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
-    let lock_fd_opt = open_write_lock(root)
-    let outcome = write_page_cas_inner(root, req)
-    let _ = close_lock_opt(move lock_fd_opt)
-    outcome
+    if req.dry_run { return write_page_cas_inner(root, req) }
+    match open_write_lock(root) {
+        .Ok(lock_fd) => {
+            let outcome = write_page_cas_inner(root, req)
+            let _ = close_lock_fd(move lock_fd)
+            outcome
+        },
+        .Err(msg) => WriteOutcome.IoError { path: req.path.clone(), message: msg },
+    }
 }
 
 pub fn inbox_drop(root: str, req: InboxDropRequest) -> InboxDropResult needs { std.sys.Fs, std.sys.Clock } {
     if scan_secrets_in_text(req.content).len() > 0 {
         return InboxDropResult { ok: false, path: "", sha256: "", bytes_written: 0, err: "secret detected in inbox payload" }
     }
-    let inbox_dir = join_rel(root, "inbox")
-    let _ = try { std.sys.Fs.make_dir_all(inbox_dir)? } catch { std.sys.IoError { .. } => {
-        return InboxDropResult { ok: false, path: "", sha256: "", bytes_written: 0, err: "failed to create inbox directory" }
-    } }
+    match ensure_real_dir(root, "inbox") {
+        .Ok(_) => (),
+        .Err(msg) => return InboxDropResult { ok: false, path: "", sha256: "", bytes_written: 0, err: msg },
+    }
     let stamp = utc_compact_stamp()
-    let safe_agent = sanitize_slug(req.agent, "agent")
-    let safe_slug = sanitize_slug(req.slug, "note")
+    let safe_agent = sanitize_slug(req.agent, "agent", 32)
+    let safe_slug = sanitize_slug(req.slug, "note", 64)
     let attempt: u64 = 1
     while attempt <= 100 {
         let name = if attempt == 1 { "${stamp}-${safe_agent}-${safe_slug}.md" } else { "${stamp}-${safe_agent}-${safe_slug}-${attempt}.md" }
         let rel = join_rel("inbox", name)
+        if has_symlink_component(root, rel) {
+            return InboxDropResult { ok: false, path: "", sha256: "", bytes_written: 0, err: "inbox target path is a symlink" }
+        }
         let abs = join_rel(root, rel)
         let fd_res = try { std.sys.Fs.open(abs, std.sys.OpenHow.CreateNew)? } catch {
             std.sys.IoError { kind, .. } => {
@@ -406,7 +369,9 @@ pub fn inbox_drop(root: str, req: InboxDropRequest) -> InboxDropResult needs { s
         let wres = try { std.sys.Fs.write_all(fd_res, req.content)? }
         let cres = try { std.sys.Fs.close(move fd_res)? }
         if wres is .Err(_) || cres is .Err(_) {
-            return InboxDropResult { ok: false, path: rel, sha256: "", bytes_written: 0, err: "failed to write inbox file" }
+            let rm_ok = try { std.sys.Fs.remove(abs)?; true } catch { std.sys.IoError { .. } => false }
+            let emsg = if rm_ok { "failed to write inbox file" } else { "failed to write inbox file (cleanup failed)" }
+            return InboxDropResult { ok: false, path: rel, sha256: "", bytes_written: 0, err: emsg }
         }
         return InboxDropResult { ok: true, path: rel, sha256: sha256_hex(req.content), bytes_written: req.content.len(), err: "" }
     }

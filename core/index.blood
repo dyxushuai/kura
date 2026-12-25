@@ -1,7 +1,7 @@
-/// Incremental pure-Blood SQLite FTS5 index backed by pkg/bsqlite (WAL mode + memory fallback).
+/// Incremental pure-Blood SQLite FTS5 index schema and sync backed by pkg/bsqlite.
 namespace kura_core
 
-pub const INDEX_SCHEMA_VERSION: str = "1"
+pub const INDEX_SCHEMA_VERSION: str = "2"
 
 @derive(Copy)
 pub struct IndexOptions { pub rebuild: bool = false, pub in_memory: bool = false, pub optimize: bool = false }
@@ -16,6 +16,7 @@ pub struct IndexSyncStats {
     pub deleted: u64,
     pub optimized: bool,
     pub db_bytes: u64,
+    pub err: str = "",
 }
 
 @derive(std.Json)
@@ -29,7 +30,35 @@ priv struct ScannedFile {
     rel: str,
     abs: str,
     mtime_ns: i64,
+    ctime_ns: i64,
+    inode: i64,
     size_bytes: i64,
+}
+
+priv struct ParsedDoc {
+    rel: str,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    inode: i64,
+    size_bytes: i64,
+    doc_id: str,
+    title: str,
+    kind: str,
+    domain: str,
+    status: str,
+    confidence: str,
+    event_date: str,
+    observed_at: str,
+    updated: str,
+    tags: Vec<str>,
+    aliases: Vec<str>,
+    wallets: Vec<str>,
+    t_toks: Vec<str>,
+    m_toks: Vec<str>,
+    b_toks: Vec<str>,
+    u_toks: Vec<str>,
+    body_ver: str,
+    body_unver: str,
 }
 
 priv fn cell_str(row: bsqlite.OutRow, col: u64) -> str {
@@ -64,7 +93,7 @@ priv fn split_spaces(s: str) -> Vec<str> {
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, size_bytes INTEGER NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL, domain TEXT NOT NULL, status TEXT NOT NULL, confidence TEXT NOT NULL, event_date TEXT NOT NULL, observed_at TEXT NOT NULL, updated TEXT NOT NULL, tags_json TEXT NOT NULL, aliases_json TEXT NOT NULL, wallets_json TEXT NOT NULL, title_toks TEXT NOT NULL, meta_toks TEXT NOT NULL, body_toks TEXT NOT NULL, unverified_toks TEXT NOT NULL, body_verified TEXT NOT NULL, body_unverified TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, inode INTEGER NOT NULL, size_bytes INTEGER NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL, domain TEXT NOT NULL, status TEXT NOT NULL, confidence TEXT NOT NULL, event_date TEXT NOT NULL, observed_at TEXT NOT NULL, updated TEXT NOT NULL, tags_json TEXT NOT NULL, aliases_json TEXT NOT NULL, wallets_json TEXT NOT NULL, title_toks TEXT NOT NULL, meta_toks TEXT NOT NULL, body_toks TEXT NOT NULL, unverified_toks TEXT NOT NULL, body_verified TEXT NOT NULL, body_unverified TEXT NOT NULL)")?
     let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(title_toks, meta_toks, body_toks, unverified_toks, content='docs', content_rowid='id')")?
     let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN INSERT INTO docs_fts(rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES (new.id, new.title_toks, new.meta_toks, new.body_toks, new.unverified_toks); END")?
     let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN INSERT INTO docs_fts(docs_fts, rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES ('delete', old.id, old.title_toks, old.meta_toks, old.body_toks, old.unverified_toks); END")?
@@ -78,20 +107,27 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
     let _ = db.exec("CREATE TABLE IF NOT EXISTS term_df (term TEXT PRIMARY KEY, df INTEGER NOT NULL)")?
 }
 
-priv fn reset_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("DROP TRIGGER IF EXISTS docs_ai")?
-    let _ = db.exec("DROP TRIGGER IF EXISTS docs_ad")?
-    let _ = db.exec("DROP TRIGGER IF EXISTS docs_au")?
-    let _ = db.exec("DROP TABLE IF EXISTS docs_fts")?
-    let _ = db.exec("DROP TABLE IF EXISTS term_df")?
-    let _ = db.exec("DROP TABLE IF EXISTS doc_tags")?
-    let _ = db.exec("DROP TABLE IF EXISTS doc_aliases")?
-    let _ = db.exec("DROP TABLE IF EXISTS doc_wallets")?
-    let _ = db.exec("DROP TABLE IF EXISTS docs")?
-    let _ = db.exec("DROP TABLE IF EXISTS meta")?
-    init_schema(mut db)?
-    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(INDEX_SCHEMA_VERSION)]
-    let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
+priv fn reset_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let tx_res = try {
+        let _ = db.exec("DROP TRIGGER IF EXISTS docs_ai")?
+        let _ = db.exec("DROP TRIGGER IF EXISTS docs_ad")?
+        let _ = db.exec("DROP TRIGGER IF EXISTS docs_au")?
+        let _ = db.exec("DROP TABLE IF EXISTS docs_fts")?
+        let _ = db.exec("DROP TABLE IF EXISTS term_df")?
+        let _ = db.exec("DROP TABLE IF EXISTS doc_tags")?
+        let _ = db.exec("DROP TABLE IF EXISTS doc_aliases")?
+        let _ = db.exec("DROP TABLE IF EXISTS doc_wallets")?
+        let _ = db.exec("DROP TABLE IF EXISTS docs")?
+        let _ = db.exec("DROP TABLE IF EXISTS meta")?
+        init_schema(mut db)?
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(INDEX_SCHEMA_VERSION)]
+        let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
+    }
+    if tx_res is .Err(e) {
+        match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+    }
+    let _ = db.exec("COMMIT")?
 }
 
 priv fn update_df_for_doc(mut db: bsqlite.Database, unique_terms: Vec<str>, delta: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -160,139 +196,150 @@ priv fn strip_md_link_targets_keep_label(s: str) -> str {
 priv fn scan_domain_files(root: str) -> Vec<ScannedFile> needs { std.sys.Fs } {
     let out: Vec<ScannedFile> = []
     for rel in list_domain_md_rel(root) {
+        if has_symlink_component(root, rel) { continue }
         let abs = join_rel(root, rel)
-        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
         let .Some(st) = st_opt else { continue }
-        out.push(ScannedFile { rel: rel.clone(), abs, mtime_ns: st.modified.ns, size_bytes: st.len.to_i64() })
+        if !(st.kind is .File) { continue }
+        out.push(ScannedFile {
+            rel: rel.clone(), abs, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns,
+            inode: st.inode.to_i64(), size_bytes: st.len.to_i64(),
+        })
     }
     out
 }
 
-priv fn encode_str_vec(xs: Vec<str>) -> str {
-    std.json.encode(xs)
+priv fn parse_scanned_doc(sf: ScannedFile) -> Option<ParsedDoc> needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text(sf.abs)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let .Some(fm) = parse_frontmatter(txt).fm else { return .None }
+    let doc_id = fm.get_str("id") ?? file_stem_md(sf.rel)
+    let title = fm.get_str("title") ?? file_stem_md(sf.rel)
+    let kind = fm.get_str("kind") ?? ""
+    let domain = fm.get_str("domain") ?? first_path_segment(sf.rel)
+    let status = fm.get_str("status") ?? ""
+    let conf = fm.get_str("confidence") ?? ""
+    let ev_date = (fm.get_str("event_date") ?? "").trim()
+    let obs_at = fm.get_str("observed_at") ?? ""
+    let updated = fm.get_str("updated") ?? ""
+    let tags = fm.get_list("tags") ?? []
+    let aliases = fm.get_list("aliases") ?? []
+    let wallets: Vec<str> = []
+    for w in (fm.get_list("wallets") ?? []) { wallets.push(ascii_lower(w.trim())) }
+
+    let clean_body = strip_md_link_targets_keep_label(strip_fenced_code(fm.body))
+    let (body_ver, body_unver) = split_verified_body(clean_body)
+    let meta_buf = std.bytes.Bytes.new()
+    for a in aliases { meta_buf.push_str(a); meta_buf.push_byte(32u8) }
+    for tg in tags { meta_buf.push_str(tg); meta_buf.push_byte(32u8) }
+    meta_buf.push_str(doc_id.replace("-", " "))
+    meta_buf.push_byte(32u8)
+    if ev_date.len() > 0 { meta_buf.push_str(ev_date) }
+
+    let t_toks = tokenize(title)
+    let m_seen: Set<str> = Set.new()
+    let m_toks: Vec<str> = []
+    for mt in tokenize(meta_buf.to_str() ?? "") {
+        if !m_seen.contains(mt) { m_seen.insert(mt.clone()); m_toks.push(mt.clone()) }
+    }
+    .Some(ParsedDoc {
+        rel: sf.rel.clone(), mtime_ns: sf.mtime_ns, ctime_ns: sf.ctime_ns, inode: sf.inode,
+        size_bytes: sf.size_bytes, doc_id, title, kind, domain, status, confidence: conf,
+        event_date: ev_date, observed_at: obs_at, updated, tags, aliases, wallets,
+        t_toks, m_toks, b_toks: tokenize(body_ver), u_toks: tokenize(body_unver),
+        body_ver, body_unver,
+    })
 }
 
-priv fn decode_str_vec(s: str) -> Vec<str> {
-    try { std.json.decode<Vec<str>>(s)? } catch { std.json.Bad { .. } => [] }
+priv fn insert_parsed_doc(mut db: bsqlite.Database, pd: ParsedDoc) needs { std.sys.Fs } fails { bsqlite.Error } {
+    delete_doc_by_id(mut db, pd.doc_id)?
+    let ins_p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(pd.doc_id), bsqlite.OwnedVal.text(pd.rel),
+        bsqlite.OwnedVal.Int(pd.mtime_ns), bsqlite.OwnedVal.Int(pd.ctime_ns),
+        bsqlite.OwnedVal.Int(pd.inode), bsqlite.OwnedVal.Int(pd.size_bytes),
+        bsqlite.OwnedVal.text(pd.title), bsqlite.OwnedVal.text(pd.kind),
+        bsqlite.OwnedVal.text(pd.domain), bsqlite.OwnedVal.text(pd.status),
+        bsqlite.OwnedVal.text(pd.confidence), bsqlite.OwnedVal.text(pd.event_date),
+        bsqlite.OwnedVal.text(pd.observed_at), bsqlite.OwnedVal.text(pd.updated),
+        bsqlite.OwnedVal.text(std.json.encode(pd.tags)),
+        bsqlite.OwnedVal.text(std.json.encode(pd.aliases)),
+        bsqlite.OwnedVal.text(std.json.encode(pd.wallets)),
+        bsqlite.OwnedVal.text(std.text.join(pd.t_toks, " ")),
+        bsqlite.OwnedVal.text(std.text.join(pd.m_toks, " ")),
+        bsqlite.OwnedVal.text(std.text.join(pd.b_toks, " ")),
+        bsqlite.OwnedVal.text(std.text.join(pd.u_toks, " ")),
+        bsqlite.OwnedVal.text(pd.body_ver), bsqlite.OwnedVal.text(pd.body_unver),
+    ]
+    let _ = db.exec_params("INSERT INTO docs(doc_id, path, mtime_ns, ctime_ns, inode, size_bytes, title, kind, domain, status, confidence, event_date, observed_at, updated, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ins_p.view_of())?
+    for w in pd.wallets {
+        let wp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(w), bsqlite.OwnedVal.text(pd.doc_id)]
+        let _ = db.exec_params("INSERT OR IGNORE INTO doc_wallets(wallet, doc_id) VALUES (?, ?)", wp.view_of())?
+    }
+    for a in pd.aliases {
+        let ap: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(norm_text(a)), bsqlite.OwnedVal.text(a), bsqlite.OwnedVal.text(pd.doc_id)]
+        let _ = db.exec_params("INSERT OR IGNORE INTO doc_aliases(alias_norm, alias_raw, doc_id) VALUES (?, ?, ?)", ap.view_of())?
+    }
+    for tg in pd.tags {
+        let tp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ascii_lower(tg)), bsqlite.OwnedVal.text(pd.doc_id)]
+        let _ = db.exec_params("INSERT OR IGNORE INTO doc_tags(tag, doc_id) VALUES (?, ?)", tp.view_of())?
+    }
+    update_df_for_doc(mut db, collect_unique_tokens(pd.t_toks, pd.m_toks, pd.b_toks, pd.u_toks), 1i64)?
 }
 
 priv fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    init_schema(mut db)?
-    let ver_rows = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
-    let ver_ok = ver_rows.len() > 0 && cell_str(ver_rows.rows[0], 0) == INDEX_SCHEMA_VERSION
-    if idx_opts.rebuild || !ver_ok { reset_schema(mut db)? }
+    let ver_ok = try {
+        init_schema(mut db)?
+        let vr = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
+        vr.len() > 0 && cell_str(vr.rows[0], 0) == INDEX_SCHEMA_VERSION
+    }
+    let need_reset = idx_opts.rebuild || match ver_ok { .Ok(ok) => !ok, .Err(_) => true }
+    if need_reset { reset_schema_tx(mut db)? }
 
     let current = scan_domain_files(root)
     let cur_paths: Set<str> = Set.new()
     for sf in current { cur_paths.insert(sf.rel.clone()) }
 
-    let existing_rows = db.query("SELECT path, doc_id, mtime_ns, size_bytes FROM docs")?
-    let existing: Map<str, (str, i64, i64)> = Map.new()
+    let existing_rows = db.query("SELECT path, doc_id, mtime_ns, ctime_ns, inode, size_bytes FROM docs")?
+    let existing: Map<str, (str, i64, i64, i64, i64)> = Map.new()
     for r in existing_rows.rows {
-        existing.insert(cell_str(r, 0), (cell_str(r, 1), cell_i64(r, 2), cell_i64(r, 3)))
+        existing.insert(cell_str(r, 0), (cell_str(r, 1), cell_i64(r, 2), cell_i64(r, 3), cell_i64(r, 4), cell_i64(r, 5)))
+    }
+
+    let to_delete: Vec<str> = []
+    for path in existing.keys_view() {
+        if !cur_paths.contains(path) {
+            if existing.get_view(path) is .Some(info) { to_delete.push(info.0.clone()) }
+        }
+    }
+    let to_insert: Vec<ParsedDoc> = []
+    let skipped: u64 = 0
+    for sf in current {
+        let unchanged = false
+        let prev_id = ""
+        if existing.get_view(sf.rel) is .Some(prev) {
+            prev_id = prev.0.clone()
+            if prev.1 == sf.mtime_ns && prev.2 == sf.ctime_ns && prev.3 == sf.inode && prev.4 == sf.size_bytes {
+                unchanged = true
+            }
+        }
+        if unchanged { skipped += 1; continue }
+        let .Some(pd) = parse_scanned_doc(sf) else { continue }
+        if prev_id.len() > 0 { to_delete.push(prev_id) }
+        to_insert.push(move pd)
     }
 
     let deleted: u64 = 0
     let indexed: u64 = 0
-    let skipped: u64 = 0
-
     let _ = db.exec("BEGIN IMMEDIATE")?
     let tx_res = try {
         for path in existing.keys_view() {
-            if !cur_paths.contains(path) {
-                if existing.get_view(path) is .Some(info) {
-                    delete_doc_by_id(mut db, info.0)?
-                    deleted += 1
-                }
-            }
+            if !cur_paths.contains(path) { deleted += 1 }
         }
-        for sf in current {
-            let need_index = true
-            let prev_id = ""
-            if existing.get_view(sf.rel) is .Some(prev) {
-                prev_id = prev.0.clone()
-                if prev.1 == sf.mtime_ns && prev.2 == sf.size_bytes {
-                    need_index = false
-                }
-            }
-            if !need_index { skipped += 1; continue }
-            if prev_id.len() > 0 { delete_doc_by_id(mut db, prev_id)? }
-
-            let txt = try { std.sys.Fs.read_text(sf.abs)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
-            let .Some(fm) = parse_frontmatter(txt).fm else { continue }
-            let doc_id = fm.get_str("id") ?? file_stem_md(sf.rel)
-            let title = fm.get_str("title") ?? file_stem_md(sf.rel)
-            let kind = fm.get_str("kind") ?? ""
-            let domain = fm.get_str("domain") ?? first_path_segment(sf.rel)
-            let status = fm.get_str("status") ?? ""
-            let conf = fm.get_str("confidence") ?? ""
-            let ev_date = (fm.get_str("event_date") ?? "").trim()
-            let obs_at = fm.get_str("observed_at") ?? ""
-            let updated = fm.get_str("updated") ?? ""
-            let tags = fm.get_list("tags") ?? []
-            let aliases = fm.get_list("aliases") ?? []
-            let wallets_raw = fm.get_list("wallets") ?? []
-            let wallets: Vec<str> = []
-            for w in wallets_raw { wallets.push(ascii_lower(w.trim())) }
-
-            let clean_body = strip_md_link_targets_keep_label(strip_fenced_code(fm.body))
-            let (body_ver, body_unver) = split_verified_body(clean_body)
-
-            let meta_buf = std.bytes.Bytes.new()
-            for a in aliases { meta_buf.push_str(a); meta_buf.push_byte(32u8) }
-            for tg in tags { meta_buf.push_str(tg); meta_buf.push_byte(32u8) }
-            meta_buf.push_str(doc_id.replace("-", " "))
-            meta_buf.push_byte(32u8)
-            if ev_date.len() > 0 { meta_buf.push_str(ev_date) }
-
-            let t_toks = tokenize(title)
-            let m_toks_raw = tokenize(meta_buf.to_str() ?? "")
-            let m_seen: Set<str> = Set.new()
-            let m_toks: Vec<str> = []
-            for mt in m_toks_raw {
-                if !m_seen.contains(mt) { m_seen.insert(mt.clone()); m_toks.push(mt.clone()) }
-            }
-            let b_toks = tokenize(body_ver)
-            let u_toks = tokenize(body_unver)
-
-            let ins_p: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(doc_id),
-                bsqlite.OwnedVal.text(sf.rel),
-                bsqlite.OwnedVal.Int(sf.mtime_ns),
-                bsqlite.OwnedVal.Int(sf.size_bytes),
-                bsqlite.OwnedVal.text(title),
-                bsqlite.OwnedVal.text(kind),
-                bsqlite.OwnedVal.text(domain),
-                bsqlite.OwnedVal.text(status),
-                bsqlite.OwnedVal.text(conf),
-                bsqlite.OwnedVal.text(ev_date),
-                bsqlite.OwnedVal.text(obs_at),
-                bsqlite.OwnedVal.text(updated),
-                bsqlite.OwnedVal.text(encode_str_vec(tags)),
-                bsqlite.OwnedVal.text(encode_str_vec(aliases)),
-                bsqlite.OwnedVal.text(encode_str_vec(wallets)),
-                bsqlite.OwnedVal.text(std.text.join(t_toks, " ")),
-                bsqlite.OwnedVal.text(std.text.join(m_toks, " ")),
-                bsqlite.OwnedVal.text(std.text.join(b_toks, " ")),
-                bsqlite.OwnedVal.text(std.text.join(u_toks, " ")),
-                bsqlite.OwnedVal.text(body_ver),
-                bsqlite.OwnedVal.text(body_unver),
-            ]
-            let _ = db.exec_params("INSERT OR REPLACE INTO docs(doc_id, path, mtime_ns, size_bytes, title, kind, domain, status, confidence, event_date, observed_at, updated, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ins_p.view_of())?
-            for w in wallets {
-                let wp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(w), bsqlite.OwnedVal.text(doc_id)]
-                let _ = db.exec_params("INSERT OR IGNORE INTO doc_wallets(wallet, doc_id) VALUES (?, ?)", wp.view_of())?
-            }
-            for a in aliases {
-                let ap: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(norm_text(a)), bsqlite.OwnedVal.text(a), bsqlite.OwnedVal.text(doc_id)]
-                let _ = db.exec_params("INSERT OR IGNORE INTO doc_aliases(alias_norm, alias_raw, doc_id) VALUES (?, ?, ?)", ap.view_of())?
-            }
-            for tg in tags {
-                let tp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ascii_lower(tg)), bsqlite.OwnedVal.text(doc_id)]
-                let _ = db.exec_params("INSERT OR IGNORE INTO doc_tags(tag, doc_id) VALUES (?, ?)", tp.view_of())?
-            }
-            let uniq = collect_unique_tokens(t_toks, m_toks, b_toks, u_toks)
-            update_df_for_doc(mut db, uniq, 1i64)?
+        for did in to_delete { delete_doc_by_id(mut db, did)? }
+        for pd in to_insert {
+            insert_parsed_doc(mut db, pd)?
             indexed += 1
         }
     }
@@ -307,188 +354,4 @@ priv fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, i
         opt_done = m_ok && c_ok
     }
     (current.len(), indexed, skipped, deleted, opt_done)
-}
-
-priv fn fts_quote_term(tok: str) -> str {
-    let clean = tok.replace("\"", "\"\"")
-    "\"${clean}\""
-}
-
-priv fn query_candidates(mut db: bsqlite.Database, query: str, opts: SearchOptions) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if query.trim().len() == 0 { return [] }
-    let cnt_rows = if opts.domain.len() > 0 {
-        let sql = if opts.active_only { "SELECT COUNT(*) FROM docs WHERE domain = ? AND status NOT IN ('superseded', 'stale')" } else { "SELECT COUNT(*) FROM docs WHERE domain = ?" }
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(opts.domain)]
-        db.query_params(sql, p.view_of())?
-    } else if opts.active_only {
-        db.query("SELECT COUNT(*) FROM docs WHERE status NOT IN ('superseded', 'stale')")?
-    } else {
-        db.query("SELECT COUNT(*) FROM docs")?
-    }
-    let n_docs = if cnt_rows.len() > 0 { cell_i64(cnt_rows.rows[0], 0).to_u64() } else { 0 }
-    if n_docs == 0 { return [] }
-
-    let q_norm = norm_text(query.trim())
-    let raw_toks = tokenize(query)
-    if raw_toks.len() == 0 { return [] }
-    let seen_q: Set<str> = Set.new()
-    let uniq_q: Vec<str> = []
-    for t in raw_toks {
-        if !seen_q.contains(t) { seen_q.insert(t.clone()); uniq_q.push(t.clone()) }
-    }
-
-    let cands: Set<str> = Set.new()
-    for t in uniq_q {
-        if t.starts_with("0x") && t.len() >= 8 {
-            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${t}%")]
-            let rs = db.query_params("SELECT doc_id FROM doc_wallets WHERE wallet LIKE ?", p.view_of())?
-            for r in rs.rows { cands.insert(cell_str(r, 0)) }
-        }
-        if is_high_signal_token(t) && t.len() >= 5 && !t.starts_with("0x") {
-            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${t}%")]
-            let rs = db.query_params("SELECT doc_id FROM doc_aliases WHERE alias_norm LIKE ?", p.view_of())?
-            for r in rs.rows { cands.insert(cell_str(r, 0)) }
-        }
-        if validate_iso_date(t) is .Some(_) {
-            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(t)]
-            let rs = db.query_params("SELECT doc_id FROM docs WHERE event_date = ?", p.view_of())?
-            for r in rs.rows { cands.insert(cell_str(r, 0)) }
-        }
-    }
-    let pa: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(q_norm)]
-    for r in (db.query_params("SELECT doc_id FROM doc_aliases WHERE alias_norm = ?", pa.view_of())?).rows {
-        cands.insert(cell_str(r, 0))
-    }
-    let pi: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(q_norm)]
-    for r in (db.query_params("SELECT doc_id FROM docs WHERE doc_id = ?", pi.view_of())?).rows {
-        cands.insert(cell_str(r, 0))
-    }
-
-    // bsqlite FTS5 rejects OR syntax; issue one quoted single-term MATCH per unique token.
-    for t in uniq_q {
-        let mp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fts_quote_term(t))]
-        let fts_res = try { db.query_params("SELECT d.doc_id FROM docs d JOIN docs_fts f ON d.id = f.rowid WHERE docs_fts MATCH ?", mp.view_of())? }
-        match fts_res {
-            .Ok(mrows) => {
-                for r in mrows.rows { cands.insert(cell_str(r, 0)) }
-            },
-            .Err(_) => (),
-        }
-    }
-    if cands.len() == 0 { return [] }
-
-    let needed: Set<str> = Set.new()
-    for t in uniq_q { needed.insert(t.clone()) }
-    for c in extract_concepts(query) {
-        for alt in c.alts { needed.insert(alt.clone()) }
-    }
-    let df_map: Map<str, u64> = Map.new()
-    for term in needed.items_view() {
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(term)]
-        let dr = db.query_params("SELECT df FROM term_df WHERE term = ?", p.view_of())?
-        if dr.len() > 0 { df_map.insert(term.clone(), cell_i64(dr.rows[0], 0).to_u64()) }
-    }
-
-    let docs: Vec<DocRecord> = []
-    for cid in cands.items_view() {
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(cid)]
-        let dr = db.query_params("SELECT doc_id, path, title, kind, domain, status, confidence, event_date, observed_at, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified FROM docs WHERE doc_id = ?", p.view_of())?
-        if dr.len() == 0 { continue }
-        let r = dr.rows[0]
-        docs.push(DocRecord {
-            doc_id: cell_str(r, 0), path: cell_str(r, 1), title: cell_str(r, 2),
-            kind: cell_str(r, 3), domain: cell_str(r, 4), status: cell_str(r, 5),
-            confidence: cell_str(r, 6), event_date: cell_str(r, 7), observed_at: cell_str(r, 8),
-            tags: decode_str_vec(cell_str(r, 9)), aliases: decode_str_vec(cell_str(r, 10)),
-            wallets: decode_str_vec(cell_str(r, 11)), title_toks: split_spaces(cell_str(r, 12)),
-            meta_toks: split_spaces(cell_str(r, 13)), body_toks: split_spaces(cell_str(r, 14)),
-            unverified_toks: split_spaces(cell_str(r, 15)), body_verified: cell_str(r, 16),
-            body_unverified: cell_str(r, 17),
-        })
-    }
-    rank_candidates(query, n_docs, docs, df_map, opts)
-}
-
-priv fn db_file_size(path: str) -> u64 needs { std.sys.Fs } {
-    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
-    match st_opt {
-        .Some(st) => st.len,
-        .None => 0,
-    }
-}
-
-priv fn run_with_mode(root: str, query: str, do_query: bool, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse needs { std.sys.Fs } {
-    let db_path = join_rel(root, ".cache/kura.sqlite")
-    if !idx_opts.in_memory {
-        let mk_ok = try std.sys.Fs.make_dir_all(join_rel(root, ".cache"))
-        if mk_ok is .Ok {
-            let open_res = try { bsqlite.Database.open_rw(db_path)? }
-            match open_res {
-                .Ok(db) => {
-                    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
-                    let sync_res = try {
-                        let _ = db.exec("PRAGMA journal_mode=WAL")?
-                        sync_into(mut db, root, idx_opts, true)?
-                    }
-                    match sync_res {
-                        .Ok(st) => {
-                            let hits: Vec<SearchHit> = if do_query {
-                                match (try { query_candidates(mut db, query, opts)? }) {
-                                    .Ok(hs) => hs,
-                                    .Err(_) => [],
-                                }
-                            } else { [] }
-                            bsqlite.Database.close(move db)
-                            return SearchResponse {
-                                query: query.clone(),
-                                index: IndexSyncStats {
-                                    mode: "disk", db_path: db_path.clone(), total: st.0, indexed: st.1,
-                                    skipped: st.2, deleted: st.3, optimized: st.4, db_bytes: db_file_size(db_path),
-                                },
-                                results: hits,
-                            }
-                        },
-                        .Err(_) => bsqlite.Database.close(move db),
-                    }
-                },
-                .Err(_) => (),
-            }
-        }
-    }
-    // Read-only or explicit in-memory fallback.
-    let mem_res = try { bsqlite.Database.open_memory_rw()? }
-    match mem_res {
-        .Ok(mdb) => {
-            let mem_opts = IndexOptions { rebuild: true, in_memory: true, optimize: false }
-            let mst: (u64, u64, u64, u64, bool) = match (try { sync_into(mut mdb, root, mem_opts, false)? }) {
-                .Ok(s) => s,
-                .Err(_) => (0, 0, 0, 0, false),
-            }
-            let mhits: Vec<SearchHit> = if do_query {
-                match (try { query_candidates(mut mdb, query, opts)? }) {
-                    .Ok(hs) => hs,
-                    .Err(_) => [],
-                }
-            } else { [] }
-            bsqlite.Database.close(move mdb)
-            SearchResponse {
-                query: query.clone(),
-                index: IndexSyncStats { mode: "memory", db_path: "", total: mst.0, indexed: mst.1, skipped: mst.2, deleted: mst.3, optimized: false, db_bytes: 0 },
-                results: mhits,
-            }
-        },
-        .Err(_) => SearchResponse {
-            query: query.clone(),
-            index: IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0 },
-            results: [],
-        },
-    }
-}
-
-pub fn sync_index_only(root: str, idx_opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } {
-    run_with_mode(root, "", false, SearchOptions {}, idx_opts).index
-}
-
-pub fn sync_and_search(root: str, query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse needs { std.sys.Fs } {
-    run_with_mode(root, query, true, opts, idx_opts)
 }

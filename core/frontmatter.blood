@@ -106,18 +106,10 @@ pub fn is_leap_year(year: i32) -> bool {
 
 pub fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
-        1u32 => 31u32,
+        1u32 => 31u32, 3u32 => 31u32, 5u32 => 31u32, 7u32 => 31u32,
+        8u32 => 31u32, 10u32 => 31u32, 12u32 => 31u32,
+        4u32 => 30u32, 6u32 => 30u32, 9u32 => 30u32, 11u32 => 30u32,
         2u32 => if is_leap_year(year) { 29u32 } else { 28u32 },
-        3u32 => 31u32,
-        4u32 => 30u32,
-        5u32 => 31u32,
-        6u32 => 30u32,
-        7u32 => 31u32,
-        8u32 => 31u32,
-        9u32 => 30u32,
-        10u32 => 31u32,
-        11u32 => 30u32,
-        12u32 => 31u32,
         _ => 0u32,
     }
 }
@@ -165,59 +157,45 @@ pub fn iso_date_from_epoch_days(z: i64) -> IsoDate {
     IsoDate { year: year_out.to_i32(), month: m.to_u32(), day: d.to_u32() }
 }
 
+priv fn push_2d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 10) % 10).to_u8())
+    out.push_byte((48u64 + v % 10).to_u8())
+}
+
+priv fn push_4d(mut out: std.bytes.Bytes, v: u64) {
+    push_2d(mut out, v / 100)
+    push_2d(mut out, v % 100)
+}
+
 pub fn IsoDate.format(d: IsoDate) -> str {
     let out = std.bytes.Bytes.with_capacity(10)
-    let y = d.year.to_u64()
-    let m = d.month.to_u64()
-    let day = d.day.to_u64()
-    out.push_byte((48u64 + (y / 1000) % 10).to_u8())
-    out.push_byte((48u64 + (y / 100) % 10).to_u8())
-    out.push_byte((48u64 + (y / 10) % 10).to_u8())
-    out.push_byte((48u64 + y % 10).to_u8())
+    push_4d(mut out, d.year.to_u64())
     out.push_byte(45u8)
-    out.push_byte((48u64 + (m / 10) % 10).to_u8())
-    out.push_byte((48u64 + m % 10).to_u8())
+    push_2d(mut out, d.month.to_u64())
     out.push_byte(45u8)
-    out.push_byte((48u64 + (day / 10) % 10).to_u8())
-    out.push_byte((48u64 + day % 10).to_u8())
+    push_2d(mut out, d.day.to_u64())
     out.to_str() ?? ""
 }
 
 pub fn today_utc_date() -> IsoDate needs { std.sys.Clock } {
-    let ns: i64 = std.sys.Clock.wall().ns
-    let secs: i64 = ns / 1_000_000_000i64
+    let secs: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     let days: i64 = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
     iso_date_from_epoch_days(days)
 }
 
 pub fn utc_compact_stamp() -> str needs { std.sys.Clock } {
-    let ns: i64 = std.sys.Clock.wall().ns
-    let secs: i64 = ns / 1_000_000_000i64
+    let secs: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     let days: i64 = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
     let sod: i64 = secs - days * 86400i64
     let d = iso_date_from_epoch_days(days)
-    let hh: u64 = (sod / 3600i64).to_u64()
-    let mm: u64 = ((sod % 3600i64) / 60i64).to_u64()
-    let ss: u64 = (sod % 60i64).to_u64()
-    let y = d.year.to_u64()
-    let mo = d.month.to_u64()
-    let dy = d.day.to_u64()
     let out = std.bytes.Bytes.with_capacity(15)
-    out.push_byte((48u64 + (y / 1000) % 10).to_u8())
-    out.push_byte((48u64 + (y / 100) % 10).to_u8())
-    out.push_byte((48u64 + (y / 10) % 10).to_u8())
-    out.push_byte((48u64 + y % 10).to_u8())
-    out.push_byte((48u64 + (mo / 10) % 10).to_u8())
-    out.push_byte((48u64 + mo % 10).to_u8())
-    out.push_byte((48u64 + (dy / 10) % 10).to_u8())
-    out.push_byte((48u64 + dy % 10).to_u8())
+    push_4d(mut out, d.year.to_u64())
+    push_2d(mut out, d.month.to_u64())
+    push_2d(mut out, d.day.to_u64())
     out.push_byte(45u8)
-    out.push_byte((48u64 + (hh / 10) % 10).to_u8())
-    out.push_byte((48u64 + hh % 10).to_u8())
-    out.push_byte((48u64 + (mm / 10) % 10).to_u8())
-    out.push_byte((48u64 + mm % 10).to_u8())
-    out.push_byte((48u64 + (ss / 10) % 10).to_u8())
-    out.push_byte((48u64 + ss % 10).to_u8())
+    push_2d(mut out, (sod / 3600i64).to_u64())
+    push_2d(mut out, ((sod % 3600i64) / 60i64).to_u64())
+    push_2d(mut out, (sod % 60i64).to_u64())
     out.to_str() ?? ""
 }
 
@@ -277,12 +255,18 @@ priv fn parse_flow_list(raw: str) -> (Vec<str>, str) {
     let ib: [u8] = inner
     let start: u64 = 0
     let quote: u8 = 0u8
+    let escaped = false
     for i in 0..=ib.len {
         let at_end = i == ib.len
         let ch: u8 = if at_end { 44u8 } else { ib[i] }
         if !at_end {
             if quote != 0u8 {
-                if ch == quote { quote = 0u8 }
+                if quote == 34u8 && ch == 92u8 && !escaped {
+                    escaped = true
+                    continue
+                }
+                if ch == quote && !escaped { quote = 0u8 }
+                escaped = false
                 continue
             }
             if ch == 34u8 || ch == 39u8 {
@@ -309,7 +293,7 @@ priv fn fm_err(msg: str) -> FmResult {
     FmResult { fm: .None, err: msg.clone() }
 }
 
-priv fn strip_leading_cr(s: str) -> str {
+priv fn strip_trailing_cr(s: str) -> str {
     let b: [u8] = s
     if b.len > 0 && b[b.len - 1] == 13u8 {
         s[0..(b.len - 1)].clone()
@@ -321,12 +305,12 @@ priv fn strip_leading_cr(s: str) -> str {
 pub fn parse_frontmatter(text: str) -> FmResult {
     let raw_lines = text.lines()
     if raw_lines.len() == 0 { return fm_err("missing YAML frontmatter") }
-    if strip_leading_cr(raw_lines[0]) != "---" {
+    if strip_trailing_cr(raw_lines[0]) != "---" {
         return fm_err("missing YAML frontmatter opening '---'")
     }
     let end_idx: Option<u64> = .None
     for i in 1..raw_lines.len() {
-        if strip_leading_cr(raw_lines[i]) == "---" {
+        if strip_trailing_cr(raw_lines[i]) == "---" {
             end_idx = .Some(i)
             break
         }
@@ -340,7 +324,7 @@ pub fn parse_frontmatter(text: str) -> FmResult {
     let active_list: Vec<str> = []
 
     for i in 1..close_at {
-        let line = strip_leading_cr(raw_lines[i])
+        let line = strip_trailing_cr(raw_lines[i])
         let trimmed = line.trim()
         if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
         let lb: [u8] = line
@@ -423,7 +407,10 @@ pub fn strip_html_comments(text: str) -> str {
                 }
                 j += 1
             }
-            if !found { break }
+            if !found {
+                out.push_bytes(b[i..(i + 4)])
+                i += 4
+            }
             continue
         }
         out.push_byte(b[i])
@@ -432,37 +419,66 @@ pub fn strip_html_comments(text: str) -> str {
     out.to_str() ?? ""
 }
 
+priv fn count_run_byte(b: [u8], pos: u64, ch: u8) -> u64 {
+    let i = pos
+    while i < b.len && b[i] == ch { i += 1 }
+    i - pos
+}
+
+priv fn strip_inline_backticks(line: str, mut out: std.bytes.Bytes) {
+    let lb: [u8] = line
+    let k: u64 = 0
+    while k < lb.len {
+        if lb[k] != 96u8 { out.push_byte(lb[k]); k += 1; continue }
+        let n = count_run_byte(lb, k, 96u8)
+        let j = k + n
+        let close_at: Option<u64> = .None
+        while j < lb.len {
+            if lb[j] == 96u8 {
+                let m = count_run_byte(lb, j, 96u8)
+                if m == n { close_at = .Some(j); break }
+                j += m
+            } else {
+                j += 1
+            }
+        }
+        if close_at is .Some(end) {
+            out.push_byte(32u8)
+            k = end + n
+        } else {
+            out.push_bytes(lb[k..(k + n)])
+            k += n
+        }
+    }
+}
+
 /// Strip fenced code blocks, inline backtick spans, and HTML comments for link validation.
 pub fn strip_code_and_comments(markdown: str) -> str {
-    let no_comments = strip_html_comments(markdown)
-    let out = std.bytes.Bytes.with_capacity(no_comments.len())
+    let out = std.bytes.Bytes.with_capacity(markdown.len())
     let fence_char: u8 = 0u8
-    for line in no_comments.lines() {
+    let fence_len: u64 = 0
+    for line in markdown.lines() {
         let trimmed = line.trim()
         let tb: [u8] = trimmed
         if fence_char == 0u8 {
-            if tb.len >= 3 && ((tb[0] == 96u8 && tb[1] == 96u8 && tb[2] == 96u8) || (tb[0] == 126u8 && tb[1] == 126u8 && tb[2] == 126u8)) {
-                fence_char = tb[0]
+            let fch = if tb.len >= 3 && (tb[0] == 96u8 || tb[0] == 126u8) { tb[0] } else { 0u8 }
+            let fl = if fch != 0u8 { count_run_byte(tb, 0, fch) } else { 0 }
+            if fl >= 3 {
+                fence_char = fch
+                fence_len = fl
                 out.push_byte(10u8)
                 continue
             }
-            let lb: [u8] = line
-            let in_tick = false
-            for k in 0..lb.len {
-                if lb[k] == 96u8 {
-                    in_tick = !in_tick
-                    out.push_byte(32u8)
-                } else if !in_tick {
-                    out.push_byte(lb[k])
-                }
-            }
+            strip_inline_backticks(line, mut out)
             out.push_byte(10u8)
         } else {
-            if tb.len >= 3 && tb[0] == fence_char && tb[1] == fence_char && tb[2] == fence_char {
+            let cl = count_run_byte(tb, 0, fence_char)
+            if cl >= fence_len && cl == tb.len {
                 fence_char = 0u8
+                fence_len = 0
             }
             out.push_byte(10u8)
         }
     }
-    out.to_str() ?? ""
+    strip_html_comments(out.to_str() ?? "")
 }

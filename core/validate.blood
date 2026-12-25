@@ -10,6 +10,7 @@ pub struct ValidateOptions {
     pub as_of: Option<IsoDate> = .None,
 }
 
+@derive(std.Json)
 pub struct ValidateReport {
     pub ok: bool,
     pub errors: Vec<str>,
@@ -37,15 +38,22 @@ priv fn should_skip_dir(name: str) -> bool {
 }
 
 pub fn walk_files_rel(root: str, rel_dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let symlinks: Vec<str> = []
+    walk_tree_rel(root, rel_dir, mut out, mut symlinks)
+}
+
+pub fn walk_tree_rel(root: str, rel_dir: str, mut files: Vec<str>, mut symlinks: Vec<str>) needs { std.sys.Fs } {
     let abs = if rel_dir.len() == 0 { root.clone() } else { join_rel(root, rel_dir) }
     let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => [] }
     for entry in entries {
-        if entry.kind is .Dir {
+        let next_rel = join_rel(rel_dir, entry.name)
+        if entry.kind is .Symlink {
+            symlinks.push(next_rel)
+        } else if entry.kind is .Dir {
             if should_skip_dir(entry.name) { continue }
-            let next_rel = join_rel(rel_dir, entry.name)
-            walk_files_rel(root, next_rel, mut out)
+            walk_tree_rel(root, next_rel, mut files, mut symlinks)
         } else if entry.kind is .File {
-            out.push(join_rel(rel_dir, entry.name))
+            files.push(next_rel)
         }
     }
 }
@@ -115,24 +123,23 @@ priv fn check_page_fm(
         }
     }
     let kind = fm.get_str("kind") ?? ""
-    if kind.len() > 0 && !is_valid_kind(kind) {
-        errors.push("${rel}: invalid kind '${kind}'")
-    }
+    if kind.len() > 0 && !is_valid_kind(kind) { errors.push("${rel}: invalid kind '${kind}'") }
+    else if is_index && kind != "index" { errors.push("${rel}: index.md must have kind 'index'") }
+    else if !is_index && kind == "index" { errors.push("${rel}: domain page cannot have kind 'index'") }
     let dom = fm.get_str("domain") ?? ""
     let exp_dom = if is_index { "root" } else { first_path_segment(rel) }
-    if dom.len() > 0 && dom != exp_dom {
-        errors.push("${rel}: domain '${dom}' does not match expected '${exp_dom}'")
-    }
+    if dom.len() > 0 && dom != exp_dom { errors.push("${rel}: domain '${dom}' does not match expected '${exp_dom}'") }
     let updated_str = fm.get_str("updated") ?? ""
     let updated_days: Option<i64> = .None
     if updated_str.len() > 0 {
-        let .Some(ud) = validate_iso_date(updated_str) else {
-            errors.push("${rel}: invalid updated date '${updated_str}'")
-            return
+        match validate_iso_date(updated_str) {
+            .None => errors.push("${rel}: invalid updated date '${updated_str}'"),
+            .Some(ud) => {
+                let u_ep = ud.to_epoch_days()
+                if u_ep > max_days { errors.push("${rel}: updated date '${updated_str}' is in the future") }
+                updated_days = .Some(u_ep)
+            },
         }
-        let u_ep = ud.to_epoch_days()
-        if u_ep > max_days { errors.push("${rel}: updated date '${updated_str}' is in the future") }
-        updated_days = .Some(u_ep)
     }
     if !is_index {
         let status = fm.get_str("status") ?? ""
@@ -143,9 +150,7 @@ priv fn check_page_fm(
             .None => errors.push("${rel}: missing or empty 'tags' list"),
             .Some(tags) => {
                 if tags.len() == 0 { errors.push("${rel}: missing or empty 'tags' list") }
-                for tag in tags {
-                    if !is_valid_tag(tag) { errors.push("${rel}: invalid tag '${tag}'") }
-                }
+                for tag in tags { if !is_valid_tag(tag) { errors.push("${rel}: invalid tag '${tag}'") } }
             },
         }
         let obs_days: Option<i64> = .None
@@ -157,16 +162,11 @@ priv fn check_page_fm(
                     let o_ep = od.to_epoch_days()
                     obs_days = .Some(o_ep)
                     if o_ep > max_days { errors.push("${rel}: observed_at date '${obs_s}' is in the future") }
-                    if updated_days is .Some(u_ep) {
-                        if o_ep > u_ep {
-                            errors.push("${rel}: observed_at '${obs_s}' is after updated '${updated_str}'")
-                        }
+                    if updated_days is .Some(u_ep) && o_ep > u_ep {
+                        errors.push("${rel}: observed_at '${obs_s}' is after updated '${updated_str}'")
                     }
-                    if kind == "entity" && status == "active" {
-                        let age = as_of_days - o_ep
-                        if age > stale_days {
-                            warnings.push("${rel}: stale active entity (observed_at=${obs_s}, age=${age}d > ${stale_days}d)")
-                        }
+                    if kind == "entity" && status == "active" && as_of_days - o_ep > stale_days {
+                        warnings.push("${rel}: stale active entity (observed_at=${obs_s}, age=${as_of_days - o_ep}d > ${stale_days}d)")
                     }
                 },
             }
@@ -176,11 +176,10 @@ priv fn check_page_fm(
             match validate_iso_date(ev_s) {
                 .None => errors.push("${rel}: invalid 'event_date' '${ev_s}'"),
                 .Some(evd) => {
-                    if obs_days is .Some(o_ep) {
-                        if evd.to_epoch_days() > o_ep {
-                            let obs_s = fm.get_str("observed_at") ?? ""
-                            errors.push("${rel}: event_date '${ev_s}' is after observed_at '${obs_s}'")
-                        }
+                    let ev_ep = evd.to_epoch_days()
+                    if ev_ep > max_days { errors.push("${rel}: event_date '${ev_s}' is in the future") }
+                    if obs_days is .Some(o_ep) && ev_ep > o_ep {
+                        errors.push("${rel}: event_date '${ev_s}' is after observed_at '${fm.get_str("observed_at") ?? ""}'")
                     }
                 },
             }
@@ -195,11 +194,7 @@ priv fn check_page_fm(
                         if trimmed.len() == 0 { errors.push("${rel}: empty alias entry"); continue }
                         let key = ascii_lower(trimmed)
                         match alias_owner.lookup(key) {
-                            .Some(prev) => {
-                                if prev != owner {
-                                    errors.push("${rel}: duplicate alias '${trimmed}' (already claimed by '${prev}')")
-                                }
-                            },
+                            .Some(prev) => { if prev != owner { errors.push("${rel}: duplicate alias '${trimmed}' (already claimed by '${prev}')") } },
                             .None => alias_owner.insert(key, owner.clone()),
                         }
                     }
@@ -208,11 +203,8 @@ priv fn check_page_fm(
         }
         if fm.has("superseded_by") {
             let sb = fm.get_str("superseded_by") ?? ""
-            if sb.trim().len() == 0 {
-                errors.push("${rel}: invalid 'superseded_by' value")
-            } else if sb == page_id {
-                errors.push("${rel}: 'superseded_by' cannot point to itself")
-            }
+            if sb.trim().len() == 0 { errors.push("${rel}: invalid 'superseded_by' value") }
+            else if sb == page_id { errors.push("${rel}: 'superseded_by' cannot point to itself") }
         } else if status == "superseded" {
             errors.push("${rel}: status is 'superseded' but missing 'superseded_by'")
         }
@@ -222,18 +214,11 @@ priv fn check_page_fm(
                 .Some(wallets) => {
                     let owner = if page_id.len() > 0 { page_id.clone() } else { stem.clone() }
                     for w in wallets {
-                        if !is_valid_wallet(w) {
-                            errors.push("${rel}: invalid wallet address '${w}'")
-                            continue
-                        }
+                        if !is_valid_wallet(w) { errors.push("${rel}: invalid wallet address '${w}'"); continue }
                         if kind == "entity" && status == "active" {
                             let wk = ascii_lower(w)
                             match active_wallets.lookup(wk) {
-                                .Some(prev) => {
-                                    if prev != owner {
-                                        errors.push("${rel}: duplicate active wallet '${w}' (already claimed by '${prev}')")
-                                    }
-                                },
+                                .Some(prev) => { if prev != owner { errors.push("${rel}: duplicate active wallet '${w}' (already claimed by '${prev}')") } },
                                 .None => active_wallets.insert(wk, owner.clone()),
                             }
                         }
@@ -247,17 +232,10 @@ priv fn check_page_fm(
             .None => errors.push("${rel}: 'sources' must be a list"),
             .Some(srcs) => {
                 for src in srcs {
-                    let .Some(norm_s) = normalize_rel_inside("", src) else {
-                        errors.push("${rel}: source '${src}' escapes repository root")
-                        continue
-                    }
-                    if first_path_segment(norm_s) != "sources" {
-                        errors.push("${rel}: source '${src}' must be a relative path under sources/")
-                        continue
-                    }
-                    if !fs_exists(join_rel(root, norm_s)) {
-                        errors.push("${rel}: missing source file '${src}'")
-                    }
+                    let .Some(norm_s) = normalize_rel_inside("", src) else { errors.push("${rel}: source '${src}' escapes repository root"); continue }
+                    if first_path_segment(norm_s) != "sources" { errors.push("${rel}: source '${src}' must be a relative path under sources/"); continue }
+                    if has_symlink_component(root, norm_s) { errors.push("${rel}: source '${src}' must not traverse symlinks"); continue }
+                    if !fs_exists(join_rel(root, norm_s)) { errors.push("${rel}: missing source file '${src}'") }
                 }
             },
         }
@@ -291,7 +269,10 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
     for rel in pages {
         let abs = join_rel(root, rel)
         let raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => { errors.push("${rel}: unreadable file"); continue } }
-        let text = std.text.from_utf8_slice(raw.view_of()) ?? ""
+        let .Ok(text) = (try std.text.from_utf8_slice(raw.view_of())) else {
+            errors.push("${rel}: invalid UTF-8")
+            continue
+        }
         let is_index = rel == "index.md"
         if !is_index {
             let lcount = count_lines(text)
@@ -338,7 +319,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
     for dp in domain_pages { dom_set.insert(dp.clone()) }
     let indexed_rels: Set<str> = Set.new()
     let indexed_ids: Set<str> = Set.new()
-    let inbound_from: Map<str, Set<str>> = Map.new()
+    let has_inbound: Set<str> = Set.new()
     let link_count: u64 = 0
 
     for doc in link_docs {
@@ -346,8 +327,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
         let is_index = doc == "index.md"
         let is_dom = dom_set.contains(doc)
         let base_dir = path_parent_rel(doc)
-        let md_targets = extract_md_links(cleaned)
-        for rt in extract_ref_links(cleaned) { md_targets.push(rt.clone()) }
+        let (md_targets, w_targets) = extract_internal_links(cleaned)
         for target in md_targets {
             if is_external_link(target) { continue }
             let no_frag = strip_fragment(target)
@@ -357,37 +337,21 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
                 errors.push("${doc}: broken markdown link '${target}' (escapes repository root)")
                 continue
             }
-            if !fs_exists(join_rel(root, norm_t)) {
+            if has_symlink_component(root, norm_t) || !fs_exists(join_rel(root, norm_t)) {
                 errors.push("${doc}: broken markdown link '${target}'")
                 continue
             }
             if is_index { indexed_rels.insert(norm_t.clone()) }
-            if is_dom && dom_set.contains(norm_t) && norm_t != doc {
-                if !inbound_from.contains(norm_t) {
-                    let s: Set<str> = Set.new()
-                    inbound_from.insert(norm_t.clone(), move s)
-                }
-                let set_v = inbound_from.get(norm_t) ?? Set.new()
-                set_v.insert(doc.clone())
-                inbound_from.insert(norm_t, move set_v)
-            }
+            if is_dom && dom_set.contains(norm_t) && norm_t != doc { has_inbound.insert(norm_t) }
         }
-        for tid in extract_wikilinks(cleaned) {
+        for tid in w_targets {
             link_count += 1
             let .Some(target_rel) = id_to_rel.lookup(tid) else {
                 errors.push("${doc}: broken wikilink '[[${tid}]]'")
                 continue
             }
             if is_index { indexed_ids.insert(tid.clone()) }
-            if is_dom && dom_set.contains(target_rel) && target_rel != doc {
-                if !inbound_from.contains(target_rel) {
-                    let s: Set<str> = Set.new()
-                    inbound_from.insert(target_rel.clone(), move s)
-                }
-                let set_v = inbound_from.get(target_rel) ?? Set.new()
-                set_v.insert(doc.clone())
-                inbound_from.insert(target_rel, move set_v)
-            }
+            if is_dom && dom_set.contains(target_rel) && target_rel != doc { has_inbound.insert(target_rel) }
         }
     }
 
@@ -397,8 +361,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
         if !indexed_rels.contains(dp) && !indexed_ids.contains(stem) {
             errors.push("${dp}: orphan page not referenced in index.md")
         }
-        let has_in = if inbound_from.contains(dp) { (inbound_from.get(dp) ?? Set.new()).len() > 0 } else { false }
-        if has_in {
+        if has_inbound.contains(dp) {
             inbound_connected += 1
         } else {
             let msg = "${dp}: 0 inbound links from other content pages"
@@ -408,7 +371,9 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
 
     let secret_hits: u64 = 0
     let all_files: Vec<str> = []
-    walk_files_rel(root, "", mut all_files)
+    let symlinks: Vec<str> = []
+    walk_tree_rel(root, "", mut all_files, mut symlinks)
+    for sl in symlinks { errors.push("${sl}: symlink rejected in wiki tree") }
     for rel in all_files {
         let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch {
             std.sys.IoError { .. } => { errors.push("${rel}: unreadable file"); continue },
@@ -445,4 +410,68 @@ pub fn validate_wiki(root: str, opts: ValidateOptions) -> ValidateReport needs {
         .None => today_utc_date(),
     }
     validate_wiki_at(root, opts, as_of_date)
+}
+
+/// Validate a single candidate file before `wiki_write`, matching `validate_wiki` rules.
+pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_date: IsoDate) -> Vec<str> needs { std.sys.Fs } {
+    let errs: Vec<str> = []
+    let warns: Vec<str> = []
+    for sk in scan_secrets_in_text(content) {
+        errs.push("${rel}: potential secret detected (${sk})")
+    }
+    let max_days = as_of_date.to_epoch_days() + 1i64
+    if rel == "log.md" {
+        let _ = validate_log_text(content, max_days, mut errs)
+        return errs
+    }
+    let is_index = rel == "index.md"
+    if !is_index && !is_domain_name(first_path_segment(rel)) {
+        return errs
+    }
+    if !is_index {
+        if count_lines(content) > 350 { errs.push("${rel}: exceeds atomic line limit (350)") }
+        if content.len() > 16384 { errs.push("${rel}: exceeds atomic byte limit (16384)") }
+    }
+    let parsed = parse_frontmatter(content)
+    let .Some(fm) = parsed.fm else {
+        errs.push("${rel}: ${parsed.err}")
+        return errs
+    }
+    let id_to_rel: Map<str, str> = Map.new()
+    let alias_owner: Map<str, str> = Map.new()
+    let active_wallets: Map<str, str> = Map.new()
+    for other_rel in list_domain_md_rel(root) {
+        if other_rel == rel { continue }
+        let otxt = try { std.sys.Fs.read_text(join_rel(root, other_rel))? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let .Some(ofm) = parse_frontmatter(otxt).fm else { continue }
+        let oid = ofm.get_str("id") ?? file_stem_md(other_rel)
+        if oid.len() > 0 && !id_to_rel.contains(oid) { id_to_rel.insert(oid.clone(), other_rel.clone()) }
+        if ofm.get_list("aliases") is .Some(oals) {
+            for oa in oals {
+                let ak = ascii_lower(oa.trim())
+                if ak.len() > 0 && !alias_owner.contains(ak) { alias_owner.insert(ak, oid.clone()) }
+            }
+        }
+        if (ofm.get_str("kind") ?? "") == "entity" && (ofm.get_str("status") ?? "") == "active" {
+            if ofm.get_list("wallets") is .Some(ows) {
+                for ow in ows {
+                    let wk = ascii_lower(ow)
+                    if !active_wallets.contains(wk) { active_wallets.insert(wk, oid.clone()) }
+                }
+            }
+        }
+    }
+    check_page_fm(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, 90i64, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
+    if !is_index {
+        if fm.get_str("superseded_by") is .Some(sb) {
+            let pid = fm.get_str("id") ?? ""
+            if sb.trim().len() > 0 && sb != pid && !id_to_rel.contains(sb) {
+                errs.push("${rel}: superseded_by target '${sb}' does not exist")
+            }
+        }
+    }
+    errs
 }

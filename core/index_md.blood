@@ -6,6 +6,7 @@ pub const LEGACY_GENERATED_HINT: str = "Deterministic catalog generated from dom
 pub const CATALOG_START_MARKER: str = "<!-- kura:catalog:start -->"
 pub const CATALOG_END_MARKER: str = "<!-- kura:catalog:end -->"
 
+@derive(std.Json)
 pub struct SyncIndexResult {
     pub ok: bool,
     pub in_sync: bool,
@@ -13,6 +14,15 @@ pub struct SyncIndexResult {
     pub updated: str,
     pub diff_text: str,
     pub err: str,
+}
+
+priv struct CatalogEntry {
+    dom_idx: u8,
+    kind_ord: u8,
+    id: str,
+    title: str,
+    rel: str,
+    kind: str,
 }
 
 priv fn kind_sort_order(kind: str) -> u8 {
@@ -26,51 +36,65 @@ priv fn kind_sort_order(kind: str) -> u8 {
     }
 }
 
-priv fn collect_domain_entries(root: str) -> (Vec<(u8, u8, str, str, str, str)>, str) needs { std.sys.Fs, std.sys.Clock } {
-    let entries: Vec<(u8, u8, str, str, str, str)> = []
+priv fn domain_index_of(name: str) -> u8 {
+    match name {
+        "markets" => 0u8,
+        "systems" => 1u8,
+        "ops" => 2u8,
+        "notes" => 3u8,
+        _ => 9u8,
+    }
+}
+
+priv fn collect_domain_entries(root: str) -> (Vec<CatalogEntry>, str) needs { std.sys.Fs, std.sys.Clock } {
+    let entries: Vec<CatalogEntry> = []
     let max_updated = ""
-    let doms = domain_names()
-    for di in 0..doms.len() {
-        let dom = doms[di].clone()
-        let all: Vec<str> = []
-        walk_files_rel(root, dom, mut all)
-        all.sort()
-        for rel in all {
-            if !rel.ends_with(".md") { continue }
-            let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
-                std.sys.IoError { .. } => continue,
-                std.Malformed { .. } => continue,
-            }
-            let .Some(fm) = parse_frontmatter(txt).fm else { continue }
-            let pid = fm.get_str("id") ?? file_stem_md(rel)
-            let title = fm.get_str("title") ?? pid
-            let kind = fm.get_str("kind") ?? "note"
-            let upd = fm.get_str("updated") ?? ""
-            if upd > max_updated { max_updated = upd }
-            entries.push((di.to_u8(), kind_sort_order(kind), pid, title, rel.clone(), kind))
+    for rel in list_domain_md_rel(root) {
+        if has_symlink_component(root, rel) { continue }
+        let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
         }
+        let .Some(fm) = parse_frontmatter(txt).fm else { continue }
+        let pid = fm.get_str("id") ?? file_stem_md(rel)
+        let title = fm.get_str("title") ?? pid
+        let kind = fm.get_str("kind") ?? "note"
+        let upd = fm.get_str("updated") ?? ""
+        if validate_iso_date(upd) is .Some(_) && upd > max_updated { max_updated = upd }
+        entries.push(CatalogEntry {
+            dom_idx: domain_index_of(first_path_segment(rel)),
+            kind_ord: kind_sort_order(kind),
+            id: pid,
+            title,
+            rel: rel.clone(),
+            kind,
+        })
     }
     entries.sort_by { a, b =>
-        if a.0 != b.0 { a.0.cmp(b.0) }
-        else if a.1 != b.1 { a.1.cmp(b.1) }
-        else { a.2.cmp(b.2) }
+        if a.dom_idx != b.dom_idx { a.dom_idx.cmp(b.dom_idx) }
+        else if a.kind_ord != b.kind_ord { a.kind_ord.cmp(b.kind_ord) }
+        else { a.id.cmp(b.id) }
     }
     let updated_val = if max_updated.len() == 10 { max_updated } else { today_utc_date().format() }
     (entries, updated_val)
 }
 
-priv fn format_catalog_sections(entries: Vec<(u8, u8, str, str, str, str)>) -> str {
+priv fn escape_md_label(title: str) -> str {
+    title.replace("[", "\\[").replace("]", "\\]")
+}
+
+priv fn format_catalog_sections(entries: Vec<CatalogEntry>) -> str {
     let doms = domain_names()
     let out = std.bytes.Bytes.new()
     let cur_dom: u8 = 255u8
     for e in entries {
-        if e.0 != cur_dom {
+        if e.dom_idx != cur_dom {
             if cur_dom != 255u8 { out.push_byte(10u8) }
-            cur_dom = e.0
-            let dname = doms[cur_dom.to_u64()].clone()
+            cur_dom = e.dom_idx
+            let dname = if cur_dom.to_u64() < doms.len() { doms[cur_dom.to_u64()].clone() } else { "other" }
             out.push_str("## ${dname}\n\n")
         }
-        out.push_str("- [${e.3}](${e.4}) (`${e.5}`)\n")
+        out.push_str("- [${escape_md_label(e.title)}](${e.rel}) (`${e.kind}`)\n")
     }
     out.to_str() ?? ""
 }
@@ -91,12 +115,11 @@ priv fn render_index_md(root: str) -> (str, u64, str) needs { std.sys.Fs, std.sy
     (out.to_str() ?? "", count, updated_val)
 }
 
-priv fn find_missing_curated_entries(current: str, entries: Vec<(u8, u8, str, str, str, str)>) -> Vec<str> {
+priv fn find_missing_curated_entries(current: str, entries: Vec<CatalogEntry>) -> Vec<str> {
     let cleaned = strip_code_and_comments(current)
     let linked_rels: Set<str> = Set.new()
     let linked_ids: Set<str> = Set.new()
-    let md_targets = extract_md_links(cleaned)
-    for rt in extract_ref_links(cleaned) { md_targets.push(rt.clone()) }
+    let (md_targets, w_targets) = extract_internal_links(cleaned)
     for target in md_targets {
         if is_external_link(target) { continue }
         let no_frag = strip_fragment(target)
@@ -105,12 +128,12 @@ priv fn find_missing_curated_entries(current: str, entries: Vec<(u8, u8, str, st
             linked_rels.insert(norm)
         }
     }
-    for wid in extract_wikilinks(cleaned) { linked_ids.insert(wid.clone()) }
+    for wid in w_targets { linked_ids.insert(wid.clone()) }
 
     let missing: Vec<str> = []
     for e in entries {
-        if !linked_rels.contains(e.4) && !linked_ids.contains(e.2) {
-            missing.push(e.4.clone())
+        if !linked_rels.contains(e.rel) && !linked_ids.contains(e.id) {
+            missing.push(e.rel.clone())
         }
     }
     missing
@@ -123,7 +146,10 @@ priv fn write_index_checked(abs: str, content: str, count: u64, upd: str, diff_t
     SyncIndexResult { ok: true, in_sync: true, pages: count, updated: upd.clone(), diff_text: diff_text.clone(), err: "" }
 }
 
-pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn sync_index_unlocked(root: str, check_only: bool) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+    if has_symlink_component(root, "index.md") {
+        return SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: "index.md is a symlink" }
+    }
     let abs = join_rel(root, "index.md")
     let exists = fs_exists(abs)
     let current = if exists {
@@ -149,10 +175,10 @@ pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sy
 
     // Mode 2: bounded catalog markers inside a curated index.md.
     let s_res = try { current.find(CATALOG_START_MARKER)? }
-    let e_res = try { current.find(CATALOG_END_MARKER)? }
-    if s_res is .Ok(s_pos) && e_res is .Ok(e_pos) {
+    if s_res is .Ok(s_pos) {
         let after_start = s_pos + CATALOG_START_MARKER.len()
-        if e_pos >= after_start {
+        let e_res = try { current.find_from(CATALOG_END_MARKER, after_start)? }
+        if e_res is .Ok(e_pos) {
             let body = format_catalog_sections(entries)
             let updated_doc = std.bytes.Bytes.new()
             updated_doc.push_str(current[0..after_start])
@@ -178,4 +204,16 @@ pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sy
     note.push_str("curated index.md preserved; missing entries:\n")
     for rel in missing { note.push_str("- ${rel}\n") }
     SyncIndexResult { ok: true, in_sync: false, pages: count, updated: upd, diff_text: note.to_str() ?? "", err: "" }
+}
+
+pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+    if check_only { return sync_index_unlocked(root, true) }
+    match open_write_lock(root) {
+        .Ok(lock_fd) => {
+            let res = sync_index_unlocked(root, false)
+            let _ = close_lock_fd(move lock_fd)
+            res
+        },
+        .Err(msg) => SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: msg },
+    }
 }

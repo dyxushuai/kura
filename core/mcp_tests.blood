@@ -46,8 +46,22 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         let .Some(r_null) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\",\"arguments\":null}}") else { assert false }
         assert r_null.contains("\"result\"") && r_null.contains("domain_pages")
 
-        // 7. malformed JSON returns -32700 Parse error
+        // 7. malformed JSON returns -32700 Parse error, empty batch returns -32600 Invalid Request
         let .Some(r_bad) = handle_mcp_line(root, "{bad json") else { assert false }
         assert r_bad.contains("-32700")
+        let .Some(r_batch) = handle_mcp_line(root, "[]") else { assert false }
+        assert r_batch.contains("-32600")
+
+        // 8. invalid UTF-8 bytes return -32700 instead of dropping silently
+        let bad_utf8: Vec<u8> = [123u8, 255u8, 125u8]
+        let .Some(r_u8) = handle_mcp_bytes(root, bad_utf8.view_of()) else { assert false }
+        assert r_u8.contains("-32700")
+
+        // 9. unicode-escaped parameter keys decode properly
+        let .Some(r_esc) = handle_mcp_line(root, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"\\u006eame\":\"wiki_read\",\"\\u0061rguments\":{\"target\":\"demo-note\"}}}") else { assert false }
+        assert r_esc.contains("Demo v1") && r_esc.contains("\"isError\":false")
+
+        // 10. initialize reports kura version()
+        assert r_init.contains("\"version\":\"${version()}\"")
     }
 }

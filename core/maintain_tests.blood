@@ -31,8 +31,9 @@ test "run_maintain computes stable fingerprint and changes on page edit" {
             "# Log\n\n## [2026-12-25] ingest | init\n\n- Seeded.\n",
         )?
 
-        let r1 = run_maintain(root, MaintainOptions {})
-        let r2 = run_maintain(root, MaintainOptions {})
+        let .Some(as_of) = validate_iso_date("2026-12-25") else { assert false }
+        let r1 = run_maintain_at(root, MaintainOptions {}, as_of)
+        let r2 = run_maintain_at(root, MaintainOptions {}, as_of)
         assert r1.ok
         assert r1.fingerprint.len() == 16
         assert r1.fingerprint == r2.fingerprint
@@ -41,9 +42,61 @@ test "run_maintain computes stable fingerprint and changes on page edit" {
             join_rel(root, "notes/alpha.md"),
             "---\nid: alpha\ntitle: Alpha Updated\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [sample]\n---\n\nSee [beta](beta.md). Changed content.\n",
         )?
-        let r3 = run_maintain(root, MaintainOptions {})
+        let r3 = run_maintain_at(root, MaintainOptions {}, as_of)
         assert r3.ok
         assert r3.fingerprint != r1.fingerprint
+    }
+}
+
+priv fn has_action_cat(rep: MaintainReport, cat: str) -> bool {
+    for a in rep.action_items {
+        if a.category == cat { return true }
+    }
+    false
+}
+
+test "run_maintain_at emits stale, inbox, oversize, superseded_link, unlinked_mention, and unreferenced_source" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-hyg-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        m_write(join_rel(root, "sources/unused/data.json"), "{}\n")?
+        let dig = sha256_hex("{}\n")
+        m_write(join_rel(root, "sources/unused/MANIFEST.sha256"), "${dig}  data.json\n")?
+        m_write(join_rel(root, "inbox/pending.md"), "raw note\n")?
+        m_write(
+            join_rel(root, "markets/entities/old-one.md"),
+            "---\nid: old-one\ntitle: Old\nkind: entity\ndomain: markets\nstatus: superseded\nconfidence: low\nobserved_at: 2026-01-01\nupdated: 2026-01-01\nsuperseded_by: new-one\ntags: [sample]\naliases: [OldEntityAlias]\n---\n\nSuperseded by [[new-one]].\n",
+        )?
+        m_write(
+            join_rel(root, "markets/entities/new-one.md"),
+            "---\nid: new-one\ntitle: New\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-01-01\nupdated: 2026-01-01\ntags: [sample]\naliases: [星河ETH]\n---\n\nLinks to [[old-one]].\n",
+        )?
+        let big = std.bytes.Bytes.new()
+        big.push_str("---\nid: big-note\ntitle: Big\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [sample]\n---\n\nSee [[old-one]]. Mentions 星河eth and OldEntityAlias.\n")
+        for _ in 0..80 { big.push_str("line\n") }
+        m_write(join_rel(root, "notes/big-note.md"), big.to_str() ?? "")?
+        m_write(
+            join_rel(root, "index.md"),
+            "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n- [Old](markets/entities/old-one.md)\n- [New](markets/entities/new-one.md)\n- [Big](notes/big-note.md)\n",
+        )?
+        m_write(join_rel(root, "log.md"), "# Log\n\n## [2026-12-25] lint | check\n\n- Ok.\n")?
+
+        let .Some(as_of) = validate_iso_date("2026-12-25") else { assert false }
+        let rep = run_maintain_at(root, MaintainOptions { max_lines: 100, stale_days: 90 }, as_of)
+        assert has_action_cat(rep, "stale_entity")
+        assert has_action_cat(rep, "inbox")
+        assert has_action_cat(rep, "approaching_oversize")
+        assert has_action_cat(rep, "superseded_link")
+        assert has_action_cat(rep, "unlinked_mention")
+        assert has_action_cat(rep, "unreferenced_source")
+        // Superseded target must not be suggested as unlinked_mention.
+        for a in rep.action_items {
+            if a.category == "unlinked_mention" {
+                assert !a.message.contains("old-one")
+            }
+        }
     }
 }
 

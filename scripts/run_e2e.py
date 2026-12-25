@@ -28,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     if str(TESTS_DIR) not in sys.path:
         sys.path.insert(0, str(TESTS_DIR))
 
-    suite = unittest.TestLoader().discover(str(TESTS_DIR), pattern="test_e2e_kura.py")
+    suite = unittest.TestLoader().discover(str(TESTS_DIR), pattern="test_e2e_*.py")
     result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
     if not result.wasSuccessful() or result.testsRun == 0:
         return 1

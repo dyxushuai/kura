@@ -68,13 +68,59 @@ test "inbox_drop creates unique collision-free files and sync_index stays determ
         let d2 = inbox_drop("s3", InboxDropRequest { slug: "idea one", content: "second draft\n", agent: "Agent A" })
         assert d1.ok && d2.ok
         assert d1.path != d2.path
-        assert d1.path.starts_with("inbox/")
-        assert d2.path.ends_with("-2.md")
+        assert d1.path.starts_with("inbox/") && d2.path.starts_with("inbox/")
+        assert (std.sys.Fs.read_text(join_rel("s3", d1.path))?) == "first draft\n"
+        assert (std.sys.Fs.read_text(join_rel("s3", d2.path))?) == "second draft\n"
+
+        // Long slug and agent are capped cleanly.
+        let long_slug = "a"
+        for _ in 0..100 { long_slug.push("b") }
+        let long_agent = "x"
+        for _ in 0..60 { long_agent.push("y") }
+        let d3 = inbox_drop("s3", InboxDropRequest { slug: long_slug, content: "cap test\n", agent: long_agent })
+        assert d3.ok
+        assert path_leaf(d3.path).len() <= 125
 
         let _ = write_page_cas("s3", WriteRequest { path: "markets/entities/alpha-trader.md", content: sample_entity_md("Alpha", "0x3333333333333333333333333333333333333333") })
         let s1 = sync_index("s3", true)
         assert s1.ok && s1.in_sync && s1.pages == 1
         assert (std.sys.Fs.read_text("s3/index.md")?).contains(GENERATED_INDEX_MARKER)
+    }
+}
+
+test "store path boundaries and fail-closed write lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        assert resolve_safe_write_rel("notes/file.txt") is .None
+        assert resolve_safe_write_rel("notes") is .None
+        assert resolve_safe_write_rel(".env") is .None
+        assert resolve_safe_write_rel("notes/.hidden.md") is .None
+        assert resolve_safe_write_rel("inbox/drop.md") is .None
+        assert resolve_safe_write_rel("notes/valid.md") is .Some
+
+        // dry_run must not touch .cache/kura-write.lock
+        let doc = sample_entity_md("Dry", "0x5555555555555555555555555555555555555555")
+        let rd = write_page_cas("dry", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc.clone(), dry_run: true })
+        assert rd is .Ok
+        assert !fs_exists("dry/.cache/kura-write.lock")
+
+        // .cache as a regular file must fail closed (IoError, target untouched).
+        std.sys.Fs.make_dir_all("locked")?
+        std.sys.write_text("locked/.cache", "not-a-dir")?
+        let rl = write_page_cas("locked", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc })
+        assert rl is .IoError
+        assert !fs_exists("locked/markets/entities/alpha-trader.md")
+
+        // Invalid index.md and log.md rejected by write_page_cas.
+        let r_idx = write_page_cas("inv", WriteRequest { path: "index.md", content: "---\nid: index\ntitle: Bad\nkind: note\ndomain: root\nupdated: 2026-12-25\n---\n" })
+        assert r_idx is .Invalid
+        let r_log = write_page_cas("inv", WriteRequest { path: "log.md", content: "# Empty\n" })
+        assert r_log is .Invalid
+
+        // Dotfiles are never readable via resolve_page_rel.
+        std.sys.Fs.make_dir_all("rd")?
+        std.sys.write_text("rd/.env", "SECRET=1\n")?
+        assert resolve_page_rel("rd", ".env") is .None
+        assert !read_page("rd", ".env").ok
     }
 }
 

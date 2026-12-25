@@ -14,12 +14,6 @@ priv struct McpToolResult {
 }
 
 @derive(std.Json)
-priv struct ToolCallParams {
-    name: str,
-    arguments: Option<str> = .None,
-}
-
-@derive(std.Json)
 priv struct SearchArgs {
     query: str,
     domain: Option<str> = .None,
@@ -75,25 +69,6 @@ priv struct MaintainArgs {
 }
 
 @derive(std.Json)
-priv struct ReadPayload {
-    ok: bool,
-    err: str,
-    path: str,
-    id: str,
-    title: str,
-    kind: str,
-    domain: str,
-    status: str,
-    confidence: str,
-    observed_at: str,
-    updated: str,
-    sha256: str,
-    bytes_len: u64,
-    lines: u64,
-    content: str,
-}
-
-@derive(std.Json)
 priv struct WriteOkPayload {
     status: str,
     path: str,
@@ -122,30 +97,6 @@ priv struct WriteErrPayload {
 }
 
 @derive(std.Json)
-priv struct InboxPayload {
-    ok: bool,
-    path: str,
-    sha256: str,
-    bytes_written: u64,
-    err: str,
-}
-
-@derive(std.Json)
-priv struct ValidatePayload {
-    ok: bool,
-    pages: u64,
-    domain_pages: u64,
-    links: u64,
-    log_entries: u64,
-    manifests_ok: u64,
-    inbound_connected: u64,
-    secret_hits: u64,
-    stale_warnings: u64,
-    errors: Vec<str>,
-    warnings: Vec<str>,
-}
-
-@derive(std.Json)
 priv struct SyncPayload {
     fts5: IndexSyncStats,
     index_md_ok: bool,
@@ -170,8 +121,7 @@ priv fn json_raw_field(obj_json: str, key: str) -> Option<str> {
             .Err(_) => return .None,
         }
         let .Some(kb) = next_k else { return .None }
-        let kstr = std.text.from_utf8_slice(kb) ?? ""
-        if kstr == key {
+        if std.json.key_eq(kb, key) {
             let raw_res = try { pull.read_raw()? }
             return match raw_res {
                 .Ok(rb) => .Some(std.text.from_utf8_slice(rb) ?? ""),
@@ -216,17 +166,12 @@ priv fn dispatch_tool_call(root: str, name: str, args_json: str) -> Result<str, 
                 active_only: args.active_only ?? false,
             }
             let resp = sync_and_search(root, args.query, opts, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: false })
-            .Ok(tool_json(std.json.encode(resp), false))
+            .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
         },
         "wiki_read" => {
             let .Ok(args) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
             let r = read_page(root, args.target)
-            let p = ReadPayload {
-                ok: r.ok, err: r.err, path: r.path, id: r.id, title: r.title, kind: r.kind,
-                domain: r.domain, status: r.status, confidence: r.confidence, observed_at: r.observed_at,
-                updated: r.updated, sha256: r.sha256, bytes_len: r.bytes_len, lines: r.lines, content: r.content,
-            }
-            .Ok(tool_json(std.json.encode(p), !r.ok))
+            .Ok(tool_json(std.json.encode(r), !r.ok))
         },
         "wiki_write" => {
             let .Ok(args) = (try { std.json.decode<WriteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_write arguments")) }
@@ -258,23 +203,19 @@ priv fn dispatch_tool_call(root: str, name: str, args_json: str) -> Result<str, 
         "wiki_inbox_drop" => {
             let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
             let res = inbox_drop(root, InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "agent" })
-            .Ok(tool_json(std.json.encode(InboxPayload { ok: res.ok, path: res.path, sha256: res.sha256, bytes_written: res.bytes_written, err: res.err }), !res.ok))
+            .Ok(tool_json(std.json.encode(res), !res.ok))
         },
         "wiki_validate" => {
             let .Ok(args) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
             let rep = validate_wiki(root, ValidateOptions { strict_graph: args.strict_graph ?? true, stale_days: args.stale_days ?? 90 })
-            let p = ValidatePayload {
-                ok: rep.ok, pages: rep.pages, domain_pages: rep.domain_pages, links: rep.links,
-                log_entries: rep.log_entries, manifests_ok: rep.manifests_ok, inbound_connected: rep.inbound_connected,
-                secret_hits: rep.secret_hits, stale_warnings: rep.stale_warnings, errors: rep.errors, warnings: rep.warnings,
-            }
-            .Ok(tool_json(std.json.encode(p), !rep.ok))
+            .Ok(tool_json(std.json.encode(rep), !rep.ok))
         },
         "wiki_sync_index" => {
             let .Ok(args) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
             let fts = sync_index_only(root, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: args.optimize ?? false })
             let idx = sync_index(root, args.check_index_md ?? true)
-            .Ok(tool_json(std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), !idx.ok))
+            let is_err = !idx.ok || fts.mode == "error"
+            .Ok(tool_json(std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err))
         },
         "wiki_maintain" => {
             let .Ok(args) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
@@ -318,7 +259,7 @@ priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.F
                 "2025-11-25" => "2025-11-25",
                 _ => "2025-06-18",
             }
-            encode_resp_ok(req.id, "{\"protocolVersion\":\"${negotiated}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kura\",\"version\":\"0.1.0\"}}")
+            encode_resp_ok(req.id, "{\"protocolVersion\":\"${negotiated}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kura\",\"version\":\"${version()}\"}}")
         },
         "ping" => encode_resp_ok(req.id, "{}"),
         "tools/list" => encode_resp_ok(req.id, tools_list_json()),
@@ -338,14 +279,25 @@ priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.F
     }
 }
 
-/// Process one newline-delimited JSON-RPC 2.0 line for MCP stdio transport.
-/// Returns `.None` for notifications (no response should be emitted).
-pub fn handle_mcp_line(root: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let trimmed = line.trim()
-    if trimmed.len() == 0 { return .None }
-    let parsed = try { jsonrpc.parse_incoming_bytes(trimmed)? }
-    let .Ok(incoming) = parsed else {
+priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    while start < raw.len && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 10u8 || raw[start] == 13u8) { start += 1 }
+    let end = raw.len
+    while end > start && (raw[end - 1] == 32u8 || raw[end - 1] == 9u8 || raw[end - 1] == 10u8 || raw[end - 1] == 13u8) { end -= 1 }
+    raw[start..end]
+}
+
+/// Process one raw byte frame for MCP stdio transport (rejects invalid UTF-8 with -32700).
+pub fn handle_mcp_bytes(root: str, raw: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.len == 0 { return .None }
+    if (try std.bytes.validate_utf8(trimmed)) is .Err(_) {
         return .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error()))
+    }
+    let parsed = try { jsonrpc.parse_incoming_bytes(trimmed)? }
+    let incoming = match parsed {
+        .Ok(inc) => inc,
+        .Err(e) => return .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.new(e.code, e.message.clone()))),
     }
     match incoming {
         .Single { item } => match item {
@@ -355,4 +307,10 @@ pub fn handle_mcp_line(root: str, line: str) -> Option<str> needs { std.sys.Fs, 
         },
         .Batch { .. } => .Some(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"))),
     }
+}
+
+/// Process one newline-delimited JSON-RPC 2.0 line for MCP stdio transport.
+/// Returns `.None` for notifications (no response should be emitted).
+pub fn handle_mcp_line(root: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    handle_mcp_bytes(root, line)
 }

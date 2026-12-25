@@ -5,6 +5,16 @@ pub fn domain_names() -> Vec<str> {
     ["markets", "systems", "ops", "notes"]
 }
 
+pub fn is_domain_name(name: str) -> bool {
+    match name {
+        "markets" => true,
+        "systems" => true,
+        "ops" => true,
+        "notes" => true,
+        _ => false,
+    }
+}
+
 pub fn is_valid_kind(s: str) -> bool {
     match s {
         "index" => true,
@@ -258,6 +268,41 @@ pub fn extract_wikilinks(cleaned: str) -> Vec<str> {
     out
 }
 
+/// Extract markdown/reference link targets and wikilinks from cleaned markdown.
+pub fn extract_internal_links(cleaned: str) -> (Vec<str>, Vec<str>) {
+    let md_targets = extract_md_links(cleaned)
+    for rt in extract_ref_links(cleaned) { md_targets.push(rt.clone()) }
+    (md_targets, extract_wikilinks(cleaned))
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b) || b == 95u8
+}
+
+/// Case-insensitive (ASCII) substring match requiring ASCII word boundaries when applicable.
+pub fn contains_word_ci(haystack: str, needle: str) -> bool {
+    let h = ascii_lower(haystack)
+    let n = ascii_lower(needle)
+    let hb: [u8] = h
+    let nb: [u8] = n
+    if nb.len == 0 || hb.len < nb.len { return false }
+    let need_left = is_word_byte(nb[0])
+    let need_right = is_word_byte(nb[nb.len - 1])
+    let i: u64 = 0
+    while i + nb.len <= hb.len {
+        let matched = for k in 0..nb.len {
+            if hb[i + k] != nb[k] { break false }
+        } else { true }
+        if matched {
+            let left_ok = !need_left || i == 0 || !is_word_byte(hb[i - 1])
+            let right_ok = !need_right || i + nb.len == hb.len || !is_word_byte(hb[i + nb.len])
+            if left_ok && right_ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
 pub fn is_valid_json_bytes(bytes: [u8]) -> bool {
     let res = try jsonrpc.validate_json_value_bytes(bytes)
     res is .Ok
@@ -314,6 +359,10 @@ priv fn has_evm_privkey_assign(text: str) -> bool {
             if matched {
                 let j = i + nb.len
                 while j < b.len && (b[j] == 32u8 || b[j] == 9u8) { j += 1 }
+                if j < b.len && (b[j] == 34u8 || b[j] == 39u8) {
+                    j += 1
+                    while j < b.len && (b[j] == 32u8 || b[j] == 9u8) { j += 1 }
+                }
                 if j < b.len && (b[j] == 58u8 || b[j] == 61u8) {
                     j += 1
                     while j < b.len && (b[j] == 32u8 || b[j] == 9u8 || b[j] == 39u8 || b[j] == 34u8) { j += 1 }
@@ -344,11 +393,13 @@ pub fn scan_secrets_in_text(text: str) -> Vec<str> {
     p_gho.push("o_")
     if find_prefix_with_run(text, p_gho, 30, false, false) { hits.push("github_oauth_token") }
 
+    let p_ghu = "gh"
+    p_ghu.push("u_")
     let p_ghs = "gh"
     p_ghs.push("s_")
     let p_ghr = "gh"
     p_ghr.push("r_")
-    if find_prefix_with_run(text, p_ghs, 20, false, false) || find_prefix_with_run(text, p_ghr, 20, false, false) {
+    if find_prefix_with_run(text, p_ghu, 20, false, false) || find_prefix_with_run(text, p_ghs, 20, false, false) || find_prefix_with_run(text, p_ghr, 20, false, false) {
         hits.push("github_app_token")
     }
 
@@ -358,7 +409,11 @@ pub fn scan_secrets_in_text(text: str) -> Vec<str> {
 
     let p_oai = "sk-"
     p_oai.push("proj-")
-    if find_prefix_with_run(text, p_oai, 20, true, true) { hits.push("openai_project_key") }
+    let p_svc = "sk-"
+    p_svc.push("svcacct-")
+    if find_prefix_with_run(text, p_oai, 20, true, true) || find_prefix_with_run(text, p_svc, 20, true, true) {
+        hits.push("openai_project_key")
+    }
 
     let p_ant = "sk-"
     p_ant.push("ant-")
@@ -376,25 +431,66 @@ pub fn scan_secrets_in_text(text: str) -> Vec<str> {
         hits.push("aws_access_key")
     }
 
-    let p_slk = "xox"
-    p_slk.push("b-")
-    if find_prefix_with_run(text, p_slk, 10, true, false) { hits.push("slack_token") }
+    let slk_kinds: Vec<str> = ["b-", "p-", "a-", "o-"]
+    for sk in slk_kinds {
+        let p_slk = "xox"
+        p_slk.push(sk)
+        if find_prefix_with_run(text, p_slk, 10, true, false) {
+            hits.push("slack_token")
+            break
+        }
+    }
 
-    let p_pem = "-----BEGIN "
-    p_pem.push("PRIVATE KEY-----")
-    let p_rsa = "-----BEGIN "
-    p_rsa.push("RSA PRIVATE KEY-----")
-    if text.contains(p_pem) || text.contains(p_rsa) { hits.push("private_key_block") }
+    let p_beg = "-----"
+    p_beg.push("BEGIN ")
+    let p_pk = "PRIVATE"
+    p_pk.push(" KEY")
+    for line in text.lines() {
+        let .Ok(bi) = (try line.find(p_beg)) else { continue }
+        let rest = line[(bi + p_beg.len())..line.len()].clone()
+        let .Ok(pi) = (try rest.find(p_pk)) else { continue }
+        let mid: [u8] = rest[0..pi]
+        let mid_ok = for ch in mid {
+            if !((ch >= 65u8 && ch <= 90u8) || is_ascii_digit(ch) || ch == 32u8) { break false }
+        } else { true }
+        let after = rest[(pi + p_pk.len())..rest.len()].clone()
+        if mid_ok && (after.starts_with("-----") || after.starts_with(" BLOCK-----")) {
+            hits.push("private_key_block")
+            break
+        }
+    }
 
     if has_evm_privkey_assign(text) { hits.push("evm_private_key_assignment") }
     hits
 }
 
+/// Return true if any existing path component under `root` along `rel` is a symlink or unreadable.
+pub fn has_symlink_component(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    let cur = root.clone()
+    for part in rel.split("/") {
+        if part.len() == 0 || part == "." { continue }
+        cur = join_rel(cur, part)
+        let st_res = try { std.sys.Fs.lstat(cur)? }
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink { return true }
+            },
+            .Err(e) => {
+                if e.kind is .NotFound { return false }
+                return true
+            },
+        }
+    }
+    false
+}
+
 pub fn is_valid_log_heading(line: str) -> Option<str> {
-    if !line.starts_with("## [") { return .None }
-    if line.len() < 18 { return .None }
+    let b: [u8] = line
+    if b.len < 18 || !line.starts_with("## [") || b[14] != 93u8 || b[15] != 32u8 { return .None }
+    for i in 4..14 {
+        if b[i] >= 128u8 { return .None }
+    }
     let date_str = line[4..14].clone()
-    if line[14..16] != "] " { return .None }
     let rest = line[16..line.len()].clone()
     let verb_ok = rest.starts_with("ingest | ") || rest.starts_with("query | ") || rest.starts_with("lint | ")
     if !verb_ok { return .None }

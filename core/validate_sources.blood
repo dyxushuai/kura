@@ -1,12 +1,35 @@
 /// Source manifest SHA-256 verification and append-only log.md validation.
 namespace kura_core
 
+priv fn walk_sources_dir(root: str, rel_dir: str, mut files: Vec<str>, mut symlinks: Vec<str>) needs { std.sys.Fs } {
+    let abs = join_rel(root, rel_dir)
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        let next_rel = join_rel(rel_dir, entry.name)
+        if entry.kind is .Symlink {
+            symlinks.push(next_rel)
+        } else if entry.kind is .Dir {
+            walk_sources_dir(root, next_rel, mut files, mut symlinks)
+        } else if entry.kind is .File {
+            files.push(next_rel)
+        }
+    }
+}
+
 pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.Fs } {
     let src_root = join_rel(root, "sources")
     if !fs_exists(src_root) { return 0 }
+    if has_symlink_component(root, "sources") {
+        errors.push("sources: symlink component rejected")
+        return 0
+    }
     let manifests_ok: u64 = 0
     let all_src: Vec<str> = []
-    walk_files_rel(root, "sources", mut all_src)
+    let src_links: Vec<str> = []
+    walk_sources_dir(root, "sources", mut all_src, mut src_links)
+    for sl in src_links {
+        errors.push("${sl}: symlink rejected in sources/")
+    }
     for rel in all_src {
         if rel.ends_with(".json") {
             let abs = join_rel(root, rel)
@@ -21,7 +44,8 @@ pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.
         if !(d.kind is .Dir) { continue }
         let sub_rel = join_rel("sources", d.name)
         let sub_files: Vec<str> = []
-        walk_files_rel(root, sub_rel, mut sub_files)
+        let sub_links: Vec<str> = []
+        walk_sources_dir(root, sub_rel, mut sub_files, mut sub_links)
         let payloads: Set<str> = Set.new()
         let prefix = "${sub_rel}/"
         for f in sub_files {
@@ -30,11 +54,16 @@ pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.
                 if inner != "MANIFEST.sha256" { payloads.insert(inner) }
             }
         }
-        if payloads.len() == 0 { continue }
         let m_rel = join_rel(sub_rel, "MANIFEST.sha256")
         let m_abs = join_rel(root, m_rel)
-        if !fs_exists(m_abs) {
+        let has_manifest = fs_exists(m_abs)
+        if payloads.len() == 0 && !has_manifest { continue }
+        if !has_manifest {
             errors.push("${sub_rel}: missing MANIFEST.sha256")
+            continue
+        }
+        if has_symlink_component(root, m_rel) {
+            errors.push("${m_rel}: symlink rejected")
             continue
         }
         let m_text = try { std.sys.Fs.read_text(m_abs)? } catch {
@@ -42,14 +71,23 @@ pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.
             std.Malformed { .. } => { errors.push("${m_rel}: invalid UTF-8 in manifest"); continue },
         }
         let recorded: Map<str, str> = Map.new()
-        let bad = false
+        let bad = sub_links.len() > 0
         let line_no: u64 = 0
         for raw_line in m_text.lines() {
             line_no += 1
             let line = raw_line.trim()
             if line.len() == 0 { continue }
-            if line.len() < 67 || line[64..66] != "  " {
+            let lb: [u8] = line
+            if lb.len < 67 || lb[64] != 32u8 || lb[65] != 32u8 {
                 errors.push("${m_rel}:${line_no}: malformed sha256 line")
+                bad = true
+                continue
+            }
+            let ascii_ok = for k in 0..64 {
+                if lb[k] >= 128u8 { break false }
+            } else { true }
+            if !ascii_ok {
+                errors.push("${m_rel}:${line_no}: invalid sha256 digest")
                 bad = true
                 continue
             }
@@ -67,6 +105,10 @@ pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.
             }
             recorded.insert(fname, digest)
         }
+        if recorded.len() == 0 && payloads.len() == 0 && !bad {
+            errors.push("${m_rel}: manifest has no recorded files")
+            bad = true
+        }
         for name in payloads.items_view() {
             if !recorded.contains(name) {
                 errors.push("${m_rel}: unrecorded file '${name}'")
@@ -79,13 +121,34 @@ pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.
                 bad = true
                 continue
             }
-            let target_abs = join_rel(root, norm_inner)
-            if !fs_exists(target_abs) {
-                errors.push("${m_rel}: missing listed file '${name}'")
+            if has_symlink_component(root, norm_inner) {
+                errors.push("${m_rel}: symlink target rejected '${name}'")
                 bad = true
                 continue
             }
-            let fbytes = try { std.sys.Fs.read(target_abs)? } catch { std.sys.IoError { .. } => { bad = true; continue } }
+            let target_abs = join_rel(root, norm_inner)
+            let st_res = try { std.sys.Fs.lstat(target_abs)? }
+            match st_res {
+                .Ok(st) => {
+                    if !(st.kind is .File) {
+                        errors.push("${m_rel}: non-file target '${name}'")
+                        bad = true
+                        continue
+                    }
+                },
+                .Err(_) => {
+                    errors.push("${m_rel}: missing listed file '${name}'")
+                    bad = true
+                    continue
+                },
+            }
+            let fbytes = try { std.sys.Fs.read(target_abs)? } catch {
+                std.sys.IoError { .. } => {
+                    errors.push("${m_rel}: unreadable listed file '${name}'")
+                    bad = true
+                    continue
+                },
+            }
             let got = sha256_hex(fbytes.view_of())
             let exp = recorded.get(name) ?? ""
             if got != exp {
@@ -98,16 +161,8 @@ pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.
     manifests_ok
 }
 
-pub fn validate_log(root: str, max_allowed_days: i64, mut errors: Vec<str>) -> u64 needs { std.sys.Fs } {
-    let abs = join_rel(root, "log.md")
-    if !fs_exists(abs) {
-        errors.push("missing required file: log.md")
-        return 0
-    }
-    let text = try { std.sys.Fs.read_text(abs)? } catch {
-        std.sys.IoError { .. } => { errors.push("log.md: unreadable"); return 0 },
-        std.Malformed { .. } => { errors.push("log.md: invalid UTF-8"); return 0 },
-    }
+pub fn validate_log_text(text: str, max_allowed_days: i64, mut errors: Vec<str>) -> u64 {
+    let start_errs = errors.len()
     let cleaned = strip_code_and_comments(text)
     let count: u64 = 0
     let line_no: u64 = 0
@@ -129,8 +184,25 @@ pub fn validate_log(root: str, max_allowed_days: i64, mut errors: Vec<str>) -> u
         }
         count += 1
     }
-    if count == 0 && errors.len() == 0 {
+    if count == 0 && errors.len() == start_errs {
         errors.push("log.md: must contain at least one valid log entry heading")
     }
     count
+}
+
+pub fn validate_log(root: str, max_allowed_days: i64, mut errors: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let abs = join_rel(root, "log.md")
+    if !fs_exists(abs) {
+        errors.push("missing required file: log.md")
+        return 0
+    }
+    if has_symlink_component(root, "log.md") {
+        errors.push("log.md: symlink rejected")
+        return 0
+    }
+    let text = try { std.sys.Fs.read_text(abs)? } catch {
+        std.sys.IoError { .. } => { errors.push("log.md: unreadable"); return 0 },
+        std.Malformed { .. } => { errors.push("log.md: invalid UTF-8"); return 0 },
+    }
+    validate_log_text(text, max_allowed_days, mut errors)
 }

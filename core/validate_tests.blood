@@ -125,12 +125,65 @@ test "validate rejects schema, date order, alias, link, orphan, manifest, log, a
         write_fixture_file("m7/log.md", "# Log\n\n## [2099-01-01] lint | future\n\n- Bad.\n")?
         assert has_err(validate_wiki_at("m7", test_opts(), test_as_of()), "future log entry date")
 
-        // Runtime-assembled secret token (keeps this test file clean for repo secret scanner)
+        // Runtime-assembled secret tokens (keeps this test file clean for repo secret scanner)
         seed_clean_wiki("m8")?
         let leak = "PRIVATE_"
         leak.push("KEY=0x")
         for _ in 0..64 { leak.push("f") }
         write_fixture_file("m8/inbox/leak.txt", "${leak}\n")?
         assert has_err(validate_wiki_at("m8", test_opts(), test_as_of()), "evm_private_key_assignment")
+
+        // JSON-quoted EVM private key and OPENSSH/EC/ENCRYPTED PEM headers
+        let jleak = "{\"private_key\": \"0x"
+        for _ in 0..64 { jleak.push("1") }
+        jleak.push("\"}")
+        assert scan_secrets_in_text(jleak).contains("evm_private_key_assignment")
+        let ossh = "-----"
+        ossh.push("BEGIN OPENSSH ")
+        ossh.push("PRIVATE KEY-----")
+        assert scan_secrets_in_text(ossh).contains("private_key_block")
+        let ec_pk = "-----"
+        ec_pk.push("BEGIN EC ")
+        ec_pk.push("PRIVATE KEY-----")
+        assert scan_secrets_in_text(ec_pk).contains("private_key_block")
+        let ghu = "gh"
+        ghu.push("u_")
+        for _ in 0..24 { ghu.push("a") }
+        assert scan_secrets_in_text(ghu).contains("github_app_token")
+        let xoxp = "xox"
+        xoxp.push("p-1234567890-abc")
+        assert scan_secrets_in_text(xoxp).contains("slack_token")
+        let svc = "sk-"
+        svc.push("svcacct-")
+        for _ in 0..24 { svc.push("b") }
+        assert scan_secrets_in_text(svc).contains("openai_project_key")
+
+        // CJK log heading and CJK MANIFEST.sha256 do not panic on UTF-8 boundaries.
+        seed_clean_wiki("m9")?
+        write_fixture_file("m9/log.md", "# Log\n\n## [2026年12月25日] lint | cjk\n\n- ok.\n")?
+        assert has_err(validate_wiki_at("m9", test_opts(), test_as_of()), "malformed log heading")
+        seed_clean_wiki("m10")?
+        write_fixture_file("m10/sources/sample/MANIFEST.sha256", "中文标题测试行超过六十七个字节中文标题测试行超过六十七个字节中文\n")?
+        assert has_err(validate_wiki_at("m10", test_opts(), test_as_of()), "malformed sha256 line")
+
+        // Deleted payload with leftover MANIFEST.sha256 must fail.
+        seed_clean_wiki("m11")?
+        std.sys.Fs.remove("m11/sources/sample/raw.json")?
+        assert has_err(validate_wiki_at("m11", test_opts(), test_as_of()), "missing listed file")
+
+        // Invalid updated does not skip remaining errors on the same page.
+        seed_clean_wiki("m12")?
+        let e12 = std.sys.Fs.read_text("m12/markets/entities/sample-entity.md")?
+        let bad12 = e12.replace("updated: 2026-12-25", "updated: not-a-date").replace("status: active", "status: bogus")
+        write_fixture_file("m12/markets/entities/sample-entity.md", bad12)?
+        let r12 = validate_wiki_at("m12", test_opts(), test_as_of())
+        assert has_err(r12, "invalid updated date")
+        assert has_err(r12, "invalid or missing status")
+
+        // Unclosed <!-- inside fenced code does not mask broken links after the fence.
+        seed_clean_wiki("m13")?
+        let e13 = std.sys.Fs.read_text("m13/markets/entities/sample-entity.md")?
+        write_fixture_file("m13/markets/entities/sample-entity.md", "${e13}\n```html\n<!-- unclosed\n```\n[bad](no-such.md)\n")?
+        assert has_err(validate_wiki_at("m13", test_opts(), test_as_of()), "broken markdown link 'no-such.md'")
     }
 }
