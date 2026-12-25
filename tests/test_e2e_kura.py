@@ -343,7 +343,7 @@ class TestKuraE2E(unittest.TestCase):
             svc = (out_dir / "kura-maintain-sample.service").read_text(encoding="utf-8")
             tmr = (out_dir / "kura-maintain-sample.timer").read_text(encoding="utf-8")
             self.assertIn("--write-report", svc)
-            self.assertIn(f'WorkingDirectory="{root}"', svc)
+            self.assertIn(f"WorkingDirectory={root}", svc)
             self.assertIn("OnCalendar=*-*-* 04:00:00", tmr)
 
             bad = run_cmd([str(self.kura_bin), "timer", "render", "--root", str(root), "--name", "Bad_Name"])

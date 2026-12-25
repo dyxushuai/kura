@@ -6,7 +6,7 @@ test "render_timer_units generates default and named systemd user units" {
     assert r1.unit_base == "kura-maintain"
     assert r1.service_name == "kura-maintain.service"
     assert r1.timer_name == "kura-maintain.timer"
-    assert r1.service_content.contains("WorkingDirectory=\"/tmp/my-wiki\"")
+    assert r1.service_content.contains("WorkingDirectory=/tmp/my-wiki")
     assert r1.service_content.contains("--optimize --write-report")
     assert r1.timer_content.contains("OnCalendar=*-*-* 04:00:00")
     assert r1.timer_content.contains("Unit=kura-maintain.service")

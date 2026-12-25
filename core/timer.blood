@@ -82,7 +82,7 @@ pub fn render_timer_units(cfg: TimerConfig) -> RenderedTimerUnits {
     svc.push_str("[Service]\n")
     svc.push_str("Type=oneshot\n")
     svc.push_str("Nice=10\n")
-    svc.push_str("WorkingDirectory=\"${root}\"\n")
+    svc.push_str("WorkingDirectory=${root}\n")
     svc.push_str("ExecStart=\"${bin_path}\" maintain --root \"${root}\" --stale-days ${cfg.stale_days} --inbox-warn-days ${cfg.inbox_warn_days}${opt_flag} --write-report\n")
     svc.push_str("TimeoutStartSec=120\n")
 
