@@ -198,6 +198,7 @@ priv fn tools_list_json() -> str {
     out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance (validation, FTS5 sync, inbox backlog, unlinked mentions, superseded links, unreferenced sources, scaling health).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"}}}},")
     out.push_str("{\"name\":\"wiki_list\",\"description\":\"List domain wiki pages with optional domain, kind, and status filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"domain\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}}}},")
     out.push_str("{\"name\":\"wiki_log_append\",\"description\":\"Append a validated operation entry (ingest, query, or lint) to log.md under the exclusive write lock.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"verb\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"verb\",\"summary\"]}}")
+    out.push_str(memory_tools_schema_entries())
     out.push_str("]}")
     out.to_str() ?? "{\"tools\":[]}"
 }
@@ -285,7 +286,7 @@ priv fn dispatch_tool_call(root: str, name: str, args_json: str) -> Result<str, 
             let res = append_log_entry(root, LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] })
             .Ok(tool_json(std.json.encode(res), !res.ok))
         },
-        _ => .Err(jsonrpc.RpcError.method_not_found_name(name)),
+        _ => dispatch_memory_tool_call(root, name, args_json),
     }
 }
 
@@ -324,6 +325,7 @@ priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.F
             let entries: Vec<McpResourceEntry> = [
                 McpResourceEntry { uri: "kura://index", name: "index", description: "Global wiki index (index.md)" },
                 McpResourceEntry { uri: "kura://log", name: "log", description: "Append-only operation log (log.md)" },
+                McpResourceEntry { uri: "kura://memories", name: "memories", description: "Active L1 memories catalog" },
             ]
             for p in list_pages(root, ListOptions {}).pages {
                 entries.push(McpResourceEntry { uri: "kura://page/${p.id}", name: p.id.clone(), description: p.title.clone() })
@@ -333,6 +335,11 @@ priv fn handle_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.F
         "resources/read" => {
             let .Some(uri) = json_str_field(req.params ?? "", "uri") else {
                 return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing resource uri"))
+            }
+            if uri == "kura://memories" {
+                return encode_resp_ok(req.id, std.json.encode(McpResourceRead {
+                    contents: [McpResourceContent { uri, text: render_memories_resource(root) }],
+                }))
             }
             let target = if uri == "kura://index" {
                 "index.md"

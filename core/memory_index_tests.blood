@@ -1,0 +1,47 @@
+/// Unit tests for dedicated memory FTS5 index, scope isolation, and abstention.
+namespace kura_core
+
+test "memory_index_isolation_state_and_abstention" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-idx-")?
+        let root = tmp.path()
+
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "rule",
+            text: "Always build release binaries for long-running replay tasks.",
+            tags: ["rust", "release"],
+        })
+        let .Saved { id: q_id, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/acme/alpha", kind: "procedure",
+            text: "Merge alpha pull requests with squash auto-merge after fast lane.",
+            tags: ["git", "merge"],
+        }) else { assert false; return }
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/acme/beta", kind: "fact",
+            text: "Beta service binds on port 9091 during local smoke checks.",
+            tags: ["beta", "port"],
+        })
+
+        // Alpha project sees global + alpha, never beta.
+        let r_alpha = search_memories(root, "squash auto-merge", MemorySearchOptions { project: "github.com/acme/alpha" }, IndexOptions {})
+        assert r_alpha.results.len() == 1 && r_alpha.results[0].id == q_id
+        let r_bleed = search_memories(root, "squash auto-merge", MemorySearchOptions { project: "github.com/acme/beta" }, IndexOptions {})
+        assert r_bleed.results.len() == 0
+
+        // Unrelated query must abstain (zero false positives).
+        let r_neg = search_memories(root, "postgres vacuum wraparound", MemorySearchOptions { all_scopes: true }, IndexOptions {})
+        assert r_neg.results.len() == 0
+
+        // Archived memory disappears from default search.
+        let _ = forget_memory(root, q_id, "")
+        let r_after = search_memories(root, "squash auto-merge", MemorySearchOptions { project: "github.com/acme/alpha" }, IndexOptions {})
+        assert r_after.results.len() == 0
+
+        // Read-only :memory: fallback works identically.
+        let r_mem = search_memories(root, "release binaries replay", MemorySearchOptions {}, IndexOptions { in_memory: true })
+        assert r_mem.index.mode == "memory"
+        assert r_mem.results.len() == 1
+
+        let _ = try tmp.close()
+    }
+}

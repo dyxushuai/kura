@@ -1,0 +1,51 @@
+/// Unit tests for memory_promote, kura_recall, and maintain memory hygiene.
+namespace kura_core
+
+test "memory_promote_recall_and_hygiene" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-bridge-")?
+        let root = tmp.path()
+        let _ = init_wiki(root, "Bridge Test")
+
+        // Create a long active memory worth promoting.
+        let .Saved { id: mid, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Release verification checklist covers blood check, lint, unit tests, and isolated E2E suites before installing the local binary.",
+            tags: ["release", "verification"],
+            why: "Durable workflow rule.",
+        }) else { assert false; return }
+
+        let wiki_doc = "---\nid: release-checklist\ntitle: Release Checklist\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [release, verification]\n---\n\nRun check, lint, test, and E2E before install.\n"
+        let pr = promote_memory(root, PromoteMemoryRequest {
+            memory_id: mid.clone(),
+            wiki_path: "notes/release-checklist.md",
+            wiki_content: wiki_doc,
+            pointer_summary: "Release checklist archived in notes/release-checklist.md.",
+        })
+        assert pr.ok
+        assert pr.wiki_page_id == "release-checklist"
+
+        let rm = read_memory(root, mid)
+        assert rm.ok
+        let .Some(rec) = rm.memory else { assert false; return }
+        assert rec.kind == "wiki_pointer"
+        assert rec.wiki_target == "release-checklist"
+
+        // Budgeted recall combines L1 pointer + L2 wiki hit.
+        let rc = recall_context(root, RecallRequest { query: "release checklist", budget_bytes: 4096 })
+        assert rc.memories.len() >= 1
+        assert rc.wiki_hits.len() >= 1
+
+        // Hygiene flags broken pointer when target wiki file disappears.
+        let _ = try std.sys.Fs.remove(join_rel(root, "notes/release-checklist.md"))
+        let actions: Vec<ActionItem> = []
+        scan_memory_hygiene(root, today_utc_date().to_epoch_days(), 90i64, mut actions)
+        let saw_broken = for a in actions {
+            if a.category == "broken_memory_pointer" { break true }
+        } else { false }
+        assert saw_broken
+
+        let _ = try tmp.close()
+    }
+}

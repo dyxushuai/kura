@@ -1,0 +1,318 @@
+"""End-to-end tests for L1 scoped memories, promote, recall, and hygiene across CLI, MCP, and HTTP."""
+
+from __future__ import annotations
+
+import json
+import re
+import signal
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+import unittest
+from pathlib import Path
+
+from e2e_helpers import (
+    McpStdioClient,
+    make_note_md,
+    make_synthetic_pat_secret,
+    resolve_kura_bin,
+    run_cmd,
+    seed_synthetic_wiki,
+)
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, object] | None = None,
+) -> tuple[int, dict[str, object]]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def _spawn_http_server(argv: list[str]) -> tuple[subprocess.Popen[str], str]:
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.stderr is not None
+    line = proc.stderr.readline()
+    m = re.search(r"http://([^:\s]+):(\d+)/mcp", line)
+    if not m:
+        rest = proc.stderr.read()
+        proc.kill()
+        raise AssertionError(f"failed to parse bound URL from stderr: {line!r} {rest!r}")
+    return proc, f"http://{m.group(1)}:{m.group(2)}"
+
+
+class TestKuraMemoryE2E(unittest.TestCase):
+    kura_bin: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.kura_bin = resolve_kura_bin()
+
+    def test_cli_scope_isolation_guards_promote_recall_and_hygiene(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-mem-cli-") as td:
+            root = seed_synthetic_wiki(Path(td) / "wiki")
+
+            # Global rule + quote/backslash why round-trip.
+            r_glob = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "rule",
+                "--tags", "safety,container",
+                "--why", 'User said "never OOM" on C:\\box',
+                "--text", "Avoid memory-heavy model checkers inside LXC containers.",
+                "--json",
+            ])
+            self.assertEqual(r_glob.returncode, 0, r_glob.stderr)
+            glob_saved = json.loads(r_glob.stdout)
+            self.assertEqual(glob_saved["status"], "ok")
+
+            r_read = run_cmd([
+                str(self.kura_bin), "memory", "read", glob_saved["id"],
+                "--root", str(root), "--json",
+            ])
+            self.assertEqual(r_read.returncode, 0, r_read.stderr)
+            self.assertEqual(json.loads(r_read.stdout)["memory"]["why"], 'User said "never OOM" on C:\\box')
+
+            # Project-scoped save using git URL normalizes to github.com/acme/repo-a.
+            r_pa = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "project:https://github.com/acme/repo-a.git", "--kind", "procedure",
+                "--tags", "merge,ci",
+                "--text", "Use squash auto-merge queue for repo-a pull requests.",
+                "--json",
+            ])
+            self.assertEqual(r_pa.returncode, 0, r_pa.stderr)
+            pa_saved = json.loads(r_pa.stdout)
+
+            # Local directory scope normalization check.
+            r_dir = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "project:/tmp/foo/", "--kind", "fact",
+                "--text", "Local scratch directory holds temporary replay outputs.",
+                "--json",
+            ])
+            self.assertEqual(r_dir.returncode, 0, r_dir.stderr)
+            r_dir_read = run_cmd([
+                str(self.kura_bin), "memory", "read", json.loads(r_dir.stdout)["id"],
+                "--root", str(root), "--json",
+            ])
+            self.assertEqual(json.loads(r_dir_read.stdout)["memory"]["scope"], "project:dir:/tmp/foo")
+
+            # Scope isolation: repo-a sees procedure + global; repo-b sees 0 hits for repo-a query.
+            r_sa = run_cmd([
+                str(self.kura_bin), "memory", "search", "auto-merge queue",
+                "--root", str(root), "--project", "github.com/acme/repo-a", "--json",
+            ])
+            self.assertEqual(r_sa.returncode, 0, r_sa.stderr)
+            self.assertEqual(len(json.loads(r_sa.stdout)["results"]), 1)
+
+            r_sb = run_cmd([
+                str(self.kura_bin), "memory", "search", "auto-merge queue",
+                "--root", str(root), "--project", "github.com/acme/repo-b", "--json",
+            ])
+            self.assertEqual(r_sb.returncode, 0, r_sb.stderr)
+            self.assertEqual(json.loads(r_sb.stdout)["results"], [])
+
+            # repo-b still inherits global memories.
+            r_sg = run_cmd([
+                str(self.kura_bin), "memory", "search", "memory-heavy LXC",
+                "--root", str(root), "--project", "github.com/acme/repo-b", "--json",
+            ])
+            self.assertEqual(r_sg.returncode, 0, r_sg.stderr)
+            self.assertEqual(len(json.loads(r_sg.stdout)["results"]), 1)
+
+            # Negative abstention.
+            r_abs = run_cmd([
+                str(self.kura_bin), "memory", "search", "nonexistent xyzzy foobar",
+                "--root", str(root), "--json",
+            ])
+            self.assertEqual(r_abs.returncode, 0, r_abs.stderr)
+            self.assertEqual(json.loads(r_abs.stdout)["results"], [])
+
+            # Write-time similarity dedup and --force override.
+            r_dup = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "rule",
+                "--text", "Avoid memory-heavy model checkers inside LXC containers!",
+                "--json",
+            ])
+            self.assertNotEqual(r_dup.returncode, 0)
+            self.assertEqual(json.loads(r_dup.stdout)["status"], "similar_exists")
+
+            r_force = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "rule", "--force",
+                "--text", "Avoid memory-heavy model checkers inside LXC containers!",
+                "--json",
+            ])
+            self.assertEqual(r_force.returncode, 0, r_force.stderr)
+            dup_id = json.loads(r_force.stdout)["id"]
+
+            # Secret rejection.
+            r_sec = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "fact",
+                "--text", f"Leak test token {make_synthetic_pat_secret()}",
+                "--json",
+            ])
+            self.assertNotEqual(r_sec.returncode, 0)
+            self.assertEqual(json.loads(r_sec.stdout)["status"], "invalid")
+
+            # Byte caps: >800 B fact and >240 B wiki_pointer.
+            r_cap = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "fact",
+                "--text", "x" * 801, "--json",
+            ])
+            self.assertNotEqual(r_cap.returncode, 0)
+            self.assertEqual(json.loads(r_cap.stdout)["status"], "invalid")
+
+            r_pcap = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "wiki_pointer",
+                "--wiki-target", "order-queue",
+                "--text", "p" * 241, "--json",
+            ])
+            self.assertNotEqual(r_pcap.returncode, 0)
+            self.assertEqual(json.loads(r_pcap.stdout)["status"], "invalid")
+
+            # CAS mismatch conflict.
+            r_cas = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--id", pa_saved["id"],
+                "--scope", "project:github.com/acme/repo-a", "--kind", "procedure",
+                "--expected-sha256", "000000000000",
+                "--text", "Conflicting edit.", "--json",
+            ])
+            self.assertNotEqual(r_cas.returncode, 0)
+            self.assertEqual(json.loads(r_cas.stdout)["status"], "conflict")
+
+            # Promote memory into L2 wiki page + recall within budget.
+            draft = Path(td) / "promoted.md"
+            draft.write_text(
+                make_note_md("lxc-safety-guide", "LXC Safety Guide", "Avoid memory-heavy model checkers in LXC.\n", tags=["safety", "lxc"]),
+                encoding="utf-8",
+            )
+            r_prom = run_cmd([
+                str(self.kura_bin), "memory", "promote", "--root", str(root),
+                "--id", glob_saved["id"],
+                "--wiki-path", "notes/lxc-safety-guide.md",
+                "--file", str(draft),
+                "--summary", "LXC safety rule archived in notes/lxc-safety-guide.md.",
+                "--json",
+            ])
+            self.assertEqual(r_prom.returncode, 0, r_prom.stderr)
+            prom_data = json.loads(r_prom.stdout)
+            self.assertTrue(prom_data["ok"])
+            self.assertEqual(prom_data["wiki_page_id"], "lxc-safety-guide")
+
+            r_rec = run_cmd([
+                str(self.kura_bin), "recall", "LXC safety guide",
+                "--root", str(root), "--budget", "4096", "--json",
+            ])
+            self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
+            rec_data = json.loads(r_rec.stdout)
+            self.assertLessEqual(rec_data["used_bytes"], 4096)
+            self.assertGreaterEqual(len(rec_data["memories"]), 1)
+            self.assertGreaterEqual(len(rec_data["wiki_hits"]), 1)
+
+            # Forget duplicate so only promoted pointer stays active, then break target for maintain check.
+            r_fg = run_cmd([str(self.kura_bin), "memory", "forget", dup_id, "--root", str(root), "--json"])
+            self.assertEqual(r_fg.returncode, 0, r_fg.stderr)
+            (root / "notes/lxc-safety-guide.md").unlink()
+            r_mnt = run_cmd([str(self.kura_bin), "maintain", "--root", str(root), "--json"])
+            cats = {a["category"] for a in json.loads(r_mnt.stdout)["action_items"]}
+            self.assertIn("broken_memory_pointer", cats)
+
+    def test_mcp_stdio_and_http_rest_memory_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-mem-ipc-") as td:
+            root = seed_synthetic_wiki(Path(td) / "wiki")
+            with McpStdioClient(self.kura_bin, root) as client:
+                client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+                client.notify("notifications/initialized")
+
+                _, saved, s_err = client.call_tool("memory_save", {
+                    "scope": "global", "kind": "fact",
+                    "text": "Release checks include lint, unit tests, and isolated E2E suites.",
+                    "tags": ["release", "e2e"],
+                })
+                self.assertFalse(s_err, saved)
+                mem_id = saved["id"]
+
+                r_res = client.request("resources/list")
+                self.assertIn("kura://memories", {x["uri"] for x in r_res["result"]["resources"]})
+                r_read = client.request("resources/read", {"uri": "kura://memories"})
+                self.assertIn(mem_id, r_read["result"]["contents"][0]["text"])
+
+                _, srch, sr_err = client.call_tool("memory_search", {"query": "release checks E2E"})
+                self.assertFalse(sr_err, srch)
+                self.assertEqual(srch["results"][0]["id"], mem_id)
+
+                _, lst, l_err = client.call_tool("memory_list", {"scope": "global"})
+                self.assertFalse(l_err, lst)
+                self.assertEqual(len(lst["memories"]), 1)
+
+                _, prom, p_err = client.call_tool("memory_promote", {
+                    "memory_id": mem_id,
+                    "wiki_path": "notes/release-gate.md",
+                    "wiki_content": make_note_md("release-gate", "Release Gate", "Run lint, unit, and E2E checks.\n", tags=["release", "e2e"]),
+                    "pointer_summary": "Release gate checklist in notes/release-gate.md.",
+                })
+                self.assertFalse(p_err, prom)
+                self.assertEqual(prom["wiki_page_id"], "release-gate")
+
+                _, rec, rc_err = client.call_tool("kura_recall", {"query": "release gate", "budget_bytes": 4096})
+                self.assertFalse(rc_err, rec)
+                self.assertGreaterEqual(len(rec["memories"]), 1)
+                self.assertGreaterEqual(len(rec["wiki_hits"]), 1)
+
+                _, fg, f_err = client.call_tool("memory_forget", {"id": mem_id})
+                self.assertFalse(f_err, fg)
+                self.assertTrue(fg["ok"])
+
+            proc, base = _spawn_http_server([str(self.kura_bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0"])
+            try:
+                st, saved_http = _http_json(f"{base}/api/memory/save", method="POST", payload={
+                    "scope": "project:github.com/acme/web", "kind": "rule",
+                    "text": "Keep HTTP handlers strictly under 500 lines per file.",
+                    "tags": ["http", "style"],
+                })
+                self.assertEqual(st, 200, saved_http)
+                hid = str(saved_http["id"])
+
+                st, lst_http = _http_json(f"{base}/api/memory/list?project=github.com/acme/web")
+                self.assertEqual(st, 200, lst_http)
+                self.assertEqual(len(lst_http["memories"]), 1)  # type: ignore[arg-type]
+
+                st, srch_http = _http_json(f"{base}/api/memory/search", method="POST", payload={
+                    "query": "HTTP handlers 500", "project": "github.com/acme/web",
+                })
+                self.assertEqual(st, 200, srch_http)
+                self.assertEqual(srch_http["results"][0]["id"], hid)  # type: ignore[index]
+
+                st, rec_http = _http_json(f"{base}/api/recall", method="POST", payload={
+                    "query": "release gate", "budget_bytes": 4096,
+                })
+                self.assertEqual(st, 200, rec_http)
+                self.assertGreaterEqual(len(rec_http["wiki_hits"]), 1)  # type: ignore[arg-type]
+
+                st, fg_http = _http_json(f"{base}/api/memory/forget", method="POST", payload={"id": hid})
+                self.assertEqual(st, 200, fg_http)
+                self.assertTrue(fg_http["ok"])
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5.0)

@@ -133,7 +133,7 @@ priv fn is_allowed_read_rel(norm: str) -> bool {
     is_domain_name(first) || first == "inbox" || first == "sources"
 }
 
-priv fn is_regular_file_nofollow(root: str, rel: str) -> bool needs { std.sys.Fs } {
+pub fn is_regular_file_nofollow(root: str, rel: str) -> bool needs { std.sys.Fs } {
     if has_symlink_component(root, rel) { return false }
     let st_res = try { std.sys.Fs.lstat(join_rel(root, rel))? }
     match st_res {
@@ -209,7 +209,7 @@ pub fn close_lock_fd(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn ensure_real_dir(root: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn ensure_real_dir(root: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
     if has_symlink_component(root, name) {
         return .Err("${name} contains a symlink")
     }
@@ -229,37 +229,42 @@ priv fn ensure_real_dir(root: str, name: str) -> Result<(), str> needs { std.sys
     }
 }
 
-pub fn open_write_lock(root: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+pub fn open_named_lock(root: str, lock_name: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
     match ensure_real_dir(root, ".cache") {
         .Ok(_) => (),
         .Err(msg) => return .Err(msg),
     }
-    if has_symlink_component(root, ".cache/kura-write.lock") {
-        return .Err("write lock path is a symlink")
+    let rel_lock = join_rel(".cache", lock_name)
+    if has_symlink_component(root, rel_lock) {
+        return .Err("lock path is a symlink")
     }
-    let lock_path = join_rel(join_rel(root, ".cache"), "kura-write.lock")
+    let lock_path = join_rel(join_rel(root, ".cache"), lock_name)
     let fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to open write lock"),
+        std.sys.IoError { .. } => return .Err("failed to open lock file"),
     }
     let st_res = try { std.sys.Fs.stat_fd(fd)? }
     match st_res {
         .Ok(st) => {
             if !(st.kind is .File) {
                 let _ = close_lock_fd(move fd)
-                return .Err("write lock is not a regular file")
+                return .Err("lock path is not a regular file")
             }
         },
         .Err(_) => {
             let _ = close_lock_fd(move fd)
-            return .Err("failed to stat write lock")
+            return .Err("failed to stat lock file")
         },
     }
     let lk = try { std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)? }
     if lk is .Err(_) {
         let _ = close_lock_fd(move fd)
-        return .Err("failed to acquire write lock")
+        return .Err("failed to acquire lock")
     }
     .Ok(move fd)
+}
+
+pub fn open_write_lock(root: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    open_named_lock(root, "kura-write.lock")
 }
 
 priv fn write_page_cas_inner(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {

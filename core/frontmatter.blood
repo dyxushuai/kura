@@ -232,10 +232,19 @@ priv fn unquote_scalar(raw: str) -> (str, str) {
     let b: [u8] = s
     if b.len == 0 { return ("", "") }
     if b[0] == 34u8 || b[0] == 39u8 {
-        if b.len < 2 || b[b.len - 1] != b[0] {
-            return ("", "unterminated quoted scalar")
+        let q = b[0]
+        if b.len < 2 || b[b.len - 1] != q { return ("", "unterminated quoted scalar") }
+        let inner: [u8] = b[1..(b.len - 1)]
+        let out = std.bytes.Bytes.with_capacity(inner.len)
+        let i: u64 = 0
+        while i < inner.len {
+            if q == 34u8 && inner[i] == 92u8 && i + 1 < inner.len && (inner[i + 1] == 92u8 || inner[i + 1] == 34u8) {
+                out.push_byte(inner[i + 1]); i += 2
+            } else if q == 39u8 && inner[i] == 39u8 && i + 1 < inner.len && inner[i + 1] == 39u8 {
+                out.push_byte(39u8); i += 2
+            } else { out.push_byte(inner[i]); i += 1 }
         }
-        return (s[1..(b.len - 1)].clone(), "")
+        return (out.to_str() ?? "", "")
     }
     if s == "|" || s == ">" || s == "|-" || s == ">-" || s == "|+" || s == ">+" {
         return ("", "unsupported YAML block scalar")

@@ -1,0 +1,316 @@
+/// CLI handlers for `kura memory <save|search|read|list|forget|promote>` and `kura recall`.
+namespace kura_cli
+
+priv fn split_csv_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in raw.split(",") {
+        let t = p.trim()
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+priv fn cmd_mem_save(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let id = ""
+    let scope = "global"
+    let kind = "fact"
+    let text = ""
+    let why = ""
+    let tags: Vec<str> = []
+    let wiki_target = ""
+    let origin = "agent"
+    let candidate = false
+    let source_agent = ""
+    let source_session = ""
+    let expected = ""
+    let force = false
+    let dry_run = false
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
+            "--id" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; id = v },
+            "--scope" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; scope = v },
+            "--kind" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; kind = v },
+            "--text" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; text = v },
+            "--why" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; why = v },
+            "--tags" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; tags = split_csv_tags(v) },
+            "--wiki-target" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; wiki_target = v },
+            "--origin" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; origin = v },
+            "--candidate" => candidate = true,
+            "--source-agent" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; source_agent = v },
+            "--source-session" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; source_session = v },
+            "--expected-sha256" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; expected = v },
+            "--force" => force = true,
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            _ => { write_stderr("ERROR: unknown memory save option: ${a}"); return 2u8 },
+        }
+        i += 1
+    }
+    if text.trim().len() == 0 {
+        write_stderr("ERROR: memory save requires --text TEXT")
+        return 2u8
+    }
+    let out = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
+        id, scope, kind, text, why, tags, wiki_target, origin, candidate,
+        source_agent, source_session, expected_sha256: expected, force, dry_run,
+    })
+    let (payload, is_err) = kura_core.encode_save_memory_outcome(out)
+    if as_json {
+        let _ = write_stdout("${payload}\n")
+    } else if !is_err {
+        let _ = write_stdout("OK: ${payload}\n")
+    } else {
+        write_stderr("ERROR: ${payload}")
+    }
+    if is_err { 1u8 } else { 0u8 }
+}
+
+priv fn cmd_mem_search(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let query = ""
+    let project = ""
+    let agent = ""
+    let kind = ""
+    let include_candidates = false
+    let include_archived = false
+    let all_scopes = false
+    let top: u64 = 8
+    let min_score: f64 = 0.5
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
+            "--project" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; project = v },
+            "--agent" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; agent = v },
+            "--kind" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; kind = v },
+            "--include-candidates" => include_candidates = true,
+            "--include-archived" => include_archived = true,
+            "--all-scopes" => all_scopes = true,
+            "--top" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; top = v },
+            "--min-score" => { i += 1; let .Some(v) = parse_f64_opt(args, i, a) else { return 2u8 }; min_score = v },
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown memory search option: ${a}"); return 2u8 }
+                if query.len() > 0 { query.push(" ") }
+                query.push(a)
+            },
+        }
+        i += 1
+    }
+    let resp = kura_core.search_memories(root, query, kura_core.MemorySearchOptions {
+        project, agent, kind, include_candidates, include_archived, all_scopes, top, min_score,
+    }, kura_core.IndexOptions {})
+    if as_json {
+        let _ = write_stdout("${std.json.encode(resp)}\n")
+    } else {
+        for h in resp.results {
+            let _ = write_stdout("[${h.id}] (${h.scope}|${h.kind}) score=${h.score}\n  ${h.text}\n")
+        }
+    }
+    if resp.index.mode == "error" { 1u8 } else { 0u8 }
+}
+
+priv fn cmd_mem_list(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = root0.clone()
+    let scope = ""
+    let project = ""
+    let agent = ""
+    let kind = ""
+    let state = ""
+    let include_inactive = false
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
+            "--scope" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; scope = v },
+            "--project" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; project = v },
+            "--agent" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; agent = v },
+            "--kind" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; kind = v },
+            "--state" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; state = v },
+            "--include-inactive" => include_inactive = true,
+            "--json" => as_json = true,
+            _ => { write_stderr("ERROR: unknown memory list option: ${a}"); return 2u8 },
+        }
+        i += 1
+    }
+    let res = kura_core.list_memories(root, kura_core.MemoryListOptions {
+        scope, project, agent, kind, state, include_inactive,
+    })
+    if as_json {
+        let _ = write_stdout("${std.json.encode(res)}\n")
+    } else if !res.ok {
+        write_stderr("ERROR: ${res.err}")
+    } else {
+        for m in res.memories {
+            let _ = write_stdout("${m.id}\t${m.scope}\t${m.kind}\t${m.state}\t${m.text}\n")
+        }
+    }
+    if res.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_mem_read(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = root0.clone()
+    let id = ""
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown memory read option: ${a}"); return 2u8 }
+                id = a.clone()
+            },
+        }
+        i += 1
+    }
+    let r = kura_core.read_memory(root, id)
+    if as_json {
+        let _ = write_stdout("${std.json.encode(r)}\n")
+    } else if r.ok {
+        let _ = write_stdout(r.raw)
+    } else {
+        write_stderr("ERROR: ${r.err}")
+    }
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_mem_forget(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let id = ""
+    let expected = ""
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
+            "--expected-sha256" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; expected = v },
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown memory forget option: ${a}"); return 2u8 }
+                id = a.clone()
+            },
+        }
+        i += 1
+    }
+    let r = kura_core.forget_memory(root, id, expected)
+    if as_json {
+        let _ = write_stdout("${std.json.encode(r)}\n")
+    } else if r.ok {
+        let _ = write_stdout("OK: archived ${r.id} (${r.path})\n")
+    } else {
+        write_stderr("ERROR: ${r.err}")
+    }
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_mem_promote(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let mem_id = ""
+    let wiki_path = ""
+    let content_file = ""
+    let summary = ""
+    let dry_run = false
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
+            "--id" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; mem_id = v },
+            "--wiki-path" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; wiki_path = v },
+            "--file" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; content_file = v },
+            "--summary" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; summary = v },
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            _ => { write_stderr("ERROR: unknown memory promote option: ${a}"); return 2u8 },
+        }
+        i += 1
+    }
+    if mem_id.len() == 0 || wiki_path.len() == 0 || content_file.len() == 0 {
+        write_stderr("ERROR: memory promote requires --id ID --wiki-path REL --file PATH")
+        return 2u8
+    }
+    let wiki_content = try { std.sys.Fs.read_text(content_file)? } catch {
+        std.sys.IoError { .. } => { write_stderr("ERROR: failed to read ${content_file}"); return 1u8 },
+        std.Malformed { .. } => { write_stderr("ERROR: invalid UTF-8 in ${content_file}"); return 1u8 },
+    }
+    let res = kura_core.promote_memory(root, kura_core.PromoteMemoryRequest {
+        memory_id: mem_id, wiki_path, wiki_content, pointer_summary: summary, dry_run,
+    })
+    if as_json {
+        let _ = write_stdout("${std.json.encode(res)}\n")
+    } else if res.ok {
+        let _ = write_stdout("OK: promoted ${res.memory_id} -> ${res.wiki_page_id} (${res.wiki_path})\n")
+    } else {
+        write_stderr("ERROR: ${res.err}")
+    }
+    if res.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_memory(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() < 2 {
+        write_stderr("usage: kura memory <save|search|read|list|forget|promote> [options]")
+        return 2u8
+    }
+    match args[1] {
+        "save" => cmd_mem_save(args, root0),
+        "search" => cmd_mem_search(args, root0),
+        "read" => cmd_mem_read(args, root0),
+        "list" => cmd_mem_list(args, root0),
+        "forget" => cmd_mem_forget(args, root0),
+        "promote" => cmd_mem_promote(args, root0),
+        _ => { write_stderr("ERROR: unknown memory subcommand: ${args[1]}"); 2u8 },
+    }
+}
+
+priv fn cmd_recall(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = root0.clone()
+    let query = ""
+    let project = ""
+    let agent = ""
+    let budget: u64 = 8192
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
+            "--project" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; project = v },
+            "--agent" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; agent = v },
+            "--budget" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; budget = v },
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown recall option: ${a}"); return 2u8 }
+                if query.len() > 0 { query.push(" ") }
+                query.push(a)
+            },
+        }
+        i += 1
+    }
+    let res = kura_core.recall_context(root, kura_core.RecallRequest { query, project, agent, budget_bytes: budget })
+    if as_json {
+        let _ = write_stdout("${std.json.encode(res)}\n")
+        return 0u8
+    }
+    let _ = write_stdout("== L1 Memories (${res.memories.len()}) ==\n")
+    for m in res.memories {
+        let _ = write_stdout("  [${m.id}] (${m.scope}|${m.kind}) ${m.text}\n")
+    }
+    let _ = write_stdout("== L2 Wiki (${res.wiki_hits.len()}) ==\n")
+    for w in res.wiki_hits {
+        let _ = write_stdout("  [${w.id}] (${w.path}) ${w.title}\n")
+    }
+    0u8
+}

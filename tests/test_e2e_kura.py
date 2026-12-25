@@ -38,6 +38,12 @@ EXPECTED_TOOLS = {
     "wiki_maintain",
     "wiki_list",
     "wiki_log_append",
+    "memory_search",
+    "memory_save",
+    "memory_forget",
+    "memory_list",
+    "memory_promote",
+    "kura_recall",
 }
 
 

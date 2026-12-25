@@ -37,6 +37,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
     out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--json]\n")
     out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
+    out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
+    out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--json]\n")
     out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
     out.push_str("  mcp [--root DIR] [--http] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated]\n")
     let _ = write_stdout(out.to_str() ?? "")
@@ -409,6 +411,8 @@ pub fn main() -> u8 {
             "sync-index" => cmd_sync_index(args, root),
             "maintain" => cmd_maintain(args, root),
             "timer" => cmd_timer(args, root),
+            "memory" => cmd_memory(args, root),
+            "recall" => cmd_recall(args, root),
             "serve" => cmd_serve(args, root),
             "mcp" => cmd_mcp(args, root),
             _ => {

@@ -1,0 +1,247 @@
+/// Cross-tier L1/L2 bridge: atomic memory_promote, budgeted kura_recall, and maintain hygiene.
+namespace kura_core
+
+pub struct PromoteMemoryRequest {
+    pub memory_id: str,
+    pub wiki_path: str,
+    pub wiki_content: str,
+    pub pointer_summary: str = "",
+    pub wiki_expected_sha256: str = "",
+    pub dry_run: bool = false,
+    pub sync_index: bool = true,
+}
+
+@derive(std.Json)
+pub struct PromoteMemoryResult {
+    pub ok: bool,
+    pub memory_id: str,
+    pub wiki_path: str,
+    pub wiki_page_id: str,
+    pub wiki_sha256: str,
+    pub memory_sha256: str,
+    pub pointer_text: str,
+    pub dry_run: bool,
+    pub err: str = "",
+}
+
+pub struct RecallRequest {
+    pub query: str,
+    pub project: str = "",
+    pub agent: str = "",
+    pub budget_bytes: u64 = 8192,
+    pub top_memories: u64 = 6,
+    pub top_wiki: u64 = 4,
+    pub include_candidates: bool = false,
+    pub active_only_wiki: bool = true,
+}
+
+@derive(std.Json)
+pub struct RecallResponse {
+    pub query: str,
+    pub budget_bytes: u64,
+    pub used_bytes: u64,
+    pub truncated: bool,
+    pub memories: Vec<MemorySearchHit>,
+    pub wiki_hits: Vec<SearchHit>,
+}
+
+priv fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max_bytes { return t.clone() }
+    let limit = if max_bytes > 3 { max_bytes - 3 } else { max_bytes }
+    let end = t.floor_char_boundary(limit)
+    "${t[0..end]}..."
+}
+
+priv fn promote_err(id: str, path: str, dry_run: bool, msg: str) -> PromoteMemoryResult {
+    PromoteMemoryResult {
+        ok: false, memory_id: id.clone(), wiki_path: path.clone(), wiki_page_id: "",
+        wiki_sha256: "", memory_sha256: "", pointer_text: "", dry_run, err: msg.clone(),
+    }
+}
+
+pub fn promote_memory(root: str, req: PromoteMemoryRequest) -> PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((rec, _)) = find_memory_by_id(root, req.memory_id) else {
+        return promote_err(req.memory_id, req.wiki_path, req.dry_run, "memory not found: ${req.memory_id}")
+    }
+    if rec.state != "active" && rec.state != "candidate" {
+        return promote_err(rec.id, req.wiki_path, req.dry_run, "cannot promote memory in state '${rec.state}'")
+    }
+    if rec.kind == "wiki_pointer" {
+        return promote_err(rec.id, req.wiki_path, req.dry_run, "memory is already a wiki_pointer (${rec.wiki_target})")
+    }
+    let summary_src = if req.pointer_summary.trim().len() > 0 {
+        req.pointer_summary.trim()
+    } else {
+        let first_line = rec.text.lines()
+        if first_line.len() > 0 { first_line[0].clone() } else { rec.text.clone() }
+    }
+    let pointer_text = truncate_utf8_bytes(summary_src, MAX_POINTER_BYTES)
+    if pointer_text.len() == 0 {
+        return promote_err(rec.id, req.wiki_path, req.dry_run, "pointer summary cannot be empty")
+    }
+
+    let w_out = write_page_cas(root, WriteRequest {
+        path: req.wiki_path.clone(),
+        content: req.wiki_content.clone(),
+        expected_sha256: req.wiki_expected_sha256.clone(),
+        dry_run: req.dry_run,
+        sync_index: req.sync_index,
+    })
+    let (w_path, w_sha) = match w_out {
+        .Ok { path, new_sha256, .. } => (path, new_sha256),
+        .Conflict { path, message, .. } => return promote_err(rec.id, path, req.dry_run, "wiki conflict: ${message}"),
+        .Invalid { path, errors } => return promote_err(rec.id, path, req.dry_run, "wiki invalid: ${std.text.join(errors, "; ")}"),
+        .NotFound { path, message } => return promote_err(rec.id, path, req.dry_run, "wiki not found: ${message}"),
+        .IoError { path, message } => return promote_err(rec.id, path, req.dry_run, "wiki io error: ${message}"),
+    }
+    let page_id = file_stem_md(w_path)
+    if req.dry_run {
+        return PromoteMemoryResult {
+            ok: true, memory_id: rec.id, wiki_path: w_path, wiki_page_id: page_id,
+            wiki_sha256: w_sha, memory_sha256: rec.sha256, pointer_text, dry_run: true,
+        }
+    }
+    let m_out = save_memory(root, SaveMemoryRequest {
+        id: rec.id.clone(),
+        scope: rec.scope,
+        kind: "wiki_pointer",
+        text: pointer_text.clone(),
+        why: rec.why,
+        tags: rec.tags,
+        wiki_target: page_id.clone(),
+        origin: rec.origin,
+        candidate: rec.state == "candidate",
+        source_agent: rec.source_agent,
+        source_session: rec.source_session,
+        expected_sha256: rec.sha256,
+        force: true,
+        dry_run: false,
+    })
+    match m_out {
+        .Saved { new_sha256, .. } => PromoteMemoryResult {
+            ok: true, memory_id: rec.id, wiki_path: w_path, wiki_page_id: page_id,
+            wiki_sha256: w_sha, memory_sha256: new_sha256, pointer_text, dry_run: false,
+        },
+        .Conflict { message, .. } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory CAS conflict: ${message}"),
+        .Invalid { errors } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory invalid: ${std.text.join(errors, "; ")}"),
+        .SimilarExists { message, .. } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory rejected: ${message}"),
+        .IoError { message } => promote_err(rec.id, w_path, false, "wiki written (${w_path}) but memory io error: ${message}"),
+    }
+}
+
+pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    let mem_resp = search_memories(root, req.query, MemorySearchOptions {
+        project: req.project.clone(),
+        agent: req.agent.clone(),
+        include_candidates: req.include_candidates,
+        top: req.top_memories,
+    }, IndexOptions {})
+    let wiki_resp = sync_and_search(root, req.query, SearchOptions {
+        top: req.top_wiki,
+        active_only: req.active_only_wiki,
+    }, IndexOptions {})
+
+    let budget = if req.budget_bytes == 0 { 8192 } else { req.budget_bytes }
+    let used: u64 = 0
+    let truncated = false
+    let kept_mems: Vec<MemorySearchHit> = []
+    for m in mem_resp.results {
+        let est = m.id.len() + m.scope.len() + m.kind.len() + m.text.len() + m.why.len() + 32
+        if used + est > budget && kept_mems.len() > 0 {
+            truncated = true
+            break
+        }
+        used += est
+        kept_mems.push(m.clone())
+    }
+    let kept_wiki: Vec<SearchHit> = []
+    for w in wiki_resp.results {
+        let est = w.id.len() + w.path.len() + w.title.len() + w.snippet.len() + 32
+        if used + est > budget {
+            truncated = true
+            break
+        }
+        used += est
+        kept_wiki.push(w.clone())
+    }
+    RecallResponse {
+        query: req.query.clone(),
+        budget_bytes: budget,
+        used_bytes: used,
+        truncated,
+        memories: kept_mems,
+        wiki_hits: kept_wiki,
+    }
+}
+
+priv fn load_wiki_status_by_id(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for rel in list_domain_md_rel(root) {
+        if has_symlink_component(root, rel) { continue }
+        let txt = try { std.sys.Fs.read_text(join_rel(root, rel))? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let .Some(fm) = parse_frontmatter(txt).fm else { continue }
+        let pid = fm.get_str("id") ?? file_stem_md(rel)
+        let st = fm.get_str("status") ?? ""
+        if pid.len() > 0 && !out.contains(pid) { out.insert(pid, st) }
+    }
+    out
+}
+
+/// Append deterministic L1 memory hygiene findings to `actions`.
+pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
+    let mems = load_all_memories(root)
+    if mems.len() == 0 { return }
+    let wiki_status = load_wiki_status_by_id(root)
+    for i in 0..mems.len() {
+        let m = mems[i]
+        if m.state != "active" && m.state != "candidate" { continue }
+        if m.kind == "wiki_pointer" {
+            match wiki_status.lookup(m.wiki_target) {
+                .None => actions.push(ActionItem {
+                    severity: "high", category: "broken_memory_pointer", path: m.rel_path.clone(),
+                    message: "wiki_pointer target '${m.wiki_target}' does not exist",
+                }),
+                .Some(wst) => {
+                    if wst == "superseded" {
+                        actions.push(ActionItem {
+                            severity: "medium", category: "stale_memory_pointer", path: m.rel_path.clone(),
+                            message: "wiki_pointer target '${m.wiki_target}' is superseded",
+                        })
+                    }
+                },
+            }
+        } else if m.state == "active" && m.text.len() > PROMOTE_WARN_BYTES {
+            actions.push(ActionItem {
+                severity: "low", category: "memory_promote_candidate", path: m.rel_path.clone(),
+                message: "active memory length ${m.text.len()}B exceeds promote hint ${PROMOTE_WARN_BYTES}B",
+            })
+        }
+        if m.state == "active" && (m.kind == "fact" || m.kind == "episode") {
+            if validate_iso_date(m.observed_at) is .Some(od) {
+                let age = as_of_days - od.to_epoch_days()
+                if age > stale_days {
+                    actions.push(ActionItem {
+                        severity: "low", category: "stale_memory", path: m.rel_path.clone(),
+                        message: "active ${m.kind} observed_at=${m.observed_at} (age=${age}d > ${stale_days}d)",
+                    })
+                }
+            }
+        }
+        for j in (i + 1)..mems.len() {
+            let other = mems[j]
+            if other.state != "active" && other.state != "candidate" { continue }
+            if m.scope != other.scope || m.kind != other.kind { continue }
+            let (jacc, cont, min_len) = token_overlap_metrics(m.text, other.text)
+            if min_len >= 3 && (jacc >= 0.50 || cont >= 0.75) {
+                actions.push(ActionItem {
+                    severity: "low", category: "duplicate_memory", path: m.rel_path.clone(),
+                    message: "near-duplicate memory '${other.id}' in ${m.scope}/${m.kind}",
+                })
+            }
+        }
+    }
+}

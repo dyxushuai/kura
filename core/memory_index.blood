@@ -1,0 +1,429 @@
+/// Dedicated bsqlite FTS5 index, scoped retrieval with abstention, and similarity checks for L1 memories.
+namespace kura_core
+
+pub const MEMORY_INDEX_SCHEMA_VERSION: str = "1"
+
+pub struct MemorySearchOptions {
+    pub project: str = "",
+    pub agent: str = "",
+    pub kind: str = "",
+    pub include_candidates: bool = false,
+    pub include_archived: bool = false,
+    pub all_scopes: bool = false,
+    pub top: u64 = 8,
+    pub min_score: f64 = 0.5,
+}
+
+@derive(std.Json)
+pub struct MemorySearchHit {
+    pub id: str,
+    pub path: str,
+    pub scope: str,
+    pub kind: str,
+    pub state: str,
+    pub observed_at: str,
+    pub updated: str,
+    pub wiki_target: str,
+    pub score: f64,
+    pub text: str,
+    pub why: str,
+}
+
+@derive(std.Json)
+pub struct MemorySearchResponse {
+    pub query: str,
+    pub index: IndexSyncStats,
+    pub results: Vec<MemorySearchHit>,
+}
+
+priv fn mem_token_set(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for t in tokenize(text) {
+        if is_high_signal_token(t) { out.insert(t.clone()) }
+    }
+    out
+}
+
+pub fn token_overlap_metrics(a: str, b: str) -> (f64, f64, u64) {
+    let sa = mem_token_set(a)
+    let sb = mem_token_set(b)
+    if sa.len() == 0 || sb.len() == 0 { return (0.0, 0.0, 0) }
+    let inter: u64 = 0
+    for tok in sa.items_view() {
+        if sb.contains(tok) { inter += 1 }
+    }
+    let union = sa.len() + sb.len() - inter
+    let min_len = std.num.min(sa.len(), sb.len())
+    let jaccard = if union > 0 { inter.to_f64() / union.to_f64() } else { 0.0 }
+    let containment = if min_len > 0 { inter.to_f64() / min_len.to_f64() } else { 0.0 }
+    (jaccard, containment, min_len)
+}
+
+pub struct SimilarQuery {
+    pub scope: str,
+    pub kind: str,
+    pub text: str,
+    pub exclude_id: str = "",
+}
+
+pub fn find_similar_memories(root: str, q: SimilarQuery) -> Vec<SimilarCandidate> needs { std.sys.Fs } {
+    let out: Vec<SimilarCandidate> = []
+    for rec in load_all_memories(root) {
+        if rec.id == q.exclude_id { continue }
+        if rec.scope != q.scope || rec.kind != q.kind { continue }
+        if rec.state != "active" && rec.state != "candidate" { continue }
+        let (jacc, cont, min_len) = token_overlap_metrics(q.text, rec.text)
+        if min_len >= 3 && (jacc >= 0.50 || cont >= 0.75) {
+            out.push(SimilarCandidate {
+                id: rec.id, path: rec.rel_path, scope: rec.scope, kind: rec.kind,
+                state: rec.state, jaccard: jacc, containment: cont, text: rec.text,
+            })
+        }
+    }
+    out
+}
+
+priv fn init_mem_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mem_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT, mem_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, inode INTEGER NOT NULL, size_bytes INTEGER NOT NULL, tok_count INTEGER NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, origin TEXT NOT NULL, observed_at TEXT NOT NULL, updated TEXT NOT NULL, tags_json TEXT NOT NULL, why TEXT NOT NULL, wiki_target TEXT NOT NULL, text_body TEXT NOT NULL, tags_toks TEXT NOT NULL, why_toks TEXT NOT NULL, text_toks TEXT NOT NULL)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(tags_toks, why_toks, text_toks, content='memories', content_rowid='id')")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, tags_toks, why_toks, text_toks) VALUES (new.id, new.tags_toks, new.why_toks, new.text_toks); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS mem_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, tags_toks, why_toks, text_toks) VALUES ('delete', old.id, old.tags_toks, old.why_toks, old.text_toks); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS mem_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, tags_toks, why_toks, text_toks) VALUES ('delete', old.id, old.tags_toks, old.why_toks, old.text_toks); INSERT INTO memories_fts(rowid, tags_toks, why_toks, text_toks) VALUES (new.id, new.tags_toks, new.why_toks, new.text_toks); END")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS mem_term_df (term TEXT PRIMARY KEY, df INTEGER NOT NULL)")?
+}
+
+priv fn reset_mem_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let tx_res = try {
+        let _ = db.exec("DROP TRIGGER IF EXISTS mem_ai")?
+        let _ = db.exec("DROP TRIGGER IF EXISTS mem_ad")?
+        let _ = db.exec("DROP TRIGGER IF EXISTS mem_au")?
+        let _ = db.exec("DROP TABLE IF EXISTS memories_fts")?
+        let _ = db.exec("DROP TABLE IF EXISTS mem_term_df")?
+        let _ = db.exec("DROP TABLE IF EXISTS memories")?
+        let _ = db.exec("DROP TABLE IF EXISTS mem_meta")?
+        init_mem_schema(mut db)?
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(MEMORY_INDEX_SCHEMA_VERSION)]
+        let _ = db.exec_params("INSERT OR REPLACE INTO mem_meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
+        let _ = db.exec("COMMIT")?
+    }
+    if tx_res is .Err(e) {
+        match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+    }
+}
+
+priv fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str, opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    init_mem_schema(mut db)?
+    let cur_ver = ""
+    let vr = db.query("SELECT value FROM mem_meta WHERE key = 'schema_version'")?
+    if vr.len() > 0 { cur_ver = cell_str(vr.rows[0], 0) }
+    if opts.rebuild || cur_ver != MEMORY_INDEX_SCHEMA_VERSION {
+        reset_mem_schema_tx(mut db)?
+    }
+    let files = list_memory_files_rel(root)
+    let live_paths: Set<str> = Set.new()
+    for rel in files { live_paths.insert(rel.clone()) }
+
+    let existing = db.query("SELECT mem_id, path, mtime_ns, ctime_ns, inode, size_bytes FROM memories")?
+    let sig_map: Map<str, (str, i64, i64, i64, i64)> = Map.new()
+    let to_del: Vec<str> = []
+    for r in existing.rows {
+        let p = cell_str(r, 1)
+        if !live_paths.contains(p) {
+            to_del.push(p)
+        } else {
+            sig_map.insert(p, (cell_str(r, 0), cell_i64(r, 2), cell_i64(r, 3), cell_i64(r, 4), cell_i64(r, 5)))
+        }
+    }
+
+    let indexed: u64 = 0
+    let skipped: u64 = 0
+    let dirty = to_del.len() > 0
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let tx_res = try {
+        for dp in to_del {
+            let pp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(dp)]
+            let _ = db.exec_params("DELETE FROM memories WHERE path = ?", pp.view_of())?
+        }
+        for rel in files {
+            let abs = join_rel(root, rel)
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(st) = st_opt else { continue }
+            let m_ns = st.modified.ns
+            let c_ns = st.changed.ns
+            let ino = st.inode.to_i64()
+            let sz = st.len.to_i64()
+            if sig_map.lookup(rel) is .Some((_, om, oc, oi, osz)) {
+                if om == m_ns && oc == c_ns && oi == ino && osz == sz {
+                    skipped += 1
+                    continue
+                }
+            }
+            let raw = try { std.sys.Fs.read(abs)? } catch { std.sys.IoError { .. } => continue }
+            let .Ok(txt) = (try std.text.from_utf8_slice(raw.view_of())) else { continue }
+            let .Ok(rec) = parse_memory_markdown(rel, txt, sha256_hex(raw.view_of())) else { continue }
+            let tags_joined = std.text.join(rec.tags, " ")
+            let tags_toks = tokenize(tags_joined)
+            let why_toks = tokenize(rec.why)
+            let text_toks = tokenize(rec.text)
+            let tok_count = (tags_toks.len() + why_toks.len() + text_toks.len()).to_i64()
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(rec.id),
+                bsqlite.OwnedVal.text(rel),
+                bsqlite.OwnedVal.Int(m_ns),
+                bsqlite.OwnedVal.Int(c_ns),
+                bsqlite.OwnedVal.Int(ino),
+                bsqlite.OwnedVal.Int(sz),
+                bsqlite.OwnedVal.Int(tok_count),
+                bsqlite.OwnedVal.text(rec.scope),
+                bsqlite.OwnedVal.text(rec.kind),
+                bsqlite.OwnedVal.text(rec.state),
+                bsqlite.OwnedVal.text(rec.origin),
+                bsqlite.OwnedVal.text(rec.observed_at),
+                bsqlite.OwnedVal.text(rec.updated),
+                bsqlite.OwnedVal.text(std.json.encode(rec.tags)),
+                bsqlite.OwnedVal.text(rec.why),
+                bsqlite.OwnedVal.text(rec.wiki_target),
+                bsqlite.OwnedVal.text(rec.text),
+                bsqlite.OwnedVal.text(std.text.join(tags_toks, " ")),
+                bsqlite.OwnedVal.text(std.text.join(why_toks, " ")),
+                bsqlite.OwnedVal.text(std.text.join(text_toks, " ")),
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO memories(mem_id, path, mtime_ns, ctime_ns, inode, size_bytes, tok_count, scope, kind, state, origin, observed_at, updated, tags_json, why, wiki_target, text_body, tags_toks, why_toks, text_toks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+            indexed += 1
+            dirty = true
+        }
+        if dirty {
+            let _ = db.exec("DELETE FROM mem_term_df")?
+            let df_counts: Map<str, u64> = Map.new()
+            let all_tok_rows = db.query("SELECT tags_toks, why_toks, text_toks FROM memories")?
+            for tr in all_tok_rows.rows {
+                let seen_doc: Set<str> = Set.new()
+                for col in 0..3u64 {
+                    for tok in split_spaces(cell_str(tr, col)) {
+                        if seen_doc.insert(tok.clone()) {
+                            let prev = df_counts.lookup(tok) ?? 0
+                            df_counts.insert(tok.clone(), prev + 1)
+                        }
+                    }
+                }
+            }
+            for k in df_counts.keys_view() {
+                let cnt = (df_counts.lookup(k) ?? 0).to_i64()
+                let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.Int(cnt)]
+                let _ = db.exec_params("INSERT INTO mem_term_df(term, df) VALUES (?, ?)", dp.view_of())?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+    }
+    if tx_res is .Err(e) {
+        match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+    }
+    let optimized = false
+    if mode == "disk" && (opts.optimize || opts.rebuild) {
+        let opt_res = try {
+            let _ = db.exec("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")?
+            let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            true
+        }
+        optimized = opt_res is .Ok(true)
+    }
+    IndexSyncStats {
+        mode: mode.clone(), db_path: db_path.clone(), total: files.len(), indexed, skipped,
+        deleted: to_del.len(), optimized, db_bytes: if mode == "disk" { db_file_size(db_path) } else { 0 },
+    }
+}
+
+priv fn mem_kind_boost(kind: str) -> f64 {
+    match kind {
+        "rule" => 1.15,
+        "preference" => 1.10,
+        "wiki_pointer" => 1.05,
+        "procedure" => 1.05,
+        _ => 1.0,
+    }
+}
+
+priv fn mem_scope_allowed(scope: str, opts: MemorySearchOptions, norm_proj: str) -> bool {
+    if opts.all_scopes { return true }
+    if scope == "global" { return true }
+    if norm_proj.len() > 0 && scope == "project:${norm_proj}" { return true }
+    if opts.agent.trim().len() > 0 && scope == "agent:${opts.agent.trim()}" { return true }
+    false
+}
+
+priv fn mem_state_allowed(state: str, opts: MemorySearchOptions) -> bool {
+    if state == "active" { return true }
+    if state == "candidate" { return opts.include_candidates }
+    if state == "archived" || state == "superseded" { return opts.include_archived }
+    false
+}
+
+priv fn query_mem_db(mut db: bsqlite.Database, query: str, opts: MemorySearchOptions, as_of_days: i64) -> Vec<MemorySearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if query.trim().len() == 0 { return [] }
+    let norm_proj = ""
+    if opts.project.trim().len() > 0 {
+        let .Ok(pk) = normalize_project_key(opts.project) else { return [] }
+        norm_proj = pk
+    }
+    let cnt_rows = db.query("SELECT tok_count FROM memories")?
+    let n_docs = cnt_rows.len()
+    if n_docs == 0 { return [] }
+    let sum_toks: u64 = 0
+    for r in cnt_rows.rows { sum_toks += cell_i64(r, 0).to_u64() }
+    let avgdl = if n_docs > 0 { sum_toks.to_f64() / n_docs.to_f64() } else { 1.0 }
+
+    let q_toks = tokenize(query)
+    if q_toks.len() == 0 { return [] }
+    let seen_q: Set<str> = Set.new()
+    let uniq_q: Vec<str> = []
+    for t in q_toks {
+        if !seen_q.contains(t) { seen_q.insert(t.clone()); uniq_q.push(t.clone()) }
+    }
+    let cands: Set<str> = Set.new()
+    for t in uniq_q {
+        let mp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fts_quote_term(t))]
+        let rs = db.query_params("SELECT m.mem_id FROM memories m JOIN memories_fts f ON m.id = f.rowid WHERE memories_fts MATCH ?", mp.view_of())?
+        for r in rs.rows { cands.insert(cell_str(r, 0)) }
+    }
+    if cands.len() == 0 { return [] }
+
+    let df_map: Map<str, u64> = Map.new()
+    for t in uniq_q {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(t)]
+        let dr = db.query_params("SELECT df FROM mem_term_df WHERE term = ?", p.view_of())?
+        if dr.len() > 0 { df_map.insert(t.clone(), cell_i64(dr.rows[0], 0).to_u64()) }
+    }
+
+    let req_hits: u64 = if uniq_q.len() >= 2 { (uniq_q.len() + 1) / 2 } else { 1 }
+    let hits: Vec<MemorySearchHit> = []
+    for cid in cands.items_view() {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(cid)]
+        let dr = db.query_params("SELECT mem_id, path, scope, kind, state, observed_at, updated, why, wiki_target, text_body, tags_toks, why_toks, text_toks, tok_count FROM memories WHERE mem_id = ?", p.view_of())?
+        if dr.len() == 0 { continue }
+        let r = dr.rows[0]
+        let scope = cell_str(r, 2)
+        let kind = cell_str(r, 3)
+        let state = cell_str(r, 4)
+        if !mem_scope_allowed(scope, opts, norm_proj) { continue }
+        if !mem_state_allowed(state, opts) { continue }
+        if opts.kind.trim().len() > 0 && kind != ascii_lower(opts.kind.trim()) { continue }
+
+        let tag_tf = count_tf(split_spaces(cell_str(r, 10)))
+        let why_tf = count_tf(split_spaces(cell_str(r, 11)))
+        let txt_tf = count_tf(split_spaces(cell_str(r, 12)))
+        let dl = cell_i64(r, 13).to_f64()
+        let norm_dl = 1.0 - 0.75 + 0.75 * (if avgdl > 0.0 { dl / avgdl } else { 1.0 })
+        let matched: u64 = 0
+        let raw_score = 0.0
+        for t in uniq_q {
+            let tf_w = (tag_tf.lookup(t) ?? 0).to_f64() * 3.0 + (why_tf.lookup(t) ?? 0).to_f64() * 1.2 + (txt_tf.lookup(t) ?? 0).to_f64() * 1.5
+            if tf_w <= 0.0 { continue }
+            matched += 1
+            let idf = lucene_idf(n_docs, df_map.lookup(t) ?? 0)
+            let bm = ((tf_w * 2.2) / (tf_w + 1.2 * norm_dl)) + 0.5
+            raw_score += idf * bm
+        }
+        if matched < req_hits { continue }
+        let st_w = if state == "active" { 1.0 } else if state == "candidate" { 0.75 } else { 0.4 }
+        let decay: f64 = 1.0
+        let obs_s = cell_str(r, 5)
+        if (kind == "fact" || kind == "episode") {
+            if validate_iso_date(obs_s) is .Some(od) {
+                if as_of_days - od.to_epoch_days() > 90i64 { decay = 0.85 }
+            }
+        }
+        let final_score = raw_score * st_w * mem_kind_boost(kind) * decay
+        if final_score < opts.min_score { continue }
+        hits.push(MemorySearchHit {
+            id: cell_str(r, 0), path: cell_str(r, 1), scope, kind, state,
+            observed_at: obs_s, updated: cell_str(r, 6), wiki_target: cell_str(r, 8),
+            score: final_score, text: cell_str(r, 9), why: cell_str(r, 7),
+        })
+    }
+    hits.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less }
+        else if a.score < b.score { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    if opts.top > 0 && hits.len() > opts.top {
+        return hits.slice(0, opts.top)
+    }
+    hits
+}
+
+pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } {
+    if !opts.in_memory {
+        if ensure_real_dir(root, ".cache") is .Ok(_) {
+            let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
+            if !has_symlink_component(root, ".cache/kura-memory.sqlite") {
+                match (try { bsqlite.Database.open_rw(db_path)? }) {
+                    .Ok(db) => {
+                        db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+                        let sr = try {
+                            let _ = db.exec("PRAGMA journal_mode=WAL")?
+                            sync_mem_db(mut db, root, "disk", db_path, opts)?
+                        }
+                        bsqlite.Database.close(move db)
+                        if sr is .Ok(stats) { return stats }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    match (try { bsqlite.Database.open_memory_rw()? }) {
+        .Ok(mdb) => {
+            let sr = try { sync_mem_db(mut mdb, root, "memory", ":memory:", opts)? }
+            bsqlite.Database.close(move mdb)
+            match sr {
+                .Ok(stats) => stats,
+                .Err(e) => IndexSyncStats { mode: "error", db_path: ":memory:", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "${std.text.show(e)}" },
+            }
+        },
+        .Err(e) => IndexSyncStats { mode: "error", db_path: ":memory:", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "${std.text.show(e)}" },
+    }
+}
+
+pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opts: IndexOptions) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    let as_of_days = today_utc_date().to_epoch_days()
+    if !idx_opts.in_memory {
+        if ensure_real_dir(root, ".cache") is .Ok(_) {
+            let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
+            if !has_symlink_component(root, ".cache/kura-memory.sqlite") {
+                match (try { bsqlite.Database.open_rw(db_path)? }) {
+                    .Ok(db) => {
+                        db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+                        let run_res = try {
+                            let _ = db.exec("PRAGMA journal_mode=WAL")?
+                            let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
+                            let hs = query_mem_db(mut db, query, opts, as_of_days)?
+                            (st, hs)
+                        }
+                        bsqlite.Database.close(move db)
+                        if run_res is .Ok((stats, hits)) {
+                            return MemorySearchResponse { query: query.clone(), index: stats, results: hits }
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    match (try { bsqlite.Database.open_memory_rw()? }) {
+        .Ok(mdb) => {
+            let run_res = try {
+                let st = sync_mem_db(mut mdb, root, "memory", ":memory:", idx_opts)?
+                let hs = query_mem_db(mut mdb, query, opts, as_of_days)?
+                (st, hs)
+            }
+            bsqlite.Database.close(move mdb)
+            match run_res {
+                .Ok((stats, hits)) => MemorySearchResponse { query: query.clone(), index: stats, results: hits },
+                .Err(e) => MemorySearchResponse { query: query.clone(), index: IndexSyncStats { mode: "error", db_path: ":memory:", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "${std.text.show(e)}" }, results: [] },
+            }
+        },
+        .Err(e) => MemorySearchResponse { query: query.clone(), index: IndexSyncStats { mode: "error", db_path: ":memory:", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "${std.text.show(e)}" }, results: [] },
+    }
+}

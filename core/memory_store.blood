@@ -1,0 +1,407 @@
+/// Per-file L1 memory store under memories/ with CAS, secret scanning, and dedup guard.
+namespace kura_core
+
+@derive(std.Json)
+pub struct SimilarCandidate {
+    pub id: str,
+    pub path: str,
+    pub scope: str,
+    pub kind: str,
+    pub state: str,
+    pub jaccard: f64,
+    pub containment: f64,
+    pub text: str,
+}
+
+pub struct MemoryListOptions {
+    pub scope: str = "",
+    pub project: str = "",
+    pub agent: str = "",
+    pub kind: str = "",
+    pub state: str = "",
+    pub include_inactive: bool = false,
+}
+
+@derive(std.Json)
+pub struct MemoryListResult {
+    pub ok: bool,
+    pub memories: Vec<MemoryRecord>,
+    pub err: str = "",
+}
+
+@derive(std.Json)
+pub struct ReadMemoryResult {
+    pub ok: bool,
+    pub memory: Option<MemoryRecord>,
+    pub raw: str = "",
+    pub sha256: str = "",
+    pub err: str = "",
+}
+
+pub struct SaveMemoryRequest {
+    pub id: str = "",
+    pub scope: str = "global",
+    pub kind: str = "fact",
+    pub text: str,
+    pub why: str = "",
+    pub tags: Vec<str> = [],
+    pub wiki_target: str = "",
+    pub origin: str = "agent",
+    pub candidate: bool = false,
+    pub source_agent: str = "",
+    pub source_session: str = "",
+    pub expected_sha256: str = "",
+    pub force: bool = false,
+    pub dry_run: bool = false,
+}
+
+pub enum SaveMemoryOutcome {
+    Saved { id: str, path: str, old_sha256: str, new_sha256: str, created: bool, diff: str },
+    SimilarExists { candidates: Vec<SimilarCandidate>, message: str },
+    Conflict { id: str, expected_sha256: str, current_sha256: str, diff: str, message: str },
+    Invalid { errors: Vec<str> },
+    IoError { message: str },
+}
+
+@derive(std.Json)
+pub struct ForgetMemoryResult {
+    pub ok: bool,
+    pub id: str,
+    pub path: str,
+    pub old_sha256: str,
+    pub new_sha256: str,
+    pub err: str = "",
+}
+
+priv fn list_memory_files_rel(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !fs_exists(join_rel(root, "memories")) { return out }
+    let all: Vec<str> = []
+    walk_files_rel(root, "memories", mut all)
+    for rel in all {
+        if path_leaf(rel).starts_with(".") { continue }
+        if !rel.ends_with(".md") { continue }
+        if has_symlink_component(root, rel) { continue }
+        out.push(rel.clone())
+    }
+    out.sort()
+    out
+}
+
+pub fn load_all_memories(root: str) -> Vec<MemoryRecord> needs { std.sys.Fs } {
+    let out: Vec<MemoryRecord> = []
+    for rel in list_memory_files_rel(root) {
+        if !is_regular_file_nofollow(root, rel) { continue }
+        let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue }
+        let .Ok(txt) = (try std.text.from_utf8_slice(raw.view_of())) else { continue }
+        let sha = sha256_hex(raw.view_of())
+        if parse_memory_markdown(rel, txt, sha) is .Ok(rec) {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+pub fn find_memory_by_id(root: str, mem_id: str) -> Option<(MemoryRecord, str)> needs { std.sys.Fs } {
+    let wanted = mem_id.trim()
+    if !is_valid_mem_id(wanted) { return .None }
+    for rel in list_memory_files_rel(root) {
+        if file_stem_md(rel) != wanted { continue }
+        if !is_regular_file_nofollow(root, rel) { return .None }
+        let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => return .None }
+        let .Ok(txt) = (try std.text.from_utf8_slice(raw.view_of())) else { return .None }
+        let sha = sha256_hex(raw.view_of())
+        match parse_memory_markdown(rel, txt, sha) {
+            .Ok(rec) => return .Some((rec, txt)),
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+pub fn read_memory(root: str, mem_id: str) -> ReadMemoryResult needs { std.sys.Fs } {
+    match find_memory_by_id(root, mem_id) {
+        .Some((rec, raw)) => {
+            let sha = rec.sha256.clone()
+            ReadMemoryResult { ok: true, memory: .Some(rec), raw, sha256: sha }
+        },
+        .None => ReadMemoryResult { ok: false, memory: .None, err: "memory not found: ${mem_id}" },
+    }
+}
+
+pub fn list_memories(root: str, opts: MemoryListOptions) -> MemoryListResult needs { std.sys.Fs } {
+    let filter_scope = ""
+    if opts.scope.trim().len() > 0 {
+        match parse_scope(opts.scope) {
+            .Ok(s) => filter_scope = scope_format(s),
+            .Err(e) => return MemoryListResult { ok: false, memories: [], err: e },
+        }
+    }
+    let filter_proj = ""
+    if opts.project.trim().len() > 0 {
+        match normalize_project_key(opts.project) {
+            .Ok(k) => filter_proj = "project:${k}",
+            .Err(e) => return MemoryListResult { ok: false, memories: [], err: e },
+        }
+    }
+    let filter_agent = ""
+    if opts.agent.trim().len() > 0 {
+        filter_agent = "agent:${opts.agent.trim()}"
+    }
+    let filter_kind = ""
+    if opts.kind.trim().len() > 0 {
+        match parse_memory_kind(opts.kind) {
+            .Ok(k) => filter_kind = memory_kind_str(k),
+            .Err(e) => return MemoryListResult { ok: false, memories: [], err: e },
+        }
+    }
+    let filter_state = ""
+    if opts.state.trim().len() > 0 {
+        match parse_memory_state(opts.state) {
+            .Ok(st) => filter_state = memory_state_str(st),
+            .Err(e) => return MemoryListResult { ok: false, memories: [], err: e },
+        }
+    }
+    let out: Vec<MemoryRecord> = []
+    for rec in load_all_memories(root) {
+        if filter_scope.len() > 0 && rec.scope != filter_scope { continue }
+        if filter_proj.len() > 0 && rec.scope != "global" && rec.scope != filter_proj { continue }
+        if filter_agent.len() > 0 && rec.scope != "global" && rec.scope != filter_agent && (filter_proj.len() == 0 || rec.scope != filter_proj) { continue }
+        if filter_kind.len() > 0 && rec.kind != filter_kind { continue }
+        if filter_state.len() > 0 {
+            if rec.state != filter_state { continue }
+        } else if !opts.include_inactive && rec.state != "active" {
+            continue
+        }
+        out.push(rec.clone())
+    }
+    MemoryListResult { ok: true, memories: out }
+}
+
+priv fn mint_memory_id(root: str, scope: Scope, kind: MemoryKind, text: str) -> str needs { std.sys.Fs } {
+    let scope_str = scope_format(scope)
+    let kind_str = memory_kind_str(kind)
+    let base_hex = sha256_hex("${scope_str}\n${kind_str}\n${text.trim()}")
+    let candidate = "m_${base_hex[0..12]}"
+    if find_memory_by_id(root, candidate) is .None { return candidate }
+    for n in 2..1000u64 {
+        let alt_hex = sha256_hex("${scope_str}\n${kind_str}\n${text.trim()}\n#${n}")
+        let alt = "m_${alt_hex[0..12]}"
+        if find_memory_by_id(root, alt) is .None { return alt }
+    }
+    "m_${base_hex[0..16]}"
+}
+
+priv fn normalize_tags(raw_tags: Vec<str>) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for t in raw_tags {
+        let ct = ascii_lower(t.trim())
+        if ct.len() == 0 { continue }
+        if !is_valid_tag(ct) { return .Err("invalid tag '${t}' (expected [a-z0-9-]+)") }
+        if !seen.contains(ct) {
+            seen.insert(ct.clone())
+            out.push(ct)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn validate_memory_payload(root: str, kind_val: MemoryKind, text: str, why: str, wiki_target: str) -> Vec<str> needs { std.sys.Fs } {
+    let errs: Vec<str> = []
+    let body = text.trim()
+    if body.len() == 0 { errs.push("memory text cannot be empty") }
+    let cap = if kind_val == .WikiPointer { MAX_POINTER_BYTES } else { MAX_MEMORY_BYTES }
+    if body.len() > cap {
+        errs.push("memory text exceeds ${cap}-byte limit (${body.len()} bytes)")
+    }
+    for sk in scan_secrets_in_text(body) {
+        errs.push("potential secret detected in memory text (${sk})")
+    }
+    for sk in scan_secrets_in_text(why) {
+        errs.push("potential secret detected in memory why (${sk})")
+    }
+    if kind_val == .WikiPointer {
+        let wt = wiki_target.trim()
+        if !is_valid_page_id(wt) {
+            errs.push("wiki_pointer requires valid kebab-case wiki_target")
+        } else if resolve_page_rel(root, wt) is .None {
+            errs.push("wiki_pointer target page does not exist: ${wt}")
+        }
+    } else if wiki_target.trim().len() > 0 && !is_valid_page_id(wiki_target.trim()) {
+        errs.push("invalid wiki_target '${wiki_target}'")
+    }
+    errs
+}
+
+priv fn write_memory_file_atomic(root: str, rel: str, md: str) -> Result<(), str> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) { return .Err("memory path contains a symlink: ${rel}") }
+    let abs = join_rel(root, rel)
+    let parent = path_parent_rel(abs)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to create memory directory"),
+    }
+    try { std.sys.Fs.write_atomic(abs, md)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write memory file"),
+    }
+    .Ok(())
+}
+
+priv fn save_memory_inner(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let scope_val = match parse_scope(req.scope) {
+        .Ok(s) => s,
+        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
+    }
+    let kind_val = match parse_memory_kind(req.kind) {
+        .Ok(k) => k,
+        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
+    }
+    let tags = match normalize_tags(req.tags) {
+        .Ok(ts) => ts,
+        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
+    }
+    let origin = ascii_lower(req.origin.trim())
+    if origin != "agent" && origin != "inferred" {
+        return SaveMemoryOutcome.Invalid { errors: ["invalid origin '${req.origin}'"] }
+    }
+    let errs = validate_memory_payload(root, kind_val, req.text, req.why, req.wiki_target)
+    if errs.len() > 0 { return SaveMemoryOutcome.Invalid { errors: errs } }
+
+    let scope_str = scope_format(scope_val)
+    let kind_str = memory_kind_str(kind_val)
+    let today = today_utc_date().format()
+    let target_state = if req.candidate { MemoryState.Candidate } else { MemoryState.Active }
+    let req_id = req.id.trim()
+    let is_create = req_id.len() == 0
+
+    let old_sha = ""
+    let old_text = ""
+    let final_id = req_id.clone()
+    let final_rel = ""
+    let obs_at = today.clone()
+    let sup_by = ""
+    if is_create {
+        if !req.force {
+            let sims = find_similar_memories(root, SimilarQuery { scope: scope_str.clone(), kind: kind_str.clone(), text: req.text.clone() })
+            if sims.len() > 0 {
+                return SaveMemoryOutcome.SimilarExists {
+                    candidates: sims,
+                    message: "similar memory already exists in ${scope_str}/${kind_str}; update existing id or pass force=true",
+                }
+            }
+        }
+        final_id = mint_memory_id(root, scope_val, kind_val, req.text)
+        final_rel = join_rel(scope_bucket_rel(scope_val), "${final_id}.md")
+    } else {
+        if !is_valid_mem_id(req_id) {
+            return SaveMemoryOutcome.Invalid { errors: ["invalid memory id '${req_id}'"] }
+        }
+        let .Some((existing, existing_raw)) = find_memory_by_id(root, req_id) else {
+            return SaveMemoryOutcome.Invalid { errors: ["memory not found: ${req_id}"] }
+        }
+        if existing.scope != scope_str {
+            return SaveMemoryOutcome.Invalid { errors: ["cannot change memory scope from '${existing.scope}' to '${scope_str}'; forget and recreate instead"] }
+        }
+        let exp = req.expected_sha256.trim()
+        if exp.len() > 0 && exp != existing.sha256 {
+            let cdiff = diff.format_unified(existing_raw, req.text.trim(), "disk", "incoming", 3).to_str() ?? ""
+            return SaveMemoryOutcome.Conflict {
+                id: req_id, expected_sha256: exp, current_sha256: existing.sha256,
+                diff: cdiff, message: "CAS hash mismatch; memory changed concurrently",
+            }
+        }
+        let .Ok(from_st) = parse_memory_state(existing.state) else {
+            return SaveMemoryOutcome.Invalid { errors: ["corrupt existing state '${existing.state}'"] }
+        }
+        if !can_transition_memory_state(from_st, target_state) {
+            return SaveMemoryOutcome.Invalid { errors: ["invalid state transition '${existing.state}' -> '${memory_state_str(target_state)}'"] }
+        }
+        old_sha = existing.sha256.clone()
+        old_text = existing_raw
+        final_rel = existing.rel_path.clone()
+        obs_at = existing.observed_at.clone()
+        sup_by = existing.superseded_by.clone()
+    }
+
+    let rec = MemoryRecord {
+        id: final_id.clone(),
+        scope: scope_str,
+        kind: kind_str,
+        state: memory_state_str(target_state),
+        origin,
+        observed_at: obs_at,
+        updated: today,
+        tags,
+        why: req.why.trim(),
+        wiki_target: req.wiki_target.trim(),
+        superseded_by: sup_by,
+        source_agent: req.source_agent.trim(),
+        source_session: req.source_session.trim(),
+        text: req.text.trim(),
+        rel_path: final_rel.clone(),
+        sha256: "",
+    }
+    let md = render_memory_markdown(rec)
+    let new_sha = sha256_hex(md)
+    let udiff = diff.format_unified(old_text, md, "disk", "incoming", 3).to_str() ?? ""
+    if !req.dry_run {
+        match write_memory_file_atomic(root, final_rel, md) {
+            .Ok(_) => (),
+            .Err(msg) => return SaveMemoryOutcome.IoError { message: msg },
+        }
+    }
+    SaveMemoryOutcome.Saved { id: final_id, path: final_rel, old_sha256: old_sha, new_sha256: new_sha, created: is_create, diff: udiff }
+}
+
+pub fn save_memory(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if req.dry_run { return save_memory_inner(root, req) }
+    let fd = match open_named_lock(root, "kura-memory.lock") {
+        .Ok(f) => f,
+        .Err(msg) => return SaveMemoryOutcome.IoError { message: msg },
+    }
+    let out = save_memory_inner(root, req)
+    let _ = close_lock_fd(move fd)
+    out
+}
+
+pub fn forget_memory(root: str, mem_id: str, expected_sha256: str) -> ForgetMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+    let fd = match open_named_lock(root, "kura-memory.lock") {
+        .Ok(f) => f,
+        .Err(msg) => return ForgetMemoryResult { ok: false, id: mem_id.clone(), path: "", old_sha256: "", new_sha256: "", err: msg },
+    }
+    let res = forget_memory_inner(root, mem_id, expected_sha256)
+    let _ = close_lock_fd(move fd)
+    res
+}
+
+priv fn forget_memory_inner(root: str, mem_id: str, expected_sha256: str) -> ForgetMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((rec, _)) = find_memory_by_id(root, mem_id) else {
+        return ForgetMemoryResult { ok: false, id: mem_id.clone(), path: "", old_sha256: "", new_sha256: "", err: "memory not found: ${mem_id}" }
+    }
+    let exp = expected_sha256.trim()
+    if exp.len() > 0 && exp != rec.sha256 {
+        return ForgetMemoryResult { ok: false, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: "", err: "CAS hash mismatch" }
+    }
+    if rec.state == "archived" {
+        return ForgetMemoryResult { ok: true, id: rec.id.clone(), path: rec.rel_path.clone(), old_sha256: rec.sha256.clone(), new_sha256: rec.sha256.clone() }
+    }
+    let .Ok(from_st) = parse_memory_state(rec.state) else {
+        return ForgetMemoryResult { ok: false, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: "", err: "corrupt state '${rec.state}'" }
+    }
+    if !can_transition_memory_state(from_st, .Archived) {
+        return ForgetMemoryResult { ok: false, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: "", err: "cannot archive state '${rec.state}'" }
+    }
+    let updated_rec = MemoryRecord {
+        id: rec.id.clone(), scope: rec.scope, kind: rec.kind, state: "archived",
+        origin: rec.origin, observed_at: rec.observed_at, updated: today_utc_date().format(),
+        tags: rec.tags, why: rec.why, wiki_target: rec.wiki_target,
+        superseded_by: rec.superseded_by, source_agent: rec.source_agent,
+        source_session: rec.source_session, text: rec.text, rel_path: rec.rel_path.clone(), sha256: "",
+    }
+    let md = render_memory_markdown(updated_rec)
+    let new_sha = sha256_hex(md)
+    match write_memory_file_atomic(root, rec.rel_path, md) {
+        .Ok(_) => ForgetMemoryResult { ok: true, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: new_sha },
+        .Err(msg) => ForgetMemoryResult { ok: false, id: rec.id, path: rec.rel_path, old_sha256: rec.sha256, new_sha256: "", err: msg },
+    }
+}

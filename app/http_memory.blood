@@ -1,0 +1,164 @@
+/// REST JSON handlers for /api/memory/* and /api/recall.
+namespace kura_cli
+
+@derive(std.Json)
+priv struct MemSearchApiArgs {
+    query: str,
+    project: Option<str> = .None,
+    agent: Option<str> = .None,
+    kind: Option<str> = .None,
+    include_candidates: Option<bool> = .None,
+    include_archived: Option<bool> = .None,
+    all_scopes: Option<bool> = .None,
+    top: Option<u64> = .None,
+    min_score: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct MemSaveApiArgs {
+    text: str,
+    id: Option<str> = .None,
+    scope: Option<str> = .None,
+    kind: Option<str> = .None,
+    why: Option<str> = .None,
+    tags: Option<Vec<str>> = .None,
+    wiki_target: Option<str> = .None,
+    origin: Option<str> = .None,
+    candidate: Option<bool> = .None,
+    source_agent: Option<str> = .None,
+    source_session: Option<str> = .None,
+    expected_sha256: Option<str> = .None,
+    force: Option<bool> = .None,
+    dry_run: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct MemForgetApiArgs {
+    id: str,
+    expected_sha256: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MemPromoteApiArgs {
+    memory_id: str,
+    wiki_path: str,
+    wiki_content: str,
+    pointer_summary: Option<str> = .None,
+    wiki_expected_sha256: Option<str> = .None,
+    dry_run: Option<bool> = .None,
+    sync_index: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct RecallApiArgs {
+    query: str,
+    project: Option<str> = .None,
+    agent: Option<str> = .None,
+    budget_bytes: Option<u64> = .None,
+    top_memories: Option<u64> = .None,
+    top_wiki: Option<u64> = .None,
+    include_candidates: Option<bool> = .None,
+    active_only_wiki: Option<bool> = .None,
+}
+
+priv fn handle_api_memory_list(req: http.Request, root: str) -> http.Response needs { std.sys.Fs } {
+    let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+    let res = kura_core.list_memories(root, kura_core.MemoryListOptions {
+        scope: http.Form.get_cloned(pairs.view_of(), "scope") ?? "",
+        project: http.Form.get_cloned(pairs.view_of(), "project") ?? "",
+        agent: http.Form.get_cloned(pairs.view_of(), "agent") ?? "",
+        kind: http.Form.get_cloned(pairs.view_of(), "kind") ?? "",
+        state: http.Form.get_cloned(pairs.view_of(), "state") ?? "",
+        include_inactive: parse_query_bool(http.Form.get_cloned(pairs.view_of(), "include_inactive") ?? "false"),
+    })
+    json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
+}
+
+priv fn handle_api_memory_search(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(args) = (try { std.json.decode<MemSearchApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
+        return json_err_resp(400u16, "invalid memory search JSON body")
+    }
+    let resp = kura_core.search_memories(root, args.query, kura_core.MemorySearchOptions {
+        project: args.project ?? "",
+        agent: args.agent ?? "",
+        kind: args.kind ?? "",
+        include_candidates: args.include_candidates ?? false,
+        include_archived: args.include_archived ?? false,
+        all_scopes: args.all_scopes ?? false,
+        top: args.top ?? 8,
+        min_score: args.min_score ?? 0.5,
+    }, kura_core.IndexOptions {})
+    json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
+}
+
+priv fn handle_api_memory_save(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(args) = (try { std.json.decode<MemSaveApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
+        return json_err_resp(400u16, "invalid memory save JSON body")
+    }
+    let out = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
+        id: args.id ?? "",
+        scope: args.scope ?? "global",
+        kind: args.kind ?? "fact",
+        text: args.text,
+        why: args.why ?? "",
+        tags: args.tags ?? [],
+        wiki_target: args.wiki_target ?? "",
+        origin: args.origin ?? "agent",
+        candidate: args.candidate ?? false,
+        source_agent: args.source_agent ?? "",
+        source_session: args.source_session ?? "",
+        expected_sha256: args.expected_sha256 ?? "",
+        force: args.force ?? false,
+        dry_run: args.dry_run ?? false,
+    })
+    let status: u16 = match out {
+        .Saved { .. } => 200u16,
+        .SimilarExists { .. } => 409u16,
+        .Conflict { .. } => 409u16,
+        .Invalid { .. } => 400u16,
+        .IoError { .. } => 500u16,
+    }
+    let (payload, _) = kura_core.encode_save_memory_outcome(out)
+    json_raw_resp(status, payload)
+}
+
+priv fn handle_api_memory_forget(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(args) = (try { std.json.decode<MemForgetApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
+        return json_err_resp(400u16, "invalid memory forget JSON body")
+    }
+    let res = kura_core.forget_memory(root, args.id, args.expected_sha256 ?? "")
+    json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
+}
+
+priv fn handle_api_memory_promote(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(args) = (try { std.json.decode<MemPromoteApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
+        return json_err_resp(400u16, "invalid memory promote JSON body")
+    }
+    let res = kura_core.promote_memory(root, kura_core.PromoteMemoryRequest {
+        memory_id: args.memory_id,
+        wiki_path: args.wiki_path,
+        wiki_content: args.wiki_content,
+        pointer_summary: args.pointer_summary ?? "",
+        wiki_expected_sha256: args.wiki_expected_sha256 ?? "",
+        dry_run: args.dry_run ?? false,
+        sync_index: args.sync_index ?? true,
+    })
+    json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
+}
+
+priv fn handle_api_recall(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(args) = (try { std.json.decode<RecallApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
+        return json_err_resp(400u16, "invalid recall JSON body")
+    }
+    let res = kura_core.recall_context(root, kura_core.RecallRequest {
+        query: args.query,
+        project: args.project ?? "",
+        agent: args.agent ?? "",
+        budget_bytes: args.budget_bytes ?? 8192,
+        top_memories: args.top_memories ?? 6,
+        top_wiki: args.top_wiki ?? 4,
+        include_candidates: args.include_candidates ?? false,
+        active_only_wiki: args.active_only_wiki ?? true,
+    })
+    json_raw_resp(200u16, std.json.encode(res))
+}

@@ -368,6 +368,10 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
     let fp = compute_wiki_fingerprint(root, dom_pages)
     let actions: Vec<ActionItem> = []
     scan_hygiene_actions(root, dom_pages, opts, as_of_date.to_epoch_days(), val.warnings, mut actions)
+    if fs_exists(join_rel(root, "memories")) {
+        let _ = sync_memory_index(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
+        scan_memory_hygiene(root, as_of_date.to_epoch_days(), opts.stale_days, mut actions)
+    }
 
     let idx_opt: Option<str> = if has_symlink_component(root, "index.md") { .None } else {
         try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch {

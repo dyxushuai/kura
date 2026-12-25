@@ -1,6 +1,6 @@
 # Repository instructions
 
-`kura` is the standalone pure-Blood (`0.0.23`) Markdown wiki engine with stdio MCP, Streamable HTTP MCP, and a REST JSON API. It must remain completely decoupled from any personal knowledge base data.
+`kura` is the standalone pure-Blood (`0.0.23`) dual-tier L1 memory (`memories/` + `.cache/kura-memory.sqlite`) and L2 Markdown wiki engine with stdio MCP (15 tools), Streamable HTTP MCP, and a REST JSON API. It must remain completely decoupled from any personal knowledge base data.
 
 ## Hard rules
 

@@ -1,0 +1,353 @@
+/// Typed L1 memory domain model, scope normalization, state machine, and markdown codec.
+namespace kura_core
+
+pub const MAX_MEMORY_BYTES: u64 = 800
+pub const MAX_POINTER_BYTES: u64 = 240
+pub const PROMOTE_WARN_BYTES: u64 = 600
+
+pub enum Scope {
+    Global,
+    Project(str),
+    Agent(str),
+}
+
+@derive(Copy, std.Eq)
+pub enum MemoryKind {
+    Profile,
+    Preference,
+    Rule,
+    Fact,
+    Procedure,
+    Episode,
+    WikiPointer,
+}
+
+@derive(Copy, std.Eq)
+pub enum MemoryState {
+    Candidate,
+    Active,
+    Superseded,
+    Archived,
+}
+
+@derive(std.Json)
+pub struct MemoryRecord {
+    pub id: str,
+    pub scope: str,
+    pub kind: str,
+    pub state: str,
+    pub origin: str,
+    pub observed_at: str,
+    pub updated: str,
+    pub tags: Vec<str>,
+    pub why: str,
+    pub wiki_target: str,
+    pub superseded_by: str,
+    pub source_agent: str,
+    pub source_session: str,
+    pub text: str,
+    pub rel_path: str,
+    pub sha256: str,
+}
+
+priv fn has_ctl_or_null(s: str) -> bool {
+    let b: [u8] = s
+    for ch in b {
+        if ch < 32u8 || ch == 127u8 { return true }
+    }
+    false
+}
+
+priv fn is_safe_agent_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn is_valid_mem_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 4 || b.len > 64 { return false }
+    for ch in b {
+        if !is_ascii_lower_alnum(ch) && ch != 95u8 && ch != 45u8 { return false }
+    }
+    true
+}
+
+priv fn is_valid_page_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || b.len > 128 { return false }
+    for ch in b {
+        if !is_ascii_lower_alnum(ch) && ch != 45u8 { return false }
+    }
+    b[0] != 45u8 && b[b.len - 1] != 45u8
+}
+
+priv fn strip_git_suffix(s: str) -> str {
+    if s.ends_with(".git") && s.len() > 4 { s[0..(s.len() - 4)].clone() } else { s.clone() }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len
+    while end > 1 && b[end - 1] == 47u8 { end -= 1 }
+    if end == b.len { s.clone() } else { s[0..end].clone() }
+}
+
+pub fn normalize_project_key(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    if t.len() == 0 || has_ctl_or_null(t) { return .Err("empty or invalid project key") }
+    let s = if t.starts_with("project:") { t[8..t.len()].trim() } else { t }
+    if s.len() == 0 { return .Err("empty project key") }
+    if s.starts_with("dir:") {
+        let p = trim_trailing_slashes(s[4..s.len()].trim())
+        if !p.starts_with("/") || p.contains("/../") || p.ends_with("/..") || p == "/.." || p.contains("\\") {
+            return .Err("invalid dir project key: ${raw}")
+        }
+        return .Ok("dir:${p}")
+    }
+    if s.starts_with("/") {
+        let p = trim_trailing_slashes(s)
+        if p.contains("/../") || p.ends_with("/..") || p == "/.." || p.contains("\\") {
+            return .Err("invalid absolute project path: ${raw}")
+        }
+        return .Ok("dir:${p}")
+    }
+    let work = s.clone()
+    let low = ascii_lower(work)
+    if low.starts_with("https://") {
+        work = work[8..work.len()].clone()
+    } else if low.starts_with("http://") {
+        work = work[7..work.len()].clone()
+    } else if low.starts_with("ssh://git@") {
+        work = work[10..work.len()].clone()
+    } else if low.starts_with("git@") {
+        let rest = work[4..work.len()].clone()
+        work = rest.replace(":", "/")
+    }
+    work = strip_git_suffix(trim_trailing_slashes(work))
+    let parts = work.split("/")
+    if parts.len() != 3 { return .Err("project key must be host/owner/repo or dir:/abs/path: ${raw}") }
+    let host = ascii_lower(parts[0])
+    let owner = parts[1].clone()
+    let repo = parts[2].clone()
+    if host.len() == 0 || !host.contains(".") || owner.len() == 0 || repo.len() == 0 {
+        return .Err("malformed repo project key: ${raw}")
+    }
+    if owner == ".." || repo == ".." || owner == "." || repo == "." {
+        return .Err("unsafe repo project key: ${raw}")
+    }
+    for seg in [host.clone(), owner.clone(), repo.clone()] {
+        let sb: [u8] = seg
+        for ch in sb {
+            if !is_safe_agent_char(ch) { return .Err("invalid character in project key: ${raw}") }
+        }
+    }
+    .Ok("${host}/${owner}/${repo}")
+}
+
+pub fn parse_scope(raw: str) -> Result<Scope, str> {
+    let t = raw.trim()
+    if t.len() == 0 || t == "global" { return .Ok(.Global) }
+    if t.starts_with("project:") {
+        let key = normalize_project_key(t[8..t.len()].clone())?
+        return .Ok(.Project(key))
+    }
+    if t.starts_with("agent:") {
+        let a = t[6..t.len()].trim()
+        if a.len() == 0 || a.len() > 64 { return .Err("invalid agent scope: ${raw}") }
+        let ab: [u8] = a
+        for ch in ab {
+            if !is_safe_agent_char(ch) { return .Err("invalid character in agent scope: ${raw}") }
+        }
+        return .Ok(.Agent(a))
+    }
+    .Err("invalid scope '${raw}' (expected global, project:<key>, or agent:<name>)")
+}
+
+pub fn scope_format(scope: Scope) -> str {
+    match scope {
+        .Global => "global",
+        .Project(k) => "project:${k}",
+        .Agent(a) => "agent:${a}",
+    }
+}
+
+priv fn safe_bucket_slug(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len + 16)
+    for ch in b {
+        if ch == 47u8 || ch == 58u8 {
+            out.push_str("__")
+        } else if is_ascii_alpha(ch) || is_ascii_digit(ch) || ch == 45u8 || ch == 95u8 || ch == 46u8 {
+            out.push_byte(ascii_lower_byte(ch))
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    let res = out.to_str() ?? "unknown"
+    if res.len() > 140 {
+        let h = sha256_hex(s)
+        "${res[0..100]}-${h[0..12]}"
+    } else {
+        res
+    }
+}
+
+pub fn scope_bucket_rel(scope: Scope) -> str {
+    match scope {
+        .Global => "memories/global",
+        .Project(k) => "memories/projects/${safe_bucket_slug(k)}",
+        .Agent(a) => "memories/agents/${safe_bucket_slug(a)}",
+    }
+}
+
+pub fn parse_memory_kind(raw: str) -> Result<MemoryKind, str> {
+    match ascii_lower(raw.trim()) {
+        "profile" => .Ok(.Profile),
+        "preference" => .Ok(.Preference),
+        "rule" => .Ok(.Rule),
+        "fact" => .Ok(.Fact),
+        "procedure" => .Ok(.Procedure),
+        "episode" => .Ok(.Episode),
+        "wiki_pointer" => .Ok(.WikiPointer),
+        "reference" => .Ok(.WikiPointer),
+        _ => .Err("invalid memory kind '${raw}'"),
+    }
+}
+
+pub fn memory_kind_str(kind: MemoryKind) -> str {
+    match kind {
+        .Profile => "profile",
+        .Preference => "preference",
+        .Rule => "rule",
+        .Fact => "fact",
+        .Procedure => "procedure",
+        .Episode => "episode",
+        .WikiPointer => "wiki_pointer",
+    }
+}
+
+pub fn parse_memory_state(raw: str) -> Result<MemoryState, str> {
+    match ascii_lower(raw.trim()) {
+        "candidate" => .Ok(.Candidate),
+        "active" => .Ok(.Active),
+        "superseded" => .Ok(.Superseded),
+        "archived" => .Ok(.Archived),
+        _ => .Err("invalid memory state '${raw}'"),
+    }
+}
+
+pub fn memory_state_str(st: MemoryState) -> str {
+    match st {
+        .Candidate => "candidate",
+        .Active => "active",
+        .Superseded => "superseded",
+        .Archived => "archived",
+    }
+}
+
+pub fn can_transition_memory_state(from: MemoryState, to: MemoryState) -> bool {
+    match (from, to) {
+        (.Candidate, .Candidate) => true,
+        (.Candidate, .Active) => true,
+        (.Candidate, .Superseded) => true,
+        (.Candidate, .Archived) => true,
+        (.Active, .Active) => true,
+        (.Active, .Superseded) => true,
+        (.Active, .Archived) => true,
+        (.Archived, .Archived) => true,
+        _ => false,
+    }
+}
+
+priv fn yaml_quote(s: str) -> str {
+    let clean = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
+    "\"${clean}\""
+}
+
+pub fn render_memory_markdown(rec: MemoryRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("---\n")
+    out.push_str("id: ${rec.id}\n")
+    out.push_str("scope: ${yaml_quote(rec.scope)}\n")
+    out.push_str("kind: ${rec.kind}\n")
+    out.push_str("state: ${rec.state}\n")
+    out.push_str("origin: ${rec.origin}\n")
+    out.push_str("observed_at: ${rec.observed_at}\n")
+    out.push_str("updated: ${rec.updated}\n")
+    if rec.tags.len() > 0 {
+        out.push_str("tags: [")
+        for i in 0..rec.tags.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(rec.tags[i])
+        }
+        out.push_str("]\n")
+    }
+    if rec.why.len() > 0 { out.push_str("why: ${yaml_quote(rec.why)}\n") }
+    if rec.wiki_target.len() > 0 { out.push_str("wiki_target: ${rec.wiki_target}\n") }
+    if rec.superseded_by.len() > 0 { out.push_str("superseded_by: ${rec.superseded_by}\n") }
+    if rec.source_agent.len() > 0 { out.push_str("source_agent: ${yaml_quote(rec.source_agent)}\n") }
+    if rec.source_session.len() > 0 { out.push_str("source_session: ${yaml_quote(rec.source_session)}\n") }
+    out.push_str("---\n\n")
+    out.push_str(rec.text.trim())
+    out.push_str("\n")
+    out.to_str() ?? ""
+}
+
+pub fn parse_memory_markdown(rel: str, raw: str, sha: str) -> Result<MemoryRecord, str> {
+    let parsed = parse_frontmatter(raw)
+    let .Some(fm) = parsed.fm else { return .Err("${rel}: ${parsed.err}") }
+    let id = (fm.get_str("id") ?? file_stem_md(rel)).trim()
+    if !is_valid_mem_id(id) { return .Err("${rel}: invalid memory id '${id}'") }
+    let scope_val = parse_scope(fm.get_str("scope") ?? "")?
+    let kind_val = parse_memory_kind(fm.get_str("kind") ?? "")?
+    let state_val = parse_memory_state(fm.get_str("state") ?? (fm.get_str("status") ?? "active"))?
+    let origin = ascii_lower((fm.get_str("origin") ?? "agent").trim())
+    if origin != "agent" && origin != "inferred" {
+        return .Err("${rel}: invalid origin '${origin}'")
+    }
+    let obs_str = (fm.get_str("observed_at") ?? "").trim()
+    let upd_str = (fm.get_str("updated") ?? "").trim()
+    let .Some(obs_d) = validate_iso_date(obs_str) else { return .Err("${rel}: invalid observed_at '${obs_str}'") }
+    let .Some(upd_d) = validate_iso_date(upd_str) else { return .Err("${rel}: invalid updated '${upd_str}'") }
+    if obs_d.to_epoch_days() > upd_d.to_epoch_days() {
+        return .Err("${rel}: observed_at '${obs_str}' is after updated '${upd_str}'")
+    }
+    let tags: Vec<str> = []
+    if fm.get_list("tags") is .Some(raw_tags) {
+        for tg in raw_tags {
+            let ct = ascii_lower(tg.trim())
+            if ct.len() > 0 && is_valid_tag(ct) { tags.push(ct) }
+        }
+    }
+    let wiki_target = (fm.get_str("wiki_target") ?? "").trim()
+    if kind_val == .WikiPointer {
+        if !is_valid_page_id(wiki_target) {
+            return .Err("${rel}: wiki_pointer requires valid kebab-case wiki_target")
+        }
+    } else if wiki_target.len() > 0 && !is_valid_page_id(wiki_target) {
+        return .Err("${rel}: invalid wiki_target '${wiki_target}'")
+    }
+    let superseded_by = (fm.get_str("superseded_by") ?? "").trim()
+    if state_val == .Superseded && !is_valid_mem_id(superseded_by) {
+        return .Err("${rel}: superseded memory requires valid superseded_by")
+    }
+    let body = fm.body.trim()
+    if body.len() == 0 { return .Err("${rel}: empty memory text") }
+    .Ok(MemoryRecord {
+        id,
+        scope: scope_format(scope_val),
+        kind: memory_kind_str(kind_val),
+        state: memory_state_str(state_val),
+        origin,
+        observed_at: obs_str,
+        updated: upd_str,
+        tags,
+        why: (fm.get_str("why") ?? "").trim(),
+        wiki_target,
+        superseded_by,
+        source_agent: (fm.get_str("source_agent") ?? "").trim(),
+        source_session: (fm.get_str("source_session") ?? "").trim(),
+        text: body,
+        rel_path: rel.clone(),
+        sha256: sha.clone(),
+    })
+}

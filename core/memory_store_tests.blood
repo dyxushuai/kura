@@ -1,0 +1,78 @@
+/// Unit tests for L1 memory store CAS, secret rejection, byte caps, and wiki_pointer checks.
+namespace kura_core
+
+test "memory_store_save_dedup_cas_forget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-store-")?
+        let root = tmp.path()
+
+        // Create first memory.
+        let r1 = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "rule",
+            text: "Never invoke kani or cbmc inside Proxmox LXC containers.",
+            tags: ["lxc", "verification"],
+        })
+        let .Saved { id: id1, new_sha256: sha1, created: c1, .. } = r1 else { assert false; return }
+        assert c1
+
+        // Near-duplicate create must be rejected unless force=true.
+        let dup = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "rule",
+            text: "Never invoke kani or cbmc inside Proxmox LXC containers!",
+            tags: ["lxc"],
+        })
+        assert dup is .SimilarExists { .. }
+
+        // CAS mismatch must return Conflict.
+        let conflict = save_memory(root, SaveMemoryRequest {
+            id: id1.clone(),
+            scope: "global",
+            kind: "rule",
+            text: "Updated rule text.",
+            expected_sha256: "000000000000",
+        })
+        assert conflict is .Conflict { .. }
+
+        // Secret rejection.
+        let pfx = "gh"
+        let fake_tok = "${pfx}p_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let sec = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Token is ${fake_tok}",
+        })
+        assert sec is .Invalid { .. }
+
+        // Byte cap rejection (>800 bytes).
+        let big = std.bytes.Bytes.new()
+        for _ in 0..820u64 { big.push_byte(97u8) }
+        let cap_err = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: big.to_str() ?? "",
+        })
+        assert cap_err is .Invalid { .. }
+
+        // wiki_pointer requires existing wiki target.
+        let bad_ptr = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "wiki_pointer",
+            wiki_target: "nonexistent-page",
+            text: "See nonexistent page.",
+        })
+        assert bad_ptr is .Invalid { .. }
+
+        // Forget transitions to archived and hides from default list.
+        let fg = forget_memory(root, id1, sha1)
+        assert fg.ok
+        let def_list = list_memories(root, MemoryListOptions {})
+        assert def_list.ok && def_list.memories.len() == 0
+        let all_list = list_memories(root, MemoryListOptions { include_inactive: true })
+        assert all_list.ok && all_list.memories.len() == 1
+        assert all_list.memories[0].state == "archived"
+
+        let _ = try tmp.close()
+    }
+}

@@ -1,0 +1,73 @@
+/// Unit tests for L1 memory domain types, scope normalization, and codec.
+namespace kura_core
+
+test "memory_normalize_project_keys" {
+    assert (normalize_project_key("https://github.com/Owner/Repo.git").ok() ?? "") == "github.com/Owner/Repo"
+    assert (normalize_project_key("git@github.com:owner/repo.git").ok() ?? "") == "github.com/owner/repo"
+    assert (normalize_project_key("project:github.com/owner/repo/").ok() ?? "") == "github.com/owner/repo"
+    assert (normalize_project_key("/tmp/local-proj/").ok() ?? "") == "dir:/tmp/local-proj"
+    assert normalize_project_key("dir:/tmp/../etc") is .Err(_)
+    assert normalize_project_key("not-a-repo") is .Err(_)
+}
+
+test "memory_scope_and_bucket" {
+    let .Ok(gs) = parse_scope("global") else { assert false; return }
+    assert scope_format(gs) == "global"
+    assert scope_bucket_rel(gs) == "memories/global"
+
+    let .Ok(ps) = parse_scope("project:https://github.com/acme/tool.git") else { assert false; return }
+    assert scope_format(ps) == "project:github.com/acme/tool"
+    assert scope_bucket_rel(ps) == "memories/projects/github.com__acme__tool"
+
+    let .Ok(ags) = parse_scope("agent:codex") else { assert false; return }
+    assert scope_format(ags) == "agent:codex"
+    assert scope_bucket_rel(ags) == "memories/agents/codex"
+    assert parse_scope("agent:bad/name") is .Err(_)
+}
+
+test "memory_state_transitions" {
+    assert can_transition_memory_state(.Candidate, .Active)
+    assert can_transition_memory_state(.Candidate, .Archived)
+    assert can_transition_memory_state(.Active, .Superseded)
+    assert can_transition_memory_state(.Active, .Archived)
+    assert !can_transition_memory_state(.Archived, .Active)
+    assert !can_transition_memory_state(.Superseded, .Active)
+}
+
+test "memory_markdown_roundtrip_and_guards" {
+    let rec = MemoryRecord {
+        id: "m_0123456789ab",
+        scope: "project:github.com/acme/tool",
+        kind: "rule",
+        state: "active",
+        origin: "agent",
+        observed_at: "2026-12-01",
+        updated: "2026-12-25",
+        tags: ["rust", "safety"],
+        why: "Avoid \"OOM\" via C:\\tmp check.",
+        wiki_target: "",
+        superseded_by: "",
+        source_agent: "agy",
+        source_session: "s1",
+        text: "Never run cbmc in container.",
+        rel_path: "memories/projects/github.com__acme__tool/m_0123456789ab.md",
+        sha256: "abc",
+    }
+    let md = render_memory_markdown(rec)
+    let .Ok(parsed) = parse_memory_markdown(rec.rel_path, md, "abc") else { assert false; return }
+    assert parsed.id == "m_0123456789ab"
+    assert parsed.scope == "project:github.com/acme/tool"
+    assert parsed.kind == "rule"
+    assert parsed.why == "Avoid \"OOM\" via C:\\tmp check."
+    assert parsed.tags.len() == 2
+    assert parsed.text == "Never run cbmc in container."
+
+    let bad_ptr = "---\nid: m_111111111111\nscope: global\nkind: wiki_pointer\nstate: active\norigin: agent\nobserved_at: 2026-12-01\nupdated: 2026-12-01\n---\n\nMissing target.\n"
+    assert parse_memory_markdown("memories/global/m_111111111111.md", bad_ptr, "x") is .Err(_)
+
+    let bad_sup = "---\nid: m_222222222222\nscope: global\nkind: fact\nstate: superseded\norigin: agent\nobserved_at: 2026-12-01\nupdated: 2026-12-01\n---\n\nMissing repl.\n"
+    assert parse_memory_markdown("memories/global/m_222222222222.md", bad_sup, "x") is .Err(_)
+
+    let bad_date = "---\nid: m_333333333333\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-26\nupdated: 2026-12-01\n---\n\nBad date.\n"
+    assert parse_memory_markdown("memories/global/m_333333333333.md", bad_date, "x") is .Err(_)
+}

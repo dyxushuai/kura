@@ -13,17 +13,11 @@ Pure-Blood (`0.0.23`), zero-`unsafe`, zero-C-FFI Markdown wiki engine with stdio
   2. Partial update when `index.md` contains `<!-- kura:catalog:start -->` and `<!-- kura:catalog:end -->` (preserves surrounding prose).
   3. Preserve-only check when `index.md` has no markers (never overwrites; reports missing page links in `diff_text`).
 - **Incremental `bsqlite` FTS5 hybrid search (`wiki_search`)**: WAL-backed `.cache/kura.sqlite` (schema v3) with `mtime`/`ctime`/`inode`/`size`/`tok_count` incremental sync, read-only `:memory:` fallback, Lucene-smoothed IDF from `term_df`, BM25+, a pure-Blood Okapi BM25 tiebreaker matching SQLite FTS5 `bm25()`, and verified vs `## 尚未验证` section weighting.
-- **MCP server (`mcp`, `mcp --http`, `serve`)**: supports both newline-delimited JSON-RPC 2.0 over stdio and Streamable HTTP (`POST /mcp` JSON/SSE, `202` notifications, `DELETE /mcp` `204`, `GET /mcp` `405`, `OPTIONS /mcp` localhost CORS) via `pkg/http` and `pkg/jsonrpc` (rejects invalid UTF-8 with `-32700`, preserves `-32600` for batch `[]`, caps frame size at `16 MiB`, supports Unicode-escaped keys), MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, normalizing omitted/`null` arguments to `{}`, exposing `resources/list` and `resources/read` (`kura://index`, `kura://log`, `kura://page/<id>`), and 9 tools:
-  - `wiki_search`
-  - `wiki_read`
-  - `wiki_write`
-  - `wiki_inbox_drop`
-  - `wiki_validate`
-  - `wiki_sync_index`
-  - `wiki_maintain`
-  - `wiki_list`
-  - `wiki_log_append`
-- **Wiki lifecycle & REST API**: `kura init`, `kura list`, `kura log`, plus `/health` and `/api/{pages,search,page,write,inbox,log,validate,maintain}` on `kura serve`. Non-loopback binds refuse to start without `--token` (`$KURA_TOKEN`) or `--allow-unauthenticated`; unauthenticated loopback mode rejects non-localhost `Origin` headers with `403`.
+- **Scoped L1 memory store (`memories/`)**: per-file Markdown records (`profile`, `preference`, `rule`, `fact`, `procedure`, `episode`, `wiki_pointer`) with normalized scopes (`global`, `project:<host/owner/repo>` or `project:dir:<abs>`, `agent:<name>`), dedicated WAL-backed `.cache/kura-memory.sqlite` (schema v1) and `.cache/kura-memory.lock`, secret scanning, byte caps (`800 B` standard, `240 B` `wiki_pointer`), write-time similarity guard (`force` override), CAS updates, soft archive (`memory_forget`), cross-tier `memory_promote`, and budgeted `kura_recall`.
+- **MCP server (`mcp`, `mcp --http`, `serve`)**: supports both newline-delimited JSON-RPC 2.0 over stdio and Streamable HTTP (`POST /mcp` JSON/SSE, `202` notifications, `DELETE /mcp` `204`, `GET /mcp` `405`, `OPTIONS /mcp` localhost CORS) via `pkg/http` and `pkg/jsonrpc` (rejects invalid UTF-8 with `-32700`, preserves `-32600` for batch `[]`, caps frame size at `16 MiB`, supports Unicode-escaped keys), MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, normalizing omitted/`null` arguments to `{}`, exposing `resources/list` and `resources/read` (`kura://index`, `kura://log`, `kura://memories`, `kura://page/<id>`), and 15 tools:
+  - Wiki (L2): `wiki_search`, `wiki_read`, `wiki_write`, `wiki_inbox_drop`, `wiki_validate`, `wiki_sync_index`, `wiki_maintain`, `wiki_list`, `wiki_log_append`
+  - Memory (L1) and bridge: `memory_search`, `memory_save`, `memory_forget`, `memory_list`, `memory_promote`, `kura_recall`
+- **Wiki lifecycle & REST API**: `kura init`, `kura list`, `kura log`, `kura memory <save|search|read|list|forget|promote>`, `kura recall`, plus `/health`, `/api/{pages,search,page,write,inbox,log,validate,maintain}`, `/api/memory/{list,search,save,forget,promote}`, and `/api/recall` on `kura serve`. Non-loopback binds refuse to start without `--token` (`$KURA_TOKEN`) or `--allow-unauthenticated`; unauthenticated loopback mode rejects non-localhost `Origin` headers with `403`.
 
 ## Build, lint, test, and install
 
@@ -54,6 +48,10 @@ kura maintain --root /path/to/wiki --optimize --write-report
 kura timer render --root /path/to/wiki
 kura search "keyword" --root /path/to/wiki --json
 kura read page-id --root /path/to/wiki --json
+kura memory save --root /path/to/wiki --scope global --kind rule --text "Concise rule."
+kura memory search "rule" --root /path/to/wiki --project github.com/owner/repo --json
+kura recall "topic" --root /path/to/wiki --budget 8192 --json
+python3 scripts/migrate_magpie_memory.py --magpie-dir ~/.config/magpie/memory --wiki-root /path/to/wiki --dry-run
 kura mcp --root /path/to/wiki
 kura serve --root /path/to/wiki --host 127.0.0.1 --port 7331
 kura mcp --http --root /path/to/wiki --host 127.0.0.1 --port 7331 --token "$KURA_TOKEN"
@@ -78,7 +76,7 @@ python3 scripts/run_e2e.py -v
 python3 scripts/run_e2e.py --parity-root /path/to/wiki -v
 ```
 
-The default suite (`test_e2e_kura.py`, `test_e2e_security.py`, and `test_e2e_http.py`) runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies 22-query retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json` and `scripts/query_wiki.py`.
+The default suite (`test_e2e_kura.py`, `test_e2e_security.py`, `test_e2e_http.py`, and `test_e2e_memory.py`) runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies 22-query retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json` and `scripts/query_wiki.py`.
 
 ## Magpie MCP registration
 
