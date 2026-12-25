@@ -21,6 +21,7 @@ pub struct ActionItem {
 pub struct MaintainReport {
     pub ok: bool,
     pub as_of: str,
+    pub fingerprint: str,
     pub pages: u64,
     pub domain_pages: u64,
     pub links: u64,
@@ -296,11 +297,83 @@ priv fn scan_hygiene_actions(
     }
 }
 
+priv fn compute_wiki_fingerprint(root: str, dom_pages: Vec<str>) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if fs_exists(join_rel(root, "index.md")) { paths.push("index.md") }
+    if fs_exists(join_rel(root, "log.md")) { paths.push("log.md") }
+    for dp in dom_pages { paths.push(dp.clone()) }
+    let inbox_all: Vec<str> = []
+    walk_files_rel(root, "inbox", mut inbox_all)
+    for rel in inbox_all {
+        if !path_leaf(rel).starts_with(".") { paths.push(rel.clone()) }
+    }
+    let src_all: Vec<str> = []
+    walk_files_rel(root, "sources", mut src_all)
+    for rel in src_all {
+        if path_leaf(rel) == "MANIFEST.sha256" { paths.push(rel.clone()) }
+    }
+    paths.sort()
+    let buf = std.bytes.Bytes.new()
+    for rel in paths {
+        let abs = join_rel(root, rel)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(st) = st_opt else { continue }
+        buf.push_str("${rel}\t${st.len}\t${st.modified.ns}\n")
+    }
+    let full = sha256_hex(buf.view_of())
+    if full.len() >= 16 { full[0..16].clone() } else { full }
+}
+
+priv fn is_kura_hist_name(name: str, ext: str) -> bool {
+    let expected_len: u64 = 15 + ext.len()
+    if name.len() != expected_len || !name.starts_with("kura-") || !name.ends_with(ext) { return false }
+    let date_part = name[5..15].clone()
+    validate_iso_date(date_part) is .Some(_)
+}
+
+priv fn prune_hist_ext(hist_dir: str, ext: str) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(hist_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to list .cache/maintenance") }
+    let matched: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && is_kura_hist_name(e.name, ext) {
+            matched.push(e.name.clone())
+        }
+    }
+    if matched.len() <= 30 { return .Ok(()) }
+    matched.sort()
+    let drop_count = matched.len() - 30
+    for i in 0..drop_count {
+        let rm_path = join_rel(hist_dir, matched[i])
+        try { std.sys.Fs.remove(rm_path)? } catch { std.sys.IoError { .. } => return .Err("failed to prune old report ${rm_path}") }
+    }
+    .Ok(())
+}
+
+pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str> needs { std.sys.Fs } {
+    let cache_dir = join_rel(root, ".cache")
+    let hist_dir = join_rel(cache_dir, "maintenance")
+    try { std.sys.Fs.make_dir_all(hist_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to create .cache/maintenance") }
+    let md_text = render_maintain_markdown(rep)
+    let json_text = "${std.json.encode(rep)}\n"
+    let latest_md = join_rel(cache_dir, "kura-maintenance-latest.md")
+    let latest_json = join_rel(cache_dir, "kura-maintenance-latest.json")
+    let hist_md = join_rel(hist_dir, "kura-${rep.as_of}.md")
+    let hist_json = join_rel(hist_dir, "kura-${rep.as_of}.json")
+    try { std.sys.Fs.write_atomic(latest_md, md_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write latest markdown report") }
+    try { std.sys.Fs.write_atomic(latest_json, json_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write latest json report") }
+    try { std.sys.Fs.write_atomic(hist_md, md_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write dated markdown report") }
+    try { std.sys.Fs.write_atomic(hist_json, json_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write dated json report") }
+    if prune_hist_ext(hist_dir, ".md") is .Err(msg) { return .Err(msg) }
+    if prune_hist_ext(hist_dir, ".json") is .Err(msg) { return .Err(msg) }
+    .Ok(latest_md)
+}
+
 pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { std.sys.Fs, std.sys.Clock } {
     let as_of_date = today_utc_date()
     let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, as_of: .Some(as_of_date) }, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let dom_pages = list_domain_md_rel(root)
+    let fp = compute_wiki_fingerprint(root, dom_pages)
     let actions: Vec<ActionItem> = []
     scan_hygiene_actions(root, dom_pages, opts, as_of_date.to_epoch_days(), val.warnings, mut actions)
 
@@ -318,6 +391,7 @@ pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { 
     MaintainReport {
         ok: val.ok,
         as_of: as_of_date.format(),
+        fingerprint: fp,
         pages: val.pages,
         domain_pages: val.domain_pages,
         links: val.links,
@@ -335,6 +409,7 @@ pub fn render_maintain_markdown(rep: MaintainReport) -> str {
     let st = if rep.ok { "PASS" } else { "FAIL" }
     out.push_str("# Wiki maintenance report (${rep.as_of})\n\n")
     out.push_str("- Status: **${st}**\n")
+    out.push_str("- Fingerprint: `${rep.fingerprint}`\n")
     out.push_str("- Pages: ${rep.pages} total (${rep.domain_pages} domain), ${rep.links} links, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked\n")
     out.push_str("- FTS5 index (bsqlite): mode=`${rep.index_sync.mode}`, total=${rep.index_sync.total}, indexed=${rep.index_sync.indexed}, skipped=${rep.index_sync.skipped}, deleted=${rep.index_sync.deleted}, optimized=${rep.index_sync.optimized}, db_bytes=${rep.index_sync.db_bytes}\n")
     out.push_str("- Scaling: index.md ${rep.index_chars}/4000 chars, domain pages ${rep.domain_pages}/100\n\n")

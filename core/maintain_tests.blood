@@ -1,0 +1,89 @@
+namespace kura_core
+
+priv fn m_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    }
+    std.sys.write_text(path, text)?
+}
+
+test "run_maintain computes stable fingerprint and changes on page edit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mnt-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        m_write(
+            join_rel(root, "notes/alpha.md"),
+            "---\nid: alpha\ntitle: Alpha\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [sample]\n---\n\nSee [beta](beta.md).\n",
+        )?
+        m_write(
+            join_rel(root, "notes/beta.md"),
+            "---\nid: beta\ntitle: Beta\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [sample]\n---\n\nSee [alpha](alpha.md).\n",
+        )?
+        m_write(
+            join_rel(root, "index.md"),
+            "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n- [Alpha](notes/alpha.md)\n- [Beta](notes/beta.md)\n",
+        )?
+        m_write(
+            join_rel(root, "log.md"),
+            "# Log\n\n## [2026-12-25] ingest | init\n\n- Seeded.\n",
+        )?
+
+        let r1 = run_maintain(root, MaintainOptions {})
+        let r2 = run_maintain(root, MaintainOptions {})
+        assert r1.ok
+        assert r1.fingerprint.len() == 16
+        assert r1.fingerprint == r2.fingerprint
+
+        m_write(
+            join_rel(root, "notes/alpha.md"),
+            "---\nid: alpha\ntitle: Alpha Updated\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [sample]\n---\n\nSee [beta](beta.md). Changed content.\n",
+        )?
+        let r3 = run_maintain(root, MaintainOptions {})
+        assert r3.ok
+        assert r3.fingerprint != r1.fingerprint
+    }
+}
+
+test "write_maintain_reports persists latest and prunes kura history beyond 30 entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-rpt-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let hist_dir = join_rel(root, ".cache/maintenance")
+        std.sys.Fs.make_dir_all(hist_dir)?
+
+        // Seed 32 dated kura markdown history files plus an unrelated file.
+        for day in 1..=31 {
+            let ds = if day < 10 { "0${day}" } else { "${day}" }
+            m_write(join_rel(hist_dir, "kura-2025-01-${ds}.md"), "old\n")?
+        }
+        m_write(join_rel(hist_dir, "kura-2025-02-01.md"), "old-feb\n")?
+        m_write(join_rel(hist_dir, "other-2025-01-01.md"), "keep\n")?
+
+        m_write(
+            join_rel(root, "index.md"),
+            "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n",
+        )?
+        m_write(join_rel(root, "log.md"), "# Log\n\n## [2026-12-25] lint | check\n\n- Ok.\n")?
+
+        let rep = run_maintain(root, MaintainOptions {})
+        let wr = write_maintain_reports(root, rep)
+        assert wr is .Ok
+        assert fs_exists(join_rel(root, ".cache/kura-maintenance-latest.md"))
+        assert fs_exists(join_rel(root, ".cache/kura-maintenance-latest.json"))
+        assert fs_exists(join_rel(hist_dir, "kura-${rep.as_of}.md"))
+        assert fs_exists(join_rel(hist_dir, "kura-${rep.as_of}.json"))
+        assert fs_exists(join_rel(hist_dir, "other-2025-01-01.md"))
+
+        let entries = std.sys.Fs.list(hist_dir)?
+        let kura_md_count: u64 = 0
+        for e in entries {
+            if e.name.starts_with("kura-") && e.name.ends_with(".md") { kura_md_count += 1 }
+        }
+        assert kura_md_count == 30
+        assert !fs_exists(join_rel(hist_dir, "kura-2025-01-01.md"))
+    }
+}

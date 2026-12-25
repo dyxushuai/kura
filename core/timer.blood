@@ -1,0 +1,122 @@
+/// Pure-Blood systemd --user timer and service unit renderer for scheduled kura maintenance.
+namespace kura_core
+
+pub struct TimerConfig {
+    pub root: str,
+    pub bin_path: str = "%h/.local/bin/kura",
+    pub name: str = "",
+    pub on_calendar: str = "*-*-* 04:00:00",
+    pub randomized_delay: str = "10m",
+    pub stale_days: i64 = 90,
+    pub inbox_warn_days: i64 = 7,
+    pub optimize: bool = true,
+}
+
+pub struct RenderedTimerUnits {
+    pub ok: bool,
+    pub err: str,
+    pub unit_base: str,
+    pub service_name: str,
+    pub timer_name: str,
+    pub service_content: str,
+    pub timer_content: str,
+}
+
+priv fn has_bad_unit_char(s: str) -> bool {
+    let b: [u8] = s
+    for ch in b {
+        if ch == 0u8 || ch == 10u8 || ch == 13u8 || ch == 34u8 { return true }
+    }
+    false
+}
+
+priv fn is_valid_instance_slug(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || b[0] == 45u8 || b[b.len - 1] == 45u8 { return false }
+    for ch in b {
+        if !(is_ascii_lower_alnum(ch) || ch == 45u8) { return false }
+    }
+    true
+}
+
+priv fn timer_err(msg: str) -> RenderedTimerUnits {
+    RenderedTimerUnits {
+        ok: false, err: msg.clone(), unit_base: "", service_name: "", timer_name: "",
+        service_content: "", timer_content: "",
+    }
+}
+
+pub fn render_timer_units(cfg: TimerConfig) -> RenderedTimerUnits {
+    let root = cfg.root.trim()
+    let bin_path = cfg.bin_path.trim()
+    let name = cfg.name.trim()
+    let on_cal = cfg.on_calendar.trim()
+    let delay = cfg.randomized_delay.trim()
+
+    if root.len() == 0 || has_bad_unit_char(root) {
+        return timer_err("invalid or empty --root path")
+    }
+    if bin_path.len() == 0 || has_bad_unit_char(bin_path) {
+        return timer_err("invalid or empty --bin path")
+    }
+    if name.len() > 0 && !is_valid_instance_slug(name) {
+        return timer_err("invalid --name '${name}': must be lowercase ASCII [a-z0-9-] without leading/trailing dash")
+    }
+    if on_cal.len() == 0 || has_bad_unit_char(on_cal) {
+        return timer_err("invalid --on-calendar specification")
+    }
+    if delay.len() == 0 || has_bad_unit_char(delay) {
+        return timer_err("invalid --delay specification")
+    }
+    if cfg.stale_days <= 0i64 { return timer_err("--stale-days must be positive") }
+    if cfg.inbox_warn_days <= 0i64 { return timer_err("--inbox-warn-days must be positive") }
+
+    let unit_base = if name.len() == 0 { "kura-maintain" } else { "kura-maintain-${name}" }
+    let service_name = "${unit_base}.service"
+    let timer_name = "${unit_base}.timer"
+    let opt_flag = if cfg.optimize { " --optimize" } else { "" }
+
+    let svc = std.bytes.Bytes.new()
+    svc.push_str("[Unit]\n")
+    svc.push_str("Description=Run deterministic maintenance via kura for ${unit_base}\n\n")
+    svc.push_str("[Service]\n")
+    svc.push_str("Type=oneshot\n")
+    svc.push_str("Nice=10\n")
+    svc.push_str("WorkingDirectory=\"${root}\"\n")
+    svc.push_str("ExecStart=\"${bin_path}\" maintain --root \"${root}\" --stale-days ${cfg.stale_days} --inbox-warn-days ${cfg.inbox_warn_days}${opt_flag} --write-report\n")
+    svc.push_str("TimeoutStartSec=120\n")
+
+    let tmr = std.bytes.Bytes.new()
+    tmr.push_str("[Unit]\n")
+    tmr.push_str("Description=Scheduled kura maintenance timer (${unit_base})\n\n")
+    tmr.push_str("[Timer]\n")
+    tmr.push_str("OnCalendar=${on_cal}\n")
+    tmr.push_str("RandomizedDelaySec=${delay}\n")
+    tmr.push_str("Persistent=true\n")
+    tmr.push_str("Unit=${service_name}\n\n")
+    tmr.push_str("[Install]\n")
+    tmr.push_str("WantedBy=timers.target\n")
+
+    RenderedTimerUnits {
+        ok: true,
+        err: "",
+        unit_base,
+        service_name,
+        timer_name,
+        service_content: svc.to_str() ?? "",
+        timer_content: tmr.to_str() ?? "",
+    }
+}
+
+pub fn write_timer_units(cfg: TimerConfig, out_dir: str) -> Result<RenderedTimerUnits, str> needs { std.sys.Fs } {
+    let rendered = render_timer_units(cfg)
+    if !rendered.ok { return .Err(rendered.err) }
+    let dir = out_dir.trim()
+    if dir.len() == 0 { return .Err("empty --out-dir") }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return .Err("failed to create timer output directory") }
+    let svc_path = join_rel(dir, rendered.service_name)
+    let tmr_path = join_rel(dir, rendered.timer_name)
+    try { std.sys.Fs.write_atomic(svc_path, rendered.service_content)? } catch { std.sys.IoError { .. } => return .Err("failed to write service unit") }
+    try { std.sys.Fs.write_atomic(tmr_path, rendered.timer_content)? } catch { std.sys.IoError { .. } => return .Err("failed to write timer unit") }
+    .Ok(rendered)
+}

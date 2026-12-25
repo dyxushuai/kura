@@ -1,4 +1,4 @@
-/// CLI and stdio MCP server entrypoint for dyxushuai/wiki.
+/// CLI and stdio MCP server entrypoint for kura.
 namespace kura_cli
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -30,7 +30,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n")
     out.push_str("  validate [--root DIR] [--strict-graph] [--stale-days N] [--json]\n")
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
-    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--json]\n")
+    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--json]\n")
+    out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
     out.push_str("  mcp [--root DIR]\n")
     write_stdout(out.to_str() ?? "")
 }
@@ -279,6 +280,7 @@ priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
     let rebuild = false
     let no_cache = false
     let as_json = false
+    let write_report = false
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -289,14 +291,71 @@ priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
             "--optimize" => optimize = true,
             "--rebuild" => rebuild = true,
             "--no-cache" => no_cache = true,
+            "--write-report" => write_report = true,
             "--json" => as_json = true,
             _ => (),
         }
         i += 1
     }
     let rep = kura_core.run_maintain(root, kura_core.MaintainOptions { stale_days, inbox_warn_days: inbox_days, optimize, rebuild, in_memory: no_cache })
+    if write_report {
+        if kura_core.write_maintain_reports(root, rep) is .Err(msg) {
+            write_stderr("ERROR: ${msg}")
+            return 1u8
+        }
+    }
     if as_json { write_stdout("${std.json.encode(rep)}\n") } else { write_stdout(kura_core.render_maintain_markdown(rep)) }
     if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_timer(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args[1] != "render" {
+        write_stderr("usage: kura timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]")
+        return 2u8
+    }
+    let root = root0.clone()
+    let bin_path = "%h/.local/bin/kura"
+    let name = ""
+    let on_calendar = "*-*-* 04:00:00"
+    let randomized_delay = "10m"
+    let stale_days: i64 = 90
+    let inbox_warn_days: i64 = 7
+    let optimize = true
+    let out_dir = ""
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; if i >= args.len() { return 2u8 }; root = args[i].clone() },
+            "--bin" => { i += 1; if i >= args.len() { return 2u8 }; bin_path = args[i].clone() },
+            "--name" => { i += 1; if i >= args.len() { return 2u8 }; name = args[i].clone() },
+            "--on-calendar" => { i += 1; if i >= args.len() { return 2u8 }; on_calendar = args[i].clone() },
+            "--delay" => { i += 1; if i >= args.len() { return 2u8 }; randomized_delay = args[i].clone() },
+            "--stale-days" => { i += 1; if i >= args.len() { return 2u8 }; stale_days = std.num.parse_i64(args[i]) ?? 90i64 },
+            "--inbox-warn-days" => { i += 1; if i >= args.len() { return 2u8 }; inbox_warn_days = std.num.parse_i64(args[i]) ?? 7i64 },
+            "--no-optimize" => optimize = false,
+            "--out-dir" => { i += 1; if i >= args.len() { return 2u8 }; out_dir = args[i].clone() },
+            _ => { write_stderr("unknown timer option: ${a}"); return 2u8 },
+        }
+        i += 1
+    }
+    let cfg = kura_core.TimerConfig { root, bin_path, name, on_calendar, randomized_delay, stale_days, inbox_warn_days, optimize }
+    if out_dir.len() > 0 {
+        match kura_core.write_timer_units(cfg, out_dir) {
+            .Ok(units) => {
+                write_stdout("OK: wrote ${units.service_name} and ${units.timer_name} to ${out_dir}\n")
+                return 0u8
+            },
+            .Err(msg) => {
+                write_stderr("ERROR: ${msg}")
+                return 1u8
+            },
+        }
+    }
+    let rendered = kura_core.render_timer_units(cfg)
+    if !rendered.ok { write_stderr("ERROR: ${rendered.err}"); return 1u8 }
+    write_stdout("# ${rendered.service_name}\n${rendered.service_content}\n# ${rendered.timer_name}\n${rendered.timer_content}")
+    0u8
 }
 
 pub fn main() -> u8 {
@@ -315,6 +374,7 @@ pub fn main() -> u8 {
             "validate" => cmd_validate(args, root),
             "sync-index" => cmd_sync_index(args, root),
             "maintain" => cmd_maintain(args, root),
+            "timer" => cmd_timer(args, root),
             "mcp" => {
                 let r = root
                 let i: u64 = 1

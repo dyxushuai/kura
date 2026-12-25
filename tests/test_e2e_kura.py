@@ -309,6 +309,46 @@ class TestKuraE2E(unittest.TestCase):
                 self.assertEqual(payload["results"][0]["id"], "alpha-trader")
                 self.assertFalse((ro_root / ".cache").exists())
 
+    def test_maintain_write_report_and_timer_render(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-timer-") as td:
+            base = Path(td)
+            root = seed_synthetic_wiki(base / "wiki")
+            m = run_cmd([str(self.kura_bin), "maintain", "--root", str(root), "--optimize", "--write-report", "--json"])
+            self.assertEqual(m.returncode, 0, msg=m.stdout + m.stderr)
+            mdata = json.loads(m.stdout)
+            fp = mdata["fingerprint"]
+            self.assertEqual(len(fp), 16)
+            latest_md = root / ".cache" / "kura-maintenance-latest.md"
+            latest_json = root / ".cache" / "kura-maintenance-latest.json"
+            hist_md = root / ".cache" / "maintenance" / f"kura-{mdata['as_of']}.md"
+            hist_json = root / ".cache" / "maintenance" / f"kura-{mdata['as_of']}.json"
+            for p in (latest_md, latest_json, hist_md, hist_json):
+                self.assertTrue(p.is_file(), msg=f"missing {p}")
+            self.assertIn(fp, latest_md.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(latest_json.read_text(encoding="utf-8"))["fingerprint"], fp)
+
+            out_dir = base / "units"
+            tr = run_cmd([
+                str(self.kura_bin),
+                "timer",
+                "render",
+                "--root",
+                str(root),
+                "--name",
+                "sample",
+                "--out-dir",
+                str(out_dir),
+            ])
+            self.assertEqual(tr.returncode, 0, msg=tr.stdout + tr.stderr)
+            svc = (out_dir / "kura-maintain-sample.service").read_text(encoding="utf-8")
+            tmr = (out_dir / "kura-maintain-sample.timer").read_text(encoding="utf-8")
+            self.assertIn("--write-report", svc)
+            self.assertIn(f'WorkingDirectory="{root}"', svc)
+            self.assertIn("OnCalendar=*-*-* 04:00:00", tmr)
+
+            bad = run_cmd([str(self.kura_bin), "timer", "render", "--root", str(root), "--name", "Bad_Name"])
+            self.assertNotEqual(bad.returncode, 0)
+
     def test_optional_external_parity_root(self) -> None:
         parity_raw = os.environ.get("KURA_PARITY_ROOT", "").strip()
         if not parity_raw:

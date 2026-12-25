@@ -41,10 +41,23 @@ All dependencies (`bsqlite`, `jsonrpc`, `diff`) are pinned in `package.lock`. `d
 ```sh
 kura --version
 kura validate --root /path/to/wiki --strict-graph
-kura maintain --root /path/to/wiki --optimize
+kura maintain --root /path/to/wiki --optimize --write-report
+kura timer render --root /path/to/wiki
 kura search "keyword" --root /path/to/wiki --json
 kura read page-id --root /path/to/wiki --json
 kura mcp --root /path/to/wiki
+```
+
+## Scheduled maintenance (`systemd --user`)
+
+`kura maintain --write-report` writes deterministic reports (with a 16-hex content fingerprint) to `.cache/kura-maintenance-latest.{md,json}` and rotates dated history under `.cache/maintenance/kura-YYYY-MM-DD.{md,json}` (keeping the newest 30 per extension).
+
+Install a daily `systemd --user` timer for any wiki directory:
+
+```sh
+./scripts/install_timer.sh --root /path/to/wiki
+./scripts/install_timer.sh --root /path/to/other --name other --on-calendar "*-*-* 05:30:00"
+./scripts/install_timer.sh --name other --uninstall
 ```
 
 ## End-to-end tests
