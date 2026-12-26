@@ -265,12 +265,12 @@ test "Wave 6: digit-word SIMD guard, alnum phrase masks, and unit_qw/low-signal 
                 TermCursor {
                     term_idx: t0.to_u64(), q_weight: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
                     pos: 0, end: 1, blk_pos: 0, blk_end: 1, cur_doc: 0u32, blk_max: 1.0f32, blk_last: 0u32,
-                    max_imp: 1.0f32, c_mask: 1u64, c_idf_ub: 1.0f32, q_bit: 1u64, is_spec: true,
+                    max_imp: 1.0f32, c_mask: 1u64, c_cov_ub: 1.0f32, q_bit: 1u64, is_spec: true,
                 },
                 TermCursor {
                     term_idx: t1.to_u64(), q_weight: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
                     pos: 0, end: 1, blk_pos: 0, blk_end: 1, cur_doc: 0u32, blk_max: 1.0f32, blk_last: 0u32,
-                    max_imp: 1.0f32, c_mask: 2u64, c_idf_ub: 1.0f32, q_bit: 2u64, is_spec: true,
+                    max_imp: 1.0f32, c_mask: 2u64, c_cov_ub: 1.0f32, q_bit: 2u64, is_spec: true,
                 },
             ]
             let pspecs = compile_phrase_specs(mi, ["consensus cluster07", "consensus missing99"], cs)
@@ -325,6 +325,50 @@ test "BBQ 4b x 1b prefilter matches exact VPMADDWD Recall@10 >= 0.95 on 384-dim 
     for q in 0..10 {
         let cid = (q * 3) % n_cl
         let qv = centers[cid]
+        let (qi16, qinv) = quantize_query_i16_padded(qv.view_of(), bbq.dim_padded)
+        let exact = bbq.search_topk_range(qi16.view_of(), qinv, 0, bbq.n_vecs, 10, .None, .None)
+        let approx = bbq.search_topk(qv.view_of(), 10, .None, .None)
+        assert approx.len() == 10
+        let aset: Set<u32> = Set.new()
+        for pair in approx { aset.insert(pair.0) }
+        for pair in exact { if aset.contains(pair.0) { hits_tot += 1 } }
+    }
+    assert hits_tot >= 95
+}
+
+test "Two-stage 1b-Hamming -> 4b-BBQ matches exact VPMADDWD Recall@10 >= 0.95 at n=9000" {
+    let n: u64 = 9000
+    let dim: u64 = 384
+    let n_cl: u64 = 32
+    let centers: Vec<Vec<f64>> = []
+    for c in 0..n_cl {
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            let phase = (c * 17 + j * 11).to_f64() * 0.29
+            v.push(std.f64.sin(phase) + 0.4 * std.f64.cos(phase * 1.7))
+        }
+        centers.push(v)
+    }
+    let vm: Map<str, Vec<u8>> = Map.new()
+    let ids: Vec<str> = Vec.with_capacity(n)
+    let doms: Vec<u16> = Vec.filled(n, 0u16)
+    let flags: Vec<u8> = Vec.filled(n, 1u8)
+    for i in 0..n {
+        let cid = i % n_cl
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            let noise = std.f64.sin((i * 23 + j * 31).to_f64() * 0.07) * 0.15
+            v.push(centers[cid][j] + noise)
+        }
+        let id = "h${i}"
+        ids.push(id.clone())
+        vm.insert(id, quantize_l2_i8(v.view_of()))
+    }
+    let bbq = build_bbq_index(build_flat_vec_index_from_map(n, ids, doms, flags, vm))
+    assert bbq.bbq_words == 6 && bbq.n_vecs == n && bbq.ivf_nlist == 0
+    let hits_tot: u64 = 0
+    for q in 0..10 {
+        let qv = centers[(q * 3) % n_cl]
         let (qi16, qinv) = quantize_query_i16_padded(qv.view_of(), bbq.dim_padded)
         let exact = bbq.search_topk_range(qi16.view_of(), qinv, 0, bbq.n_vecs, 10, .None, .None)
         let approx = bbq.search_topk(qv.view_of(), 10, .None, .None)

@@ -23,12 +23,12 @@ Five interleaved rounds against tuned Apache Lucene 10.1.0 (JDK 21 Panama Vector
 
 | Engine | Build (ms) | Peak RSS (MB) | Update `p50` (ms) | Lex `p50` / `c8` QPS | Vec `p50` / `Recall@10` | Hybrid `p50` (ms) |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| `kura` (direct) | `1,710.2` | `107.7` | `1.07` | `0.151 ms` / `36,675` | `0.299 ms` / `0.9050` | `0.609` |
-| `kura-http` | `1,842.7` | `108.6` | `6.69` | `0.346 ms` / `3,856` | `0.658 ms` / `0.9050` | `0.940` |
-| Lucene 10.1.0 | `10,911.4` | `478.0` | `22.62` | `0.090 ms` / `32,637` | `0.517 ms` / `0.4190` | `0.886` |
-| LanceDB 0.42.1 | `2,554.6` | `848.3` | `7.13` | `1.299 ms` / `3,275` | `1.957 ms` / `0.2137` | `4.233` |
+| `kura` (direct) | `1,952.3` | `108.1` | `0.80` | `0.090 ms` / `28,281` | `0.211 ms` / `0.9700` | `0.439` |
+| `kura-http` | `1,877.3` | `106.0` | `6.99` | `0.198 ms` / `4,986` | `0.553 ms` / `0.9700` | `0.991` |
+| Lucene 10.1.0 | `11,527.0` | `658.0` | `26.37` | `0.099 ms` / `40,535` | `0.535 ms` / `0.4190` | `0.953` |
+| LanceDB 0.42.1 | `2,591.2` | `582.9` | `9.55` | `1.580 ms` / `3,251` | `2.233 ms` / `0.2043` | `4.616` |
 
-Tuned Lucene 10.1.0 leads single-query lexical `p50` on SciFact (`0.120` vs `0.158 ms`) and `scale_25k` (`0.090` vs `0.151 ms`), and LanceDB builds pure Arrow tables faster on small corpora (`266` / `460 ms` vs `722` / `1,036 ms`).
+`kura` direct beats both rivals on single-query `p50` across lex, vec, and hybrid on NFCorpus, SciFact, and `scale_25k`, updates, peak RSS, and vector `Recall@10` (`0.9700`). Lucene 10.1.0 still leads `scale_25k` `c8` concurrent lexical QPS (`40,535` vs `28,281`), and LanceDB builds pure Arrow tables faster on small corpora (`246` / `359 ms` vs `1,403` / `1,060 ms`).
 
 ## Why split L0, L1, and L2
 

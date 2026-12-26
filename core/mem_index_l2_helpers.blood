@@ -111,6 +111,7 @@ pub fn contains_ci_substr_fast(haystack: str, needle_low: str) -> bool {
     false
 }
 
+@inline(always)
 pub fn count_eligible_masks(base_elig: u64, req_masks: [u64], hit_mask: u64) -> u64 {
     let cnt = base_elig
     for rm in req_masks {
@@ -180,6 +181,7 @@ pub fn sort_ord_u64(mut ord: Vec<u64>, n: u64) {
     }
 }
 
+@inline(always)
 pub fn bubble_ord_right(mut ord: Vec<u64>, pos: u64, n: u64) {
     let cur = ord[pos]
     let j = pos
@@ -190,6 +192,7 @@ pub fn bubble_ord_right(mut ord: Vec<u64>, pos: u64, n: u64) {
     ord[j] = cur
 }
 
+@inline(always)
 pub fn step_cursor_next(idx: L2MemIndex, mut c: TermCursor) {
     let np = c.pos + 1
     c.pos = np
@@ -199,6 +202,7 @@ pub fn step_cursor_next(idx: L2MemIndex, mut c: TermCursor) {
         let nd = idx.post_doc[np]
         c.cur_doc = nd
         if nd > c.blk_last {
+            c.blk_pos += 1
             while c.blk_pos < c.blk_end && idx.blk_max_doc[c.blk_pos] < nd { c.blk_pos += 1 }
             if c.blk_pos < c.blk_end {
                 c.blk_last = idx.blk_max_doc[c.blk_pos]

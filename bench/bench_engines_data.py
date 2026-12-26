@@ -285,7 +285,8 @@ def write_kura_vectors_sqlite(wiki_root: Path, docs: list[dict[str, str]], dvecs
         text = f"{title}\n{body}" if (body and body.strip()) else title
         sha_by_id[did] = hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    q = np.clip(np.rint(np.clip(dvecs, -1.0, 1.0) * 127.0), -127, 127).astype(np.int8)
+    max_abs = np.maximum(np.max(np.abs(dvecs), axis=1, keepdims=True), 1e-12)
+    q = np.clip(np.rint((dvecs / max_abs) * 127.0), -127, 127).astype(np.int8)
     dim = int(dvecs.shape[1])
     vconn = sqlite3.connect(str(vdb))
     vconn.execute("PRAGMA journal_mode=WAL")

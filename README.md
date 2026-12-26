@@ -129,13 +129,13 @@ Measured on 2026-12-26 (`--release --opt 3 --lto thin`, 5 interleaved rounds, 0 
 
 | Suite | Metric | `kura` result | Notes |
 | --- | --- | --- | --- |
-| NFCorpus (3,633 docs) | Lex / Vec / Hybrid `p50` | `0.019` / `0.046` / `0.107 ms` | `0.3271` / `0.3518` `nDCG@10`; `65.9 MB` RSS |
-| SciFact (5,183 docs) | Lex / Vec / Hybrid `p50` | `0.158` / `0.070` / `0.360 ms` | `0.6804` / `0.7039` `nDCG@10`; `c8` vec `63,391 QPS` |
-| Scale 25K (25,000 docs) | Update / Vec / Hybrid `p50` | `1.07` / `0.299` / `0.609 ms` | Vec `Recall@10` `0.9050` (vs `0.4190` Lucene, `0.2137` LanceDB); `107.7 MB` RSS |
-| BEIR SciFact / NFCorpus | Hybrid `nDCG@10` (HTTP) | `0.7041` / `0.3518` | `1.8 ms` / `1.3 ms` HTTP `p50` (vs `0.688` / `0.350` ref) |
+| NFCorpus (3,633 docs) | Lex / Vec / Hybrid `p50` | `0.017` / `0.052` / `0.119 ms` | `0.3271` / `0.3502` `nDCG@10`; `66.1 MB` RSS |
+| SciFact (5,183 docs) | Lex / Vec / Hybrid `p50` | `0.116` / `0.067` / `0.305 ms` | `0.6804` / `0.7021` `nDCG@10`; `c8` vec `71,798 QPS` |
+| Scale 25K (25,000 docs) | Lex / Vec / Hybrid `p50` | `0.090` / `0.211` / `0.439 ms` | Update `0.80 ms`; vec `R@10` `0.9700` (vs `0.4190` Lucene, `0.2043` LanceDB); `108.1 MB` RSS |
+| BEIR SciFact / NFCorpus | Hybrid `nDCG@10` (HTTP) | `0.7023` / `0.3502` | `2.1 ms` / `2.2 ms` HTTP `p50` (vs `0.688` / `0.350` ref) |
 | MemoryAgentBench `sh_6k` / `sh_32k` | Top-1 accuracy | `0.9900` / `0.9500` | `0` stale-fact leaks (`1.0000` with `forget_save`) |
 | LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0`) | `0.9104` | `0.8667` abstention rate at default `0.5` |
-| Tier 3 (1,000 docs) | Warm HTTP / stdio MCP `p50` | `0.16` / `0.17 ms` | Peak RSS `15.15 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
+| Tier 3 (1,000 docs) | Warm HTTP / stdio MCP `p50` | `0.17` / `0.13 ms` | Peak RSS `14.98 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
 
 ## How kura compares
 
