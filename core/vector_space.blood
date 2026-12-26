@@ -74,7 +74,7 @@ pub fn has_vectors_for_space(root: str, kind: str, space_key: str) -> bool needs
 
 /// Ensures `.cache/kura-vectors.sqlite` tracks hashed `(space_key, dim)`; clears `vec_items` on mismatch.
 /// Call only from explicit sync flows (`kura embed sync`), never from single-item write hooks.
-pub fn ensure_vector_space(root: str, space_key: str, dim: u64) -> Result<bool, str> needs { std.sys.Fs } {
+pub fn reset_vector_space_for_sync(root: str, space_key: str, dim: u64) -> Result<bool, str> needs { std.sys.Fs } {
     let sk = hash_vector_space_key(space_key)
     if sk.len() == 0 && dim == 0 { return .Ok(false) }
     match ensure_real_dir(root, ".cache") { .Ok(_) => (), .Err(m) => return .Err(m) }

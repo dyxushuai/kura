@@ -37,7 +37,7 @@ test "pack_recall_response skips oversized hits and packs smaller subsequent hit
     assert w_packed.used_bytes <= w_budget
 }
 
-test "ensure_vector_space and upsert_vector_batch isolate model spaces and dimensions" {
+test "reset_vector_space_for_sync and upsert_vector_batch isolate model spaces and dimensions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-vec-space-")?
         defer { let _ = try tmp.close() }
@@ -47,7 +47,7 @@ test "ensure_vector_space and upsert_vector_batch isolate model spaces and dimen
             scope: "global", kind: "fact", text: "Vector space identity check memory.",
         }) else { assert false; return }
 
-        assert ensure_vector_space(root, "http://emb-a#m1", 4) is .Ok(false)
+        assert reset_vector_space_for_sync(root, "http://emb-a#m1", 4) is .Ok(false)
         assert (upsert_vector_batch(root, "mem", [
             VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
         ])) is .Ok(1)
@@ -56,7 +56,7 @@ test "ensure_vector_space and upsert_vector_batch isolate model spaces and dimen
         assert !has_vectors_for_space(root, "mem", "http://emb-b#m2")
 
         // Switching space_key clears existing vec_items atomically.
-        assert ensure_vector_space(root, "http://emb-b#m2", 0) is .Ok(true)
+        assert reset_vector_space_for_sync(root, "http://emb-b#m2", 0) is .Ok(true)
         assert !has_vectors(root, "mem")
         assert load_vectors_for_kind(root, "mem").len() == 0
 
@@ -95,7 +95,7 @@ test "hashed space_key avoids raw credentials, rejects unkeyed legacy DB, and ne
 
         // 2. Explicit ensure_vector_space clears unkeyed legacy DB and stores sha256: hash (never raw URL/token).
         let raw_url = "http://emb-a?token=secret-embed-token"
-        assert ensure_vector_space(root, raw_url, 4) is .Ok(true)
+        assert reset_vector_space_for_sync(root, raw_url, 4) is .Ok(true)
         assert (upsert_vector_batch_in_space(root, "mem", raw_url, [
             VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
         ])) is .Ok(1)

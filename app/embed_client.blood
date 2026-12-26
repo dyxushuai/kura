@@ -149,7 +149,7 @@ priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<u64, str>
             for j in i..end { texts.push(items[j].text.clone()) }
             let embs = KuraEmbedder.embed_batch(url, texts)?
             if i == 0 && embs.len() > 0 && embs[0].len() > 0 {
-                let cleared = kura_core.ensure_vector_space(root, sk, embs[0].len())?
+                let cleared = kura_core.reset_vector_space_for_sync(root, sk, embs[0].len())?
                 if cleared && attempt == 0 {
                     restart = true
                     break
@@ -186,7 +186,7 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     if url.len() == 0 {
         return EmbedSyncResult { ok: false, kind: norm_kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: 0.0, err: "KURA_EMBED_URL is not set" }
     }
-    if kura_core.ensure_vector_space(root, embed_space_key(url), 0) is .Err(m) {
+    if kura_core.reset_vector_space_for_sync(root, embed_space_key(url), 0) is .Err(m) {
         let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
         return EmbedSyncResult { ok: false, kind: norm_kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: dt, err: m }
     }
