@@ -56,11 +56,15 @@ priv fn spawn_extra_shards(
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     if extras.len_linear() == 0 {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
-        return serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+        return provide { StaticEmbedder(embed_url, embed_model) } {
+            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+        }
     }
     let .Ok(l_fd) = (try extras.pop_linear()) else {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
-        return serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+        return provide { StaticEmbedder(embed_url, embed_model) } {
+            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+        }
     }
     let fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1)
     match fd_ch.send(move l_fd) {

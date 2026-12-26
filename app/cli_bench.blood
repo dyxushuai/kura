@@ -161,6 +161,7 @@ priv fn handle_bench_run(st: BenchState, mode: str, top: u64, warmup: u64, repea
 
 priv fn handle_bench_concurrent(st: BenchState, mode: str, top: u64, workers: u64, total_q: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let n = std.sync.Shared.with<SharedBenchCtx, u64>(st.shared, { ctx => ctx.qtexts.len() })
+    if n == 0 { let _ = write_stdout("{\"ok\":false,\"error\":\"no queries loaded\"}\n"); return }
     let per = std.num.max(1, total_q / std.num.max(1, workers))
     let mode_s = mode.clone()
     let delta_s = std.sync.Shared.new(st.delta.duplicate())
