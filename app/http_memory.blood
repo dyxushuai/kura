@@ -125,6 +125,18 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCach
         return json_err_resp(400u16, "invalid memory save JSON body")
     }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+    let mask = kura_core.MemoryUpdateMask {
+        partial: true,
+        set_scope: args.scope is .Some(_),
+        set_kind: args.kind is .Some(_),
+        set_why: args.why is .Some(_),
+        set_tags: args.tags is .Some(_),
+        set_wiki_target: args.wiki_target is .Some(_),
+        set_origin: args.origin is .Some(_),
+        set_candidate: args.candidate is .Some(_),
+        set_source_agent: args.source_agent is .Some(_),
+        set_source_session: args.source_session is .Some(_),
+    }
     let scope_str = args.scope ?? "global"
     let out = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
         id: args.id ?? "",
@@ -141,6 +153,7 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCach
         expected_sha256: args.expected_sha256 ?? "",
         force: args.force ?? false,
         dry_run: args.dry_run ?? false,
+        update_mask: mask,
     })
     if tel_on { kura_core.record_mem_save_telemetry(root, "http", scope_str, out, t0) }
     let status: u16 = match out {
@@ -257,7 +270,10 @@ priv fn handle_api_embed_sync(req: http.Request, root: str, cache: KuraHttpCache
             .Err(_) => return json_err_resp(400u16, "invalid embed sync JSON body"),
         }
     }
-    let res = sync_embeddings(root, args.kind ?? "all", args.embed_url ?? "")
+    if (args.embed_url ?? "").trim().len() > 0 {
+        return json_err_resp(400u16, "embed_url override is not allowed over HTTP; configure KURA_EMBED_URL on the server")
+    }
+    let res = sync_embeddings(root, args.kind ?? "all", "")
     if res.ok {
         cache.invalidate_l2()
         cache.invalidate_l1()

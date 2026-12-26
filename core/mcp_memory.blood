@@ -196,6 +196,18 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
     match name {
         "memory_save" => {
             let .Ok(args) = (try { std.json.decode<MemSaveArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_save arguments")) }
+            let mask = MemoryUpdateMask {
+                partial: true,
+                set_scope: args.scope is .Some(_),
+                set_kind: args.kind is .Some(_),
+                set_why: args.why is .Some(_),
+                set_tags: args.tags is .Some(_),
+                set_wiki_target: args.wiki_target is .Some(_),
+                set_origin: args.origin is .Some(_),
+                set_candidate: args.candidate is .Some(_),
+                set_source_agent: args.source_agent is .Some(_),
+                set_source_session: args.source_session is .Some(_),
+            }
             let scope_str = args.scope ?? "global"
             let is_dry = args.dry_run ?? false
             let out = save_memory(root, SaveMemoryRequest {
@@ -213,6 +225,7 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
                 expected_sha256: args.expected_sha256 ?? "",
                 force: args.force ?? false,
                 dry_run: is_dry,
+                update_mask: mask,
             })
             if telemetry_enabled && !is_dry {
                 record_mem_save_telemetry(root, "mcp", scope_str, out, t0)

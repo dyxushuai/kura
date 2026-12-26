@@ -38,6 +38,20 @@ pub struct ReadMemoryResult {
     pub err: str = "",
 }
 
+@derive(Copy)
+pub struct MemoryUpdateMask {
+    pub partial: bool = false,
+    pub set_scope: bool = false,
+    pub set_kind: bool = false,
+    pub set_why: bool = false,
+    pub set_tags: bool = false,
+    pub set_wiki_target: bool = false,
+    pub set_origin: bool = false,
+    pub set_candidate: bool = false,
+    pub set_source_agent: bool = false,
+    pub set_source_session: bool = false,
+}
+
 pub struct SaveMemoryRequest {
     pub id: str = "",
     pub scope: str = "global",
@@ -53,6 +67,7 @@ pub struct SaveMemoryRequest {
     pub expected_sha256: str = "",
     pub force: bool = false,
     pub dry_run: bool = false,
+    pub update_mask: MemoryUpdateMask = MemoryUpdateMask {},
 }
 
 pub enum SaveMemoryOutcome {
@@ -257,37 +272,10 @@ priv fn write_memory_file_atomic(root: str, rel: str, md: str) -> Result<(), str
 }
 
 pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock } {
-    let scope_val = match parse_scope(req.scope) {
-        .Ok(s) => s,
-        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
-    }
-    let kind_val = match parse_memory_kind(req.kind) {
-        .Ok(k) => k,
-        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
-    }
-    let tags = match normalize_tags(req.tags) {
-        .Ok(ts) => ts,
-        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
-    }
-    let origin = ascii_lower(req.origin.trim())
-    if origin != "agent" && origin != "inferred" {
-        return SaveMemoryOutcome.Invalid { errors: ["invalid origin '${req.origin}'"] }
-    }
-    let errs = validate_memory_payload(root, kind_val, req.text, req.why, req.wiki_target)
-    for sk in scan_secrets_in_text(req.source_agent) {
-        errs.push("potential secret detected in memory source_agent (${sk})")
-    }
-    for sk in scan_secrets_in_text(req.source_session) {
-        errs.push("potential secret detected in memory source_session (${sk})")
-    }
-    if errs.len() > 0 { return SaveMemoryOutcome.Invalid { errors: errs } }
-
-    let scope_str = scope_format(scope_val)
-    let kind_str = memory_kind_str(kind_val)
     let today = today_utc_date().format()
-    let target_state = if req.candidate { MemoryState.Candidate } else { MemoryState.Active }
     let req_id = req.id.trim()
     let is_create = req_id.len() == 0
+    let mask = req.update_mask
 
     let old_sha = ""
     let old_text = ""
@@ -295,27 +283,33 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
     let final_rel = ""
     let obs_at = today.clone()
     let sup_by = ""
-    if is_create {
-        if !req.force {
-            let sims = find_similar_memories(root, SimilarQuery { scope: scope_str.clone(), kind: kind_str.clone(), text: req.text.clone() })
-            if sims.len() > 0 {
-                return SaveMemoryOutcome.SimilarExists {
-                    candidates: sims,
-                    message: "similar memory already exists in ${scope_str}/${kind_str}; update existing id or pass force=true",
-                }
-            }
-        }
-        final_id = mint_memory_id(root, scope_val, kind_val, req.text)
-        final_rel = join_rel(scope_bucket_rel(scope_val), "${final_id}.md")
-    } else {
+    let eff_scope_in = req.scope.clone()
+    let eff_kind_in = req.kind.clone()
+    let eff_why = req.why.clone()
+    let eff_tags_in = req.tags.clone()
+    let eff_wiki_target = req.wiki_target.clone()
+    let eff_origin_in = req.origin.clone()
+    let eff_candidate = req.candidate
+    let eff_source_agent = req.source_agent.clone()
+    let eff_source_session = req.source_session.clone()
+
+    if !is_create {
         if !is_valid_mem_id(req_id) {
             return SaveMemoryOutcome.Invalid { errors: ["invalid memory id '${req_id}'"] }
         }
         let .Some((existing, existing_raw)) = find_memory_by_id(root, req_id) else {
             return SaveMemoryOutcome.Invalid { errors: ["memory not found: ${req_id}"] }
         }
-        if existing.scope != scope_str {
-            return SaveMemoryOutcome.Invalid { errors: ["cannot change memory scope from '${existing.scope}' to '${scope_str}'; forget and recreate instead"] }
+        if mask.partial {
+            if !mask.set_scope { eff_scope_in = existing.scope.clone() }
+            if !mask.set_kind { eff_kind_in = existing.kind.clone() }
+            if !mask.set_why { eff_why = existing.why.clone() }
+            if !mask.set_tags { eff_tags_in = existing.tags.clone() }
+            if !mask.set_wiki_target { eff_wiki_target = existing.wiki_target.clone() }
+            if !mask.set_origin { eff_origin_in = existing.origin.clone() }
+            if !mask.set_candidate { eff_candidate = existing.state == "candidate" }
+            if !mask.set_source_agent { eff_source_agent = existing.source_agent.clone() }
+            if !mask.set_source_session { eff_source_session = existing.source_session.clone() }
         }
         let exp = req.expected_sha256.trim()
         if exp.len() == 0 && !req.force {
@@ -332,17 +326,67 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
                 diff: cdiff, message: "CAS hash mismatch; memory changed concurrently",
             }
         }
+        let target_st_chk = if eff_candidate { MemoryState.Candidate } else { MemoryState.Active }
         let .Ok(from_st) = parse_memory_state(existing.state) else {
             return SaveMemoryOutcome.Invalid { errors: ["corrupt existing state '${existing.state}'"] }
         }
-        if !can_transition_memory_state(from_st, target_state) {
-            return SaveMemoryOutcome.Invalid { errors: ["invalid state transition '${existing.state}' -> '${memory_state_str(target_state)}'"] }
+        if !can_transition_memory_state(from_st, target_st_chk) {
+            return SaveMemoryOutcome.Invalid { errors: ["invalid state transition '${existing.state}' -> '${memory_state_str(target_st_chk)}'"] }
+        }
+        let chk_scope = match parse_scope(eff_scope_in) {
+            .Ok(s) => scope_format(s),
+            .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
+        }
+        if existing.scope != chk_scope {
+            return SaveMemoryOutcome.Invalid { errors: ["cannot change memory scope from '${existing.scope}' to '${chk_scope}'; forget and recreate instead"] }
         }
         old_sha = existing.sha256.clone()
         old_text = existing_raw
         final_rel = existing.rel_path.clone()
         obs_at = existing.observed_at.clone()
         sup_by = existing.superseded_by.clone()
+    }
+
+    let scope_val = match parse_scope(eff_scope_in) {
+        .Ok(s) => s,
+        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
+    }
+    let kind_val = match parse_memory_kind(eff_kind_in) {
+        .Ok(k) => k,
+        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
+    }
+    let tags = match normalize_tags(eff_tags_in) {
+        .Ok(ts) => ts,
+        .Err(e) => return SaveMemoryOutcome.Invalid { errors: [e] },
+    }
+    let origin = ascii_lower(eff_origin_in.trim())
+    if origin != "agent" && origin != "inferred" {
+        return SaveMemoryOutcome.Invalid { errors: ["invalid origin '${eff_origin_in}'"] }
+    }
+    let errs = validate_memory_payload(root, kind_val, req.text, eff_why, eff_wiki_target)
+    for sk in scan_secrets_in_text(eff_source_agent) {
+        errs.push("potential secret detected in memory source_agent (${sk})")
+    }
+    for sk in scan_secrets_in_text(eff_source_session) {
+        errs.push("potential secret detected in memory source_session (${sk})")
+    }
+    if errs.len() > 0 { return SaveMemoryOutcome.Invalid { errors: errs } }
+
+    let scope_str = scope_format(scope_val)
+    let kind_str = memory_kind_str(kind_val)
+    let target_state = if eff_candidate { MemoryState.Candidate } else { MemoryState.Active }
+    if is_create {
+        if !req.force {
+            let sims = find_similar_memories(root, SimilarQuery { scope: scope_str.clone(), kind: kind_str.clone(), text: req.text.clone() })
+            if sims.len() > 0 {
+                return SaveMemoryOutcome.SimilarExists {
+                    candidates: sims,
+                    message: "similar memory already exists in ${scope_str}/${kind_str}; update existing id or pass force=true",
+                }
+            }
+        }
+        final_id = mint_memory_id(root, scope_val, kind_val, req.text)
+        final_rel = join_rel(scope_bucket_rel(scope_val), "${final_id}.md")
     }
 
     let rec = MemoryRecord {
@@ -354,11 +398,11 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
         observed_at: obs_at,
         updated: today,
         tags,
-        why: req.why.trim(),
-        wiki_target: req.wiki_target.trim(),
+        why: eff_why.trim(),
+        wiki_target: eff_wiki_target.trim(),
         superseded_by: sup_by,
-        source_agent: req.source_agent.trim(),
-        source_session: req.source_session.trim(),
+        source_agent: eff_source_agent.trim(),
+        source_session: eff_source_session.trim(),
         text: req.text.trim(),
         rel_path: final_rel.clone(),
         sha256: "",

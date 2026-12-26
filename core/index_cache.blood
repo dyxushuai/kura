@@ -147,22 +147,22 @@ pub fn KuraSessionCache.search_wiki_vec(mut c: KuraSessionCache, query: str, opt
     let cur_sigs = scan_domain_sigs(c.root)
     let cur_db_sig = stat_file_sig(db_path)
     let cur_wal_sig = stat_file_sig("${db_path}-wal")
-    let use_vec = if query_vec.len > 0 {
-        c.ensure_l2_vecs()
-        c.l2_vecs.len() > 0
-    } else { false }
+    let need_vec = query_vec.len > 0
 
     if c.l2_valid && cur_db_sig.exists
         && cur_db_sig == c.l2_db_sig
         && cur_wal_sig == c.l2_wal_sig
         && file_sigs_equal(cur_sigs, c.l2_sigs)
     {
+        let fast_res: Result<Option<Vec<SearchHit>>, bsqlite.Error> = .Ok(.None)
         if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
-            let fast_res = try {
-                let uv = read_user_version(mut db)?
-                if uv != c.l2_user_ver {
-                    Option<Vec<SearchHit>>.None
-                } else {
+            let uv_ok = (try { read_user_version(mut db)? == c.l2_user_ver }) is .Ok(true)
+            if uv_ok {
+                let use_vec = if need_vec {
+                    c.ensure_l2_vecs()
+                    c.l2_vecs.len() > 0
+                } else { false }
+                fast_res = try {
                     let hs = if use_vec {
                         query_wiki_db_hybrid_with_vecs(mut db, query, opts, c.l2_n_docs, c.l2_avgdl, query_vec, c.l2_vecs)?
                     } else {
@@ -190,6 +190,7 @@ pub fn KuraSessionCache.search_wiki_vec(mut c: KuraSessionCache, query: str, opt
     }
 
     c.l2_valid = false
+    c.l2_vec_valid = false
     let mk_ok = try std.sys.Fs.make_dir_all(join_rel(c.root, ".cache"))
     if mk_ok is .Ok {
         if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
@@ -199,32 +200,42 @@ pub fn KuraSessionCache.search_wiki_vec(mut c: KuraSessionCache, query: str, opt
                 let st = sync_into_with_sigs(mut db, c.root, cur_sigs.view_of(), idx_opts, true)?
                 let (n_docs, avgdl) = read_wiki_corpus_stats(mut db)?
                 let uv = read_user_version(mut db)?
-                let hs = if use_vec {
-                    query_wiki_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, query_vec, c.l2_vecs)?
-                } else {
-                    query_candidates_with_stats(mut db, query, opts, n_docs, avgdl)?
-                }
-                (st, n_docs, avgdl, uv, hs)
+                (st, n_docs, avgdl, uv)
             }
-            bsqlite.Database.close(move db)
-            if run_res is .Ok((st, n_docs, avgdl, uv, hits)) {
-                let db_b = db_file_size(db_path)
-                let stats = IndexSyncStats {
-                    mode: "disk", db_path: db_path.clone(), total: st.0, indexed: st.1,
-                    skipped: st.2, deleted: st.3, optimized: st.4, db_bytes: db_b, err: "",
+            if run_res is .Ok((st, n_docs, avgdl, uv)) {
+                let use_vec = if need_vec {
+                    c.ensure_l2_vecs()
+                    c.l2_vecs.len() > 0
+                } else { false }
+                let q_res = try {
+                    if use_vec {
+                        query_wiki_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, query_vec, c.l2_vecs)?
+                    } else {
+                        query_candidates_with_stats(mut db, query, opts, n_docs, avgdl)?
+                    }
                 }
-                c.l2_sigs = cur_sigs
-                c.l2_db_sig = stat_file_sig(db_path)
-                c.l2_wal_sig = stat_file_sig("${db_path}-wal")
-                c.l2_user_ver = uv
-                c.l2_n_docs = n_docs
-                c.l2_avgdl = avgdl
-                c.l2_stats = IndexSyncStats {
-                    mode: "disk", db_path: db_path.clone(), total: st.0, indexed: 0,
-                    skipped: st.0, deleted: 0, optimized: false, db_bytes: db_b, err: "",
+                bsqlite.Database.close(move db)
+                if q_res is .Ok(hits) {
+                    let db_b = db_file_size(db_path)
+                    let stats = IndexSyncStats {
+                        mode: "disk", db_path: db_path.clone(), total: st.0, indexed: st.1,
+                        skipped: st.2, deleted: st.3, optimized: st.4, db_bytes: db_b, err: "",
+                    }
+                    c.l2_sigs = cur_sigs
+                    c.l2_db_sig = stat_file_sig(db_path)
+                    c.l2_wal_sig = stat_file_sig("${db_path}-wal")
+                    c.l2_user_ver = uv
+                    c.l2_n_docs = n_docs
+                    c.l2_avgdl = avgdl
+                    c.l2_stats = IndexSyncStats {
+                        mode: "disk", db_path: db_path.clone(), total: st.0, indexed: 0,
+                        skipped: st.0, deleted: 0, optimized: false, db_bytes: db_b, err: "",
+                    }
+                    c.l2_valid = true
+                    return SearchResponse { query: query.clone(), index: stats, results: hits }
                 }
-                c.l2_valid = true
-                return SearchResponse { query: query.clone(), index: stats, results: hits }
+            } else {
+                bsqlite.Database.close(move db)
             }
         }
     }
@@ -250,22 +261,22 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
     let cur_sigs = scan_memory_sigs(c.root)
     let cur_db_sig = stat_file_sig(db_path)
     let cur_wal_sig = stat_file_sig("${db_path}-wal")
-    let use_vec = if query_vec.len > 0 {
-        c.ensure_l1_vecs()
-        c.l1_vecs.len() > 0
-    } else { false }
+    let need_vec = query_vec.len > 0
 
     if c.l1_valid && cur_db_sig.exists
         && cur_db_sig == c.l1_db_sig
         && cur_wal_sig == c.l1_wal_sig
         && file_sigs_equal(cur_sigs, c.l1_sigs)
     {
+        let fast_res: Result<Option<Vec<MemorySearchHit>>, bsqlite.Error> = .Ok(.None)
         if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
-            let fast_res = try {
-                let uv = read_user_version(mut db)?
-                if uv != c.l1_user_ver {
-                    Option<Vec<MemorySearchHit>>.None
-                } else {
+            let uv_ok = (try { read_user_version(mut db)? == c.l1_user_ver }) is .Ok(true)
+            if uv_ok {
+                let use_vec = if need_vec {
+                    c.ensure_l1_vecs()
+                    c.l1_vecs.len() > 0
+                } else { false }
+                fast_res = try {
                     let hs = if use_vec {
                         query_mem_db_hybrid_with_vecs(mut db, query, opts, c.l1_n_docs, c.l1_avgdl, as_of_days, query_vec, c.l1_vecs)?
                     } else {
@@ -287,6 +298,7 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
     }
 
     c.l1_valid = false
+    c.l1_vec_valid = false
     if ensure_real_dir(c.root, ".cache") is .Ok(_) {
         if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
             db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
@@ -295,27 +307,37 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
                 let st = sync_mem_db_with_sigs(mut db, c.root, "disk", db_path, cur_sigs.view_of(), IndexOptions {})?
                 let (n_docs, avgdl) = read_mem_corpus_stats(mut db)?
                 let uv = read_user_version(mut db)?
-                let hs = if use_vec {
-                    query_mem_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, as_of_days, query_vec, c.l1_vecs)?
-                } else {
-                    query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
-                }
-                (st, n_docs, avgdl, uv, hs)
+                (st, n_docs, avgdl, uv)
             }
-            bsqlite.Database.close(move db)
-            if run_res is .Ok((st, n_docs, avgdl, uv, hits)) {
-                c.l1_sigs = cur_sigs
-                c.l1_db_sig = stat_file_sig(db_path)
-                c.l1_wal_sig = stat_file_sig("${db_path}-wal")
-                c.l1_user_ver = uv
-                c.l1_n_docs = n_docs
-                c.l1_avgdl = avgdl
-                c.l1_stats = IndexSyncStats {
-                    mode: "disk", db_path: db_path.clone(), total: st.total, indexed: 0,
-                    skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "",
+            if run_res is .Ok((st, n_docs, avgdl, uv)) {
+                let use_vec = if need_vec {
+                    c.ensure_l1_vecs()
+                    c.l1_vecs.len() > 0
+                } else { false }
+                let q_res = try {
+                    if use_vec {
+                        query_mem_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, as_of_days, query_vec, c.l1_vecs)?
+                    } else {
+                        query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
+                    }
                 }
-                c.l1_valid = true
-                return MemorySearchResponse { query: query.clone(), index: st, results: hits }
+                bsqlite.Database.close(move db)
+                if q_res is .Ok(hits) {
+                    c.l1_sigs = cur_sigs
+                    c.l1_db_sig = stat_file_sig(db_path)
+                    c.l1_wal_sig = stat_file_sig("${db_path}-wal")
+                    c.l1_user_ver = uv
+                    c.l1_n_docs = n_docs
+                    c.l1_avgdl = avgdl
+                    c.l1_stats = IndexSyncStats {
+                        mode: "disk", db_path: db_path.clone(), total: st.total, indexed: 0,
+                        skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "",
+                    }
+                    c.l1_valid = true
+                    return MemorySearchResponse { query: query.clone(), index: st, results: hits }
+                }
+            } else {
+                bsqlite.Database.close(move db)
             }
         }
     }

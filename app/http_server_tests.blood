@@ -260,6 +260,13 @@ test "KuraHttpCache concurrent unlocked reads, mode strict|recall, telemetry opt
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":${w_args}}}"),
             )
             assert mcp_w.status == 200u16 && kura_core.load_vectors_for_kind(root, "doc").contains("gamma-page")
+
+            // Reject caller-supplied embed_url override over HTTP (SSRF/exfiltration guard).
+            let ssrf = http.call_req(
+                http.TestReq.post("/api/embed/sync").bearer("tok")
+                    .body_json("{\"kind\":\"all\",\"embed_url\":\"http://169.254.169.254/\"}"),
+            )
+            assert ssrf.status == 400u16
         }
     }
 }

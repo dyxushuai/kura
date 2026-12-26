@@ -161,3 +161,43 @@ test "memory_index_evict_malformed_no_fts_orphans_invalid_proj_and_prefilter" {
         let _ = try tmp.close()
     }
 }
+
+test "memory_index_duplicate_id_and_resync_keep_df_exact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-df-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let gdir = join_rel(root, "memories/global")
+        let _ = try std.sys.Fs.make_dir_all(gdir)
+        let rec = MemoryRecord {
+            id: "m_dup_shared",
+            scope: "global", kind: "fact", state: "active", origin: "agent",
+            observed_at: "2026-12-26", updated: "2026-12-26", tags: [], why: "",
+            wiki_target: "", superseded_by: "", source_agent: "", source_session: "",
+            text: "Shared dupidtoken entry.",
+            rel_path: "memories/global/m_dup_a.md", sha256: "",
+        }
+        let _ = try std.sys.Fs.write_atomic(join_rel(gdir, "m_dup_a.md"), render_memory_markdown(rec))
+        let rec_b = MemoryRecord {
+            id: "m_dup_shared",
+            scope: "global", kind: "fact", state: "active", origin: "agent",
+            observed_at: "2026-12-26", updated: "2026-12-26", tags: [], why: "",
+            wiki_target: "", superseded_by: "", source_agent: "", source_session: "",
+            text: "Shared dupidtoken entry updated.",
+            rel_path: "memories/global/m_dup_b.md", sha256: "",
+        }
+        let _ = try std.sys.Fs.write_atomic(join_rel(gdir, "m_dup_b.md"), render_memory_markdown(rec_b))
+
+        let _ = sync_memory_index(root, IndexOptions {})
+        let _ = sync_memory_index(root, IndexOptions { rebuild: false })
+        let db_path = join_rel(root, ".cache/kura-memory.sqlite")
+        let db = bsqlite.Database.open(db_path)?
+        let qr = try {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("dupidtoken")]
+            db.query_params("SELECT df FROM mem_term_df WHERE term = ?", p.view_of())?
+        }
+        bsqlite.Database.close(move db)
+        let rs = qr?
+        assert rs.len() == 1 && cell_i64(rs.rows[0], 0) == 1i64
+    }
+}

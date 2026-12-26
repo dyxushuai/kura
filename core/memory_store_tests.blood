@@ -156,3 +156,50 @@ test "memory_store_malformed_collision_source_secrets_and_cas_required" {
         let _ = try tmp.close()
     }
 }
+
+test "memory_store_partial_update_preserves_and_explicitly_clears_metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-partial-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let .Saved { id: pid, new_sha256: sha1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/acme/proj",
+            kind: "rule",
+            text: "Original candidate rule.",
+            why: "Keep this rationale",
+            tags: ["alpha", "beta"],
+            origin: "inferred",
+            candidate: true,
+            source_agent: "claude",
+            source_session: "sess-123",
+        }) else { assert false; return }
+
+        // Partial update with only id + text + expected_sha256 preserves all omitted fields.
+        let .Saved { new_sha256: sha2, .. } = save_memory(root, SaveMemoryRequest {
+            id: pid.clone(),
+            text: "Updated candidate rule text.",
+            expected_sha256: sha1,
+            update_mask: MemoryUpdateMask { partial: true },
+        }) else { assert false; return }
+        let Some((kept, _)) = find_memory_by_id(root, pid) else { assert false; return }
+        assert kept.scope == "project:github.com/acme/proj"
+        assert kept.kind == "rule" && kept.state == "candidate" && kept.origin == "inferred"
+        assert kept.why == "Keep this rationale" && kept.tags.len() == 2
+        assert kept.source_agent == "claude" && kept.source_session == "sess-123"
+
+        // Explicit set_why="" and set_tags=[] clear them; set_candidate=true with false promotes to active.
+        let _ = save_memory(root, SaveMemoryRequest {
+            id: pid.clone(),
+            text: "Promoted rule text.",
+            why: "",
+            tags: [],
+            candidate: false,
+            expected_sha256: sha2,
+            update_mask: MemoryUpdateMask { partial: true, set_why: true, set_tags: true, set_candidate: true },
+        })
+        let Some((cleared, _)) = find_memory_by_id(root, pid) else { assert false; return }
+        assert cleared.state == "active" && cleared.why == "" && cleared.tags.len() == 0
+        assert cleared.kind == "rule" && cleared.source_agent == "claude"
+    }
+}

@@ -8,9 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  KURA_NO_TELEMETRY: '1'
-
 jobs:
   ci:
     runs-on: ubuntu-latest
@@ -62,6 +59,9 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
+      - name: Fetch packages
+        run: blood pkg fetch
+
       - name: Check
         run: blood check --all-errors
 
@@ -78,4 +78,6 @@ jobs:
         run: python3 scripts/run_e2e.py --bin ./kura -v
 
       - name: Perf gates (100, 1000)
+        env:
+          KURA_NO_TELEMETRY: '1'
         run: python3 bench/perf.py --bin ./kura --scales 100,1000

@@ -429,3 +429,39 @@ test "load_vectors_for_kind filters stale mem SHA and pack_recall_response track
     let tight = pack_recall_response("q", tight_budget, [mem_hit], [wiki_hit])
     assert tight.truncated && tight.memories.len() == 1 && tight.wiki_hits.len() == 0
 }
+
+test "session_cache drops stale vectors after external edit without touching vector db" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-cache-vec-order-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Vec Order Wiki")
+        let p_v1 = "---\nid: order-page\ntitle: Order Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-26\ntags: [vec]\n---\n\nInitial order content.\n"
+        let .Ok { new_sha256: p_sha, .. } = write_page_cas(root, WriteRequest { path: "systems/order-page.md", content: p_v1, sync_index: false }) else { assert false; return }
+        let _ = sync_index_only(root, IndexOptions {})
+        let miss = list_missing_vector_items(root, "doc")
+        assert miss.len() == 1
+        assert (upsert_vector_batch(root, "doc", [
+            VectorUpsertEntry { item_id: miss[0].item_id.clone(), content_sha: miss[0].content_sha.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+
+        let cache = KuraSessionCache.new(root)
+        let r1 = cache.search_wiki_vec("unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
+        assert r1.results.len() == 1 && r1.results[0].id == "order-page"
+
+        // Externally edit page without touching kura-vectors.sqlite: next search must drop stale vector.
+        let p_v2 = "---\nid: order-page\ntitle: Order Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-26\ntags: [vec]\n---\n\nEdited order content.\n"
+        assert (write_page_cas(root, WriteRequest { path: "systems/order-page.md", content: p_v2, expected_sha256: p_sha, sync_index: false })) is .Ok
+        let r2 = cache.search_wiki_vec("unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
+        assert r2.results.len() == 0
+
+        // Upsert matching vector for edited content: cache picks it up immediately.
+        let miss2 = list_missing_vector_items(root, "doc")
+        assert miss2.len() == 1
+        assert (upsert_vector_batch(root, "doc", [
+            VectorUpsertEntry { item_id: miss2[0].item_id.clone(), content_sha: miss2[0].content_sha.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+        let r3 = cache.search_wiki_vec("unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
+        assert r3.results.len() == 1 && r3.results[0].id == "order-page"
+    }
+}

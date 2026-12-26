@@ -126,23 +126,29 @@ priv fn reset_mem_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails
     }
 }
 
-priv fn subtract_mem_df_for_path(mut db: bsqlite.Database, rel: str, mut df_deltas: Map<str, i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let pp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel)]
-    let rows = db.query_params("SELECT tags_toks, why_toks, text_toks FROM memories WHERE path = ?", pp.view_of())?
-    if rows.len() > 0 {
-        let u = collect_unique_tokens_3(
-            split_spaces(cell_str(rows.rows[0], 0)),
-            split_spaces(cell_str(rows.rows[0], 1)),
-            split_spaces(cell_str(rows.rows[0], 2)),
-        )
+priv fn subtract_mem_df_rows(rows: bsqlite.RowSet, mut df_deltas: Map<str, i64>) {
+    for r in rows.rows {
+        let u = collect_unique_tokens_3(split_spaces(cell_str(r, 0)), split_spaces(cell_str(r, 1)), split_spaces(cell_str(r, 2)))
         add_df_delta(mut df_deltas, u, -1i64)
     }
 }
 
-priv fn evict_mem_path(mut db: bsqlite.Database, rel: str, mut df_deltas: Map<str, i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    subtract_mem_df_for_path(mut db, rel, mut df_deltas)?
+priv fn evict_mem_path(mut db: bsqlite.Database, rel: str, mut df_deltas: Map<str, i64>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let pp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel)]
-    let _ = db.exec_params("DELETE FROM memories WHERE path = ?", pp.view_of())?
+    let rows = db.query_params("SELECT tags_toks, why_toks, text_toks FROM memories WHERE path = ?", pp.view_of())?
+    if rows.len() == 0 { return 0 }
+    subtract_mem_df_rows(rows, mut df_deltas)
+    let n = db.exec_params("DELETE FROM memories WHERE path = ?", pp.view_of())?
+    if n > 0i64 { n.to_u64() } else { 0 }
+}
+
+priv fn evict_mem_rows_by_path_or_id(mut db: bsqlite.Database, rel: str, mem_id: str, mut df_deltas: Map<str, i64>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(mem_id)]
+    let rows = db.query_params("SELECT tags_toks, why_toks, text_toks FROM memories WHERE path = ? OR mem_id = ?", dp.view_of())?
+    if rows.len() == 0 { return 0 }
+    subtract_mem_df_rows(rows, mut df_deltas)
+    let n = db.exec_params("DELETE FROM memories WHERE path = ? OR mem_id = ?", dp.view_of())?
+    if n > 0i64 { n.to_u64() } else { 0 }
 }
 
 priv fn read_valid_memory_for_index(root: str, rel: str) -> Option<MemoryRecord> needs { std.sys.Fs } {
@@ -197,32 +203,24 @@ pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_
     }
 
     let indexed: u64 = 0
-    let actual_deleted: u64 = to_del.len()
+    let actual_deleted: u64 = 0
     if to_del.len() > 0 || to_upsert.len() > 0 {
         let _ = db.exec("BEGIN IMMEDIATE")?
         let tx_res = try {
             let df_deltas: Map<str, i64> = Map.new()
-            for dp in to_del {
-                evict_mem_path(mut db, dp, mut df_deltas)?
-            }
+            for dp in to_del { actual_deleted += evict_mem_path(mut db, dp, mut df_deltas)? }
             for item in to_upsert {
                 let rel = item.0
-                let existed = item.5
                 let .Some(rec) = read_valid_memory_for_index(root, rel) else {
-                    if existed {
-                        evict_mem_path(mut db, rel, mut df_deltas)?
-                        actual_deleted += 1
-                    }
+                    actual_deleted += evict_mem_path(mut db, rel, mut df_deltas)?
                     continue
                 }
-                if existed { subtract_mem_df_for_path(mut db, rel, mut df_deltas)? }
+                let _ = evict_mem_rows_by_path_or_id(mut db, rel, rec.id, mut df_deltas)?
                 let tags_toks = tokenize(std.text.join(rec.tags, " "))
                 let why_toks = tokenize(rec.why)
                 let text_toks = tokenize(rec.text)
                 let tok_count = (tags_toks.len() + why_toks.len() + text_toks.len()).to_i64()
                 add_df_delta(mut df_deltas, collect_unique_tokens_3(tags_toks, why_toks, text_toks), 1i64)
-                let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(rec.id)]
-                let _ = db.exec_params("DELETE FROM memories WHERE path = ? OR mem_id = ?", del_p.view_of())?
                 let params: Vec<bsqlite.OwnedVal> = [
                     bsqlite.OwnedVal.text(rec.id), bsqlite.OwnedVal.text(rel),
                     bsqlite.OwnedVal.Int(item.1), bsqlite.OwnedVal.Int(item.2),
