@@ -49,8 +49,34 @@ def resolve_embed_python(explicit: str | None = None) -> Path:
     raise FileNotFoundError(f"embed_venv python not found in {candidates}")
 
 
+ONNX_CANDIDATES = (
+    "onnx/model_quint8_avx2.onnx",
+    "onnx/model_quantized.onnx",
+    "onnx/model_int8.onnx",
+    "onnx/model.onnx",
+    "model_quantized.onnx",
+    "model.onnx",
+)
+
+
+def resolve_onnx_path(model_dir: Path, explicit_onnx: str | None = None) -> Path:
+    """Resolve ONNX model file inside `model_dir` in preferred quantized order."""
+    if explicit_onnx:
+        p = Path(explicit_onnx)
+        if not p.is_absolute():
+            p = model_dir / p
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"ONNX model file not found: {p}")
+    for rel in ONNX_CANDIDATES:
+        p = model_dir / rel
+        if p.is_file():
+            return p
+    raise FileNotFoundError(f"no ONNX model found under {model_dir} (checked {ONNX_CANDIDATES})")
+
+
 def resolve_model_dir(explicit: str | None = None) -> Path:
-    """Resolve local cached HuggingFace all-MiniLM-L6-v2 snapshot directory."""
+    """Resolve local ONNX embedding model directory (defaults to cached all-MiniLM-L6-v2)."""
     if explicit:
         p = Path(explicit)
         if p.is_dir():
@@ -62,7 +88,7 @@ def resolve_model_dir(explicit: str | None = None) -> Path:
     matches = sorted(glob.glob(DEFAULT_MODEL_GLOB))
     for m in matches:
         p = Path(m)
-        if (p / "tokenizer.json").is_file() and (p / "onnx" / "model_quint8_avx2.onnx").is_file():
+        if (p / "tokenizer.json").is_file() and any((p / rel).is_file() for rel in ONNX_CANDIDATES):
             return p
     raise FileNotFoundError(f"all-MiniLM-L6-v2 snapshot not found under {DEFAULT_MODEL_GLOB}")
 
@@ -150,13 +176,15 @@ class LocalEmbedServer:
 
 
 class _OnnxEmbedder:
-    """Thread-safe MiniLM ONNX session pool backed by SQLite SHA-256 vector cache."""
+    """Thread-safe ONNX embedding session pool backed by SQLite SHA-256 vector cache."""
 
     def __init__(
         self,
         model_dir: Path,
         cache_db: Path,
         *,
+        onnx_file: str | None = None,
+        model_name: str = "",
         threads: int = 2,
         pool_size: int = 8,
         batch_size: int = 64,
@@ -171,8 +199,25 @@ class _OnnxEmbedder:
         self._db_lock = threading.Lock()
         self._query_lock = threading.Lock()
 
-        onnx_path = model_dir / "onnx" / "model_quint8_avx2.onnx"
-        tok_path = str(model_dir / "tokenizer.json")
+        cfg_path = model_dir / "config.json"
+        cfg: dict[str, Any] = {}
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.dim = int(cfg.get("hidden_size", EMBED_DIM))
+        self.model_name = (model_name or "all-MiniLM-L6-v2").strip()
+        self._default_model = self.model_name == "all-MiniLM-L6-v2"
+
+        onnx_path = resolve_onnx_path(model_dir, onnx_file)
+        tok_path = model_dir / "tokenizer.json"
+        pad_id = int(cfg.get("pad_token_id", 0))
+        pad_tok = "[PAD]" if pad_id == 0 else "<pad>"
+        tok_meta = json.loads(tok_path.read_text(encoding="utf-8"))
+        for at in tok_meta.get("added_tokens", ()):
+            content = at.get("content")
+            if content in ("[PAD]", "<pad>"):
+                pad_id = int(at["id"])
+                pad_tok = str(content)
+                break
 
         def _make_worker() -> tuple[Any, Any, set[str]]:
             opts = ort.SessionOptions()
@@ -181,9 +226,9 @@ class _OnnxEmbedder:
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
             in_names = {inp.name for inp in sess.get_inputs()}
-            tok = tokenizers.Tokenizer.from_file(tok_path)
+            tok = tokenizers.Tokenizer.from_file(str(tok_path))
             tok.truncation = tokenizers.Truncation(max_length=256, strategy="longest_first", direction="right")
-            tok.padding = tokenizers.Padding(direction="right", pad_id=0, pad_type_id=0, pad_token="[PAD]", length=None)
+            tok.padding = tokenizers.Padding(direction="right", pad_id=pad_id, pad_type_id=0, pad_token=pad_tok, length=None)
             return sess, tok.compile(), in_names
 
         # Dedicated fast-lane session for small query requests so queries never queue behind bulk syncs.
@@ -261,7 +306,11 @@ class _OnnxEmbedder:
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        hashes = [hashlib.sha256(t.encode("utf-8")).hexdigest() for t in texts]
+        if self._default_model:
+            hashes = [hashlib.sha256(t.encode("utf-8")).hexdigest() for t in texts]
+        else:
+            prefix = f"{self.model_name}\0"
+            hashes = [hashlib.sha256((prefix + t).encode("utf-8")).hexdigest() for t in texts]
         cached = self._lookup_cache(hashes)
 
         misses: list[tuple[str, str]] = []
@@ -310,8 +359,8 @@ def _make_handler(embedder: _OnnxEmbedder) -> type[BaseHTTPRequestHandler]:
                     200,
                     {
                         "ok": True,
-                        "dim": EMBED_DIM,
-                        "model": "all-MiniLM-L6-v2",
+                        "dim": embedder.dim,
+                        "model": embedder.model_name,
                         "cached": embedder.cached_count(),
                     },
                 )
@@ -341,19 +390,21 @@ def _make_handler(embedder: _OnnxEmbedder) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"ok": False, "error": "expected {'texts': [str, ...]}"})
                 return
             vecs = embedder.embed(texts)
-            self._send_json(200, {"embeddings": vecs, "dim": EMBED_DIM})
+            self._send_json(200, {"embeddings": vecs, "dim": embedder.dim})
 
     return EmbedHandler
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Local all-MiniLM-L6-v2 ONNX embedding server.")
+    parser = argparse.ArgumentParser(description="Local ONNX embedding server with SHA-256 SQLite cache.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=0, help="Bind port (0=ephemeral)")
     parser.add_argument("--threads", type=int, default=2, help="ONNX intra-op thread count per worker")
     parser.add_argument("--pool-size", type=int, default=8, help="Concurrent ONNX worker sessions")
     parser.add_argument("--batch-size", type=int, default=64, help="ONNX mini-batch size")
-    parser.add_argument("--model-dir", default=None, help="Override MiniLM snapshot dir")
+    parser.add_argument("--model-dir", default=None, help="Override ONNX model directory")
+    parser.add_argument("--onnx-file", default=None, help="Override ONNX file relative to --model-dir")
+    parser.add_argument("--model-name", default="", help="Model name reported in /health and cache key")
     parser.add_argument("--cache-db", default=str(DEFAULT_CACHE_DB), help="SQLite SHA-256 cache path")
     args = parser.parse_args(argv)
 
@@ -361,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     embedder = _OnnxEmbedder(
         model_dir,
         Path(args.cache_db),
+        onnx_file=args.onnx_file,
+        model_name=args.model_name,
         threads=args.threads,
         pool_size=args.pool_size,
         batch_size=args.batch_size,
@@ -374,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
     server = _ReusableThreadingServer((args.host, args.port), _make_handler(embedder))
     bound_host, bound_port = server.server_address[:2]
     print(
-        f"kura embed server listening on http://{bound_host}:{bound_port}/embed (dim={EMBED_DIM})",
+        f"kura embed server listening on http://{bound_host}:{bound_port}/embed (model={embedder.model_name}, dim={embedder.dim})",
         file=sys.stderr,
         flush=True,
     )
