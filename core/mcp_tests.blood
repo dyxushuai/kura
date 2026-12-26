@@ -28,6 +28,7 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         let .Some(r_list) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else { assert false }
         assert r_list.contains("wiki_search") && r_list.contains("wiki_read") && r_list.contains("wiki_write")
         assert r_list.contains("wiki_inbox_drop") && r_list.contains("wiki_validate") && r_list.contains("wiki_sync_index") && r_list.contains("wiki_maintain")
+        assert r_list.contains("github.com/owner/repo") && r_list.contains("project:dir:<abs>")
 
         // 4. wiki_write create -> wiki_read -> wiki_write stale conflict
         let doc_v1 = "---\\nid: demo-note\\ntitle: Demo v1\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [demo]\\n---\\n\\nHello wiki.\\n"

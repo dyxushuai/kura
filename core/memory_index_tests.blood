@@ -230,3 +230,28 @@ test "memory_rank_small_corpus_rare_pair_does_not_falsely_abstain" {
         assert r_miss.results.len() == 0
     }
 }
+
+test "memory_rank_cross_lingual_two_rare_ascii_allows_60pct_cov" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-xling-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let .Saved { id: vps_id, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "rule",
+            text: "GreenCloud ToS on greencloud-jpsb permits only Reth and lightweight ingress sidecar.",
+        }) else { assert false; return }
+        for i in 0..16u64 {
+            let _ = save_memory(root, SaveMemoryRequest {
+                scope: "global", kind: "fact", force: true,
+                text: "Filler note ${i} covering distinct subject${i}beta.",
+            })
+        }
+
+        let r_hit = search_memories(root, "greencloud-jpsb IP 允许 禁止", MemorySearchOptions { mode: "strict" }, IndexOptions {})
+        assert r_hit.results.len() == 1 && r_hit.results[0].id == vps_id
+
+        let r_miss = search_memories(root, "missinghost IP 允许 禁止", MemorySearchOptions { mode: "strict" }, IndexOptions {})
+        assert r_miss.results.len() == 0
+    }
+}

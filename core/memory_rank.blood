@@ -199,7 +199,8 @@ priv fn score_memory_core(
         let ascii_idf_cov = if total_ascii_idf > 0.0 { matched_ascii_idf / total_ascii_idf } else { 0.0 }
         let doc_has_cjk = str_has_cjk(r.text_body) || str_has_cjk(r.why)
         let cross_lingual_ok = has_cjk_concept && has_ascii_concept && !doc_has_cjk
-            && matched_ascii_c >= 2 && ascii_idf_cov >= 0.70 && matched_rare_ascii >= 1
+            && matched_ascii_c >= 2
+            && ((ascii_idf_cov >= 0.70 && matched_rare_ascii >= 1) || (ascii_idf_cov >= 0.60 && matched_rare_ascii >= 2))
 
         if matched_c == 0 { continue }
         let cov_recall: f64 = 1.0
