@@ -1,0 +1,56 @@
+{
+  "@context": "https://doi.org/10.5063/schema/codemeta-2.0",
+  "@type": "SoftwareSourceCode",
+  "name": "kura",
+  "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with SQLite FTS5, optional i8 hybrid vectors, stdio and Streamable HTTP MCP, and local REST API.",
+  "version": "0.1.0",
+  "dateModified": "2026-12-26",
+  "license": "https://spdx.org/licenses/MIT.html",
+  "codeRepository": "https://github.com/dyxushuai/kura",
+  "url": "https://dyxushuai.github.io/kura/",
+  "programmingLanguage": [
+    "Blood",
+    "Python"
+  ],
+  "operatingSystem": [
+    "Linux",
+    "macOS"
+  ],
+  "applicationCategory": "DeveloperApplication",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "dyxushuai",
+      "url": "https://github.com/dyxushuai"
+    }
+  ],
+  "featureList": [
+    "Three-layer local Markdown storage: L0 soul, L1 scoped memories, and L2 wiki pages",
+    "Incremental WAL-backed SQLite FTS5 search with English stemming, CJK bigrams, BM25+ scoring, and strict abstention",
+    "Optional quantized i8 hybrid vector search via KURA_EMBED_URL with sha256 space isolation",
+    "15 MCP tools and kura:// resources over stdio and Streamable HTTP",
+    "Config-driven kura soul sync for 9 coding agent presets including Claude Code, Codex, and Cursor",
+    "Exclusive flock and expected_sha256 compare-and-swap writes with unified diff conflict responses",
+    "Built-in periodic maintenance scheduler and secret scanning before writes"
+  ],
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "ai-agents",
+    "coding-agents",
+    "agent-memory",
+    "markdown",
+    "knowledge-base",
+    "wiki",
+    "sqlite-fts5",
+    "local-first",
+    "claude-code",
+    "codex",
+    "cursor",
+    "agents-md",
+    "claude-md",
+    "hybrid-search",
+    "blood-lang"
+  ]
+}

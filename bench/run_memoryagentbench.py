@@ -110,7 +110,7 @@ def evaluate_mab_split(
                             [
                                 "memory", "save", "--root", str(root),
                                 "--id", existing_id, "--scope", "global",
-                                "--kind", "fact", "--text", sentence, "--json",
+                                "--kind", "fact", "--text", sentence, "--force", "--json",
                             ],
                         )
                         resp = json.loads(proc.stdout)

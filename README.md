@@ -1,12 +1,27 @@
 # kura
 
-`kura` is a local Markdown knowledge base, scoped memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in pure Blood (`0.0.23`), with zero C FFI in the engine and zero runtime dependencies.
+[![CI](https://github.com/dyxushuai/kura/actions/workflows/ci.yml/badge.svg)](https://github.com/dyxushuai/kura/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![MCP: stdio + Streamable HTTP](https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable%20HTTP-0ea5e9.svg)](docs/cli-and-api.md)
+[![Blood: 0.0.23](https://img.shields.io/badge/Blood-0.0.23-334155.svg)](https://github.com/anomalyco/blood)
 
-It ships a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API. All data stays in plain Markdown files on disk under a directory you choose, while SQLite FTS5 indexes and local caches live under `.cache/`.
+`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. It compiles to one native binary written in Blood `0.0.23`, with zero external runtime dependencies and zero network capabilities in `kura_core`.
+
+All facts stay in plain UTF-8 Markdown files under a directory you choose. Disposable WAL-backed SQLite FTS5 indexes live under `.cache/`, and `kura` exposes a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API.
+
+```mermaid
+flowchart LR
+    A["Coding Agents (Claude, Codex, Cursor, +6)"] --> B["stdio MCP / Streamable HTTP /mcp / REST /api/* / CLI"]
+    B --> C["kura native binary (Blood 0.0.23)"]
+    C --> D["L0 Soul (soul.md, 4 KB)"]
+    C --> E["L1 Memories (memories/, 800 B)"]
+    C --> F["L2 Wiki (Markdown, 16 KB)"]
+    C --> G["SQLite FTS5 + optional i8 vectors (.cache/)"]
+```
 
 ## Three layers of knowledge
 
-Organize agent context by how often it needs to be read and how large it can grow.
+Organize agent context by how often it is read and how large it can grow.
 
 | Layer | Directory or files | Size limit | Purpose |
 | --- | --- | --- | --- |
@@ -84,7 +99,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
 ## Sync shared agent instructions
 
-`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file. Nine presets are built in: `claude`, `codex`, `agy`, `pi`, `opencode`, `cursor`, `copilot`, `droid`, and `goose`.
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file. Run `kura soul status --check` to detect drift.
 
 ```sh
 kura soul presets
@@ -92,24 +107,56 @@ kura soul init --root ~/my-wiki
 kura soul sync
 ```
 
-`kura soul sync` writes between managed markers in `fence` mode (or replaces the whole file in `replace` mode, as used for Cursor rules). Run `kura soul status --check` to detect drift.
+## Supported coding agents
 
-## What else is included
+Nine presets are built in. See [Integrations guide](docs/integrations.md) for Claude Code, Codex CLI, and Cursor MCP snippets.
 
-- **Safe atomic writes.** `wiki_write` uses `expected_sha256` compare-and-swap locking under an advisory `flock`, rejects secrets and symlinks, and returns a unified diff on conflict.
-- **Fast local search.** Incremental WAL-backed SQLite FTS5 indexes support English stemming, CJK bigrams, BM25+ scoring, strict abstention, and optional local vector fusion via `KURA_EMBED_URL`.
-- **15 MCP tools and resources.** Expose L1 memory, L2 wiki, `kura_recall`, and `kura://` resources over stdio or Streamable HTTP.
-- **Built-in scheduler.** `kura serve` can run periodic maintenance and `kura soul sync` without an external cron daemon.
-- **Local observability.** Optional JSONL telemetry under `.cache/kura-telemetry.jsonl` summarizes call counts, latency percentiles, zero-hit queries, and write conflicts via `kura stats`.
+| Preset | Target file | Mode |
+| --- | --- | --- |
+| `claude` | `~/.claude/CLAUDE.md` | `fence` |
+| `codex` | `~/.codex/AGENTS.md` | `fence` |
+| `agy` | `~/.gemini/GEMINI.md` | `fence` |
+| `pi` | `~/.pi/agent/AGENTS.md` | `fence` |
+| `opencode` | `~/.config/opencode/AGENTS.md` | `fence` |
+| `cursor` | `~/.cursor/rules/kura-soul.mdc` | `replace` |
+| `copilot` | `~/.copilot/copilot-instructions.md` | `fence` |
+| `droid` | `~/.factory/AGENTS.md` | `fence` |
+| `goose` | `~/.config/goose/.goosehints` | `fence` |
 
-## Documentation
+## Verified benchmarks
 
-- [Architecture and design](docs/architecture.md): Why the three-layer model exists, how search and ranking work, and how concurrency and safety are enforced.
-- [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI command, the 15 MCP tools, resource URIs, and REST endpoints.
-- [Operations guide](docs/operations.md): Running `kura serve` in the background, bearer auth, vector embeddings, telemetry, timers, and tests.
-- [Benchmarks](bench/README.md): Public external suites (BEIR, LongMemEval-S, MemoryAgentBench) and scaling and contention checks.
-- [Contributing](CONTRIBUTING.md): Prerequisites, local checks, and pull request workflow.
-- [Security](SECURITY.md): Network boundaries, filesystem isolation, and vulnerability reporting.
+Measured on commit `9163a65` (2026-12-26). See [Benchmarks](bench/README.md) for full breakdowns and reproduction commands.
+
+| Suite | Metric | `kura` result | Notes |
+| --- | --- | --- | --- |
+| BEIR SciFact (5,183 docs) | `nDCG@10` | `0.6800` lexical / `0.7039` hybrid | Lucene BM25 ref `0.665`; hybrid ref `0.688` |
+| BEIR NFCorpus (3,633 docs) | `nDCG@10` | `0.3265` lexical / `0.3517` hybrid | Lucene BM25 ref `0.325`; hybrid ref `0.350` |
+| MemoryAgentBench `sh_6k` / `sh_32k` | Top-1 accuracy | `0.9900` / `0.9500` | `0` stale-fact leaks (`1.0000` with `forget_save`) |
+| LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0`) | `0.9104` | `0.8667` abstention rate at default `0.5` |
+| Tier 3 (1,000 docs) | Warm HTTP / stdio MCP `p50` | `5.86 ms` / `3.97 ms` | Peak RSS `14.21 MB`; 8-process CAS 0 corruption |
+
+## How kura compares
+
+| Approach | Source of truth | Runtime deps | Concurrent write safety | Rule sync |
+| --- | --- | --- | --- | --- |
+| Static prompt files | Markdown | None | Manual | Manual copy |
+| `kura` | L0/L1/L2 Markdown | One native binary | `flock` + `expected_sha256` CAS | 9 built-in presets |
+| Local Python/Node MCP servers | Markdown or local DB | Python or Node runtime | Usually last-write-wins | Not included |
+| DB or cloud memory platforms | External DB or API | Containers or API keys | DB transactions | SDK injection |
+
+Read the full engineering breakdown and when not to use `kura` in [How kura compares](docs/comparison.md).
+
+## Documentation and AI context
+
+- [llms.txt](llms.txt) and [llms-full.txt](llms-full.txt): Structured index and full single-file Markdown bundle for AI agents.
+- [Integrations guide](docs/integrations.md): MCP and `kura soul` setup for Claude Code, Codex CLI, Cursor, and all 9 presets.
+- [How kura compares](docs/comparison.md): Tradeoffs against static prompt files, local MCP servers, and cloud memory platforms.
+- [Frequently asked questions](docs/faq.md): Concise answers on setup, concurrency, abstention, privacy, and benchmarks.
+- [Architecture and design](docs/architecture.md): Three-layer model, incremental SQLite FTS5 indexing, BM25+ ranking, and vector space isolation.
+- [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI flag, 15 MCP tools, `kura://` URIs, and REST routes.
+- [Operations guide](docs/operations.md): Running `kura serve`, bearer auth, embeddings, telemetry, timers, and tests.
+- [Benchmarks](bench/README.md): Public external suites and scaling and contention checks.
+- [Contributing](CONTRIBUTING.md), [Security](SECURITY.md), and [CITATION.cff](CITATION.cff).
 
 ## License
 

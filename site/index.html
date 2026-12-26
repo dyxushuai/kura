@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kura | Local Markdown Memory, Wiki, and Agent Instruction Sync</title>
+  <meta name="description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync for AI coding agents. One native binary with SQLite FTS5, stdio and HTTP MCP.">
+  <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
+  <link rel="canonical" href="https://dyxushuai.github.io/kura/">
+  <link rel="alternate" type="text/plain" title="LLMs Context Index" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="kura">
+  <meta property="og:title" content="kura: Local Markdown Memory, Wiki, and Agent Instruction Sync">
+  <meta property="og:description" content="One native Blood binary giving Claude Code, Codex, Cursor, and six other coding agents shared Markdown memory, SQLite FTS5 search, CAS safety, and rule sync.">
+  <meta property="og:url" content="https://dyxushuai.github.io/kura/">
+  <meta property="og:image" content="https://dyxushuai.github.io/kura/og-image.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="kura architecture diagram showing L0 soul, L1 scoped memory, and L2 Markdown wiki">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="kura: Local Markdown Memory, Wiki, and Agent Instruction Sync">
+  <meta name="twitter:description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync for AI coding agents in one native binary.">
+  <meta name="twitter:image" content="https://dyxushuai.github.io/kura/og-image.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+        "name": "kura",
+        "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with SQLite FTS5, optional i8 hybrid vectors, stdio and Streamable HTTP MCP, and local REST API.",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS",
+        "softwareVersion": "0.1.0",
+        "programmingLanguage": "Blood",
+        "license": "https://spdx.org/licenses/MIT.html",
+        "codeRepository": "https://github.com/dyxushuai/kura",
+        "url": "https://dyxushuai.github.io/kura/",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "L0 soul instruction sync across 9 coding agent presets",
+          "L1 scoped memories with 800-byte cap and wiki promotion",
+          "L2 linked Markdown wiki pages with Git-friendly diffs",
+          "Incremental WAL-backed SQLite FTS5 search with BM25+ and strict abstention",
+          "Optional quantized i8 hybrid vector search via KURA_EMBED_URL",
+          "15 MCP tools and kura:// resources over stdio and Streamable HTTP",
+          "Exclusive flock and expected_sha256 compare-and-swap locking",
+          "Built-in periodic maintenance scheduler and secret scanning"
+        ]
+      },
+      {
+        "@type": "HowTo",
+        "name": "How to install and connect kura to an AI coding agent",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "position": 1,
+            "name": "Build and install kura with Blood 0.0.23",
+            "text": "Run blood pkg fetch, blood build kura_cli.main -o ./kura, and install the binary into ~/.local/bin/kura."
+          },
+          {
+            "@type": "HowToStep",
+            "position": 2,
+            "name": "Initialize a knowledge directory",
+            "text": "Run kura init --root ~/my-wiki --title \"Engineering Wiki\" to create the Markdown layout."
+          },
+          {
+            "@type": "HowToStep",
+            "position": 3,
+            "name": "Save and recall an L1 memory",
+            "text": "Run kura memory save and kura recall with --root ~/my-wiki to verify scoped retrieval."
+          },
+          {
+            "@type": "HowToStep",
+            "position": 4,
+            "name": "Start the local HTTP and MCP server",
+            "text": "Run kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331 and verify /health returns ok."
+          },
+          {
+            "@type": "HowToStep",
+            "position": 5,
+            "name": "Connect your coding agent",
+            "text": "Configure your MCP client to use http://127.0.0.1:7331/mcp over Streamable HTTP or kura mcp --root ~/my-wiki over stdio."
+          }
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "What is kura?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "kura is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood 0.0.23 with zero external runtime dependencies."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How do I share persistent memory across Claude Code, Codex, and Cursor?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Start one kura serve process on 127.0.0.1:7331 and point each client at http://127.0.0.1:7331/mcp. All connected agents share the same Markdown memories, wiki pages, and immutable read snapshots."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does kura sync CLAUDE.md, AGENTS.md, and Cursor rules?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "kura soul renders soul.md and optional per-agent overrides into nine built-in presets including claude, codex, agy, pi, opencode, cursor, copilot, droid, and goose. Fence mode updates only managed markers while replace mode writes Cursor .mdc files with frontmatter."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does kura require Docker, Python, Node.js, or an external vector database?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. The runtime is a single native binary with embedded SQLite FTS5 indexing under .cache/. Optional dense vector fusion activates only if you configure KURA_EMBED_URL."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does kura prevent concurrent AI agents from corrupting Markdown files?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Mutating writes acquire an exclusive flock opened with O_NOFOLLOW and enforce expected_sha256 compare-and-swap. Conflicts leave disk untouched, return HTTP 409, and include a unified diff."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What is the difference between strict mode and recall mode?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Strict mode is the default and applies concept-coverage gates to drop weak partial matches. Recall mode disables that cutoff to return low-confidence candidates for exploration."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I edit kura files in Obsidian or VS Code and track them in Git?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite FTS5 indexes from disk on the next query."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0b1120;
+      --surface: #111a2e;
+      --border: #24324b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --code-bg: #080d18;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #cbd5e1;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --code-bg: #f1f5f9;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    main { max-width: 960px; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
+    header { margin-bottom: 2.5rem; border-bottom: 1px solid var(--border); padding-bottom: 2rem; }
+    .badge {
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      padding: 0.25rem 0.65rem;
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      border-radius: 999px;
+      margin-bottom: 1rem;
+    }
+    h1 { font-size: clamp(2rem, 4vw, 3rem); line-height: 1.15; margin: 0 0 0.75rem; }
+    h2 { font-size: 1.45rem; margin: 2.5rem 0 0.9rem; border-bottom: 1px solid var(--border); padding-bottom: 0.35rem; }
+    p { margin: 0 0 1rem; color: var(--text); }
+    .lead { font-size: 1.1rem; color: var(--muted); max-width: 68ch; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.4rem; }
+    .btn {
+      display: inline-block;
+      padding: 0.55rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      text-decoration: none;
+      color: var(--text);
+      background: var(--surface);
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+    .btn-primary { background: var(--accent); color: #08121f; border-color: var(--accent); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem; margin: 1.25rem 0; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1.1rem; }
+    .card h3 { margin: 0 0 0.4rem; font-size: 1rem; color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .card p { margin: 0; font-size: 0.92rem; color: var(--muted); }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.95rem 1.1rem;
+      overflow-x: auto;
+      font-size: 0.86rem;
+      line-height: 1.5;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    table { width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: 0.9rem; }
+    th, td { border: 1px solid var(--border); padding: 0.55rem 0.7rem; text-align: left; }
+    th { background: var(--surface); font-weight: 600; }
+    details { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem 1rem; margin-bottom: 0.65rem; }
+    summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 0.6rem 0 0; color: var(--muted); font-size: 0.94rem; }
+    ul.links { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.55rem; }
+    ul.links a { color: var(--accent); text-decoration: none; }
+    ul.links a:hover { text-decoration: underline; }
+    footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--border); font-size: 0.86rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="badge">v0.1.0 | Blood 0.0.23 | MIT</span>
+      <h1>kura</h1>
+      <p class="lead">Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md / AGENTS.md sync manager for AI coding agents. Compiles to one native binary with SQLite FTS5 search, optional i8 hybrid vectors, 15 MCP tools over stdio and Streamable HTTP, and zero external runtime dependencies.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/dyxushuai/kura">View on GitHub</a>
+        <a class="btn" href="llms.txt">llms.txt</a>
+        <a class="btn" href="llms-full.txt">llms-full.txt</a>
+        <a class="btn" href="https://github.com/dyxushuai/kura/blob/main/docs/integrations.md">Integrations</a>
+      </div>
+    </header>
+
+    <section aria-labelledby="layers-heading">
+      <h2 id="layers-heading">Three layers of Markdown knowledge</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>L0 soul (4 KB)</h3>
+          <p>Shared standing rules in <code>soul.md</code> and <code>soul/&lt;agent&gt;.md</code> synced across nine coding agent presets with drift detection.</p>
+        </article>
+        <article class="card">
+          <h3>L1 memories (800 B)</h3>
+          <p>Short typed records scoped to <code>global</code>, <code>project:&lt;host/owner/repo&gt;</code>, or <code>agent:&lt;name&gt;</code>, with <code>240 B</code> pointers into L2 pages.</p>
+        </article>
+        <article class="card">
+          <h3>L2 wiki (16 KB)</h3>
+          <p>Compiled reference pages (at most 350 lines) linked through <code>index.md</code> and audited in <code>log.md</code>. Plain UTF-8 Markdown tracked in Git.</p>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="quickstart-heading">
+      <h2 id="quickstart-heading">Quickstart</h2>
+      <pre><code>export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
+blood build kura_cli.main -o ./kura
+install -m 0755 ./kura ~/.local/bin/kura
+
+kura init --root ~/my-wiki --title "Engineering Wiki"
+kura memory save --root ~/my-wiki --scope global --kind rule --text "Run unit tests before opening a pull request."
+kura recall "pull request tests" --root ~/my-wiki --budget 4096 --json
+kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331</code></pre>
+      <p>Connect Claude Code, Codex CLI, or Cursor to <code>http://127.0.0.1:7331/mcp</code> over Streamable HTTP, or invoke <code>kura mcp --root ~/my-wiki</code> over stdio.</p>
+    </section>
+
+    <section aria-labelledby="agents-heading">
+      <h2 id="agents-heading">Nine built-in agent presets</h2>
+      <table>
+        <thead>
+          <tr><th>Preset</th><th>Target file</th><th>Sync mode</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>claude</code></td><td><code>~/.claude/CLAUDE.md</code></td><td><code>fence</code></td></tr>
+          <tr><td><code>codex</code></td><td><code>~/.codex/AGENTS.md</code></td><td><code>fence</code></td></tr>
+          <tr><td><code>agy</code></td><td><code>~/.gemini/GEMINI.md</code></td><td><code>fence</code></td></tr>
+          <tr><td><code>pi</code></td><td><code>~/.pi/agent/AGENTS.md</code></td><td><code>fence</code></td></tr>
+          <tr><td><code>opencode</code></td><td><code>~/.config/opencode/AGENTS.md</code></td><td><code>fence</code></td></tr>
+          <tr><td><code>cursor</code></td><td><code>~/.cursor/rules/kura-soul.mdc</code></td><td><code>replace</code></td></tr>
+          <tr><td><code>copilot</code></td><td><code>~/.copilot/copilot-instructions.md</code></td><td><code>fence</code></td></tr>
+          <tr><td><code>droid</code></td><td><code>~/.factory/AGENTS.md</code></td><td><code>fence</code></td></tr>
+          <tr><td><code>goose</code></td><td><code>~/.config/goose/.goosehints</code></td><td><code>fence</code></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="bench-heading">
+      <h2 id="bench-heading">Verified benchmarks (commit 9163a65)</h2>
+      <table>
+        <thead>
+          <tr><th>Suite</th><th>Metric</th><th>kura result</th><th>Reference or note</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>BEIR SciFact (5,183 docs)</td><td>nDCG@10</td><td>0.6800 lexical / 0.7039 hybrid</td><td>Lucene BM25 0.665; hybrid ref 0.688</td></tr>
+          <tr><td>BEIR NFCorpus (3,633 docs)</td><td>nDCG@10</td><td>0.3265 lexical / 0.3517 hybrid</td><td>Lucene BM25 0.325; hybrid ref 0.350</td></tr>
+          <tr><td>MemoryAgentBench sh_6k / sh_32k</td><td>Top-1 accuracy</td><td>0.9900 / 0.9500</td><td>0 stale leaks; forget_save 1.0000</td></tr>
+          <tr><td>LongMemEval-S (500 instances)</td><td>Recall@5 (min_score=0.0)</td><td>0.9104</td><td>0.8667 abstention rate at default 0.5</td></tr>
+          <tr><td>Tier 3 (1,000 docs)</td><td>Serve / stdio MCP p50</td><td>5.86 ms / 3.97 ms</td><td>14.21 MB peak RSS; 8-process CAS passed</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="faq-heading">
+      <h2 id="faq-heading">Frequently asked questions</h2>
+      <details open>
+        <summary>What is kura?</summary>
+        <p>kura is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood 0.0.23 with zero external runtime dependencies.</p>
+      </details>
+      <details>
+        <summary>How do I share persistent memory across Claude Code, Codex, and Cursor?</summary>
+        <p>Start one kura serve process on 127.0.0.1:7331 and point each client at http://127.0.0.1:7331/mcp. All connected agents share the same Markdown memories, wiki pages, and immutable read snapshots.</p>
+      </details>
+      <details>
+        <summary>How does kura sync CLAUDE.md, AGENTS.md, and Cursor rules?</summary>
+        <p>kura soul renders soul.md and optional per-agent overrides into nine built-in presets including claude, codex, agy, pi, opencode, cursor, copilot, droid, and goose. Fence mode updates only managed markers while replace mode writes Cursor .mdc files with frontmatter.</p>
+      </details>
+      <details>
+        <summary>Does kura require Docker, Python, Node.js, or an external vector database?</summary>
+        <p>No. The runtime is a single native binary with embedded SQLite FTS5 indexing under .cache/. Optional dense vector fusion activates only if you configure KURA_EMBED_URL.</p>
+      </details>
+      <details>
+        <summary>How does kura prevent concurrent AI agents from corrupting Markdown files?</summary>
+        <p>Mutating writes acquire an exclusive flock opened with O_NOFOLLOW and enforce expected_sha256 compare-and-swap. Conflicts leave disk untouched, return HTTP 409, and include a unified diff.</p>
+      </details>
+      <details>
+        <summary>What is the difference between strict mode and recall mode?</summary>
+        <p>Strict mode is the default and applies concept-coverage gates to drop weak partial matches. Recall mode disables that cutoff to return low-confidence candidates for exploration.</p>
+      </details>
+      <details>
+        <summary>Can I edit kura files in Obsidian or VS Code and track them in Git?</summary>
+        <p>Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite FTS5 indexes from disk on the next query.</p>
+      </details>
+    </section>
+
+    <section aria-labelledby="docs-heading">
+      <h2 id="docs-heading">Documentation and machine-readable context</h2>
+      <ul class="links">
+        <li><a href="llms.txt">llms.txt (LLM index)</a></li>
+        <li><a href="llms-full.txt">llms-full.txt (Full bundle)</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/docs/architecture.md">Architecture and design</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/docs/cli-and-api.md">CLI, MCP, and HTTP reference</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/docs/integrations.md">Integrations guide</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/docs/comparison.md">How kura compares</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/docs/faq.md">Full FAQ</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/docs/operations.md">Operations guide</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/bench/README.md">Benchmarks</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/SECURITY.md">Security policy</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/CITATION.cff">CITATION.cff</a></li>
+        <li><a href="https://github.com/dyxushuai/kura/blob/main/codemeta.json">codemeta.json</a></li>
+      </ul>
+    </section>
+
+    <footer>
+      <p>MIT License. Maintained by <a href="https://github.com/dyxushuai">dyxushuai</a>.</p>
+    </footer>
+  </main>
+</body>
+</html>

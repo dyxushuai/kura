@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use kura in research or engineering workflows, please cite it using this metadata."
+title: "kura: Local-first Markdown knowledge base, scoped memory, and agent instruction manager"
+type: software
+version: 0.1.0
+date-released: 2026-12-26
+license: MIT
+repository-code: "https://github.com/dyxushuai/kura"
+url: "https://dyxushuai.github.io/kura/"
+abstract: >-
+  kura is a standalone local-first Markdown knowledge base, scoped persistent
+  memory store, and shared agent instruction manager (CLAUDE.md, AGENTS.md,
+  GEMINI.md, Cursor rules) for AI coding agents. Compiled to a single native
+  binary in Blood 0.0.23 with zero external runtime dependencies, it provides
+  incremental SQLite FTS5 search, optional i8 hybrid vector fusion, flock and
+  SHA-256 compare-and-swap write safety, secret scanning, 15 MCP tools over
+  stdio and Streamable HTTP, and a local REST API.
+authors:
+  - alias: dyxushuai
+keywords:
+  - mcp
+  - model-context-protocol
+  - ai-agents
+  - coding-agents
+  - agent-memory
+  - markdown
+  - knowledge-base
+  - sqlite-fts5
+  - local-first
+  - claude-code
+  - codex
+  - cursor
+  - agents-md
+  - hybrid-search
+  - blood-lang

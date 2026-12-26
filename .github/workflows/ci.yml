@@ -71,6 +71,9 @@ jobs:
       - name: Repo invariants
         run: python3 scripts/check_repo_invariants.py
 
+      - name: LLMEO and SEO artifacts
+        run: python3 scripts/build_llms_txt.py --check
+
       - name: Test
         run: blood test
 

@@ -1,0 +1,43 @@
+# kura
+
+> Local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. Compiles to one native binary in Blood `0.0.23` with zero external runtime dependencies, SQLite FTS5 search, optional `i8` vector fusion, 15 MCP tools (`stdio` and Streamable HTTP), and a local REST API.
+
+Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
+
+## Key facts for agents
+
+- Three layers: L0 soul (`soul.md`, `soul/<agent>.md`, 4 KB budget per agent), L1 memories (`memories/`, 800 B cap or 240 B for `wiki_pointer`), L2 wiki (`markets/`, `systems/`, `ops/`, `notes/`, 350 lines and 16 KB cap).
+- Scopes: `global`, `project:<host/owner/repo>` (short repo names are rejected), `project:dir:<abs>`, and `agent:<name>`.
+- Retrieval: `strict` mode (default) applies concept-coverage abstention; `recall` mode returns low-confidence candidates.
+- Concurrency: advisory `flock` opened with `O_NOFOLLOW` plus `expected_sha256` compare-and-swap returning unified diff on conflict (`HTTP 409`).
+- Core engine (`kura_core`) declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`). Optional embeddings live only in `kura_cli` when `KURA_EMBED_URL` is set.
+- Nine built-in `kura soul` presets: `claude`, `codex`, `agy`, `pi`, `opencode`, `cursor`, `copilot`, `droid`, `goose`.
+
+## Start here
+
+- [README](README.md): Project overview, three-layer model, 5-step Quickstart, agent preset summary, benchmark summary, and documentation map.
+- [Integrations guide](docs/integrations.md): MCP and `kura soul` setup recipes for Claude Code, Codex CLI, Cursor, and all 9 built-in agent presets.
+- [Frequently asked questions](docs/faq.md): Direct answers about setup, concurrency, `strict` vs `recall`, stdio vs Streamable HTTP, secret scanning, and benchmarks.
+
+## Architecture and comparisons
+
+- [Architecture and design](docs/architecture.md): Rationale for L0/L1/L2, incremental WAL-backed SQLite FTS5 indexing, tokenization, BM25+ ranking, abstention, vector space isolation, and limitations.
+- [How kura compares](docs/comparison.md): Objective architectural comparison against static prompt files, runtime-hosted local MCP servers, and database or cloud memory platforms, plus when not to use `kura`.
+
+## Reference and operations
+
+- [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI command and flag, all 15 MCP tools, `kura://` resource URIs, and REST endpoints.
+- [Operations guide](docs/operations.md): Running `kura serve` with built-in maintenance and `soul sync`, bearer authentication, local hybrid vectors, telemetry, `systemd --user` timers, E2E tests, and Magpie migration.
+- [Security policy](SECURITY.md): Network and HTTP boundaries, single-user threat model, symlink and ancestor checks, secret scanning coverage, and private vulnerability reporting.
+
+## Benchmarks and full context
+
+- [Benchmarks](bench/README.md): Reproducible BEIR, LongMemEval-S, MemoryAgentBench, and Tier 3 scaling and CAS concurrency suites with latest measured results.
+- [Full concatenated docs](llms-full.txt): Single-file bundle of README, docs, benchmarks, and security policy for single-fetch LLM context ingestion.
+
+## Optional
+
+- [Contributing guide](CONTRIBUTING.md): Prerequisites, local checks, line-count limit, and pull request workflow.
+- [Repository invariants](AGENTS.md): Hard rules and automated enforcement table for contributors and coding agents.
+- [Citation metadata](CITATION.cff): CFF 1.2.0 citation metadata for academic and technical referencing.
+- [CodeMeta JSON-LD](codemeta.json): Machine-readable CodeMeta 2.0 and Schema.org `SoftwareSourceCode` metadata.

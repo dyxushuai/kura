@@ -24,6 +24,7 @@
 | Canonical telemetry rotation name (`.cache/kura-telemetry.jsonl.1`) | `core/telemetry.blood` (`TELEMETRY_PREV_REL`) + `scripts/check_repo_invariants.py` (`canonical_telemetry_rotation`) |
 | Zero compiler, ownership, and lint defects | `blood check --all-errors` + `blood lint core/ app/` |
 | Latency, RSS, and 8-process CAS concurrency gates | `bench/perf.py --scales 100,1000` (12/12 gates in CI) |
+| `llms.txt`, `llms-full.txt`, metadata, links, and static SEO site | `scripts/build_llms_txt.py --check` (CI + Pages workflow) |
 
 ## Verification
 
