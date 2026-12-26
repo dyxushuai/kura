@@ -59,6 +59,27 @@ ONNX_CANDIDATES = (
 )
 
 
+def resolve_pad_token(model_dir: Path, cfg: dict[str, Any]) -> tuple[int, str]:
+    """Resolve padding token ID/string from tokenizer.json added_tokens before config.json."""
+    pad_id = int(cfg.get("pad_token_id", 0))
+    pad_tok = "[PAD]" if pad_id == 0 else "<pad>"
+    tok_path = model_dir / "tokenizer.json"
+    if tok_path.is_file():
+        tok_meta = json.loads(tok_path.read_text(encoding="utf-8"))
+        for at in tok_meta.get("added_tokens", ()):
+            content = at.get("content")
+            if content in ("[PAD]", "<pad>"):
+                return int(at["id"]), str(content)
+    return pad_id, pad_tok
+
+
+def cache_key_for_text(model_name: str, text: str) -> str:
+    """Return SHA-256 cache key; isolate non-default models from legacy MiniLM hashes."""
+    norm = (model_name or "all-MiniLM-L6-v2").strip()
+    payload = text if norm == "all-MiniLM-L6-v2" else f"{norm}\0{text}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def resolve_onnx_path(model_dir: Path, explicit_onnx: str | None = None) -> Path:
     """Resolve ONNX model file inside `model_dir` in preferred quantized order."""
     if explicit_onnx:
@@ -209,15 +230,7 @@ class _OnnxEmbedder:
 
         onnx_path = resolve_onnx_path(model_dir, onnx_file)
         tok_path = model_dir / "tokenizer.json"
-        pad_id = int(cfg.get("pad_token_id", 0))
-        pad_tok = "[PAD]" if pad_id == 0 else "<pad>"
-        tok_meta = json.loads(tok_path.read_text(encoding="utf-8"))
-        for at in tok_meta.get("added_tokens", ()):
-            content = at.get("content")
-            if content in ("[PAD]", "<pad>"):
-                pad_id = int(at["id"])
-                pad_tok = str(content)
-                break
+        pad_id, pad_tok = resolve_pad_token(model_dir, cfg)
 
         def _make_worker() -> tuple[Any, Any, set[str]]:
             opts = ort.SessionOptions()
@@ -307,11 +320,7 @@ class _OnnxEmbedder:
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        if self._default_model:
-            hashes = [hashlib.sha256(t.encode("utf-8")).hexdigest() for t in texts]
-        else:
-            prefix = f"{self.model_name}\0"
-            hashes = [hashlib.sha256((prefix + t).encode("utf-8")).hexdigest() for t in texts]
+        hashes = [cache_key_for_text(self.model_name, t) for t in texts]
         cached = self._lookup_cache(hashes)
 
         misses: list[tuple[str, str]] = []
