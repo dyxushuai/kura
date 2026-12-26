@@ -67,6 +67,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  stats [--root DIR] [--days N] [--json]\n")
     out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--maintain-interval DUR] [--maintain-stale-days N] [--maintain-inbox-days N] [--no-maintain-optimize] [--soul-sync] [--soul-config PATH] [--run-on-start] [--no-telemetry]\n")
     out.push_str("  mcp [--root DIR] [--http] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--no-telemetry]\n")
+    out.push_str("  bench-engine\n")
     let _ = write_stdout(out.to_str() ?? "")
 }
 
@@ -318,7 +319,7 @@ priv struct SyncIndexCliJson {
     index_md: kura_core.SyncIndexResult,
 }
 
-priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let root = root0.clone()
     let rebuild = false
     let no_cache = false
@@ -341,8 +342,16 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
         }
         i += 1
     }
-    let st = kura_core.sync_index_only(root, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize })
-    let idx = kura_core.sync_index(root, !write_idx)
+    let (st, idx) = if rebuild {
+        let cur_sigs = kura_core.scan_domain_sigs(root)
+        if cur_sigs.len() >= 128 {
+            parallel_sync_rebuild(root, move cur_sigs, ParallelRebuildOpts { no_cache, optimize, write_idx, check_idx })
+        } else {
+            (kura_core.sync_index_only(root, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize }), kura_core.sync_index(root, !write_idx))
+        }
+    } else {
+        (kura_core.sync_index_only(root, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize }), kura_core.sync_index(root, !write_idx))
+    }
     let failed = !idx.ok || st.mode == "error" || (check_idx && !idx.in_sync)
     if as_json {
         let _ = write_stdout("${std.json.encode(SyncIndexCliJson { fts5: st, index_md: idx })}\n")
@@ -431,6 +440,7 @@ pub fn main() -> u8 {
                 "stats" => cmd_stats(args, root),
                 "serve" => cmd_serve(args, root, tel_on),
                 "mcp" => cmd_mcp(args, root, tel_on),
+                "bench-engine" => cmd_bench_engine(args, root),
                 _ => {
                     write_stderr("unknown command: ${args[0]}")
                     print_usage()

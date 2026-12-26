@@ -182,18 +182,15 @@ pub fn add_df_delta(mut df_deltas: Map<str, i64>, unique_terms: Vec<str>, delta:
 
 pub fn flush_df_deltas(mut db: bsqlite.Database, table_name: str, df_deltas: Map<str, i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let any_neg = false
-    let ins_sql = "INSERT INTO ${table_name}(term, df) VALUES (?, ?) ON CONFLICT(term) DO UPDATE SET df = df + ?"
+    let pos_terms: Vec<str> = []
+    let pos_vals: Vec<i64> = []
     let upd_sql = "UPDATE ${table_name} SET df = df + ? WHERE term = ?"
     for term in df_deltas.keys_view() {
         let d = df_deltas.get(term) ?? 0i64
         if d == 0i64 { continue }
         if d > 0i64 {
-            let p: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(term),
-                bsqlite.OwnedVal.Int(d),
-                bsqlite.OwnedVal.Int(d),
-            ]
-            let _ = db.exec_params(ins_sql, p.view_of())?
+            pos_terms.push(term.clone())
+            pos_vals.push(d)
         } else {
             let p: Vec<bsqlite.OwnedVal> = [
                 bsqlite.OwnedVal.Int(d),
@@ -202,6 +199,23 @@ pub fn flush_df_deltas(mut db: bsqlite.Database, table_name: str, df_deltas: Map
             let _ = db.exec_params(upd_sql, p.view_of())?
             any_neg = true
         }
+    }
+    let chunk: u64 = 128
+    let off: u64 = 0
+    while off < pos_terms.len() {
+        let cnt = std.num.min(chunk, pos_terms.len() - off)
+        let sql_b = std.bytes.Bytes.with_capacity(64 + cnt * 6)
+        sql_b.push_str("INSERT INTO ${table_name}(term, df) VALUES ")
+        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(cnt * 2)
+        for k in 0..cnt {
+            if k > 0 { sql_b.push_byte(44u8) }
+            sql_b.push_str("(?,?)")
+            params.push(bsqlite.OwnedVal.text(pos_terms[off + k]))
+            params.push(bsqlite.OwnedVal.Int(pos_vals[off + k]))
+        }
+        sql_b.push_str(" ON CONFLICT(term) DO UPDATE SET df = df + excluded.df")
+        let _ = db.exec_params(sql_b.to_str() ?? "", params.view_of())?
+        off += cnt
     }
     if any_neg {
         let _ = db.exec("DELETE FROM ${table_name} WHERE df <= 0")?
@@ -232,4 +246,60 @@ pub fn bump_user_version(mut db: bsqlite.Database) needs { std.sys.Fs } fails { 
     let cur = read_user_version(mut db)?
     let next = (cur + 1i64) & 0x7fff_ffffi64
     let _ = db.exec("PRAGMA user_version = ${next}")?
+}
+
+priv fn walk_dirs_rel(root: str, rel_dir: str, mut paths: Vec<str>, mut sigs: Vec<DbStatSig>) needs { std.sys.Fs } {
+    let abs = if rel_dir.len() == 0 { root.clone() } else { join_rel(root, rel_dir) }
+    paths.push(abs.clone())
+    sigs.push(stat_file_sig(abs))
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        if entry.kind is .Dir {
+            if should_skip_dir(entry.name) { continue }
+            walk_dirs_rel(root, join_rel(rel_dir, entry.name), mut paths, mut sigs)
+        }
+    }
+}
+
+pub fn scan_domain_dirs(root: str) -> (Vec<str>, Vec<DbStatSig>) needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let sigs: Vec<DbStatSig> = []
+    for dom in domain_names() {
+        if has_symlink_component(root, dom) { continue }
+        walk_dirs_rel(root, dom, mut paths, mut sigs)
+    }
+    (paths, sigs)
+}
+
+pub fn scan_memory_dirs(root: str) -> (Vec<str>, Vec<DbStatSig>) needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let sigs: Vec<DbStatSig> = []
+    if !has_symlink_component(root, "memories") && fs_exists(join_rel(root, "memories")) {
+        walk_dirs_rel(root, "memories", mut paths, mut sigs)
+    }
+    (paths, sigs)
+}
+
+pub fn stat_dir_paths_match(paths: Vec<str>, expected: Vec<DbStatSig>) -> bool needs { std.sys.Fs } {
+    if paths.len() != expected.len() { return false }
+    for i in 0..paths.len() {
+        if sig_changed(stat_file_sig(paths[i]), expected[i]) { return false }
+    }
+    true
+}
+
+pub fn scan_domain_dir_sigs(root: str) -> Vec<DbStatSig> needs { std.sys.Fs } {
+    scan_domain_dirs(root).1
+}
+
+pub fn scan_memory_dir_sigs(root: str) -> Vec<DbStatSig> needs { std.sys.Fs } {
+    scan_memory_dirs(root).1
+}
+
+pub fn stat_sigs_equal(a: Vec<DbStatSig>, b: Vec<DbStatSig>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if sig_changed(a[i], b[i]) { return false }
+    }
+    true
 }

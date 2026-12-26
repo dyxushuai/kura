@@ -1,0 +1,141 @@
+/// Multi-shard SO_REUSEPORT HTTP reactor runner sharing immutable snapshots across OS worker threads.
+namespace kura_cli
+
+layer StaticEmbedder(url: str, model: str): KuraEmbedder needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn resolve_url(override_url: str) -> str {
+        if override_url.trim().len() > 0 { override_url.trim() } else { url.clone() }
+    }
+    fn resolve_model() -> str { model.clone() }
+    fn embed_batch(u: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str> {
+        embed_texts_live(u, texts)
+    }
+}
+
+priv fn run_secondary_shard(
+    listener: std.os.Fd,
+    serve_opts: http.ServeOptions,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    sched: SchedulerHandle,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    embed_url: str,
+    embed_model: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let _ = provide { StaticEmbedder(embed_url, embed_model) } {
+        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
+            try {
+                http.serve_on(listener, serve_opts, { _ =>
+                    let halted = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) })
+                    if halted { http.TickAction.Stop } else { http.TickAction.Continue }
+                })?
+                ()
+            } catch {
+                std.sys.IoError { .. } => write_stderr("WARN: secondary HTTP shard stopped on I/O error"),
+                http.RouteConflict.Duplicate { .. } => write_stderr("WARN: secondary HTTP shard duplicate route"),
+                http.RouteConflict.AmbiguousParam { .. } => write_stderr("WARN: secondary HTTP shard ambiguous param"),
+                http.RouteConflict.AmbiguousAffix { .. } => write_stderr("WARN: secondary HTTP shard ambiguous affix"),
+                http.RouteConflict.DuplicateRouteId { .. } => write_stderr("WARN: secondary HTTP shard duplicate route id"),
+                http.RouteConflict.InvalidPattern { .. } => write_stderr("WARN: secondary HTTP shard invalid pattern"),
+                http.RouteConflict.BacktrackLimitExceeded { .. } => write_stderr("WARN: secondary HTTP shard backtrack limit"),
+            }
+        }
+    }
+}
+
+priv fn spawn_extra_shards(
+    move extras: Vec<std.os.Fd>,
+    serve_opts: http.ServeOptions,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    sched: SchedulerHandle,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    primary: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    embed_url: str,
+    embed_model: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
+    if extras.len_linear() == 0 {
+        Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
+        return serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+    }
+    let .Ok(l_fd) = (try extras.pop_linear()) else {
+        Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
+        return serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+    }
+    let fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1)
+    match fd_ch.send(move l_fd) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item: ret_fd }) => std.sys.Net.close_quiet(move ret_fd),
+        .Err(std.sync.SendError.Closed { item: ret_fd }) => std.sys.Net.close_quiet(move ret_fd),
+    }
+    scope {
+        let s_opts = http.ServeOptions { addr: serve_opts.addr, config: serve_opts.config, drain_ms: serve_opts.drain_ms, tick_ms: .Some(50u64) }
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let s_cache = cache.share()
+            let s_sched = sched.share()
+            let s_stop = std.sync.Shared.share(stop)
+            defer {
+                release_http_cache(move s_cache)
+                s_sched.release()
+                std.sync.Shared.release(move s_stop)
+            }
+            match fd_ch.try_recv() {
+                .Ok(w_fd) => {
+                    run_secondary_shard(w_fd, s_opts, cfg, s_cache, s_sched, s_stop, embed_url, embed_model)
+                    std.sys.Net.close_quiet(move w_fd)
+                },
+                .Err(_) => (),
+            }
+        }
+        let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, stop, primary, signals, embed_url, embed_model)
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
+        std.tasks.Task.join_ok<()>(move job)
+        let rem_fds = std.sync.Channel.into_vec<std.os.Fd>(move fd_ch)
+        for rfd in move rem_fds { std.sys.Net.close_quiet(move rfd) }
+        rc
+    }
+}
+
+pub fn serve_http_sharded(
+    addr: u32,
+    port: u16,
+    signals: std.sys.SignalWatcher,
+    serve_opts: http.ServeOptions,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    sched: SchedulerHandle,
+) -> (u8, u16, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
+    let want_shards: u64 = if std.os.target_os() != 2u8 {
+        std.num.min(8, std.num.max(1, std.tasks.Tasks.width()))
+    } else { 1 }
+    let sock_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port)
+    let first_opt: Result<std.os.Fd, ()> = try {
+        Result.Ok(std.sys.Net.listen(sock_addr, std.sys.ListenOptions { reuse_port: want_shards > 1, backlog: 512 })?)
+    } catch { std.sys.IoError { .. } => Result.Err(()) }
+    let primary = match move first_opt {
+        .Ok(fd) => move fd,
+        .Err(_) => match (try { http.listen_on(addr, port)? }) {
+            .Ok(fd) => move fd,
+            .Err(_) => return (1u8, port, 0),
+        },
+    }
+    defer { std.sys.Net.close_quiet(move primary) }
+    let bound_port = try { std.sys.Net.local_port(primary)? } catch { std.sys.IoError { .. } => port }
+    let extras: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    if want_shards > 1 {
+        let extra_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), bound_port)
+        for _ in 1..want_shards {
+            if (try { std.sys.Net.listen(extra_addr, std.sys.ListenOptions { reuse_port: true, backlog: 512 })? }) is .Ok(efd) {
+                extras.push_linear(move efd)
+            } else { break }
+        }
+    }
+    let shard_count = 1 + extras.len_linear()
+    let embed_url = KuraEmbedder.resolve_url("")
+    let embed_model = KuraEmbedder.resolve_model()
+    write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, shards=${shard_count}, maintain_interval=${cfg.scheduler.interval_secs}s)")
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    defer std.sync.Shared.release(move stop)
+    let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, stop, primary, signals, embed_url, embed_model)
+    (rc, bound_port, shard_count)
+}

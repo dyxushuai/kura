@@ -1,0 +1,325 @@
+/// Zero-alloc SIMD phrase matching, compiled bigram masks, binary-search cursor skip, and exact boosts for L2MemIndex.
+namespace kura_core
+
+pub struct TermCursor {
+    pub term_idx: u64,
+    pub q_weight: f32,
+    pub unit_qw: bool,
+    pub idf: f32,
+    pub ok_idf: f32,
+    pub pos: u64,
+    pub end: u64,
+    pub blk_pos: u64,
+    pub blk_end: u64,
+    pub cur_doc: u32,
+    pub blk_max: f32,
+    pub blk_last: u32,
+    pub max_imp: f32,
+    pub c_mask: u64,
+    pub c_idf_ub: f32,
+    pub q_bit: u64,
+    pub is_spec: bool,
+}
+
+pub struct PhraseSpec {
+    pub text: str,
+    pub req_mask: u64,
+    pub impossible: bool,
+}
+
+/// Zero-alloc case-insensitive ASCII word-boundary matcher (SIMD 32B/step for pure ASCII alpha/sep needles).
+/// When `doc_has_num_norm` is false, skips scanning `haystack` for thousands-comma / degree-sign triggers.
+@overflow(wrap)
+pub fn contains_word_ci_fast_known(haystack: str, needle_low: str, doc_has_num_norm: bool) -> bool {
+    let nb: [u8] = needle_low
+    let nlen = nb.len
+    if nlen == 0 { return false }
+    let has_non_ascii = false
+    let has_digit = false
+    for k in 0..nlen {
+        let c = nb[k]
+        if c >= 128u8 { has_non_ascii = true; break }
+        if c >= 48u8 && c <= 57u8 { has_digit = true }
+    }
+    let hb: [u8] = haystack
+    if has_non_ascii || (has_digit && doc_has_num_norm) {
+        return contains_word_ci(norm_text(haystack), needle_low)
+    }
+    let hlen = hb.len
+    if hlen < nlen { return false }
+    let f0 = nb[0]
+    let f0_alpha = f0 >= 97u8 && f0 <= 122u8
+    let need_left = is_word_byte(f0)
+    let need_right = is_word_byte(nb[nlen - 1])
+    let lim = hlen - nlen + 1
+    let i: u64 = 0
+    let f_splat = std.simd.u8x32.splat(f0)
+    let m20 = std.simd.u8x32.splat(0x20u8)
+    while i + 32 <= lim {
+        let v = std.simd.u8x32.load(hb, i)
+        let cmp = if f0_alpha { (v | m20) == f_splat } else { v == f_splat }
+        let mask: u32 = cmp.bitmask()
+        if mask != 0u32 {
+            let mm = mask
+            while mm != 0u32 {
+                let tz = mm.trailing_zeros().to_u64()
+                let pos = i + tz
+                let matched = for k in 1..nlen {
+                    if ascii_lower_byte(hb[pos + k]) != nb[k] { break false }
+                } else { true }
+                if matched {
+                    let left_ok = !need_left || pos == 0 || !is_word_byte(hb[pos - 1])
+                    let right_ok = !need_right || pos + nlen == hlen || !is_word_byte(hb[pos + nlen])
+                    if left_ok && right_ok { return true }
+                }
+                mm = mm & (mm - 1u32)
+            }
+        }
+        i += 32
+    }
+    while i < lim {
+        if ascii_lower_byte(hb[i]) == f0 {
+            let matched = for k in 1..nlen {
+                if ascii_lower_byte(hb[i + k]) != nb[k] { break false }
+            } else { true }
+            if matched {
+                let left_ok = !need_left || i == 0 || !is_word_byte(hb[i - 1])
+                let right_ok = !need_right || i + nlen == hlen || !is_word_byte(hb[i + nlen])
+                if left_ok && right_ok { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Zero-alloc word-boundary matcher that checks `haystack_has_num_norm` automatically when digits appear.
+pub fn contains_word_ci_fast(haystack: str, needle_low: str) -> bool {
+    let nb: [u8] = needle_low
+    let has_digit = for k in 0..nb.len {
+        let c = nb[k]
+        if c >= 48u8 && c <= 57u8 { break true }
+    } else { false }
+    let has_nn = if has_digit { haystack_has_num_norm(haystack) } else { false }
+    contains_word_ci_fast_known(haystack, needle_low, has_nn)
+}
+
+priv fn is_pure_alnum_word(w: str) -> bool {
+    let b: [u8] = w
+    if b.len == 0 { return false }
+    for ch in b {
+        if !is_ascii_lower_alnum(ch) { return false }
+    }
+    true
+}
+
+priv fn resolve_phrase_word_bit(idx: L2MemIndex, w: str, cursors: Vec<TermCursor>) -> (u64, bool) {
+    if w.len() < 2 || !is_pure_alnum_word(w) { return (0u64, false) }
+    let s = stem_english(w)
+    if s.len() == 0 || is_ascii_stopword(s) { return (0u64, false) }
+    let .Some(tid) = idx.term_to_id.lookup(s) else { return (0u64, true) }
+    let ti = tid.to_u64()
+    for ci in 0..cursors.len() {
+        if cursors[ci].term_idx == ti { return (cursors[ci].q_bit, false) }
+    }
+    (0u64, false)
+}
+
+/// Compile query bigrams against active cursor `term_idx -> q_bit` mapping so BMW can skip impossible phrases.
+pub fn compile_phrase_specs(idx: L2MemIndex, q_phrases: Vec<str>, cursors: Vec<TermCursor>) -> Vec<PhraseSpec> {
+    let out: Vec<PhraseSpec> = Vec.with_capacity(q_phrases.len())
+    for ph in q_phrases {
+        let sp_pos: u64 = 0
+        let found_sp = false
+        let pb: [u8] = ph
+        for j in 0..pb.len {
+            if pb[j] == 32u8 { sp_pos = j; found_sp = true; break }
+        }
+        if !found_sp || sp_pos == 0 || sp_pos + 1 >= pb.len {
+            out.push(PhraseSpec { text: ph.clone(), req_mask: 0u64, impossible: false })
+            continue
+        }
+        let w1 = ph[0..sp_pos].clone()
+        let w2 = ph[(sp_pos + 1)..pb.len].clone()
+        let (b1, imp1) = resolve_phrase_word_bit(idx, w1, cursors)
+        let (b2, imp2) = resolve_phrase_word_bit(idx, w2, cursors)
+        if imp1 || imp2 {
+            out.push(PhraseSpec { text: ph.clone(), req_mask: 0u64, impossible: true })
+        } else {
+            out.push(PhraseSpec { text: ph.clone(), req_mask: b1 | b2, impossible: false })
+        }
+    }
+    out
+}
+
+pub fn count_eligible_phrases(specs: Vec<PhraseSpec>, hit_mask: u64) -> u64 {
+    let cnt: u64 = 0
+    for sp in specs {
+        if sp.impossible { continue }
+        if sp.req_mask == 0u64 || (hit_mask & sp.req_mask) == sp.req_mask {
+            cnt += 1
+        }
+    }
+    cnt
+}
+
+pub fn count_phrase_hits_fast_known(specs: Vec<PhraseSpec>, hit_mask: u64, title: str, body: str, doc_has_num_norm: bool) -> u64 {
+    let hits: u64 = 0
+    for sp in specs {
+        if sp.impossible { continue }
+        if sp.req_mask != 0u64 && (hit_mask & sp.req_mask) != sp.req_mask { continue }
+        if contains_word_ci_fast_known(title, sp.text, doc_has_num_norm) || contains_word_ci_fast_known(body, sp.text, doc_has_num_norm) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+pub fn count_phrase_hits_fast(specs: Vec<PhraseSpec>, hit_mask: u64, title: str, body: str) -> u64 {
+    let hits: u64 = 0
+    for sp in specs {
+        if sp.impossible { continue }
+        if sp.req_mask != 0u64 && (hit_mask & sp.req_mask) != sp.req_mask { continue }
+        if contains_word_ci_fast(title, sp.text) || contains_word_ci_fast(body, sp.text) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+/// Binary-search `blk_max_doc[lo..hi)` for the first block whose last doc `>= target`.
+@inline(always)
+priv fn bsearch_blk_ge(idx: L2MemIndex, lo0: u64, hi0: u64, target: u32) -> u64 {
+    let lo = lo0
+    let hi = hi0
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.blk_max_doc[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Binary-search `post_doc[lo..hi)` for the first posting with `doc >= target`.
+@inline(always)
+pub fn bsearch_post_ge(idx: L2MemIndex, lo0: u64, hi0: u64, target: u32) -> u64 {
+    let lo = lo0
+    let hi = hi0
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.post_doc[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Non-mutating block-max impact lookup for `target_doc` along cursor `c`.
+pub fn cursor_blk_max_at(idx: L2MemIndex, c: TermCursor, target_doc: u32) -> (f32, u32) {
+    let bp = c.blk_pos
+    let bend = c.blk_end
+    if bp >= bend { return (0.0f32, 0xffffffffu32) }
+    if target_doc <= idx.blk_max_doc[bp] {
+        let bm = if c.unit_qw { idx.blk_max_impact[bp] } else { idx.blk_max_impact[bp] * c.q_weight }
+        return (bm, idx.blk_max_doc[bp])
+    }
+    let found = bsearch_blk_ge(idx, bp + 1, bend, target_doc)
+    if found >= bend {
+        return (0.0f32, 0xffffffffu32)
+    }
+    let bm = if c.unit_qw { idx.blk_max_impact[found] } else { idx.blk_max_impact[found] * c.q_weight }
+    (bm, idx.blk_max_doc[found])
+}
+
+/// Advance cursor `c` to the first posting with `doc >= target` using block + in-block binary search.
+pub fn advance_cursor_to(idx: L2MemIndex, mut c: TermCursor, target: u32) {
+    if c.cur_doc >= target { return }
+    let end = c.end
+    if c.pos >= end { c.cur_doc = 0xffffffffu32; return }
+    let bp = c.blk_pos
+    let bend = c.blk_end
+    let p_start = idx.term_post_start[c.term_idx].to_u64()
+    let b_start = idx.term_blk_start[c.term_idx].to_u64()
+    let p_lo = c.pos
+    if bp < bend && idx.blk_max_doc[bp] < target {
+        let nb = bsearch_blk_ge(idx, bp + 1, bend, target)
+        if nb >= bend {
+            c.blk_pos = bend
+            c.pos = end
+            c.cur_doc = 0xffffffffu32
+            return
+        }
+        bp = nb
+        let blk_off = p_start + (bp - b_start) * BMW_BLOCK_SIZE
+        if blk_off > p_lo { p_lo = blk_off }
+    }
+    let blk_end_p = p_start + (bp - b_start + 1) * BMW_BLOCK_SIZE
+    let p_hi = if blk_end_p < end { blk_end_p } else { end }
+    let np = bsearch_post_ge(idx, p_lo, p_hi, target)
+    c.pos = np
+    c.blk_pos = bp
+    if np >= end {
+        c.cur_doc = 0xffffffffu32
+    } else {
+        c.cur_doc = idx.post_doc[np]
+        c.blk_last = idx.blk_max_doc[bp]
+        c.blk_max = if c.unit_qw { idx.blk_max_impact[bp] } else { idx.blk_max_impact[bp] * c.q_weight }
+    }
+}
+
+/// Compute exact-match boost (wallet / doc_id / event_date / alias) for one candidate doc.
+pub fn l2_exact_boost_for_doc(idx: L2MemIndex, di: u64, q_norm: str, q_hex: Vec<str>, n_c: u64) -> (f32, bool, u8) {
+    let score: f32 = 0.0f32
+    let strong = false
+    let code: u8 = 0u8
+    if q_hex.len() > 0 && idx.wallets_by_doc[di].len() > 0 {
+        let best_hx: u64 = 0
+        for hx in q_hex {
+            for w in idx.wallets_by_doc[di] {
+                if (w == hx || w.starts_with(hx)) && hx.len() > best_hx { best_hx = hx.len() }
+            }
+        }
+        if best_hx >= 16 {
+            score += 25.0f32 + (if idx.is_entity[di] == 1u8 { 4.5f32 } else { 0.0f32 })
+            strong = true; code = code | 1u8
+        } else if best_hx > 0 {
+            score += 4.0f32; code = code | 2u8
+        }
+    }
+    if q_norm == idx.doc_ids_low[di] {
+        score += 16.0f32 + (if idx.is_entity[di] == 1u8 { 3.0f32 } else { 0.0f32 })
+        strong = true; code = code | 4u8
+    } else if idx.event_dates[di].len() > 0 && q_norm == idx.event_dates[di] {
+        score += 10.0f32; strong = true; code = code | 8u8
+    } else if idx.aliases_by_doc[di].len() > 0 {
+        let ab: f32 = 0.0f32
+        let acode: u8 = 0u8
+        for al in idx.aliases_by_doc[di] {
+            if q_norm == al {
+                ab = if idx.is_entity[di] == 1u8 { 19.0f32 } else { 16.0f32 }
+                strong = true; acode = 16u8; break
+            }
+            if q_norm.len() >= 5 && is_ascii_word_alias(q_norm) && al.starts_with(q_norm) && ab < 10.0f32 {
+                ab = if idx.is_entity[di] == 1u8 { 12.0f32 } else { 10.0f32 }
+                strong = true; acode = 32u8
+            } else if al.len() >= 2 && (if is_ascii_word_alias(al) { contains_word_ci_fast(q_norm, al) } else { q_norm.contains(al) }) {
+                let bv: f32 = if idx.is_entity[di] == 1u8 {
+                    if q_norm.len().to_f64() > 2.5 * al.len().to_f64() { 8.0f32 } else { 12.0f32 }
+                } else if n_c < 3 {
+                    if q_norm.len().to_f64() > 2.5 * al.len().to_f64() { 6.0f32 } else { 12.0f32 }
+                } else { 2.0f32 }
+                if bv > ab { ab = bv; acode = 64u8 }
+                if bv >= 12.0f32 { strong = true }
+            } else if q_norm.len() >= 3 && al.contains(q_norm) && ab < 8.0f32 {
+                ab = 8.0f32; strong = true; acode = 128u8
+            }
+        }
+        score += ab; code = code | acode
+    }
+    (score, strong, code)
+}

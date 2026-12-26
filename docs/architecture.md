@@ -39,11 +39,14 @@ Search combines lexical retrieval with strict concept-coverage gates so irreleva
 - `vec_meta` stores a `sha256:` digest of the endpoint URL and `KURA_EMBED_MODEL` alongside the vector dimension.
 - Single-item write hooks call `upsert_vector_batch_in_space`, which verifies space key and dimension inside one `BEGIN IMMEDIATE` transaction and refuses to write on mismatch. Only explicit `kura embed sync` calls `reset_vector_space_for_sync` to clear and re-embed stale spaces.
 
-## Concurrency and safety model
+## Snapshot read engine and concurrency
 
+For warm serving (`kura serve`, `kura mcp`, and `kura bench-engine`), `kura` compiles derived SQLite data into immutable zero-SQL in-memory snapshots shared across up to 8 `SO_REUSEPORT` HTTP reactor threads:
+
+- **L2 CSR inverted index (`core/mem_index_l2*.blood`).** Dense Struct-of-Arrays metadata, CSR posting lists with 32-document Block-Max WAND bounds, precomputed unit-weight BM25+ plus Okapi scores (`post_score` and `post_hits`), packed `u64` cursor sorting, and 32-byte AVX2 SIMD phrase/snippet scanning with per-document `doc_has_num_norm` guards.
+- **Vector engine (`core/vec_simd.blood`, `core/vec_bbq.blood`, `core/vec_ivf.blood`).** Contiguous 32-byte padded `i8` matrix scored with inlined AVX2 `VPMADDWD` (`i16x16.madd`), two-pass asymmetric Better Binary Quantization (`4-bit query x 1-bit sign doc` popcount prefilter with 720-bin histogram threshold) at `>= 8,192` vectors, and zero-extra-RAM IVF-Flat cluster probing at `>= 65,536` vectors.
+- **Sub-millisecond live updates (`core/mem_index_l2_delta.blood`, `core/validate_fast.blood`).** Single-document writes validate collisions in O(1) against warm `L2MemIndex` + `L2DeltaOverlay`, write durably to Markdown and `index.md` under `flock` + `expected_sha256` CAS, and patch `L2DeltaOverlay` immediately without rebuilding the base index (compacting cleanly at `L2_DELTA_MAX_DOCS = 32` or on key/alias/wallet changes).
 - **Write serialization.** Mutating operations acquire an exclusive advisory `flock` on `.cache/kura-write.lock` or `.cache/kura-memory.lock` opened with `O_NOFOLLOW`.
-- **Optimistic locking.** Updates require `expected_sha256`. On mismatch, `kura` leaves the file untouched and returns a unified diff computed with `pkg/diff`.
-- **Snapshot read caching.** `kura serve` keeps shared immutable read snapshots for L1 and L2 so concurrent HTTP and MCP readers do not contend on a single mutex. Writes invalidate the affected snapshot immediately.
 - **Fail-closed project scopes.** Short repository names such as `my-repo` are rejected rather than guessed. Valid project scopes with zero stored memories return `ok: true` with an explicit warning so callers notice possible path or remote mismatches.
 
 ## Current limitations

@@ -1,0 +1,226 @@
+/// Zero-extra-RAM IVF-Flat cluster builder and probe selector for FlatVecIndex (activated at >= 65,536 vectors).
+namespace kura_core
+
+pub const IVF_MIN_VECS: u64 = 65536
+pub const IVF_NLIST: u64 = 128
+pub const IVF_NPROBE_UNFILTERED: u64 = 16
+pub const IVF_NPROBE_FILTERED: u64 = 24
+
+priv fn decode_i8_to_i16_row(qvecs: [u8], off: u64, dim_padded: u64, mut dst: Vec<i16>) {
+    dst.clear()
+    for j in 0..dim_padded {
+        dst.push(decode_i8_byte(qvecs[off + j]).to_i16())
+    }
+}
+
+priv fn nearest_centroid_i8(
+    centroids: [u8],
+    cent_inv_norms: [f32],
+    nlist: u64,
+    dp: u64,
+    q_i16: [i16],
+) -> u64 {
+    let best_c: u64 = 0
+    let best_s: f32 = -1e30f32
+    let n4 = (nlist / 4) * 4
+    let c: u64 = 0
+    while c < n4 {
+        let (d0, d1, d2, d3) = simd_dot4_i8_padded(q_i16, centroids, c * dp, (c + 1) * dp, (c + 2) * dp, (c + 3) * dp, dp)
+        let s0 = d0.to_f32() * cent_inv_norms[c]
+        let s1 = d1.to_f32() * cent_inv_norms[c + 1]
+        let s2 = d2.to_f32() * cent_inv_norms[c + 2]
+        let s3 = d3.to_f32() * cent_inv_norms[c + 3]
+        if s0 > best_s { best_s = s0; best_c = c }
+        if s1 > best_s { best_s = s1; best_c = c + 1 }
+        if s2 > best_s { best_s = s2; best_c = c + 2 }
+        if s3 > best_s { best_s = s3; best_c = c + 3 }
+        c += 4
+    }
+    while c < nlist {
+        let d = simd_dot_i8_padded(q_i16, centroids, c * dp, dp)
+        let s = d.to_f32() * cent_inv_norms[c]
+        if s > best_s { best_s = s; best_c = c }
+        c += 1
+    }
+    best_c
+}
+
+priv fn quantize_f32_centroids(
+    sums: Vec<f32>,
+    counts: Vec<u32>,
+    nlist: u64,
+    dim: u64,
+    dp: u64,
+    mut centroids: Vec<u8>,
+    mut cent_inv_norms: Vec<f32>,
+) {
+    for c in 0..nlist {
+        let cnt = counts[c]
+        if cnt == 0u32 { continue }
+        let base_s = c * dim
+        let base_c = c * dp
+        let sq_f: f64 = 0.0
+        for j in 0..dim {
+            let v = sums[base_s + j].to_f64()
+            sq_f += v * v
+        }
+        let scale: f64 = if sq_f > 1e-12 { 127.0 / std.f64.sqrt(sq_f) } else { 0.0 }
+        let sq_i: i64 = 0i64
+        for j in 0..dim {
+            let qf = sums[base_s + j].to_f64() * scale
+            let qi = (if qf >= 0.0 { qf + 0.5 } else { qf - 0.5 }).to_i64()
+            if qi > 127i64 { qi = 127i64 }
+            if qi < -127i64 { qi = -127i64 }
+            centroids[base_c + j] = (qi & 0xffi64).to_u8()
+            sq_i += qi * qi
+        }
+        for j in dim..dp { centroids[base_c + j] = 0u8 }
+        cent_inv_norms[c] = if sq_i > 0i64 { (1.0 / std.f64.sqrt(sq_i.to_f64())).to_f32() } else { 0.0f32 }
+    }
+}
+
+/// Partition `FlatVecIndex` arrays in-place into `IVF_NLIST` contiguous clusters when `n_vecs >= min_vecs`.
+pub fn build_ivf_flat_index_min(move idx: FlatVecIndex, min_vecs: u64) -> FlatVecIndex {
+    let n = idx.n_vecs
+    if n < min_vecs || idx.dim == 0 { return move idx }
+    let dim = idx.dim
+    let dp = idx.dim_padded
+    let nlist = IVF_NLIST
+
+    let centroids: Vec<u8> = Vec.filled(nlist * dp, 0u8)
+    let cent_inv_norms: Vec<f32> = Vec.filled(nlist, 0.0f32)
+    for c in 0..nlist {
+        let seed_r = (c * n) / nlist
+        let src_off = seed_r * dp
+        let dst_off = c * dp
+        for j in 0..dp { centroids[dst_off + j] = idx.qvecs[src_off + j] }
+        cent_inv_norms[c] = idx.inv_norms[seed_r]
+    }
+
+    // 3 fast k-means iterations on deterministic strided subsample (<= 4,096 vectors).
+    let sub_n = std.num.min(n, 4096)
+    let stride = if sub_n > 0 { n / sub_n } else { 1 }
+    if stride == 0 { stride = 1 }
+    let q_tmp: Vec<i16> = Vec.with_capacity(dp)
+    let sums: Vec<f32> = Vec.filled(nlist * dim, 0.0f32)
+    let c_cnts: Vec<u32> = Vec.filled(nlist, 0u32)
+
+    for _iter in 0..3 {
+        for elem in mut sums { elem = 0.0f32 }
+        for c in 0..nlist { c_cnts[c] = 0u32 }
+        let qv_s = idx.qvecs.view_of()
+        let cent_s = centroids.view_of()
+        let cinv_s = cent_inv_norms.view_of()
+        let r: u64 = 0
+        while r < n {
+            decode_i8_to_i16_row(qv_s, r * dp, dp, mut q_tmp)
+            let best_c = nearest_centroid_i8(cent_s, cinv_s, nlist, dp, q_tmp.view_of())
+            c_cnts[best_c] = c_cnts[best_c] + 1u32
+            let base_s = best_c * dim
+            let rn = idx.inv_norms[r]
+            for j in 0..dim {
+                sums[base_s + j] = sums[base_s + j] + q_tmp[j].to_f32() * rn
+            }
+            r += stride
+        }
+        quantize_f32_centroids(sums, c_cnts, nlist, dim, dp, mut centroids, mut cent_inv_norms)
+    }
+
+    // Assign every vector to its nearest centroid and scatter into cluster-contiguous layout.
+    let assign: Vec<u32> = Vec.with_capacity(n)
+    let counts: Vec<u32> = Vec.filled(nlist, 0u32)
+    let qv_s = idx.qvecs.view_of()
+    let cent_s = centroids.view_of()
+    let cinv_s = cent_inv_norms.view_of()
+    for r in 0..n {
+        decode_i8_to_i16_row(qv_s, r * dp, dp, mut q_tmp)
+        let best_c = nearest_centroid_i8(cent_s, cinv_s, nlist, dp, q_tmp.view_of())
+        assign.push(best_c.to_u32())
+        counts[best_c] = counts[best_c] + 1u32
+    }
+
+    let offsets: Vec<u32> = Vec.with_capacity(nlist + 1)
+    let cursors: Vec<u32> = Vec.with_capacity(nlist)
+    let acc: u32 = 0u32
+    for c in 0..nlist {
+        offsets.push(acc)
+        cursors.push(acc)
+        acc += counts[c]
+    }
+    offsets.push(acc)
+
+    let n_qvecs: Vec<u8> = Vec.filled(n * dp, 0u8)
+    let n_docs: Vec<u32> = Vec.filled(n, 0u32)
+    let n_invs: Vec<f32> = Vec.filled(n, 0.0f32)
+    let n_doms: Vec<u16> = Vec.filled(n, 0u16)
+    let n_flags: Vec<u8> = Vec.filled(n, 0u8)
+    let n_doc_to_row: Vec<i32> = Vec.filled(idx.doc_to_row.len(), -1i32)
+
+    for r in 0..n {
+        let c = assign[r].to_u64()
+        let dst = cursors[c].to_u64()
+        cursors[c] = cursors[c] + 1u32
+        let src_off = r * dp
+        let dst_off = dst * dp
+        for j in 0..dp { n_qvecs[dst_off + j] = idx.qvecs[src_off + j] }
+        let did = idx.doc_indices[r]
+        n_docs[dst] = did
+        n_invs[dst] = idx.inv_norms[r]
+        n_doms[dst] = idx.tag_domain[r]
+        n_flags[dst] = idx.tag_flag[r]
+        n_doc_to_row[did.to_u64()] = dst.to_i32()
+    }
+
+    FlatVecIndex {
+        dim, dim_padded: dp, n_vecs: n,
+        qvecs: n_qvecs, doc_indices: n_docs, inv_norms: n_invs,
+        tag_domain: n_doms, tag_flag: n_flags, doc_to_row: n_doc_to_row,
+        ivf_nlist: nlist, ivf_centroids: centroids,
+        ivf_cent_inv_norms: cent_inv_norms, ivf_offsets: offsets,
+        bbq_words: 0, bbq_bits: [], bbq_pop15: [],
+    }
+}
+
+/// Partition `FlatVecIndex` arrays in-place when `n_vecs >= IVF_MIN_VECS`.
+pub fn build_ivf_flat_index(move idx: FlatVecIndex) -> FlatVecIndex {
+    build_ivf_flat_index_min(move idx, IVF_MIN_VECS)
+}
+
+/// Select top `nprobe` IVF centroid IDs ordered descending by cosine dot product against `q_i16`.
+pub fn ivf_select_probes(idx: FlatVecIndex, q_i16: [i16], nprobe: u64) -> Vec<u64> {
+    let nlist = idx.ivf_nlist
+    let dp = idx.dim_padded
+    let cent_s = idx.ivf_centroids.view_of()
+    let cinv = idx.ivf_cent_inv_norms
+    let scores: Vec<(f32, u64)> = Vec.with_capacity(nlist)
+    let n4 = (nlist / 4) * 4
+    let c: u64 = 0
+    while c < n4 {
+        let (d0, d1, d2, d3) = simd_dot4_i8_padded(q_i16, cent_s, c * dp, (c + 1) * dp, (c + 2) * dp, (c + 3) * dp, dp)
+        scores.push((d0.to_f32() * cinv[c], c))
+        scores.push((d1.to_f32() * cinv[c + 1], c + 1))
+        scores.push((d2.to_f32() * cinv[c + 2], c + 2))
+        scores.push((d3.to_f32() * cinv[c + 3], c + 3))
+        c += 4
+    }
+    while c < nlist {
+        let d = simd_dot_i8_padded(q_i16, cent_s, c * dp, dp)
+        scores.push((d.to_f32() * cinv[c], c))
+        c += 1
+    }
+    let lim = std.num.min(nprobe, nlist)
+    // Partial selection sort for top `nprobe` clusters (O(nlist * nprobe), zero alloc).
+    for i in 0..lim {
+        let best = i
+        let bs = scores[i].0
+        for j in (i + 1)..nlist {
+            if scores[j].0 > bs { best = j; bs = scores[j].0 }
+        }
+        if best != i {
+            let tmp = scores[i]; scores[i] = scores[best]; scores[best] = tmp
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(lim)
+    for i in 0..lim { out.push(scores[i].1) }
+    out
+}

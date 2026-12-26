@@ -1,0 +1,251 @@
+/// O(1) indexed SQLite collision lookups for `validate_single_page_candidate` on large (> 256 doc) wikis.
+namespace kura_core
+
+pub const VALIDATE_DB_FAST_MIN_DOCS: i64 = 256i64
+
+priv fn lookup_doc_collision(mut db: bsqlite.Database, doc_id: str, self_rel: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(doc_id), bsqlite.OwnedVal.text(self_rel)]
+    let rs = db.query_params("SELECT path FROM docs WHERE doc_id = ? AND path != ? LIMIT 1", p.view_of())?
+    if rs.len() > 0 { .Some(cell_str(rs.rows[0], 0)) } else { .None }
+}
+
+priv fn populate_alias_collisions(
+    mut db: bsqlite.Database,
+    self_rel: str,
+    page_id: str,
+    fm: Frontmatter,
+    mut alias_owner: Map<str, str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(als) = fm.get_list("aliases") else { return }
+    for al in als {
+        let trimmed = al.trim()
+        let ak = ascii_lower(trimmed)
+        let an = norm_text(al)
+        if ak.len() == 0 || an.len() == 0 || alias_owner.contains(ak) { continue }
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(an), bsqlite.OwnedVal.text(self_rel)]
+        let rs = db.query_params("SELECT d.doc_id, da.alias_raw FROM doc_aliases da JOIN docs d ON d.doc_id = da.doc_id WHERE da.alias_norm = ? AND d.path != ?", p.view_of())?
+        for r in rs.rows {
+            let oid = cell_str(r, 0)
+            let raw = cell_str(r, 1)
+            if oid != page_id && ascii_lower(raw.trim()) == ak {
+                alias_owner.insert(ak.clone(), oid)
+                break
+            }
+        }
+    }
+}
+
+priv fn populate_wallet_collisions(
+    mut db: bsqlite.Database,
+    self_rel: str,
+    fm: Frontmatter,
+    mut active_wallets: Map<str, str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (fm.get_str("kind") ?? "") != "entity" || (fm.get_str("status") ?? "") != "active" { return }
+    let .Some(wallets) = fm.get_list("wallets") else { return }
+    for w in wallets {
+        let wk = ascii_lower(w)
+        if wk.len() == 0 || active_wallets.contains(wk) { continue }
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(wk), bsqlite.OwnedVal.text(self_rel)]
+        let rs = db.query_params("SELECT d.doc_id FROM doc_wallets dw JOIN docs d ON d.doc_id = dw.doc_id WHERE dw.wallet = ? AND d.kind = 'entity' AND d.status = 'active' AND d.path != ? LIMIT 1", p.view_of())?
+        if rs.len() > 0 {
+            active_wallets.insert(wk, cell_str(rs.rows[0], 0))
+        }
+    }
+}
+
+/// Populate `id_to_rel`, `alias_owner`, and `active_wallets` only for keys referenced by `fm`
+/// when `.cache/kura.sqlite` is present, schema-current, and holds > 256 docs.
+pub fn try_populate_collision_maps_from_db(
+    root: str,
+    rel: str,
+    fm: Frontmatter,
+    is_index: bool,
+    mut id_to_rel: Map<str, str>,
+    mut alias_owner: Map<str, str>,
+    mut active_wallets: Map<str, str>,
+) -> bool needs { std.sys.Fs } {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura.sqlite") {
+        return false
+    }
+    let db_path = join_rel(root, ".cache/kura.sqlite")
+    if !fs_exists(db_path) { return false }
+    let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { return false }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let run_res = try {
+        let vr = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
+        let schema_ok = vr.len() > 0 && cell_str(vr.rows[0], 0) == index_schema_signature()
+        let count_ok = if !schema_ok {
+            false
+        } else {
+            let cr = db.query("SELECT value FROM meta WHERE key = 'doc_count'")?
+            if cr.len() > 0 {
+                let parsed_c: Option<i64> = try { std.num.parse_i64(cell_str(cr.rows[0], 0))? }
+                (parsed_c ?? 0i64) > VALIDATE_DB_FAST_MIN_DOCS
+            } else {
+                let fr = db.query("SELECT id FROM docs LIMIT 1 OFFSET 256")?
+                fr.len() > 0
+            }
+        }
+        if !schema_ok || !count_ok {
+            false
+        } else {
+            let page_id = fm.get_str("id") ?? ""
+            if !is_index && page_id.len() > 0 {
+                if lookup_doc_collision(mut db, page_id, rel)? is .Some(prev_rel) {
+                    id_to_rel.insert(page_id.clone(), prev_rel)
+                }
+            }
+            if !is_index {
+                if fm.get_str("superseded_by") is .Some(sb) {
+                    let sbt = sb.trim()
+                    if sbt.len() > 0 && sbt != page_id {
+                        if lookup_doc_collision(mut db, sbt, rel)? is .Some(sb_rel) {
+                            id_to_rel.insert(sbt.clone(), sb_rel)
+                        }
+                    }
+                }
+                populate_alias_collisions(mut db, rel, page_id, fm, mut alias_owner)?
+                populate_wallet_collisions(mut db, rel, fm, mut active_wallets)?
+            }
+            true
+        }
+    }
+    bsqlite.Database.close(move db)
+    match run_res { .Ok(ok) => ok, .Err(_) => false }
+}
+
+/// Populate collision maps from warm `L2MemIndex` + `L2DeltaOverlay` in O(1) RAM (no SQLite or disk walk).
+pub fn populate_collision_maps_from_l2(
+    base: L2MemIndex,
+    delta: L2DeltaOverlay,
+    rel: str,
+    fm: Frontmatter,
+    is_index: bool,
+    mut id_to_rel: Map<str, str>,
+    mut alias_owner: Map<str, str>,
+    mut active_wallets: Map<str, str>,
+) {
+    if is_index { return }
+    let tombs: Set<u32> = Set.new()
+    for bi in delta.tombstones { tombs.insert(bi) }
+    let page_id = fm.get_str("id") ?? ""
+    if page_id.len() > 0 {
+        if base.doc_id_to_idx.lookup(ascii_lower(page_id)) is .Some(bi_u) {
+            let bi = bi_u.to_u64()
+            if !tombs.contains(bi_u) && base.paths[bi] != rel {
+                id_to_rel.insert(page_id.clone(), base.paths[bi].clone())
+            }
+        }
+    }
+    if fm.get_str("superseded_by") is .Some(sb) {
+        let sbt = sb.trim()
+        if sbt.len() > 0 && sbt != page_id {
+            if base.doc_id_to_idx.lookup(ascii_lower(sbt)) is .Some(bi_u) {
+                let bi = bi_u.to_u64()
+                if !tombs.contains(bi_u) && base.paths[bi] != rel {
+                    id_to_rel.insert(sbt.clone(), base.paths[bi].clone())
+                }
+            }
+        }
+    }
+    if fm.get_list("aliases") is .Some(als) {
+        for al in als {
+            let ak = ascii_lower(al.trim())
+            let an = norm_text(al)
+            if ak.len() == 0 || an.len() == 0 || alias_owner.contains(ak) { continue }
+            if base.alias_exact.lookup(an) is .Some(owners) {
+                for bi_u in owners {
+                    let bi = bi_u.to_u64()
+                    if tombs.contains(bi_u) || base.paths[bi] == rel { continue }
+                    alias_owner.insert(ak.clone(), base.doc_ids[bi].clone())
+                    break
+                }
+            }
+        }
+    }
+    if (fm.get_str("kind") ?? "") == "entity" && (fm.get_str("status") ?? "") == "active" {
+        if fm.get_list("wallets") is .Some(wallets) {
+            for w in wallets {
+                let wk = ascii_lower(w)
+                if wk.len() == 0 || active_wallets.contains(wk) { continue }
+                for pair in base.wallet_list {
+                    if pair.0 != wk { continue }
+                    let bi_u = pair.1
+                    let bi = bi_u.to_u64()
+                    if tombs.contains(bi_u) || base.paths[bi] == rel { continue }
+                    if base.is_entity[bi] == 1u8 && base.is_active[bi] == 1u8 {
+                        active_wallets.insert(wk, base.doc_ids[bi].clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for r in delta.docs {
+        if r.path == rel { continue }
+        if r.doc_id.len() > 0 && !id_to_rel.contains(r.doc_id) {
+            id_to_rel.insert(r.doc_id.clone(), r.path.clone())
+        }
+        for oa in r.aliases {
+            let ak = ascii_lower(oa.trim())
+            if ak.len() > 0 && !alias_owner.contains(ak) {
+                alias_owner.insert(ak, r.doc_id.clone())
+            }
+        }
+        if r.kind == "entity" && r.status == "active" {
+            for ow in r.wallets {
+                let wk = ascii_lower(ow)
+                if wk.len() > 0 && !active_wallets.contains(wk) {
+                    active_wallets.insert(wk, r.doc_id.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Validate a single candidate file using warm `L2MemIndex` + `L2DeltaOverlay` for O(1) collision checks.
+pub fn validate_single_page_candidate_with_l2(
+    root: str,
+    rel: str,
+    content: str,
+    as_of_date: IsoDate,
+    base: L2MemIndex,
+    delta: L2DeltaOverlay,
+) -> Vec<str> needs { std.sys.Fs } {
+    let errs: Vec<str> = []
+    let warns: Vec<str> = []
+    for sk in scan_secrets_in_text(content) {
+        errs.push("${rel}: potential secret detected (${sk})")
+    }
+    let max_days = as_of_date.to_epoch_days() + 1i64
+    if rel == "log.md" {
+        let _ = validate_log_text(content, max_days, mut errs)
+        return errs
+    }
+    let is_index = rel == "index.md"
+    if !is_index && !is_domain_name(first_path_segment(rel)) { return errs }
+    if !is_index {
+        if count_lines(content) > 350 { errs.push("${rel}: exceeds atomic line limit (350)") }
+        if content.len() > 16384 { errs.push("${rel}: exceeds atomic byte limit (16384)") }
+    }
+    let parsed = parse_frontmatter(content)
+    let .Some(fm) = parsed.fm else {
+        errs.push("${rel}: ${parsed.err}")
+        return errs
+    }
+    let id_to_rel: Map<str, str> = Map.new()
+    let alias_owner: Map<str, str> = Map.new()
+    let active_wallets: Map<str, str> = Map.new()
+    populate_collision_maps_from_l2(base, delta, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets)
+    check_page_fm(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, 90i64, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
+    if !is_index {
+        if fm.get_str("superseded_by") is .Some(sb) {
+            let pid = fm.get_str("id") ?? ""
+            if sb.trim().len() > 0 && sb != pid && !id_to_rel.contains(sb) {
+                errs.push("${rel}: superseded_by target '${sb}' does not exist")
+            }
+        }
+    }
+    errs
+}

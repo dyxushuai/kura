@@ -138,7 +138,7 @@ priv fn cmd_timer(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
     0u8
 }
 
-priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     let root = root0.clone()
     let tel_on = tel0
     let use_http = !allow_http_flag
@@ -219,11 +219,11 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
     run_http_server(HttpServerConfig { root, host, port, token, allow_unauthenticated: allow_unauth, telemetry_enabled: tel_on, scheduler })
 }
 
-priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     parse_and_run_http(args, root0, false, tel0)
 }
 
-priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     parse_and_run_http(args, root0, true, tel0)
 }
 
@@ -257,6 +257,79 @@ priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
         write_stderr("ERROR: ${res.err}")
     }
     if res.ok { 0u8 } else { 1u8 }
+}
+
+@derive(Copy)
+pub struct ParallelRebuildOpts {
+    pub no_cache: bool,
+    pub optimize: bool,
+    pub write_idx: bool,
+    pub check_idx: bool,
+}
+
+pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r_opts: ParallelRebuildOpts) -> (kura_core.IndexSyncStats, kura_core.SyncIndexResult) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let no_cache = r_opts.no_cache
+    let optimize = r_opts.optimize
+    let write_idx = r_opts.write_idx
+    let n = cur_sigs.len()
+    let workers = std.num.min(8, std.num.max(1, std.tasks.Tasks.width()))
+    let chunk = (n + workers - 1) / workers
+    let sig_shared = std.sync.Shared.new(move cur_sigs)
+    let root_s = root.clone()
+    let batches = std.tasks.run_workers<Vec<Option<kura_core.ParsedDoc>>>(workers, { wi =>
+        let lo = wi * chunk
+        let hi = std.num.min(n, lo + chunk)
+        let out: Vec<Option<kura_core.ParsedDoc>> = if lo < hi { Vec.with_capacity(hi - lo) } else { [] }
+        if lo < hi {
+            let ss = std.sync.Shared.share(sig_shared)
+            defer std.sync.Shared.release(move ss)
+            std.sync.Shared.with<Vec<kura_core.FileSig>, ()>(ss, { all =>
+                for idx in lo..hi {
+                    out.push(kura_core.parse_scanned_doc(root_s, all[idx]))
+                }
+            })
+        }
+        out
+    })
+    std.sync.Shared.release(move sig_shared)
+    let parsed: Vec<Option<kura_core.ParsedDoc>> = Vec.with_capacity(n)
+    for b in batches {
+        for opt in b { parsed.push(opt.clone()) }
+    }
+    let idx_action = if write_idx {
+        kura_core.IndexSyncAction.Write
+    } else if r_opts.check_idx {
+        kura_core.IndexSyncAction.Check
+    } else {
+        kura_core.IndexSyncAction.CheckNoDiff
+    }
+    let idx_md = kura_core.sync_index_from_parsed(root, parsed.view_of(), idx_action)
+    let opts = kura_core.IndexOptions { rebuild: true, in_memory: no_cache, optimize }
+    let db_path = if no_cache { ":memory:" } else { kura_core.join_rel(root, ".cache/kura.sqlite") }
+    if !no_cache {
+        if (try std.sys.Fs.make_dir_all(kura_core.join_rel(root, ".cache"))) is .Err(_) {
+            return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to create .cache" }, idx_md)
+        }
+    }
+    let db_res = try { if no_cache { bsqlite.Database.open_memory_rw()? } else { bsqlite.Database.open_rw(db_path)? } }
+    let .Ok(db) = db_res else {
+        return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to open sqlite" }, idx_md)
+    }
+    if !no_cache { db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 }) }
+    let run_res = try {
+        if !no_cache { let _ = db.exec("PRAGMA journal_mode=WAL")? }
+        kura_core.sync_parsed_into_with_sigs(mut db, parsed.view_of(), n, opts, !no_cache)?
+    }
+    bsqlite.Database.close(move db)
+    let st = match run_res {
+        .Ok(tuple) => kura_core.IndexSyncStats {
+            mode: if no_cache { "memory" } else { "disk" }, db_path: db_path.clone(),
+            total: tuple.0, indexed: tuple.1, skipped: tuple.2, deleted: tuple.3,
+            optimized: tuple.4, db_bytes: if no_cache { 0 } else { kura_core.db_file_size(db_path) }, err: "",
+        },
+        .Err(_) => kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "parallel index build failed" },
+    }
+    (st, idx_md)
 }
 
 priv fn cmd_stats(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {

@@ -1,0 +1,118 @@
+/// HTTP search handlers for GET /api/search (read-only lexical) and POST /api/search (lexical, SIMD vector, or hybrid).
+namespace kura_cli
+
+@derive(std.Json)
+priv struct SearchApiArgs {
+    query: Option<str> = .None,
+    domain: Option<str> = .None,
+    top: Option<u64> = .None,
+    min_score: Option<f64> = .None,
+    active_only: Option<bool> = .None,
+    mode: Option<str> = .None,
+    query_vec: Option<Vec<f64>> = .None,
+    query_vec_f32_b64: Option<str> = .None,
+}
+
+pub fn decode_f32_b64_to_f64(b64: str) -> Result<Vec<f64>, str> {
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => return .Err("invalid base64 in query_vec_f32_b64"),
+    }
+    if (raw.len() % 4) != 0 { return .Err("query_vec_f32_b64 byte length must be a multiple of 4") }
+    let n = raw.len() / 4
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let rs = raw.view_of()
+    for i in 0..n {
+        let bits = std.bytes.load_u32_le(rs, i * 4)
+        out.push(std.f32.from_bits(bits).to_f64())
+    }
+    .Ok(out)
+}
+
+priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+{
+    let qstr = std.text.from_utf8_slice(req.query()) ?? ""
+    let pairs = http.Form.parse(qstr)
+    let q = http.Form.get_cloned(pairs.view_of(), "q") ?? ""
+    if q.trim().len() == 0 { return json_err_resp(400u16, "missing required query parameter 'q'") }
+    let mode = http.Form.get_cloned(pairs.view_of(), "mode") ?? ""
+    let mode_val = match kura_core.parse_search_mode(mode) {
+        .Ok(m) => m,
+        .Err(msg) => return json_err_resp(400u16, msg),
+    }
+    let domain = http.Form.get_cloned(pairs.view_of(), "domain") ?? ""
+    let top_opt: Option<u64> = match http.Form.get_cloned(pairs.view_of(), "top") {
+        .Some(s) => try { std.num.parse_u64(s)? },
+        .None => .Some(5),
+    }
+    let ms_raw = http.Form.get_cloned(pairs.view_of(), "min_score")
+    let def_ms = if mode_val == .Recall { 0.0 } else { 1.2 }
+    let min_score: f64 = match ms_raw {
+        .Some(s) => match (try { std.num.parse_f64(s)? }) { .Ok(v) => v, .Err(_) => def_ms },
+        .None => def_ms,
+    }
+    let top = top_opt ?? 5
+    let active_only = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "active_only") ?? "")
+    let rebuild = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "rebuild") ?? "")
+    if rebuild { return json_err_resp(400u16, "rebuild=true is not allowed on GET /api/search; use POST /api/maintain with {\"rebuild\": true}") }
+    let no_cache = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "no_cache") ?? "")
+    if no_cache { return json_err_resp(400u16, "no_cache=true is not allowed on GET /api/search; use POST /api/maintain with {\"no_cache\": true}") }
+    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+    let qvec: Vec<f64> = if KuraEmbedder.resolve_url("").len() > 0 {
+        embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: q.clone(), url_override: "" })
+    } else { [] }
+    let resp = cache.search_wiki(q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of())
+    if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
+    json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
+}
+
+priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+{
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let .Ok(args) = (try { std.json.decode<SearchApiArgs>(raw)? }) else {
+        return json_err_resp(400u16, "invalid search JSON body")
+    }
+    let q = args.query ?? ""
+    let caller_vec: Vec<f64> = match args.query_vec_f32_b64 {
+        .Some(b64) => if b64.len() > 0 {
+            match decode_f32_b64_to_f64(b64) {
+                .Ok(v) => v,
+                .Err(msg) => return json_err_resp(400u16, msg),
+            }
+        } else { args.query_vec ?? [] },
+        .None => args.query_vec ?? [],
+    }
+    if q.trim().len() == 0 && caller_vec.len() == 0 {
+        return json_err_resp(400u16, "search requires 'query' or 'query_vec'")
+    }
+    let mode_raw = args.mode ?? ""
+    let mode_val = match kura_core.parse_search_mode(mode_raw) {
+        .Ok(m) => m,
+        .Err(msg) => return json_err_resp(400u16, msg),
+    }
+    let min_score = match args.min_score {
+        .Some(v) => v,
+        .None => if mode_val == .Recall { 0.0 } else { 1.2 },
+    }
+    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+    let qvec: Vec<f64> = if caller_vec.len() > 0 {
+        caller_vec
+    } else if q.trim().len() > 0 && KuraEmbedder.resolve_url("").len() > 0 {
+        embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: q.clone(), url_override: "" })
+    } else { [] }
+    let resp = cache.search_wiki(
+        q,
+        kura_core.SearchOptions {
+            domain: args.domain ?? "",
+            top: args.top ?? 5,
+            min_score,
+            active_only: args.active_only ?? false,
+            mode: mode_raw,
+        },
+        kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false },
+        qvec.view_of(),
+    )
+    if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
+    json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
+}

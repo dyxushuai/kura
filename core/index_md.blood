@@ -167,7 +167,7 @@ pub fn sync_index_unlocked(root: str, check_only: bool) -> SyncIndexResult needs
         if !check_only && !in_sync {
             return write_index_checked(abs, generated, count, upd, diff_text)
         }
-        return SyncIndexResult { ok: true, in_sync, pages: count, updated: upd, diff_text, err: "" }
+        return SyncIndexResult { ok: true, in_sync, pages: count, updated: upd.clone(), diff_text, err: "" }
     }
 
     let (entries, upd) = collect_domain_entries(root)
@@ -191,7 +191,7 @@ pub fn sync_index_unlocked(root: str, check_only: bool) -> SyncIndexResult needs
             if !check_only && !in_sync {
                 return write_index_checked(abs, next_text, count, upd, diff_text)
             }
-            return SyncIndexResult { ok: true, in_sync, pages: count, updated: upd, diff_text, err: "" }
+            return SyncIndexResult { ok: true, in_sync, pages: count, updated: upd.clone(), diff_text, err: "" }
         }
     }
 
@@ -216,4 +216,152 @@ pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sy
         },
         .Err(msg) => SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: msg },
     }
+}
+
+@derive(Copy, std.Eq)
+pub enum IndexSyncAction {
+    Check,
+    CheckNoDiff,
+    Write,
+}
+
+priv fn sync_index_with_entries_unlocked(root: str, entries: Vec<CatalogEntry>, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+    let check_only = action != .Write
+    if has_symlink_component(root, "index.md") {
+        return SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: "index.md is a symlink" }
+    }
+    let abs = join_rel(root, "index.md")
+    let exists = fs_exists(abs)
+    let current = if exists {
+        try { std.sys.Fs.read_text(abs)? } catch {
+            std.sys.IoError { .. } => return SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: "failed to read index.md" },
+            std.Malformed { .. } => return SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: "invalid UTF-8 in index.md" },
+        }
+    } else { "" }
+    let count = entries.len()
+    if !exists || current.contains(GENERATED_INDEX_MARKER) || current.contains(LEGACY_GENERATED_HINT) {
+        let body = format_catalog_sections(entries)
+        let out = std.bytes.Bytes.new()
+        out.push_str("---\nid: index\ntitle: Global wiki index\nkind: index\ndomain: root\nupdated: ${upd}\n---\n\n")
+        out.push_str("# Global wiki index\n\n")
+        out.push_str("${GENERATED_INDEX_MARKER}\n\n")
+        out.push_str("${LEGACY_GENERATED_HINT}\n")
+        if body.len() > 0 { out.push_byte(10u8); out.push_str(body) }
+        let generated = out.to_str() ?? ""
+        let in_sync = exists && current == generated
+        let diff_text = if in_sync || action == .CheckNoDiff { "" } else { diff.format_unified(current, generated, "index.md (disk)", "index.md (generated)", 3).to_str() ?? "" }
+        if !check_only && !in_sync { return write_index_checked(abs, generated, count, upd, diff_text) }
+        return SyncIndexResult { ok: true, in_sync, pages: count, updated: upd.clone(), diff_text, err: "" }
+    }
+    sync_index_unlocked(root, check_only)
+}
+
+/// Sync `index.md` using already-parsed `ParsedDoc` records (avoids re-reading all domain files).
+pub fn sync_index_from_parsed(root: str, parsed: [Option<ParsedDoc>], action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+    let entries: Vec<CatalogEntry> = Vec.with_capacity(parsed.len)
+    let max_updated = ""
+    for opt in parsed {
+        let .Some(pd) = opt else { continue }
+        if validate_iso_date(pd.updated) is .Some(_) && pd.updated > max_updated { max_updated = pd.updated.clone() }
+        entries.push(CatalogEntry {
+            dom_idx: domain_index_of(first_path_segment(pd.rel)),
+            kind_ord: kind_sort_order(pd.kind),
+            id: pd.doc_id.clone(),
+            title: pd.title.clone(),
+            rel: pd.rel.clone(),
+            kind: pd.kind.clone(),
+        })
+    }
+    entries.sort_by { a, b =>
+        if a.dom_idx != b.dom_idx { a.dom_idx.cmp(b.dom_idx) }
+        else if a.kind_ord != b.kind_ord { a.kind_ord.cmp(b.kind_ord) }
+        else { a.id.cmp(b.id) }
+    }
+    let upd = if max_updated.len() == 10 { max_updated } else { today_utc_date().format() }
+    if action != .Write { return sync_index_with_entries_unlocked(root, entries, upd, action) }
+    match open_write_lock(root) {
+        .Ok(lock_fd) => {
+            let res = sync_index_with_entries_unlocked(root, entries, upd, .Write)
+            let _ = close_lock_fd(move lock_fd)
+            res
+        },
+        .Err(msg) => SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: msg },
+    }
+}
+
+priv fn find_header_updated_span(current: str) -> Option<(u64, u64, str)> {
+    let cb: [u8] = current
+    if cb.len < 8 || !current.starts_with("---\n") { return .None }
+    let lim = std.num.min(cb.len, 512)
+    let hdr_end_res = try { current[0..lim].find_from("\n---", 3)? }
+    let .Ok(hdr_end) = hdr_end_res else { return .None }
+    let u_res = try { current[0..hdr_end].find("\nupdated: ")? }
+    let .Ok(u_nl) = u_res else { return .None }
+    let u_start = u_nl + 10
+    let u_end = u_start
+    while u_end < hdr_end && cb[u_end] != 10u8 { u_end += 1 }
+    .Some((u_start, u_end, current[u_start..u_end].trim()))
+}
+
+/// Fast O(1)-alloc single-line update for Mode 1 generated `index.md` when an existing page's title/updated changes
+/// without changing its path or kind (falls back to `sync_index_unlocked` otherwise).
+pub fn sync_index_after_page_write_unlocked(root: str, rel: str, content: str) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+    if has_symlink_component(root, "index.md") {
+        return SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: "index.md is a symlink" }
+    }
+    let abs = join_rel(root, "index.md")
+    if !fs_exists(abs) { return sync_index_unlocked(root, false) }
+    let current = try { std.sys.Fs.read_text(abs)? } catch {
+        std.sys.IoError { .. } => return sync_index_unlocked(root, false),
+        std.Malformed { .. } => return sync_index_unlocked(root, false),
+    }
+    let head_lim = std.num.min(current.len(), 512)
+    if !current[0..head_lim].contains(GENERATED_INDEX_MARKER) { return sync_index_unlocked(root, false) }
+    let .Some(fm) = parse_frontmatter(content).fm else { return sync_index_unlocked(root, false) }
+    let pid = fm.get_str("id") ?? file_stem_md(rel)
+    let title = fm.get_str("title") ?? pid
+    let kind = fm.get_str("kind") ?? "note"
+    let upd = fm.get_str("updated") ?? ""
+    let marker = "](${rel}) (`${kind}`)"
+    let want_line = "- [${escape_md_label(title)}](${rel}) (`${kind}`)"
+    let m_res = try { current.find(marker)? }
+    let .Ok(m_pos) = m_res else { return sync_index_unlocked(root, false) }
+    let cb: [u8] = current
+    let l_start = m_pos
+    while l_start > 0 && cb[l_start - 1] != 10u8 { l_start -= 1 }
+    let l_end = m_pos + marker.len()
+    while l_end < cb.len && cb[l_end] != 10u8 { l_end += 1 }
+    let cur_line = current[l_start..l_end]
+    if !cur_line.starts_with("- [") || !cur_line.ends_with(marker) {
+        return sync_index_unlocked(root, false)
+    }
+    let line_changed = cur_line != want_line
+    let hdr_upd_changed = false
+    let u_start: u64 = 0
+    let u_end: u64 = 0
+    let hdr_upd = ""
+    if find_header_updated_span(current) is .Some((us, ue, hu)) {
+        u_start = us
+        u_end = ue
+        hdr_upd = hu
+        if validate_iso_date(upd) is .Some(_) && upd > hdr_upd && u_end < l_start {
+            hdr_upd = upd.clone()
+            hdr_upd_changed = true
+        }
+    }
+    if !line_changed && !hdr_upd_changed {
+        return SyncIndexResult { ok: true, in_sync: true, pages: 0, updated: hdr_upd, diff_text: "", err: "" }
+    }
+    let out = std.bytes.Bytes.with_capacity(current.len() + want_line.len() + 32)
+    if hdr_upd_changed {
+        out.push_str(current[0..u_start])
+        out.push_str(hdr_upd)
+        out.push_str(current[u_end..l_start])
+    } else {
+        out.push_str(current[0..l_start])
+    }
+    out.push_str(want_line)
+    out.push_str(current[l_end..current.len()])
+    let next_txt = out.to_str() ?? current.clone()
+    write_index_checked(abs, next_txt, 0, hdr_upd, "")
 }

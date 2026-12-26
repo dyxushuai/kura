@@ -1,0 +1,356 @@
+/// Contiguous zero-padded i8 vector matrix with std.simd AVX2 VPMADDWD dot products, BBQ prefilter, and top-K heap.
+namespace kura_core
+
+pub struct FlatVecIndex {
+    pub dim: u64,
+    pub dim_padded: u64,
+    pub n_vecs: u64,
+    pub qvecs: Vec<u8>,
+    pub doc_indices: Vec<u32>,
+    pub inv_norms: Vec<f32>,
+    pub tag_domain: Vec<u16>,
+    pub tag_flag: Vec<u8>,
+    pub doc_to_row: Vec<i32>,
+    pub ivf_nlist: u64,
+    pub ivf_centroids: Vec<u8>,
+    pub ivf_cent_inv_norms: Vec<f32>,
+    pub ivf_offsets: Vec<u32>,
+    pub bbq_words: u64,
+    pub bbq_bits: Vec<u64>,
+    pub bbq_pop15: Vec<i32>,
+}
+
+pub fn pad_dim_32(dim: u64) -> u64 {
+    if dim == 0 { return 0 }
+    ((dim + 31) / 32) * 32
+}
+
+pub fn empty_flat_vec_index(n_docs: u64) -> FlatVecIndex {
+    FlatVecIndex {
+        dim: 0,
+        dim_padded: 0,
+        n_vecs: 0,
+        qvecs: [],
+        doc_indices: [],
+        inv_norms: [],
+        tag_domain: [],
+        tag_flag: [],
+        doc_to_row: Vec.filled(n_docs, -1i32),
+        ivf_nlist: 0,
+        ivf_centroids: [],
+        ivf_cent_inv_norms: [],
+        ivf_offsets: [],
+        bbq_words: 0,
+        bbq_bits: [],
+        bbq_pop15: [],
+    }
+}
+
+/// Quantize a float64 query vector into zero-padded i16 lanes plus reciprocal L2 norm.
+pub fn quantize_query_i16_padded(qvec: [f64], dim_padded: u64) -> (Vec<i16>, f32) {
+    let q_i8 = quantize_l2_i8(qvec)
+    let out: Vec<i16> = Vec.with_capacity(dim_padded)
+    let sq: i64 = 0i64
+    let n = std.num.min(q_i8.len(), dim_padded)
+    for i in 0..n {
+        let v = decode_i8_byte(q_i8[i])
+        out.push(v.to_i16())
+        sq += v * v
+    }
+    let rem = dim_padded - out.len()
+    if rem > 0 { out.reserve(rem) }
+    for _ in 0..rem { out.push(0i16) }
+    let inv_norm: f32 = if sq > 0i64 {
+        (1.0 / std.f64.sqrt(sq.to_f64())).to_f32()
+    } else {
+        0.0f32
+    }
+    (out, inv_norm)
+}
+
+@overflow(wrap) @inline(always)
+pub fn simd_dot_i8_padded(q_i16: [i16], qvecs: [u8], row_off: u64, dim_padded: u64) -> i32 {
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0
+    while i < dim_padded {
+        let d0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, row_off + i))
+        let q0 = std.simd.i16x16.load_slice(q_i16, i)
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(q0, d0))
+
+        let d1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, row_off + i + 16))
+        let q1 = std.simd.i16x16.load_slice(q_i16, i + 16)
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(q1, d1))
+        i += 32
+    }
+    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
+}
+
+@overflow(wrap) @inline(always)
+pub fn simd_dot4_i8_padded(
+    q_i16: [i16],
+    qvecs: [u8],
+    off0: u64,
+    off1: u64,
+    off2: u64,
+    off3: u64,
+    dim_padded: u64,
+) -> (i32, i32, i32, i32) {
+    let a0 = std.simd.i32x8.splat(0i32)
+    let a1 = std.simd.i32x8.splat(0i32)
+    let a2 = std.simd.i32x8.splat(0i32)
+    let a3 = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0
+    while i < dim_padded {
+        let ql = std.simd.i16x16.load_slice(q_i16, i)
+        let qh = std.simd.i16x16.load_slice(q_i16, i + 16)
+
+        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off0 + i))))
+        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off1 + i))))
+        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off2 + i))))
+        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off3 + i))))
+
+        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off0 + i + 16))))
+        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off1 + i + 16))))
+        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off2 + i + 16))))
+        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off3 + i + 16))))
+        i += 32
+    }
+    (
+        std.simd.i32x8.reduce_add(a0),
+        std.simd.i32x8.reduce_add(a1),
+        std.simd.i32x8.reduce_add(a2),
+        std.simd.i32x8.reduce_add(a3),
+    )
+}
+
+priv fn heap_sift_down(mut scores: Vec<f32>, mut docs: Vec<u32>, start: u64, n: u64) {
+    let i = start
+    while true {
+        let left = i * 2 + 1
+        if left >= n { break }
+        let right = left + 1
+        let smallest = left
+        if right < n {
+            if scores[right] < scores[left] || (scores[right] == scores[left] && docs[right] > docs[left]) {
+                smallest = right
+            }
+        }
+        if scores[i] < scores[smallest] || (scores[i] == scores[smallest] && docs[i] > docs[smallest]) {
+            break
+        }
+        let ts = scores[i]
+        scores[i] = scores[smallest]
+        scores[smallest] = ts
+        let td = docs[i]
+        docs[i] = docs[smallest]
+        docs[smallest] = td
+        i = smallest
+    }
+}
+
+priv fn heap_push_topk(mut scores: Vec<f32>, mut docs: Vec<u32>, k: u64, score: f32, doc_idx: u32) {
+    let n = scores.len()
+    if n < k {
+        scores.push(score)
+        docs.push(doc_idx)
+        let i = n
+        while i > 0 {
+            let p = (i - 1) / 2
+            if scores[i] < scores[p] || (scores[i] == scores[p] && docs[i] > docs[p]) {
+                let ts = scores[i]
+                scores[i] = scores[p]
+                scores[p] = ts
+                let td = docs[i]
+                docs[i] = docs[p]
+                docs[p] = td
+                i = p
+            } else {
+                break
+            }
+        }
+        return
+    }
+    if score < scores[0] || (score == scores[0] && doc_idx > docs[0]) { return }
+    scores[0] = score
+    docs[0] = doc_idx
+    heap_sift_down(mut scores, mut docs, 0, k)
+}
+
+priv fn scan_range_into_heap(
+    idx: FlatVecIndex,
+    q_s: [i16],
+    start: u64,
+    end: u64,
+    k: u64,
+    want_domain_opt: Option<u16>,
+    want_flag_opt: Option<u8>,
+    mut h_scores: Vec<f32>,
+    mut h_docs: Vec<u32>,
+) {
+    let qv_s = idx.qvecs.view_of()
+    let dp = idx.dim_padded
+    let unfiltered = want_domain_opt is .None && want_flag_opt is .None
+    if unfiltered {
+        let min_raw: f32 = if h_scores.len() >= k { h_scores[0] } else { -1e30f32 }
+        let r = start
+        let n4 = start + ((end - start) / 4) * 4
+        while r < n4 {
+            let (d0, d1, d2, d3) = simd_dot4_i8_padded(q_s, qv_s, r * dp, (r + 1) * dp, (r + 2) * dp, (r + 3) * dp, dp)
+            let s0 = d0.to_f32() * idx.inv_norms[r]
+            let s1 = d1.to_f32() * idx.inv_norms[r + 1]
+            let s2 = d2.to_f32() * idx.inv_norms[r + 2]
+            let s3 = d3.to_f32() * idx.inv_norms[r + 3]
+            if s0 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s0, idx.doc_indices[r]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+            if s1 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s1, idx.doc_indices[r + 1]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+            if s2 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s2, idx.doc_indices[r + 2]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+            if s3 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s3, idx.doc_indices[r + 3]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+            r += 4
+        }
+        while r < end {
+            let s = simd_dot_i8_padded(q_s, qv_s, r * dp, dp).to_f32() * idx.inv_norms[r]
+            if s >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s, idx.doc_indices[r]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+            r += 1
+        }
+    } else {
+        let min_raw: f32 = if h_scores.len() >= k { h_scores[0] } else { -1e30f32 }
+        for r in start..end {
+            if want_domain_opt is .Some(wd) { if idx.tag_domain[r] != wd { continue } }
+            if want_flag_opt is .Some(wf) { if (idx.tag_flag[r] & wf) != wf { continue } }
+            let s = simd_dot_i8_padded(q_s, qv_s, r * dp, dp).to_f32() * idx.inv_norms[r]
+            if s >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s, idx.doc_indices[r]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+        }
+    }
+}
+
+priv fn finalize_vec_heap(h_scores: Vec<f32>, h_docs: Vec<u32>, q_inv: f32) -> Vec<(u32, f32)> {
+    let out: Vec<(u32, f32)> = Vec.with_capacity(h_scores.len())
+    for i in 0..h_scores.len() { out.push((h_docs[i], h_scores[i] * q_inv)) }
+    out.sort_by { a, b =>
+        if a.1 > b.1 { Ordering.Less }
+        else if a.1 < b.1 { Ordering.Greater }
+        else { a.0.cmp(b.0) }
+    }
+    out
+}
+
+/// Exact cosine top-K over a row slice `[start, end)` (reusable for parallel chunks and IVF clusters).
+pub fn FlatVecIndex.search_topk_range(
+    idx: FlatVecIndex,
+    q_i16: [i16],
+    q_inv: f32,
+    start: u64,
+    end: u64,
+    k: u64,
+    want_domain_opt: Option<u16>,
+    want_flag_opt: Option<u8>,
+) -> Vec<(u32, f32)> {
+    if k == 0 || start >= end || start >= idx.n_vecs { return [] }
+    let hi = std.num.min(end, idx.n_vecs)
+    let h_scores: Vec<f32> = Vec.with_capacity(k)
+    let h_docs: Vec<u32> = Vec.with_capacity(k)
+    scan_range_into_heap(idx, q_i16, start, hi, k, want_domain_opt, want_flag_opt, mut h_scores, mut h_docs)
+    finalize_vec_heap(h_scores, h_docs, q_inv)
+}
+
+/// Cosine top-K over contiguous padded i8 matrix (uses BBQ 4b x 1b prefilter at >= 8,192 or IVF-Flat at >= 65,536).
+pub fn FlatVecIndex.search_topk(
+    idx: FlatVecIndex,
+    qvec: [f64],
+    k: u64,
+    want_domain_opt: Option<u16>,
+    want_flag_opt: Option<u8>,
+) -> Vec<(u32, f32)> {
+    if idx.n_vecs == 0 || idx.dim == 0 || qvec.len != idx.dim || k == 0 { return [] }
+    let (q_i16, q_inv) = quantize_query_i16_padded(qvec, idx.dim_padded)
+    if q_inv <= 0.0f32 { return [] }
+    let q_s = q_i16.view_of()
+    if idx.bbq_words > 0 && idx.ivf_nlist == 0 {
+        return search_topk_bbq(idx, q_s, q_inv, k, want_domain_opt, want_flag_opt)
+    }
+    let h_scores: Vec<f32> = Vec.with_capacity(k)
+    let h_docs: Vec<u32> = Vec.with_capacity(k)
+    let unfiltered = want_domain_opt is .None && want_flag_opt is .None
+
+    if idx.ivf_nlist > 0 {
+        let nprobe = if unfiltered { IVF_NPROBE_UNFILTERED } else { IVF_NPROBE_FILTERED }
+        let probes = ivf_select_probes(idx, q_s, nprobe)
+        for c in probes {
+            let s = idx.ivf_offsets[c].to_u64()
+            let e = idx.ivf_offsets[c + 1].to_u64()
+            scan_range_into_heap(idx, q_s, s, e, k, want_domain_opt, want_flag_opt, mut h_scores, mut h_docs)
+        }
+        // Filtered fallback guarantees full recall if top clusters did not contain `k` matching docs.
+        if !unfiltered && h_scores.len() < k {
+            let probed: Vec<u8> = Vec.filled(idx.ivf_nlist, 0u8)
+            for c in probes { probed[c] = 1u8 }
+            for c in 0..idx.ivf_nlist {
+                if probed[c] == 1u8 { continue }
+                let s = idx.ivf_offsets[c].to_u64()
+                let e = idx.ivf_offsets[c + 1].to_u64()
+                scan_range_into_heap(idx, q_s, s, e, k, want_domain_opt, want_flag_opt, mut h_scores, mut h_docs)
+            }
+        }
+    } else {
+        scan_range_into_heap(idx, q_s, 0, idx.n_vecs, k, want_domain_opt, want_flag_opt, mut h_scores, mut h_docs)
+    }
+    finalize_vec_heap(h_scores, h_docs, q_inv)
+}
+
+pub fn build_flat_vec_index_from_map(
+    n_docs: u64,
+    doc_ids: Vec<str>,
+    tag_domain_by_doc: Vec<u16>,
+    tag_flag_by_doc: Vec<u8>,
+    vec_map: Map<str, Vec<u8>>,
+) -> FlatVecIndex {
+    if n_docs == 0 || vec_map.len() == 0 { return empty_flat_vec_index(n_docs) }
+    let dim: u64 = 0
+    for d in 0..n_docs {
+        if vec_map.lookup(doc_ids[d]) is .Some(qv) {
+            if qv.len() > 0 { dim = qv.len(); break }
+        }
+    }
+    if dim == 0 { return empty_flat_vec_index(n_docs) }
+    let dp = pad_dim_32(dim)
+    let qvecs: Vec<u8> = Vec.with_capacity(vec_map.len() * dp)
+    let doc_indices: Vec<u32> = Vec.with_capacity(vec_map.len())
+    let inv_norms: Vec<f32> = Vec.with_capacity(vec_map.len())
+    let tag_domain: Vec<u16> = Vec.with_capacity(vec_map.len())
+    let tag_flag: Vec<u8> = Vec.with_capacity(vec_map.len())
+    let doc_to_row: Vec<i32> = Vec.filled(n_docs, -1i32)
+
+    let n_rows: u64 = 0
+    for d in 0..n_docs {
+        let .Some(qv) = vec_map.lookup(doc_ids[d]) else { continue }
+        if qv.len() != dim { continue }
+        let sq: i64 = 0i64
+        for j in 0..dim {
+            let b = qv[j]
+            qvecs.push(b)
+            let v = decode_i8_byte(b)
+            sq += v * v
+        }
+        let pad_need = (n_rows + 1) * dp
+        if pad_need > qvecs.len() { qvecs.resize_u8(pad_need, 0u8) }
+        let inv_n: f32 = if sq > 0i64 {
+            (1.0 / std.f64.sqrt(sq.to_f64())).to_f32()
+        } else {
+            0.0f32
+        }
+        doc_to_row[d] = n_rows.to_i32()
+        doc_indices.push(d.to_u32())
+        inv_norms.push(inv_n)
+        tag_domain.push(tag_domain_by_doc[d])
+        tag_flag.push(tag_flag_by_doc[d])
+        n_rows += 1
+    }
+    let flat = FlatVecIndex {
+        dim, dim_padded: dp, n_vecs: n_rows, qvecs, doc_indices,
+        inv_norms, tag_domain, tag_flag, doc_to_row,
+        ivf_nlist: 0, ivf_centroids: [], ivf_cent_inv_norms: [], ivf_offsets: [],
+        bbq_words: 0, bbq_bits: [], bbq_pop15: [],
+    }
+    let with_ivf = build_ivf_flat_index(move flat)
+    build_bbq_index(move with_ivf)
+}

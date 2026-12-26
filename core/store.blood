@@ -327,7 +327,7 @@ pub fn restore_snapshot_if_changed(root: str, snap: FileSnapshot) -> Result<(), 
     restore_file_snapshot(root, snap)
 }
 
-pub fn write_page_cas_unlocked(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
+priv fn write_page_cas_unlocked_inner(root: str, req: WriteRequest, pre_errs: Option<Vec<str>>) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
     let .Some(rel) = resolve_safe_write_rel(req.path) else {
         return WriteOutcome.Invalid { path: req.path.clone(), errors: ["disallowed or unsafe path '${req.path}'"] }
     }
@@ -368,7 +368,10 @@ pub fn write_page_cas_unlocked(root: str, req: WriteRequest) -> WriteOutcome nee
         return WriteOutcome.NotFound { path: rel, message: "file does not exist for CAS update" }
     }
 
-    let errs = validate_single_page_candidate(root, rel, req.content, today_utc_date())
+    let errs = match pre_errs {
+        .Some(v) => v.clone(),
+        .None => validate_single_page_candidate(root, rel, req.content, today_utc_date()),
+    }
     if errs.len() > 0 { return WriteOutcome.Invalid { path: rel, errors: errs } }
     let new_sha = sha256_hex(req.content)
     let d = diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? ""
@@ -384,13 +387,33 @@ pub fn write_page_cas_unlocked(root: str, req: WriteRequest) -> WriteOutcome nee
         let wr = try { std.sys.Fs.write_atomic(abs, req.content)? }
         if wr is .Err(_) { return WriteOutcome.IoError { path: rel, message: "atomic write failed" } }
         if req.sync_index && is_domain_rel(rel) {
-            let sres = sync_index_unlocked(root, false)
+            let sres = sync_index_after_page_write_unlocked(root, rel, req.content)
             idx_synced = sres.ok && sres.in_sync
         }
     }
     WriteOutcome.Ok {
         path: rel, old_sha256: old_sha, new_sha256: new_sha,
         bytes_written: req.content.len(), index_synced: idx_synced, unified_diff: d,
+    }
+}
+
+pub fn write_page_cas_unlocked(root: str, req: WriteRequest) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
+    write_page_cas_unlocked_inner(root, req, .None)
+}
+
+pub fn write_page_cas_with_l2(root: str, req: WriteRequest, base: L2MemIndex, delta: L2DeltaOverlay) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let pre_errs: Option<Vec<str>> = match resolve_safe_write_rel(req.path) {
+        .Some(rel) => .Some(validate_single_page_candidate_with_l2(root, rel, req.content, today_utc_date(), base, delta)),
+        .None => .None,
+    }
+    if req.dry_run { return write_page_cas_unlocked_inner(root, req, pre_errs) }
+    match open_write_lock(root) {
+        .Ok(lock_fd) => {
+            let outcome = write_page_cas_unlocked_inner(root, req, pre_errs)
+            let _ = close_lock_fd(move lock_fd)
+            outcome
+        },
+        .Err(msg) => WriteOutcome.IoError { path: req.path.clone(), message: msg },
     }
 }
 

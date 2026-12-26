@@ -80,25 +80,42 @@ pub fn bm25_plus(
     (score, hits)
 }
 
+priv fn contains_ci_substr(haystack: str, needle_low: str) -> bool {
+    contains_ci_substr_fast(haystack, needle_low)
+}
+
 pub fn best_snippet(body: str, high_q: Vec<str>) -> str {
-    let best_line = ""
-    let best_hits: u64 = 0
     let first_non_heading = ""
-    for line in body.lines() {
+    let second_found = for line in body.lines() {
         let t = line.trim()
         if t.len() == 0 || t.starts_with("#") { continue }
-        if first_non_heading.len() == 0 { first_non_heading = t.clone() }
-        let low = norm_text(t)
-        let h: u64 = 0
-        for term in high_q {
-            if low.contains(term) { h += 1 }
+        if first_non_heading.len() == 0 {
+            first_non_heading = t.clone()
+        } else {
+            break true
         }
-        if h > best_hits {
-            best_hits = h
-            best_line = t.clone()
+    } else { false }
+    let chosen = if !second_found || high_q.len() == 0 {
+        first_non_heading
+    } else {
+        let best_line = ""
+        let best_hits: u64 = 0
+        let want_h = high_q.len()
+        for line in body.lines() {
+            let t = line.trim()
+            if t.len() == 0 || t.starts_with("#") { continue }
+            let h: u64 = 0
+            for term in high_q {
+                if contains_ci_substr(t, term) { h += 1 }
+            }
+            if h > best_hits {
+                best_hits = h
+                best_line = t.clone()
+                if best_hits >= want_h { break }
+            }
         }
+        if best_line.len() > 0 { best_line } else { first_non_heading }
     }
-    let chosen = if best_line.len() > 0 { best_line } else { first_non_heading }
     if chosen.len() > 160 {
         let end = chosen.floor_char_boundary(160)
         chosen[0..end].clone()

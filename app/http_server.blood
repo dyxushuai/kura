@@ -214,14 +214,14 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache) -> h
     format_mcp_http_resp(move outcome, wants_sse)
 }
 
-priv fn handle_api_write(req: http.Request, root: str, tel_on: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+priv fn handle_api_write(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> (http.Response, Option<str>) needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let .Ok(args) = (try { std.json.decode<WriteApiArgs>(raw)? }) else {
-        return json_err_resp(400u16, "invalid write JSON body")
+        return (json_err_resp(400u16, "invalid write JSON body"), .None)
     }
     let dry_run = args.dry_run ?? false
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let out = kura_core.write_page_cas(root, kura_core.WriteRequest {
+    let out = cache.write_page_cas_fast(kura_core.WriteRequest {
         path: args.path, content: args.content,
         expected_sha256: args.expected_sha256 ?? "",
         dry_run,
@@ -231,14 +231,15 @@ priv fn handle_api_write(req: http.Request, root: str, tel_on: bool) -> http.Res
     match out {
         .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } => {
             if !dry_run { embed_written_page_if_enabled(root, path) }
-            json_raw_resp(200u16, std.json.encode(WriteOkJson { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }))
+            let patched: Option<str> = if !dry_run && kura_core.is_domain_rel(path) { .Some(path.clone()) } else { .None }
+            (json_raw_resp(200u16, std.json.encode(WriteOkJson { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff })), patched)
         },
         .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => {
-            json_raw_resp(409u16, std.json.encode(WriteConflictJson { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }))
+            (json_raw_resp(409u16, std.json.encode(WriteConflictJson { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff })), .None)
         },
-        .Invalid { path, errors } => json_raw_resp(422u16, std.json.encode(WriteErrJson { status: "invalid", path, errors })),
-        .NotFound { path, message } => json_raw_resp(404u16, std.json.encode(WriteErrJson { status: "not_found", path, errors: [message] })),
-        .IoError { path, message } => json_raw_resp(500u16, std.json.encode(WriteErrJson { status: "io_error", path, errors: [message] })),
+        .Invalid { path, errors } => (json_raw_resp(422u16, std.json.encode(WriteErrJson { status: "invalid", path, errors })), .None),
+        .NotFound { path, message } => (json_raw_resp(404u16, std.json.encode(WriteErrJson { status: "not_found", path, errors: [message] })), .None),
+        .IoError { path, message } => (json_raw_resp(500u16, std.json.encode(WriteErrJson { status: "io_error", path, errors: [message] })), .None),
     }
 }
 
@@ -260,42 +261,6 @@ priv fn handle_api_log(req: http.Request, root: str) -> http.Response needs { st
     json_raw_resp(if res.ok { 200u16 } else { 422u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
-{
-    let qstr = std.text.from_utf8_slice(req.query()) ?? ""
-    let pairs = http.Form.parse(qstr)
-    let q = http.Form.get_cloned(pairs.view_of(), "q") ?? ""
-    if q.trim().len() == 0 { return json_err_resp(400u16, "missing required query parameter 'q'") }
-    let mode = http.Form.get_cloned(pairs.view_of(), "mode") ?? ""
-    let mode_val = match kura_core.parse_search_mode(mode) {
-        .Ok(m) => m,
-        .Err(msg) => return json_err_resp(400u16, msg),
-    }
-    let domain = http.Form.get_cloned(pairs.view_of(), "domain") ?? ""
-    let top_opt: Option<u64> = match http.Form.get_cloned(pairs.view_of(), "top") {
-        .Some(s) => try { std.num.parse_u64(s)? },
-        .None => .Some(5),
-    }
-    let ms_raw = http.Form.get_cloned(pairs.view_of(), "min_score")
-    let def_ms = if mode_val == .Recall { 0.0 } else { 1.2 }
-    let min_score: f64 = match ms_raw {
-        .Some(s) => match (try { std.num.parse_f64(s)? }) { .Ok(v) => v, .Err(_) => def_ms },
-        .None => def_ms,
-    }
-    let top = top_opt ?? 5
-    let active_only = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "active_only") ?? "")
-    let rebuild = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "rebuild") ?? "")
-    if rebuild { return json_err_resp(400u16, "rebuild=true is not allowed on GET /api/search; use POST /api/maintain with {\"rebuild\": true}") }
-    let no_cache = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "no_cache") ?? "")
-    if no_cache { return json_err_resp(400u16, "no_cache=true is not allowed on GET /api/search; use POST /api/maintain with {\"no_cache\": true}") }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: q.clone(), url_override: "" })
-    let resp = cache.search_wiki(q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of())
-    if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
-    json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
-}
-
 priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     let big = http.RoutePolicy { max_body: .Some(DEFAULT_HTTP_MAX_BODY) }
     b.add(.Get, "/health", 1u32)?
@@ -305,6 +270,7 @@ priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(.Options, "/mcp", 5u32)?
     b.add(.Get, "/api/pages", 10u32)?
     b.add(.Get, "/api/search", 11u32)?
+    b.add(.Post, "/api/search", 18u32, big)?
     b.add(.Get, "/api/page", 12u32)?
     b.add(.Post, "/api/write", 13u32, big)?
     b.add(.Post, "/api/inbox", 14u32, big)?
@@ -364,6 +330,7 @@ priv fn dispatch_http_route(
             json_raw_resp(200u16, std.json.encode(res))
         },
         11u32 => handle_api_search(req, root, cache, tel_on),
+        18u32 => handle_api_search_post(req, root, cache, tel_on),
         12u32 => {
             let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
             let target = http.Form.get_cloned(pairs.view_of(), "target") ?? ""
@@ -372,8 +339,11 @@ priv fn dispatch_http_route(
             json_raw_resp(if r.ok { 200u16 } else { 404u16 }, std.json.encode(r))
         },
         13u32 => {
-            let res = handle_api_write(req, root, tel_on)
-            cache.invalidate_l2()
+            let (res, patched_rel) = handle_api_write(req, root, cache, tel_on)
+            match patched_rel {
+                .Some(rel) => cache.patch_l2_after_write(rel),
+                .None => cache.invalidate_l2(),
+            }
             res
         },
         14u32 => handle_api_inbox(req, root),
@@ -467,22 +437,21 @@ priv fn serve_reactor_shared(
     }
 }
 
-pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     let .Some(addr) = parse_ipv4_host(cfg.host) else { write_stderr("ERROR: invalid IPv4 --host address: ${cfg.host}"); return 2u8 }
     if !is_loopback_u32(addr) && cfg.token.len() == 0 && !cfg.allow_unauthenticated {
         write_stderr("ERROR: refusing non-loopback bind (${cfg.host}) without --token (or $$KURA_TOKEN) or --allow-unauthenticated"); return 2u8
     }
-    let listener = try { http.listen_on(addr, cfg.port)? } catch { std.sys.IoError { .. } => { write_stderr("ERROR: failed to listen on ${cfg.host}:${cfg.port}"); return 1u8 } }
-    defer { std.sys.Net.close_quiet(move listener) }
-    let bound_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => cfg.port }
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => { write_stderr("ERROR: failed to register signal watcher"); return 1u8 } }
     defer { signals.close() ?? () }
     let cache = KuraHttpCache.new(cfg.root, cfg.telemetry_enabled)
     let sched = SchedulerHandle.new(cfg.scheduler)
     defer { release_http_cache(move cache); sched.release() }
-    write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, maintain_interval=${cfg.scheduler.interval_secs}s)")
     let serve_opts = http.ServeOptions { addr, config: http.Config { max_body: cfg.max_body_bytes }, drain_ms: 2000 }
-    if cfg.scheduler.interval_secs == 0u64 { return serve_reactor_shared(listener, signals, serve_opts, cfg, cache, sched) }
+    if cfg.scheduler.interval_secs == 0u64 {
+        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched)
+        return rc
+    }
     scope {
         let bg: std.tasks.Task<(), std.tasks.NoError> = fork {
             let bg_sched = sched.share()
@@ -491,7 +460,7 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
             defer release_http_cache(move bg_cache)
             scheduler_loop(clone_scheduler_config(cfg.scheduler), bg_sched, bg_cache)
         }
-        let rc = serve_reactor_shared(listener, signals, serve_opts, cfg, cache, sched)
+        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched)
         sched.request_stop()
         std.tasks.Task.join_ok<()>(move bg)
         rc

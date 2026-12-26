@@ -1,0 +1,215 @@
+/// Asymmetric Better Binary Quantization (4-bit query x 1-bit sign doc) prefilter with exact i8x32.sdot rerank.
+namespace kura_core
+
+pub const BBQ_MIN_VECS: u64 = 8192
+pub const BBQ_HIST_BINS: u64 = 720
+
+/// Build 1-bit sign bitvectors and precomputed `15 * popcount(d)` terms when `n_vecs >= min_vecs` and not IVF.
+pub fn build_bbq_index_min(move idx: FlatVecIndex, min_vecs: u64) -> FlatVecIndex {
+    let n = idx.n_vecs
+    let dim = idx.dim
+    if n < min_vecs || dim == 0 || idx.ivf_nlist > 0 { return move idx }
+    let words = (dim + 63) / 64
+    let dp = idx.dim_padded
+    let bits: Vec<u64> = Vec.with_capacity(n * words)
+    let pop15: Vec<i32> = Vec.with_capacity(n)
+    let qv_s = idx.qvecs.view_of()
+
+    for r in 0..n {
+        let row_off = r * dp
+        let tot_pop: u64 = 0
+        for w in 0..words {
+            let base = w * 64
+            let end_j = std.num.min(dim, base + 64)
+            let word: u64 = 0u64
+            for j in base..end_j {
+                if decode_i8_byte(qv_s[row_off + j]) >= 0i64 {
+                    word = word | (1u64 << (j - base))
+                }
+            }
+            tot_pop += std.u64.popcount(word)
+            bits.push(word)
+        }
+        pop15.push((15 * tot_pop).to_i32())
+    }
+    FlatVecIndex {
+        dim: idx.dim, dim_padded: idx.dim_padded, n_vecs: idx.n_vecs,
+        qvecs: idx.qvecs, doc_indices: idx.doc_indices, inv_norms: idx.inv_norms,
+        tag_domain: idx.tag_domain, tag_flag: idx.tag_flag, doc_to_row: idx.doc_to_row,
+        ivf_nlist: idx.ivf_nlist, ivf_centroids: idx.ivf_centroids,
+        ivf_cent_inv_norms: idx.ivf_cent_inv_norms, ivf_offsets: idx.ivf_offsets,
+        bbq_words: words, bbq_bits: bits, bbq_pop15: pop15,
+    }
+}
+
+pub fn build_bbq_index(move idx: FlatVecIndex) -> FlatVecIndex {
+    build_bbq_index_min(move idx, BBQ_MIN_VECS)
+}
+
+priv fn quantize_query_bbq_planes(q_i16: [i16], dim: u64, words: u64) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let q0: Vec<u64> = Vec.filled(words, 0u64)
+    let q1: Vec<u64> = Vec.filled(words, 0u64)
+    let q2: Vec<u64> = Vec.filled(words, 0u64)
+    let q3: Vec<u64> = Vec.filled(words, 0u64)
+    let qmax: i64 = 0i64
+    for j in 0..dim {
+        let v = q_i16[j].to_i64()
+        let a = if v < 0i64 { -v } else { v }
+        if a > qmax { qmax = a }
+    }
+    if qmax == 0i64 { return (q0, q1, q2, q3) }
+    let inv = 15.0 / (2.0 * qmax.to_f64())
+    let qm_f = qmax.to_f64()
+    for j in 0..dim {
+        let u = ((q_i16[j].to_i64().to_f64() + qm_f) * inv + 0.5).to_i64()
+        if u < 0i64 { u = 0i64 }
+        if u > 15i64 { u = 15i64 }
+        let w = j / 64
+        let bit = 1u64 << (j - w * 64)
+        if (u & 1i64) != 0i64 { q0[w] = q0[w] | bit }
+        if (u & 2i64) != 0i64 { q1[w] = q1[w] | bit }
+        if (u & 4i64) != 0i64 { q2[w] = q2[w] | bit }
+        if (u & 8i64) != 0i64 { q3[w] = q3[w] | bit }
+    }
+    (q0, q1, q2, q3)
+}
+
+priv fn compute_bbq_hist_scale(dim: u64) -> (i32, i32) {
+    let max_abs = (15 * dim).to_i32()
+    let range = max_abs * 2 + 1
+    let sh: i32 = 0i32
+    while ((range >> sh).to_u64()) >= BBQ_HIST_BINS && sh < 16i32 {
+        sh += 1i32
+    }
+    (max_abs, sh)
+}
+
+/// Two-pass BBQ search: branch-free 4-bit x 1-bit popcount prefilter with histogram threshold,
+/// followed by 4-way unrolled exact AVX2 VPMADDWD rerank.
+@overflow(wrap)
+pub fn search_topk_bbq(
+    idx: FlatVecIndex,
+    q_i16: [i16],
+    q_inv: f32,
+    k: u64,
+    want_domain_opt: Option<u16>,
+    want_flag_opt: Option<u8>,
+) -> Vec<(u32, f32)> {
+    let n = idx.n_vecs
+    let dim = idx.dim
+    let words = idx.bbq_words
+    let (qb0, qb1, qb2, qb3) = quantize_query_bbq_planes(q_i16, dim, words)
+    let (off_s, sh) = compute_bbq_hist_scale(dim)
+    let hist: Vec<u32> = Vec.filled(BBQ_HIST_BINS, 0u32)
+    let scores: Vec<i16> = Vec.with_capacity(n)
+    let bits_s = idx.bbq_bits.view_of()
+    let pop15_s = idx.bbq_pop15.view_of()
+    let max_bin = (BBQ_HIST_BINS - 1).to_i32()
+
+    if words == 6 {
+        let q0_0 = qb0[0]; let q0_1 = qb0[1]; let q0_2 = qb0[2]; let q0_3 = qb0[3]; let q0_4 = qb0[4]; let q0_5 = qb0[5]
+        let q1_0 = qb1[0]; let q1_1 = qb1[1]; let q1_2 = qb1[2]; let q1_3 = qb1[3]; let q1_4 = qb1[4]; let q1_5 = qb1[5]
+        let q2_0 = qb2[0]; let q2_1 = qb2[1]; let q2_2 = qb2[2]; let q2_3 = qb2[3]; let q2_4 = qb2[4]; let q2_5 = qb2[5]
+        let q3_0 = qb3[0]; let q3_1 = qb3[1]; let q3_2 = qb3[2]; let q3_3 = qb3[3]; let q3_4 = qb3[4]; let q3_5 = qb3[5]
+        let b_off: u64 = 0
+        for r in 0..n {
+            let w0 = bits_s[b_off]; let w1 = bits_s[b_off + 1]; let w2 = bits_s[b_off + 2]
+            let w3 = bits_s[b_off + 3]; let w4 = bits_s[b_off + 4]; let w5 = bits_s[b_off + 5]
+            b_off += 6
+            let p0 = std.u64.popcount(w0 & q0_0) + std.u64.popcount(w1 & q0_1) + std.u64.popcount(w2 & q0_2)
+                + std.u64.popcount(w3 & q0_3) + std.u64.popcount(w4 & q0_4) + std.u64.popcount(w5 & q0_5)
+            let p1 = std.u64.popcount(w0 & q1_0) + std.u64.popcount(w1 & q1_1) + std.u64.popcount(w2 & q1_2)
+                + std.u64.popcount(w3 & q1_3) + std.u64.popcount(w4 & q1_4) + std.u64.popcount(w5 & q1_5)
+            let p2 = std.u64.popcount(w0 & q2_0) + std.u64.popcount(w1 & q2_1) + std.u64.popcount(w2 & q2_2)
+                + std.u64.popcount(w3 & q2_3) + std.u64.popcount(w4 & q2_4) + std.u64.popcount(w5 & q2_5)
+            let p3 = std.u64.popcount(w0 & q3_0) + std.u64.popcount(w1 & q3_1) + std.u64.popcount(w2 & q3_2)
+                + std.u64.popcount(w3 & q3_3) + std.u64.popcount(w4 & q3_4) + std.u64.popcount(w5 & q3_5)
+            let sc = ((p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) << 1).to_i32() - pop15_s[r]
+            scores.push(sc.to_i16())
+            let bi = (sc + off_s) >> sh
+            if bi < 0i32 { bi = 0i32 }
+            if bi > max_bin { bi = max_bin }
+            let bu = bi.to_u64()
+            hist[bu] = hist[bu] + 1u32
+        }
+    } else {
+        let b_off: u64 = 0
+        for r in 0..n {
+            let p0: u64 = 0; let p1: u64 = 0; let p2: u64 = 0; let p3: u64 = 0
+            for j in 0..words {
+                let w = bits_s[b_off + j]
+                p0 += std.u64.popcount(w & qb0[j])
+                p1 += std.u64.popcount(w & qb1[j])
+                p2 += std.u64.popcount(w & qb2[j])
+                p3 += std.u64.popcount(w & qb3[j])
+            }
+            b_off += words
+            let sc = ((p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) << 1).to_i32() - pop15_s[r]
+            scores.push(sc.to_i16())
+            let bi = (sc + off_s) >> sh
+            if bi < 0i32 { bi = 0i32 }
+            if bi > max_bin { bi = max_bin }
+            let bu = bi.to_u64()
+            hist[bu] = hist[bu] + 1u32
+        }
+    }
+
+    let unfiltered = want_domain_opt is .None && want_flag_opt is .None
+    let cand_k = if unfiltered { std.num.max(1536, k * 16) } else { std.num.max(3072, k * 32) }
+    let cum: u64 = 0
+    let thr_bin: u64 = 0
+    let b_idx = BBQ_HIST_BINS
+    while b_idx > 0 {
+        b_idx -= 1
+        cum += hist[b_idx].to_u64()
+        if cum >= cand_k { thr_bin = b_idx; break }
+    }
+    let thr = (thr_bin.to_i32() << sh) - off_s
+
+    let h_scores: Vec<f32> = Vec.with_capacity(k)
+    let h_docs: Vec<u32> = Vec.with_capacity(k)
+    let qv_s = idx.qvecs.view_of()
+    let dp = idx.dim_padded
+    let min_raw: f32 = -1e30f32
+    let sc_s = scores.view_of()
+    let cands: Vec<u64> = Vec.with_capacity(cand_k + 64)
+    if unfiltered {
+        for r in 0..n {
+            if sc_s[r].to_i32() >= thr { cands.push(r) }
+        }
+    } else {
+        for r in 0..n {
+            if sc_s[r].to_i32() < thr { continue }
+            if want_domain_opt is .Some(wd) { if idx.tag_domain[r] != wd { continue } }
+            if want_flag_opt is .Some(wf) { if (idx.tag_flag[r] & wf) != wf { continue } }
+            cands.push(r)
+        }
+    }
+    let nc = cands.len()
+    let n4 = (nc / 4) * 4
+    let ci: u64 = 0
+    while ci < n4 {
+        let r0 = cands[ci]; let r1 = cands[ci + 1]; let r2 = cands[ci + 2]; let r3 = cands[ci + 3]
+        let (d0, d1, d2, d3) = simd_dot4_i8_padded(q_i16, qv_s, r0 * dp, r1 * dp, r2 * dp, r3 * dp, dp)
+        let s0 = d0.to_f32() * idx.inv_norms[r0]
+        let s1 = d1.to_f32() * idx.inv_norms[r1]
+        let s2 = d2.to_f32() * idx.inv_norms[r2]
+        let s3 = d3.to_f32() * idx.inv_norms[r3]
+        if s0 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s0, idx.doc_indices[r0]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+        if s1 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s1, idx.doc_indices[r1]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+        if s2 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s2, idx.doc_indices[r2]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+        if s3 >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s3, idx.doc_indices[r3]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+        ci += 4
+    }
+    while ci < nc {
+        let r = cands[ci]
+        let s = simd_dot_i8_padded(q_i16, qv_s, r * dp, dp).to_f32() * idx.inv_norms[r]
+        if s >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s, idx.doc_indices[r]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+        ci += 1
+    }
+    if !unfiltered && h_scores.len() < k {
+        h_scores.clear(); h_docs.clear()
+        scan_range_into_heap(idx, q_i16, 0, n, k, want_domain_opt, want_flag_opt, mut h_scores, mut h_docs)
+    }
+    finalize_vec_heap(h_scores, h_docs, q_inv)
+}

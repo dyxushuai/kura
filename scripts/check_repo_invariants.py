@@ -219,7 +219,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
             _check_embed_client_funs(rel, text, today, errors)
 
         # 4. http_get_readonly
-        if rel == "app/http_server.blood":
+        if rel in ("app/http_server.blood", "app/http_search.blood"):
             res = _extract_blood_fn_body(text, "handle_api_search")
             if res is not None:
                 start_ln, body = res

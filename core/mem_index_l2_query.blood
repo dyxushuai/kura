@@ -1,0 +1,453 @@
+/// Zero-SQL true Block-Max WAND query executor with precomputed unit-weight scores and deferred reason formatting.
+namespace kura_core
+
+priv fn eval_posting_at(idx: L2MemIndex, di: u64, p: u64, c: TermCursor) -> (f32, u8, u8, u8, u8) {
+    if c.unit_qw {
+        let hb = idx.post_hits[p]
+        return (
+            idx.post_score[p],
+            hb & 1u8,
+            (hb >> 1) & 1u8,
+            (hb >> 2) & 1u8,
+            (hb >> 3) & 1u8,
+        )
+    }
+    l2_term_score(
+        idx.post_tf_packed[p], c.q_weight, c.idf, c.ok_idf,
+        idx.norm_t[di], idx.norm_m[di], idx.norm_b[di], idx.norm_u[di], idx.okapi_norm[di],
+    )
+}
+
+priv fn l2_eval_doc_terms_exact(
+    idx: L2MemIndex,
+    di: u64,
+    doc_u: u32,
+    cursors: Vec<TermCursor>,
+) -> (f32, u8, u8, u8, u8, u64, u64, u64, u64, u64) {
+    let s: f32 = 0.0f32
+    let th: u8 = 0u8; let hm: u8 = 0u8; let bh: u8 = 0u8; let uh: u8 = 0u8
+    let v_mask: u64 = 0u64; let u_mask: u64 = 0u64
+    let tm_spec: u64 = 0u64; let b_spec: u64 = 0u64; let hit_t_mask: u64 = 0u64
+    for ci in 0..cursors.len() {
+        let cur = cursors[ci]
+        let p_start = idx.term_post_start[cur.term_idx].to_u64()
+        let p_end = cur.end
+        let p = bsearch_post_ge(idx, p_start, p_end, doc_u)
+        if p < p_end && idx.post_doc[p] == doc_u {
+            let (ts, dth, dhm, dbh, duh) = eval_posting_at(idx, di, p, cur)
+            s += ts; th += dth; hm += dhm; bh += dbh; uh += duh
+            hit_t_mask = hit_t_mask | cur.q_bit
+            let cm = cur.c_mask
+            if cm != 0u64 {
+                if dth > 0u8 || dhm > 0u8 || dbh > 0u8 { v_mask = v_mask | cm }
+                if duh > 0u8 { u_mask = u_mask | cm }
+                if cur.is_spec {
+                    if dth > 0u8 || dhm > 0u8 { tm_spec = tm_spec | cm }
+                    if dbh > 0u8 { b_spec = b_spec | cm }
+                }
+            }
+        }
+    }
+    (s, th, hm, bh, uh, v_mask, u_mask, tm_spec, b_spec, hit_t_mask)
+}
+
+priv fn finalize_and_push(
+    idx: L2MemIndex,
+    di: u64,
+    doc_u: u32,
+    bm_s: f32,
+    th: u8, hm: u8, bh: u8, uh: u8,
+    v_mask: u64, u_mask: u64, tm_spec: u64, b_spec: u64, hit_t_mask: u64,
+    exact_score: f32, strong: bool, exact_code: u8,
+    has_tag_q: bool, q_tag_ids: Vec<u32>, q_tag_ws: Vec<f32>,
+    p_specs: Vec<PhraseSpec>, ph_base_elig: u64, ph_req_masks: Vec<u64>,
+    c_idf_max: Vec<f32>, total_c_idf: f32,
+    opts: SearchOptions, eff_mode: SearchMode, collect_strict: bool,
+    keep_k: u64, mut heap: Vec<L2HeapRec>, mut strict_ids: Set<u32>,
+) {
+    let score = bm_s
+    if idx.is_entity[di] == 1u8 && th >= 2u8 && bh >= 2u8 { score *= 1.08f32 }
+    score += exact_score
+    let tag_b = if has_tag_q { l2_tag_boost(idx, di, q_tag_ids, q_tag_ws) } else { 0.0f32 }
+    score += tag_b
+    let n_c = c_idf_max.len()
+    let matched_c: u64 = 0
+    let matched_idf: f32 = 0.0f32
+    let unv_only: u64 = 0
+    let tm_spec_c: u64 = 0
+    let b_spec_c: u64 = 0
+    if n_c > 0 && n_c < 63 {
+        for ci in 0..n_c {
+            let bit = 1u64 << ci
+            if (v_mask & bit) != 0u64 {
+                matched_c += 1
+                matched_idf += c_idf_max[ci]
+                if (tm_spec & bit) != 0u64 { tm_spec_c += 1 }
+                if (b_spec & bit) != 0u64 { b_spec_c += 1 }
+            } else if (u_mask & bit) != 0u64 {
+                unv_only += 1
+            }
+        }
+        if matched_c == 0 && unv_only > 0 {
+            for ci in 0..n_c {
+                if (u_mask & (1u64 << ci)) != 0u64 { matched_c += 1; matched_idf += 0.25f32 * c_idf_max[ci] }
+            }
+        }
+    }
+    let cov_mult: f32 = if matched_c > 0 && unv_only > 0 { 0.90f32 } else { 1.0f32 }
+    let idf_cov: f32 = if total_c_idf > 0.0f32 { matched_idf / total_c_idf } else { 0.0f32 }
+    let tot_h = th + hm + bh + uh
+    let pass_recall = if n_c > 0 && n_c < 63 && !strong { matched_c > 0 || tot_h > 0u8 } else { true }
+    let cov_r = if n_c > 0 && n_c < 63 && !strong { cov_mult * (0.35f32 + 0.65f32 * idf_cov) } else { cov_mult }
+    let cov_s = if n_c > 0 && n_c < 63 && !strong { cov_mult * (0.40f32 + 0.60f32 * idf_cov) } else { cov_mult }
+    let mult = idx.status_w[di] * idx.conf_w[di]
+    let strict_add: f32 = if n_c >= 3 && n_c < 63 && !strong { 0.8f32 * matched_c.to_f32() } else { 0.0f32 }
+
+    let use_strict_score = !collect_strict && eff_mode == .Strict
+    let eff_cov = if use_strict_score { cov_s } else { cov_r }
+    let eff_add = if use_strict_score { strict_add } else { 0.0f32 }
+    let has_ph = ph_base_elig > 0 || ph_req_masks.len() > 0
+    let elig_ph = if has_ph && idx.bodies_in_ram {
+        count_eligible_masks(ph_base_elig, ph_req_masks.view_of(), hit_t_mask)
+    } else { 0 }
+    let ph_ub: f32 = 3.5f32 * std.num.min(elig_ph, 3).to_f32()
+    let upper_cand = (score + eff_add + ph_ub) * eff_cov * mult
+    if !collect_strict && heap.len() >= keep_k && upper_cand + 0.002f32 < heap[0].score {
+        return
+    }
+    let phrase_hits: u64 = if elig_ph > 0 && idx.bodies_in_ram {
+        count_phrase_hits_fast_known(p_specs, hit_t_mask, idx.titles[di], idx.body_ver[di], idx.doc_has_num_norm[di] != 0u8)
+    } else { 0 }
+    if phrase_hits > 0 { score += 3.5f32 * std.num.min(phrase_hits, 3).to_f32() }
+
+    let pass_strict_g = if n_c > 0 && n_c < 63 && !strong {
+        let ok1 = !(matched_c == 0 || (n_c >= 2 && idf_cov < 0.50f32) || (n_c >= 3 && matched_c < 2))
+        let ok2 = !(n_c >= 3 && matched_c < n_c && phrase_hits == 0 && tm_spec_c == 0 && b_spec_c <= 1)
+        ok1 && ok2
+    } else { true }
+    let rs = (score * cov_r * mult).to_f64()
+    let ss = ((score + strict_add) * cov_s * mult).to_f64()
+    let pass_strict = pass_strict_g && ss >= opts.min_score
+    if collect_strict && pass_strict { strict_ids.insert(doc_u) }
+    let emit = if collect_strict { pass_recall }
+        else if eff_mode == .Strict { pass_strict }
+        else { pass_recall && (opts.min_score <= 0.0 || rs >= opts.min_score) }
+    if !emit { return }
+    let chosen = (if use_strict_score { ss } else { rs }).to_f32()
+    l2_heap_push_rec(mut heap, keep_k, L2HeapRec {
+        score: chosen, doc_idx: doc_u, th, hm, bh, uh,
+        phrase_hits: phrase_hits.to_u8(), tag_hit: tag_b > 0.0f32,
+        exact_code, strict_pass: pass_strict,
+    })
+}
+
+@derive(Copy)
+pub struct L2ScoredCand { pub rec: L2HeapRec, pub score: f64 }
+
+/// Core zero-SQL L2 search using true Block-Max WAND and fixed-size top-K heap.
+pub fn L2MemIndex.search_ranked_ids(
+    idx: L2MemIndex,
+    query: str,
+    opts: SearchOptions,
+    collect_strict: bool,
+) -> (Vec<L2ScoredCand>, Set<u32>, Vec<str>) {
+    let empty_s: Set<u32> = Set.new()
+    if query.trim().len() == 0 || idx.n_docs == 0 || opts.top == 0 { return ([], empty_s, []) }
+    let q_norm = norm_text(query.trim())
+    let raw_toks = tokenize(query)
+    if raw_toks.len() == 0 { return ([], empty_s, []) }
+
+    let q_w_map: Map<str, f32> = Map.new()
+    let high_q: Vec<str> = []
+    let q_hex: Vec<str> = []
+    for tok in raw_toks {
+        let w: f32 = if is_high_signal_token(tok) { 1.0f32 } else { 0.35f32 }
+        if w > (q_w_map.get(tok) ?? 0.0f32) { q_w_map.insert(tok.clone(), w) }
+    }
+    for k in q_w_map.keys_view() {
+        if is_high_signal_token(k) { high_q.push(k.clone()) }
+        if is_hex_tok_ge8(k) { q_hex.push(k.clone()) }
+    }
+    let concepts = extract_concepts(query)
+    let n_c = concepts.len()
+    let q_dates = if idx.event_date_to_docs.len() > 0 { extract_iso_dates(q_norm) } else { [] }
+    let q_phrases = extract_raw_query_bigrams_contiguous(q_norm)
+
+    let has_domain = opts.domain.len() > 0
+    let want_dom: u16 = 0u16
+    if has_domain {
+        let .Some(did) = idx.domain_to_id.lookup(opts.domain) else { return ([], empty_s, high_q) }
+        want_dom = did
+    }
+    let eff_mode = resolve_search_mode(opts.mode, opts.min_score)
+
+    let c_idf_max: Vec<f32> = Vec.with_capacity(n_c)
+    let term_cmask: Map<u32, u64> = Map.new()
+    let total_c_idf: f32 = 0.0f32
+    for ci in 0..n_c {
+        let cmax: f32 = 0.0f32
+        let bit: u64 = if ci < 63 { 1u64 << ci } else { 0u64 }
+        for alt in concepts[ci].alts {
+            let iv: f32 = match idx.term_to_id.lookup(alt) {
+                .Some(tid) => {
+                    if bit != 0u64 { term_cmask.insert(tid, (term_cmask.get(tid) ?? 0u64) | bit) }
+                    idx.term_idf[tid.to_u64()]
+                },
+                .None => lucene_idf(idx.n_docs, 0).to_f32(),
+            }
+            if iv > cmax { cmax = iv }
+        }
+        c_idf_max.push(cmax)
+        total_c_idf += cmax
+    }
+
+    let exact_docs: Set<u32> = Set.new()
+    if idx.doc_id_to_idx.lookup(q_norm) is .Some(d_u) { exact_docs.insert(d_u) }
+    for qd in q_dates {
+        if idx.event_date_to_docs.lookup(qd) is .Some(ds) { for d_u in ds { exact_docs.insert(d_u) } }
+    }
+    if idx.alias_list.len() > 0 {
+        if idx.alias_exact.lookup(q_norm) is .Some(ds) { for d_u in ds { exact_docs.insert(d_u) } }
+        for pair in idx.alias_list {
+            let al = pair.0
+            if (q_norm.len() >= 5 && is_ascii_word_alias(q_norm) && al.starts_with(q_norm))
+                || (al.len() >= 2 && (if is_ascii_word_alias(al) { contains_word_ci_fast(q_norm, al) } else { q_norm.contains(al) }))
+                || (q_norm.len() >= 3 && al.contains(q_norm))
+            { exact_docs.insert(pair.1) }
+        }
+    }
+    if q_hex.len() > 0 && idx.wallet_list.len() > 0 {
+        for pair in idx.wallet_list {
+            for hx in q_hex { if pair.0 == hx || pair.0.starts_with(hx) { exact_docs.insert(pair.1); break } }
+        }
+    }
+
+    let q_tag_ids: Vec<u32> = []
+    let q_tag_ws: Vec<f32> = []
+    for hq in high_q {
+        if idx.tag_to_id.lookup(hq) is .Some(tg_id) {
+            let iv = match idx.term_to_id.lookup(hq) { .Some(tid) => idx.term_idf[tid.to_u64()], .None => lucene_idf(idx.n_docs, 0).to_f32() }
+            q_tag_ids.push(tg_id); q_tag_ws.push(2.2f32 * iv)
+        }
+    }
+    let has_tag_q = q_tag_ids.len() > 0
+
+    let cursors: Vec<TermCursor> = []
+    for k in q_w_map.keys_view() {
+        let .Some(tid) = idx.term_to_id.lookup(k) else { continue }
+        let ti = tid.to_u64()
+        let p_len = idx.term_post_len[ti].to_u64()
+        if p_len == 0 { continue }
+        let qw = q_w_map.get(k) ?? 0.35f32
+        let p_start = idx.term_post_start[ti].to_u64()
+        let b_start = idx.term_blk_start[ti].to_u64()
+        let b_cnt = idx.term_blk_count[ti].to_u64()
+        let cm = term_cmask.get(tid) ?? 0u64
+        let c_ub: f32 = 0.0f32
+        if cm != 0u64 && n_c < 63 {
+            for ci in 0..n_c { if (cm & (1u64 << ci)) != 0u64 { c_ub += c_idf_max[ci] } }
+        }
+        let q_bit: u64 = if cursors.len() < 63 { 1u64 << cursors.len() } else { 0u64 }
+        cursors.push(TermCursor {
+            term_idx: ti, q_weight: qw, unit_qw: qw == 1.0f32,
+            idf: idx.term_idf[ti], ok_idf: idx.term_okapi_idf[ti],
+            pos: p_start, end: p_start + p_len, blk_pos: b_start, blk_end: b_start + b_cnt,
+            cur_doc: idx.post_doc[p_start], blk_max: idx.blk_max_impact[b_start] * qw,
+            blk_last: idx.blk_max_doc[b_start], max_imp: idx.term_max_impact[ti] * qw,
+            c_mask: cm, c_idf_ub: c_ub, q_bit,
+            is_spec: (idx.term_df[ti].to_u64() * 5) < idx.n_docs,
+        })
+    }
+
+    let p_specs = if idx.bodies_in_ram && q_phrases.len() > 0 { compile_phrase_specs(idx, q_phrases, cursors) } else { [] }
+    let ph_base_elig: u64 = 0
+    let ph_req_masks: Vec<u64> = []
+    for sp in p_specs {
+        if sp.impossible { continue }
+        if sp.req_mask == 0u64 { ph_base_elig += 1 } else { ph_req_masks.push(sp.req_mask) }
+    }
+    let has_ph = ph_base_elig > 0 || ph_req_masks.len() > 0
+
+    let tag_margin: f32 = if has_tag_q { 5.5f32 } else { 0.0f32 }
+    let strict_c_margin: f32 = if eff_mode == .Strict && n_c >= 3 && n_c < 63 { 0.8f32 * n_c.to_f32() } else { 0.0f32 }
+    let doc_mult_ub: f32 = idx.max_doc_mult * (if idx.has_entities { 1.08f32 } else { 1.0f32 })
+    let use_strict_cov = !collect_strict && eff_mode == .Strict
+    let min_thresh: f32 = if !collect_strict && eff_mode == .Strict { opts.min_score.to_f32() } else { 0.0f32 }
+
+    let keep_k = opts.top
+    let heap: Vec<L2HeapRec> = Vec.with_capacity(keep_k)
+    let strict_ids: Set<u32> = Set.new()
+
+    if exact_docs.len() > 0 {
+        for ed in exact_docs.items_view() {
+            let edi = ed.to_u64()
+            if (has_domain && idx.domain_ids[edi] != want_dom) || (opts.active_only && idx.is_active[edi] == 0u8) { continue }
+            let (bm_s, th, hm, bh, uh, vm, um, tms, bs, htm) = l2_eval_doc_terms_exact(idx, edi, ed, cursors)
+            let (ex_s, strong, ec) = l2_exact_boost_for_doc(idx, edi, q_norm, q_hex, n_c)
+            finalize_and_push(
+                idx, edi, ed, bm_s, th, hm, bh, uh, vm, um, tms, bs, htm,
+                ex_s, strong, ec, has_tag_q, q_tag_ids, q_tag_ws, p_specs, ph_base_elig, ph_req_masks,
+                c_idf_max, total_c_idf, opts, eff_mode, collect_strict, keep_k, mut heap, mut strict_ids,
+            )
+        }
+    }
+
+    let n_act = cursors.len()
+    let ord: Vec<u64> = Vec.with_capacity(n_act)
+    for ci in 0..n_act {
+        ord.push((cursors[ci].cur_doc.to_u64() << 32) | ci)
+    }
+    sort_ord_u64(mut ord, n_act)
+    let max_ph_ub: f32 = if has_ph { 3.5f32 * std.num.min(ph_base_elig + ph_req_masks.len(), 3).to_f32() } else { 0.0f32 }
+    let has_exact = exact_docs.len() > 0
+    while n_act > 0 {
+        while n_act > 0 && (ord[n_act - 1] >> 32) == 0xffffffffu64 {
+            n_act -= 1
+        }
+        if n_act == 0 { break }
+
+        let p_doc = (ord[0] >> 32).to_u32()
+        let can_prune = heap.len() >= keep_k || min_thresh > 0.0f32
+        if can_prune && !collect_strict {
+            let thresh = (if heap.len() >= keep_k { std.num.max(heap[0].score, min_thresh) } else { min_thresh }) - 0.002f32
+            let sum_max: f32 = 0.0f32
+            let seen_t: u64 = 0u64
+            let seen_c_idf: f32 = 0.0f32
+            let pivot: u64 = n_act
+            let cov_ub: f32 = 1.0f32
+            let ph_ub: f32 = 0.0f32
+            let ph_s = ph_req_masks.view_of()
+            for ci in 0..n_act {
+                let cid = ord[ci] & 0xffffffffu64
+                sum_max += cursors[cid].max_imp
+                seen_t = seen_t | cursors[cid].q_bit
+                seen_c_idf += cursors[cid].c_idf_ub
+                if n_c > 0 && n_c < 63 && total_c_idf > 0.0f32 {
+                    let frac = std.num.min(1.0f32, seen_c_idf / total_c_idf)
+                    cov_ub = if use_strict_cov { 0.40f32 + 0.60f32 * frac } else { 0.35f32 + 0.65f32 * frac }
+                }
+                let base_ub = (sum_max + tag_margin + strict_c_margin) * cov_ub * doc_mult_ub
+                if base_ub >= thresh {
+                    pivot = ci; break
+                }
+                if has_ph && (sum_max + tag_margin + max_ph_ub + strict_c_margin) * cov_ub * doc_mult_ub >= thresh {
+                    ph_ub = 3.5f32 * std.num.min(count_eligible_masks(ph_base_elig, ph_s, seen_t), 3).to_f32()
+                    if (sum_max + tag_margin + ph_ub + strict_c_margin) * cov_ub * doc_mult_ub >= thresh {
+                        pivot = ci; break
+                    }
+                }
+            }
+            if pivot >= n_act { break }
+            p_doc = (ord[pivot] >> 32).to_u32()
+            while pivot + 1 < n_act && (ord[pivot + 1] >> 32).to_u32() == p_doc {
+                pivot += 1
+                let pcid = ord[pivot] & 0xffffffffu64
+                seen_t = seen_t | cursors[pcid].q_bit
+                seen_c_idf += cursors[pcid].c_idf_ub
+            }
+            if n_c > 0 && n_c < 63 && total_c_idf > 0.0f32 {
+                let frac = std.num.min(1.0f32, seen_c_idf / total_c_idf)
+                cov_ub = if use_strict_cov { 0.40f32 + 0.60f32 * frac } else { 0.35f32 + 0.65f32 * frac }
+            }
+            if has_ph {
+                ph_ub = 3.5f32 * std.num.min(count_eligible_masks(ph_base_elig, ph_s, seen_t), 3).to_f32()
+            }
+
+            if (ord[0] >> 32).to_u32() < p_doc {
+                let blk_sum: f32 = 0.0f32
+                let min_bl: u32 = 0xffffffffu32
+                for j in 0..(pivot + 1) {
+                    let jcid = ord[j] & 0xffffffffu64
+                    let (bm, bl) = cursor_blk_max_at(idx, cursors[jcid], p_doc)
+                    blk_sum += bm
+                    if bl < min_bl { min_bl = bl }
+                }
+                if (blk_sum + tag_margin + ph_ub + strict_c_margin) * cov_ub * doc_mult_ub < thresh {
+                    let next_d = if min_bl < 0xffffffffu32 { min_bl + 1u32 } else { p_doc + 1u32 }
+                    if pivot + 1 < n_act {
+                        let nd_after = (ord[pivot + 1] >> 32).to_u32()
+                        if nd_after < next_d { next_d = nd_after }
+                    }
+                    if next_d <= p_doc { next_d = p_doc + 1u32 }
+                    let best_j: u64 = 0
+                    let best_rem: u64 = 0
+                    for j in 0..(pivot + 1) {
+                        let jcid = ord[j] & 0xffffffffu64
+                        let rem = cursors[jcid].end - cursors[jcid].pos
+                        if rem >= best_rem { best_rem = rem; best_j = j }
+                    }
+                    let bcid = ord[best_j] & 0xffffffffu64
+                    advance_cursor_to(idx, mut cursors[bcid], next_d)
+                    ord[best_j] = (cursors[bcid].cur_doc.to_u64() << 32) | bcid
+                    bubble_ord_right(mut ord, best_j, n_act)
+                } else {
+                    let best_j: u64 = 0
+                    let best_rem: u64 = 0
+                    for j in 0..pivot {
+                        if (ord[j] >> 32).to_u32() >= p_doc { break }
+                        let jcid = ord[j] & 0xffffffffu64
+                        let rem = cursors[jcid].end - cursors[jcid].pos
+                        if rem >= best_rem { best_rem = rem; best_j = j }
+                    }
+                    let bcid = ord[best_j] & 0xffffffffu64
+                    advance_cursor_to(idx, mut cursors[bcid], p_doc)
+                    ord[best_j] = (cursors[bcid].cur_doc.to_u64() << 32) | bcid
+                    bubble_ord_right(mut ord, best_j, n_act)
+                }
+                continue
+            }
+        }
+
+        let di = p_doc.to_u64()
+        let skip_dup = has_exact && exact_docs.contains(p_doc)
+        let allowed = !skip_dup && (!has_domain || idx.domain_ids[di] == want_dom) && (!opts.active_only || idx.is_active[di] == 1u8)
+        let s: f32 = 0.0f32
+        let th: u8 = 0u8; let hm: u8 = 0u8; let bh: u8 = 0u8; let uh: u8 = 0u8
+        let v_mask: u64 = 0u64; let u_mask: u64 = 0u64
+        let tm_spec: u64 = 0u64; let b_spec: u64 = 0u64; let hit_t_mask: u64 = 0u64
+        let ci: u64 = 0
+        while ci < n_act && (ord[ci] >> 32).to_u32() == p_doc {
+            let cid = ord[ci] & 0xffffffffu64
+            if allowed {
+                let (ts, dth, dhm, dbh, duh) = eval_posting_at(idx, di, cursors[cid].pos, cursors[cid])
+                s += ts; th += dth; hm += dhm; bh += dbh; uh += duh
+                hit_t_mask = hit_t_mask | cursors[cid].q_bit
+                let cm = cursors[cid].c_mask
+                if cm != 0u64 {
+                    if dth > 0u8 || dhm > 0u8 || dbh > 0u8 { v_mask = v_mask | cm }
+                    if duh > 0u8 { u_mask = u_mask | cm }
+                    if cursors[cid].is_spec {
+                        if dth > 0u8 || dhm > 0u8 { tm_spec = tm_spec | cm }
+                        if dbh > 0u8 { b_spec = b_spec | cm }
+                    }
+                }
+            }
+            step_cursor_next(idx, mut cursors[cid])
+            ord[ci] = (cursors[cid].cur_doc.to_u64() << 32) | cid
+            ci += 1
+        }
+        let k_step = ci
+        while k_step > 0 {
+            k_step -= 1
+            bubble_ord_right(mut ord, k_step, n_act)
+        }
+        if allowed && (th + hm + bh + uh) > 0u8 {
+            finalize_and_push(
+                idx, di, p_doc, s, th, hm, bh, uh, v_mask, u_mask, tm_spec, b_spec, hit_t_mask,
+                0.0f32, false, 0u8, has_tag_q, q_tag_ids, q_tag_ws, p_specs, ph_base_elig, ph_req_masks,
+                c_idf_max, total_c_idf, opts, eff_mode, collect_strict, keep_k, mut heap, mut strict_ids,
+            )
+        }
+    }
+
+    heap.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less }
+        else if a.score < b.score { Ordering.Greater }
+        else { idx.doc_ids[a.doc_idx.to_u64()].cmp(idx.doc_ids[b.doc_idx.to_u64()]) }
+    }
+    let out: Vec<L2ScoredCand> = Vec.with_capacity(heap.len())
+    for rec in heap {
+        out.push(L2ScoredCand { rec, score: round3(rec.score.to_f64()) })
+    }
+    (out, strict_ids, high_q)
+}

@@ -1,0 +1,133 @@
+/// Multi-row batched SQLite inserts for fast bulk index rebuilds.
+namespace kura_core
+
+priv const BULK_DOC_BATCH: u64 = 16
+priv const BULK_AUX_BATCH: u64 = 128
+
+priv fn append_doc_row_params(pd: ParsedDoc, mut params: Vec<bsqlite.OwnedVal>) {
+    let tok_count = (pd.t_toks.len() + pd.m_toks.len() + pd.b_toks.len() + pd.u_toks.len()).to_i64()
+    params.push(bsqlite.OwnedVal.text(pd.doc_id))
+    params.push(bsqlite.OwnedVal.text(pd.rel))
+    params.push(bsqlite.OwnedVal.Int(pd.mtime_ns))
+    params.push(bsqlite.OwnedVal.Int(pd.ctime_ns))
+    params.push(bsqlite.OwnedVal.Int(pd.inode))
+    params.push(bsqlite.OwnedVal.Int(pd.size_bytes))
+    params.push(bsqlite.OwnedVal.Int(tok_count))
+    params.push(bsqlite.OwnedVal.text(pd.title))
+    params.push(bsqlite.OwnedVal.text(pd.kind))
+    params.push(bsqlite.OwnedVal.text(pd.domain))
+    params.push(bsqlite.OwnedVal.text(pd.status))
+    params.push(bsqlite.OwnedVal.text(pd.confidence))
+    params.push(bsqlite.OwnedVal.text(pd.event_date))
+    params.push(bsqlite.OwnedVal.text(pd.observed_at))
+    params.push(bsqlite.OwnedVal.text(pd.updated))
+    params.push(bsqlite.OwnedVal.text(std.json.encode(pd.tags)))
+    params.push(bsqlite.OwnedVal.text(std.json.encode(pd.aliases)))
+    params.push(bsqlite.OwnedVal.text(std.json.encode(pd.wallets)))
+    params.push(bsqlite.OwnedVal.text(std.text.join(pd.t_toks, " ")))
+    params.push(bsqlite.OwnedVal.text(std.text.join(pd.m_toks, " ")))
+    params.push(bsqlite.OwnedVal.text(std.text.join(pd.b_toks, " ")))
+    params.push(bsqlite.OwnedVal.text(std.text.join(pd.u_toks, " ")))
+    params.push(bsqlite.OwnedVal.text(pd.body_ver))
+    params.push(bsqlite.OwnedVal.text(pd.body_unver))
+}
+
+priv fn flush_docs_batch(mut db: bsqlite.Database, cnt: u64, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cnt == 0 { return }
+    let sql_b = std.bytes.Bytes.with_capacity(320 + cnt * 52)
+    sql_b.push_str("INSERT INTO docs(doc_id, path, mtime_ns, ctime_ns, inode, size_bytes, tok_count, title, kind, domain, status, confidence, event_date, observed_at, updated, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified) VALUES ")
+    for k in 0..cnt {
+        if k > 0 { sql_b.push_byte(44u8) }
+        sql_b.push_str("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    }
+    let _ = db.exec_params(sql_b.to_str() ?? "", params.view_of())?
+}
+
+priv fn flush_pair_batch(mut db: bsqlite.Database, prefix: str, rows: Vec<(str, str)>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = rows.len()
+    let off: u64 = 0
+    while off < n {
+        let cnt = std.num.min(BULK_AUX_BATCH, n - off)
+        let sql_b = std.bytes.Bytes.with_capacity(prefix.len() + cnt * 6)
+        sql_b.push_str(prefix)
+        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(cnt * 2)
+        for k in 0..cnt {
+            if k > 0 { sql_b.push_byte(44u8) }
+            sql_b.push_str("(?,?)")
+            params.push(bsqlite.OwnedVal.text(rows[off + k].0))
+            params.push(bsqlite.OwnedVal.text(rows[off + k].1))
+        }
+        let _ = db.exec_params(sql_b.to_str() ?? "", params.view_of())?
+        off += cnt
+    }
+}
+
+priv fn flush_triple_batch(mut db: bsqlite.Database, prefix: str, rows: Vec<(str, str, str)>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = rows.len()
+    let off: u64 = 0
+    while off < n {
+        let cnt = std.num.min(BULK_AUX_BATCH, n - off)
+        let sql_b = std.bytes.Bytes.with_capacity(prefix.len() + cnt * 8)
+        sql_b.push_str(prefix)
+        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(cnt * 3)
+        for k in 0..cnt {
+            if k > 0 { sql_b.push_byte(44u8) }
+            sql_b.push_str("(?,?,?)")
+            params.push(bsqlite.OwnedVal.text(rows[off + k].0))
+            params.push(bsqlite.OwnedVal.text(rows[off + k].1))
+            params.push(bsqlite.OwnedVal.text(rows[off + k].2))
+        }
+        let _ = db.exec_params(sql_b.to_str() ?? "", params.view_of())?
+        off += cnt
+    }
+}
+
+/// Bulk-insert pre-parsed docs into a freshly reset `docs` + aux tables using multi-row SQL batches.
+pub fn bulk_insert_parsed_docs(
+    mut db: bsqlite.Database,
+    parsed: [Option<ParsedDoc>],
+    mut df_deltas: Map<str, i64>,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let indexed: u64 = 0
+    let seen_ids: Set<str> = Set.new()
+    let doc_params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(BULK_DOC_BATCH * 24)
+    let doc_batch_cnt: u64 = 0
+    let wallets: Vec<(str, str)> = []
+    let aliases: Vec<(str, str, str)> = []
+    let tags: Vec<(str, str)> = []
+
+    for opt in parsed {
+        let .Some(pd) = opt else { continue }
+        if !seen_ids.insert(pd.doc_id.clone()) {
+            flush_docs_batch(mut db, doc_batch_cnt, doc_params)?
+            doc_params.clear()
+            doc_batch_cnt = 0
+            insert_parsed_doc_delta(mut db, pd, mut df_deltas, true)?
+            indexed += 1
+            continue
+        }
+        append_doc_row_params(pd, mut doc_params)
+        doc_batch_cnt += 1
+        if doc_batch_cnt >= BULK_DOC_BATCH {
+            flush_docs_batch(mut db, doc_batch_cnt, doc_params)?
+            doc_params.clear()
+            doc_batch_cnt = 0
+        }
+        for w in pd.wallets { wallets.push((w.clone(), pd.doc_id.clone())) }
+        for a in pd.aliases { aliases.push((norm_text(a), a.clone(), pd.doc_id.clone())) }
+        for tg in pd.tags { tags.push((ascii_lower(tg), pd.doc_id.clone())) }
+        add_df_delta(mut df_deltas, collect_unique_tokens_4(pd.t_toks, pd.m_toks, pd.b_toks, pd.u_toks), 1i64)
+        indexed += 1
+    }
+    flush_docs_batch(mut db, doc_batch_cnt, doc_params)?
+    if wallets.len() > 0 {
+        flush_pair_batch(mut db, "INSERT OR IGNORE INTO doc_wallets(wallet, doc_id) VALUES ", wallets)?
+    }
+    if aliases.len() > 0 {
+        flush_triple_batch(mut db, "INSERT OR IGNORE INTO doc_aliases(alias_norm, alias_raw, doc_id) VALUES ", aliases)?
+    }
+    if tags.len() > 0 {
+        flush_pair_batch(mut db, "INSERT OR IGNORE INTO doc_tags(tag, doc_id) VALUES ", tags)?
+    }
+    indexed
+}

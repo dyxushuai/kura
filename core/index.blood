@@ -1,7 +1,7 @@
 /// Incremental pure-Blood SQLite FTS5 index schema and streaming sync backed by pkg/bsqlite.
 namespace kura_core
 
-pub const INDEX_SCHEMA_VERSION: str = "4"
+pub const INDEX_SCHEMA_VERSION: str = "5"
 
 pub fn index_schema_signature() -> str {
     "${INDEX_SCHEMA_VERSION}:${tokenizer_schema_tag()}"
@@ -30,45 +30,52 @@ pub struct SearchResponse {
     pub results: Vec<SearchHit>,
 }
 
-priv struct ParsedDoc {
-    rel: str,
-    mtime_ns: i64,
-    ctime_ns: i64,
-    inode: i64,
-    size_bytes: i64,
-    doc_id: str,
-    title: str,
-    kind: str,
-    domain: str,
-    status: str,
-    confidence: str,
-    event_date: str,
-    observed_at: str,
-    updated: str,
-    tags: Vec<str>,
-    aliases: Vec<str>,
-    wallets: Vec<str>,
-    t_toks: Vec<str>,
-    m_toks: Vec<str>,
-    b_toks: Vec<str>,
-    u_toks: Vec<str>,
-    body_ver: str,
-    body_unver: str,
+pub struct ParsedDoc {
+    pub rel: str,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub inode: i64,
+    pub size_bytes: i64,
+    pub doc_id: str,
+    pub title: str,
+    pub kind: str,
+    pub domain: str,
+    pub status: str,
+    pub confidence: str,
+    pub event_date: str,
+    pub observed_at: str,
+    pub updated: str,
+    pub tags: Vec<str>,
+    pub aliases: Vec<str>,
+    pub wallets: Vec<str>,
+    pub t_toks: Vec<str>,
+    pub m_toks: Vec<str>,
+    pub b_toks: Vec<str>,
+    pub u_toks: Vec<str>,
+    pub body_ver: str,
+    pub body_unver: str,
+}
+
+priv fn create_fts_triggers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN INSERT INTO docs_fts(rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES (new.id, new.title_toks, new.meta_toks, new.body_toks, new.unverified_toks); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN INSERT INTO docs_fts(docs_fts, rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES ('delete', old.id, old.title_toks, old.meta_toks, old.body_toks, old.unverified_toks); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN INSERT INTO docs_fts(docs_fts, rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES ('delete', old.id, old.title_toks, old.meta_toks, old.body_toks, old.unverified_toks); INSERT INTO docs_fts(rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES (new.id, new.title_toks, new.meta_toks, new.body_toks, new.unverified_toks); END")?
 }
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, inode INTEGER NOT NULL, size_bytes INTEGER NOT NULL, tok_count INTEGER NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL, domain TEXT NOT NULL, status TEXT NOT NULL, confidence TEXT NOT NULL, event_date TEXT NOT NULL, observed_at TEXT NOT NULL, updated TEXT NOT NULL, tags_json TEXT NOT NULL, aliases_json TEXT NOT NULL, wallets_json TEXT NOT NULL, title_toks TEXT NOT NULL, meta_toks TEXT NOT NULL, body_toks TEXT NOT NULL, unverified_toks TEXT NOT NULL, body_verified TEXT NOT NULL, body_unverified TEXT NOT NULL)")?
     let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(title_toks, meta_toks, body_toks, unverified_toks, content='docs', content_rowid='id')")?
-    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN INSERT INTO docs_fts(rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES (new.id, new.title_toks, new.meta_toks, new.body_toks, new.unverified_toks); END")?
-    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN INSERT INTO docs_fts(docs_fts, rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES ('delete', old.id, old.title_toks, old.meta_toks, old.body_toks, old.unverified_toks); END")?
-    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN INSERT INTO docs_fts(docs_fts, rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES ('delete', old.id, old.title_toks, old.meta_toks, old.body_toks, old.unverified_toks); INSERT INTO docs_fts(rowid, title_toks, meta_toks, body_toks, unverified_toks) VALUES (new.id, new.title_toks, new.meta_toks, new.body_toks, new.unverified_toks); END")?
+    create_fts_triggers(mut db)?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS doc_wallets (wallet TEXT NOT NULL, doc_id TEXT NOT NULL, PRIMARY KEY (wallet, doc_id))")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_wallets_wallet ON doc_wallets(wallet)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_wallets_doc ON doc_wallets(doc_id)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS doc_aliases (alias_norm TEXT NOT NULL, alias_raw TEXT NOT NULL, doc_id TEXT NOT NULL, PRIMARY KEY (alias_norm, doc_id))")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_aliases_norm ON doc_aliases(alias_norm)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_aliases_doc ON doc_aliases(doc_id)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS doc_tags (tag TEXT NOT NULL, doc_id TEXT NOT NULL, PRIMARY KEY (tag, doc_id))")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_tags_tag ON doc_tags(tag)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_doc_tags_doc ON doc_tags(doc_id)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS term_df (term TEXT PRIMARY KEY, df INTEGER NOT NULL)")?
 }
 
@@ -135,7 +142,7 @@ pub fn strip_md_link_targets_keep_label(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-priv fn parse_scanned_doc(root: str, sf: FileSig) -> Option<ParsedDoc> needs { std.sys.Fs } {
+pub fn parse_scanned_doc(root: str, sf: FileSig) -> Option<ParsedDoc> needs { std.sys.Fs } {
     let abs = join_rel(root, sf.rel)
     let txt = try { std.sys.Fs.read_text(abs)? } catch {
         std.sys.IoError { .. } => return .None,
@@ -266,6 +273,10 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
     let fresh_db = existing.len() == 0
     let seen_ids: Set<str> = Set.new()
     if actual_deleted > 0 || to_process.len() > 0 {
+        if fresh_db {
+            let _ = db.exec("PRAGMA synchronous=NORMAL")?
+            let _ = db.exec("PRAGMA cache_size=16384")?
+        }
         let _ = db.exec("BEGIN IMMEDIATE")?
         let tx_res = try {
             let df_deltas: Map<str, i64> = Map.new()
@@ -289,6 +300,8 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
             }
             if indexed > 0 || actual_deleted > 0 {
                 flush_df_deltas(mut db, "term_df", df_deltas)?
+                let cnt_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${skipped + indexed}")]
+                let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('doc_count', ?)", cnt_p.view_of())?
                 bump_user_version(mut db)?
             }
         }
@@ -304,6 +317,96 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
         opt_done = m_ok && c_ok
     }
     (cur_sigs.len, indexed, skipped, actual_deleted, opt_done)
+}
+
+/// Bulk-sync pre-parsed documents (e.g. from parallel `std.tasks` workers) into a fresh or rebuilt SQLite DB.
+pub fn sync_parsed_into_with_sigs(mut db: bsqlite.Database, parsed: [Option<ParsedDoc>], total_files: u64, idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    reset_schema_tx(mut db)?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec("PRAGMA cache_size=16384")?
+    let indexed: u64 = 0
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let tx_res = try {
+        let df_deltas: Map<str, i64> = Map.new()
+        indexed = bulk_insert_parsed_docs(mut db, parsed, mut df_deltas)?
+        if indexed > 0 {
+            flush_df_deltas(mut db, "term_df", df_deltas)?
+            let cnt_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${indexed}")]
+            let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('doc_count', ?)", cnt_p.view_of())?
+            bump_user_version(mut db)?
+        }
+    }
+    if tx_res is .Err(e) {
+        match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+    }
+    let _ = db.exec("COMMIT")?
+    let opt_done = false
+    if is_disk && (idx_opts.optimize || idx_opts.rebuild) {
+        let m_ok = (try db.exec("INSERT INTO docs_fts(docs_fts, rank) VALUES('merge', -4)")) is .Ok
+        let c_ok = (try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Ok
+        opt_done = m_ok && c_ok
+    }
+    (total_files, indexed, 0, 0, opt_done)
+}
+
+/// Stat and parse a single document from disk without touching SQLite.
+pub fn parse_single_doc_from_disk(root: str, rel: str) -> Option<(ParsedDoc, FileSig)> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) { return .None }
+    let abs = join_rel(root, rel)
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = st_opt else { return .None }
+    if !(st.kind is .File) { return .None }
+    let sf = FileSig {
+        rel: rel.clone(), mtime_ns: st.modified.ns, ctime_ns: st.changed.ns,
+        inode: st.inode.to_i64(), size_bytes: st.len.to_i64(),
+    }
+    let .Some(pd) = parse_scanned_doc(root, sf) else { return .None }
+    .Some((pd, sf))
+}
+
+/// Fast incremental single-document SQLite update for `POST /api/write` and `kura bench-engine`.
+pub fn sync_single_doc_to_db(root: str, rel: str) -> Result<Option<(ParsedDoc, FileSig)>, str> needs { std.sys.Fs } {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura.sqlite") || has_symlink_component(root, rel) {
+        return .Ok(.None)
+    }
+    let db_path = join_rel(root, ".cache/kura.sqlite")
+    if !fs_exists(db_path) { return .Ok(.None) }
+    let .Some((pd, sf)) = parse_single_doc_from_disk(root, rel) else { return .Ok(.None) }
+    let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { return .Err("failed to open sqlite") }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let run_res = try {
+        let vr = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
+        if vr.len() == 0 || cell_str(vr.rows[0], 0) != index_schema_signature() {
+            false
+        } else {
+            let _ = db.exec("PRAGMA synchronous=NORMAL")?
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let tx_res = try {
+                let df_deltas: Map<str, i64> = Map.new()
+                let pp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel)]
+                let old_rows = db.query_params("SELECT doc_id FROM docs WHERE path = ?", pp.view_of())?
+                let deleted_same = false
+                for r in old_rows.rows {
+                    let oid = cell_str(r, 0)
+                    if oid == pd.doc_id { deleted_same = true }
+                    delete_doc_by_id_delta(mut db, oid, mut df_deltas)?
+                }
+                insert_parsed_doc_delta(mut db, pd, mut df_deltas, !deleted_same)?
+                flush_df_deltas(mut db, "term_df", df_deltas)?
+                bump_user_version(mut db)?
+            }
+            if tx_res is .Err(e) {
+                match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+            }
+            let _ = db.exec("COMMIT")?
+            true
+        }
+    }
+    bsqlite.Database.close(move db)
+    match run_res {
+        .Ok(updated) => if updated { .Ok(.Some((pd, sf))) } else { .Ok(.None) },
+        .Err(_) => .Err("sqlite single-doc update failed"),
+    }
 }
 
 pub fn sync_into(mut db: bsqlite.Database, root: str, idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {

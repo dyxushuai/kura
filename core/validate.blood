@@ -88,7 +88,7 @@ pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn check_page_fm(
+pub fn check_page_fm(
     root: str,
     rel: str,
     fm: Frontmatter,
@@ -457,26 +457,28 @@ pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_d
     let id_to_rel: Map<str, str> = Map.new()
     let alias_owner: Map<str, str> = Map.new()
     let active_wallets: Map<str, str> = Map.new()
-    for other_rel in list_domain_md_rel(root) {
-        if other_rel == rel { continue }
-        let otxt = try { std.sys.Fs.read_text(join_rel(root, other_rel))? } catch {
-            std.sys.IoError { .. } => continue,
-            std.Malformed { .. } => continue,
-        }
-        let .Some(ofm) = parse_frontmatter(otxt).fm else { continue }
-        let oid = ofm.get_str("id") ?? file_stem_md(other_rel)
-        if oid.len() > 0 && !id_to_rel.contains(oid) { id_to_rel.insert(oid.clone(), other_rel.clone()) }
-        if ofm.get_list("aliases") is .Some(oals) {
-            for oa in oals {
-                let ak = ascii_lower(oa.trim())
-                if ak.len() > 0 && !alias_owner.contains(ak) { alias_owner.insert(ak, oid.clone()) }
+    if !try_populate_collision_maps_from_db(root, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets) {
+        for other_rel in list_domain_md_rel(root) {
+            if other_rel == rel { continue }
+            let otxt = try { std.sys.Fs.read_text(join_rel(root, other_rel))? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
             }
-        }
-        if (ofm.get_str("kind") ?? "") == "entity" && (ofm.get_str("status") ?? "") == "active" {
-            if ofm.get_list("wallets") is .Some(ows) {
-                for ow in ows {
-                    let wk = ascii_lower(ow)
-                    if !active_wallets.contains(wk) { active_wallets.insert(wk, oid.clone()) }
+            let .Some(ofm) = parse_frontmatter(otxt).fm else { continue }
+            let oid = ofm.get_str("id") ?? file_stem_md(other_rel)
+            if oid.len() > 0 && !id_to_rel.contains(oid) { id_to_rel.insert(oid.clone(), other_rel.clone()) }
+            if ofm.get_list("aliases") is .Some(oals) {
+                for oa in oals {
+                    let ak = ascii_lower(oa.trim())
+                    if ak.len() > 0 && !alias_owner.contains(ak) { alias_owner.insert(ak, oid.clone()) }
+                }
+            }
+            if (ofm.get_str("kind") ?? "") == "entity" && (ofm.get_str("status") ?? "") == "active" {
+                if ofm.get_list("wallets") is .Some(ows) {
+                    for ow in ows {
+                        let wk = ascii_lower(ow)
+                        if !active_wallets.contains(wk) { active_wallets.insert(wk, oid.clone()) }
+                    }
                 }
             }
         }

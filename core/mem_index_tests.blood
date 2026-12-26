@@ -1,0 +1,337 @@
+/// Parity tests for L2MemIndex (CSR + Block-Max WAND), L1MemIndex, and FlatVecIndex AVX2 SIMD kernel.
+namespace kura_core
+
+test "FlatVecIndex SIMD VPMADDWD matches scalar qvec_cosine" {
+    let doc0: Vec<f64> = []
+    let doc1: Vec<f64> = []
+    let doc2: Vec<f64> = []
+    let doc3: Vec<f64> = []
+    let doc4: Vec<f64> = []
+    let qv: Vec<f64> = []
+    for i in 0..384 {
+        let fi = i.to_f64()
+        doc0.push(std.f64.sin(fi * 0.1))
+        doc1.push(std.f64.cos(fi * 0.13))
+        doc2.push(std.f64.sin(fi * 0.1 + 0.05))
+        doc3.push(-std.f64.sin(fi * 0.1))
+        doc4.push(std.f64.cos(fi * 0.27))
+        qv.push(std.f64.sin(fi * 0.1 + 0.02))
+    }
+    let vm: Map<str, Vec<u8>> = Map.new()
+    vm.insert("d0", quantize_l2_i8(doc0.view_of()))
+    vm.insert("d1", quantize_l2_i8(doc1.view_of()))
+    vm.insert("d2", quantize_l2_i8(doc2.view_of()))
+    vm.insert("d3", quantize_l2_i8(doc3.view_of()))
+    vm.insert("d4", quantize_l2_i8(doc4.view_of()))
+    let ids: Vec<str> = ["d0", "d1", "d2", "d3", "d4"]
+    let doms: Vec<u16> = [0u16, 1u16, 0u16, 1u16, 0u16]
+    let flags: Vec<u8> = [1u8, 1u8, 0u8, 1u8, 1u8]
+    let fidx = build_flat_vec_index_from_map(5, ids, doms, flags, vm)
+    assert fidx.n_vecs == 5 && fidx.dim == 384 && fidx.dim_padded == 384
+
+    let top = fidx.search_topk(qv.view_of(), 5, .None, .None)
+    assert top.len() == 5
+    let (q_vals, q_norm) = unpack_i8_norm(quantize_l2_i8(qv.view_of()).view_of())
+    for pair in top {
+        let di = pair.0.to_u64()
+        let key = ids[di]
+        let .Some(dq) = vm.lookup(key) else { assert false }
+        let scalar = qvec_cosine(q_vals.view_of(), q_norm, dq.view_of())
+        let diff = pair.1.to_f64() - scalar
+        assert diff > -0.0001 && diff < 0.0001
+    }
+    assert top[0].0 == 0u32 || top[0].0 == 2u32
+
+    // Filtered search (domain=0, active_only=1) excludes d1, d2, d3.
+    let ftop = fidx.search_topk(qv.view_of(), 5, .Some(0u16), .Some(1u8))
+    assert ftop.len() == 2
+    for pair in ftop {
+        assert pair.0 == 0u32 || pair.0 == 4u32
+    }
+}
+
+test "L2MemIndex and L1MemIndex match SQLite FTS5 reference queries" {
+    provide { std.sys.MemFs } {
+        let r = "memidx_root"
+        std.sys.Fs.make_dir_all("${r}/markets/entities")?
+        std.sys.Fs.make_dir_all("${r}/notes")?
+        std.sys.Fs.make_dir_all("${r}/memories/global")?
+        let e1 = "---\nid: alpha-entity\ntitle: Alpha Hedge Trader\nkind: entity\ndomain: markets\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [hedging, liquidity]\naliases: [AlphaBot]\nwallets:\n  - 0xabcdef1234567890abcdef1234567890abcdef12\n---\n\nPrimary delta-neutral hedging trader providing orderbook liquidity.\n"
+        let n1 = "---\nid: vaccine-note\ntitle: Vaccine Antibody Study\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [clinical]\n---\n\nRandomized trials evaluated neutralizing antibodies and queue-jumping mechanics.\n"
+        std.sys.write_text("${r}/markets/entities/alpha-entity.md", e1)?
+        std.sys.write_text("${r}/notes/vaccine-note.md", n1)?
+
+        let db = bsqlite.Database.open_memory_rw()?
+        let l2_res = try {
+            let _ = sync_into(mut db, r, IndexOptions { rebuild: true, in_memory: true }, false)?
+            let mi = build_l2_mem_index(mut db)?
+
+            let q1 = "vaccinating antibody"
+            let ref1 = query_candidates(mut db, q1, SearchOptions { top: 5, min_score: 0.0 })?
+            let got1 = mi.search(q1, SearchOptions { top: 5, min_score: 0.0 })
+            assert ref1.len() >= 1 && got1.len() == ref1.len()
+            assert got1[0].id == ref1[0].id && got1[0].id == "vaccine-note"
+
+            let q_wal = "0xabcdef1234567890abcdef1234567890abcdef12"
+            let ref_w = query_candidates(mut db, q_wal, SearchOptions { top: 5, min_score: 1.2 })?
+            let got_w = mi.search(q_wal, SearchOptions { top: 5, min_score: 1.2 })
+            assert got_w.len() == ref_w.len() && got_w[0].id == "alpha-entity"
+
+            let q_al = "AlphaBot"
+            let got_al = mi.search(q_al, SearchOptions { top: 5, min_score: 1.2 })
+            assert got_al.len() >= 1 && got_al[0].id == "alpha-entity"
+
+            let got_abs = mi.search("quantum topology banana", SearchOptions { top: 5, min_score: 1.2 })
+            assert got_abs.len() == 0
+        }
+        bsqlite.Database.close(move db)
+        let _ = l2_res?
+
+        // L1 memory index parity
+        let m1 = "---\nid: m_rule1\nscope: global\nkind: rule\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [safety]\n---\n\nNever execute kani or cbmc on this container host.\n"
+        std.sys.write_text("${r}/memories/global/m_rule1.md", m1)?
+        let mdb = bsqlite.Database.open_memory_rw()?
+        let l1_res = try {
+            let _ = sync_mem_db(mut mdb, r, "memory", ":memory:", IndexOptions { rebuild: true, in_memory: true })?
+            let l1 = build_l1_mem_index(mut mdb)?
+            let m_got = l1.search("kani cbmc container", MemorySearchOptions { top: 5, min_score: 0.5 }, 20447i64)
+            assert m_got.len() == 1 && m_got[0].id == "m_rule1"
+        }
+        bsqlite.Database.close(move mdb)
+        let _ = l1_res?
+    }
+}
+
+test "contains_word_ci_fast matches contains_word_ci(norm_text) across ASCII and normalized digits" {
+    let cases = [
+        ("Randomized trials evaluated neutralizing antibodies.", "neutralizing antibodies", true),
+        ("NEUTRALIZING ANTIBODIES in plasma", "neutralizing antibodies", true),
+        ("neutralizingantibodies", "neutralizing antibodies", false),
+        ("Volume reached 12,345 units today.", "12345 units", true),
+        ("Temp was 12°C indoors.", "12c indoors", true),
+        ("Alpha-Bot is running", "alpha", true),
+        ("AlphaBot is running", "alpha", false),
+    ]
+    for c in cases {
+        let fast = contains_word_ci_fast(c.0, c.1)
+        let ref_v = contains_word_ci(norm_text(c.0), c.1)
+        assert fast == ref_v && fast == c.2
+    }
+}
+
+test "IVF-Flat preserves high Recall@10 on clustered vectors and L2DeltaOverlay updates live search" {
+    // 1. Clustered 8,400 x 32 vector test (triggers IVF_MIN_VECS = 8192).
+    let n: u64 = 8400
+    let dim: u64 = 32
+    let n_cl: u64 = 64
+    let centers: Vec<Vec<f64>> = []
+    for c in 0..n_cl {
+        let v: Vec<f64> = []
+        for j in 0..dim {
+            let phase = (c * 13 + j * 7).to_f64() * 0.37
+            v.push(std.f64.sin(phase) + 0.5 * std.f64.cos(phase * 1.9))
+        }
+        centers.push(v)
+    }
+    let vm: Map<str, Vec<u8>> = Map.new()
+    let ids: Vec<str> = Vec.with_capacity(n)
+    let doms: Vec<u16> = Vec.filled(n, 0u16)
+    let flags: Vec<u8> = Vec.filled(n, 1u8)
+    for i in 0..n {
+        let cid = i % n_cl
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            let noise = std.f64.sin((i * 17 + j * 29).to_f64() * 0.11) * 0.08
+            v.push(centers[cid][j] + noise)
+        }
+        let id = "v${i}"
+        ids.push(id.clone())
+        vm.insert(id, quantize_l2_i8(v.view_of()))
+    }
+    let raw_ivf = build_flat_vec_index_from_map(n, ids, doms, flags, vm)
+    assert raw_ivf.ivf_nlist == 0
+    let ivf = build_ivf_flat_index_min(move raw_ivf, 8192)
+    assert ivf.ivf_nlist == IVF_NLIST
+    let hits_tot: u64 = 0
+    let n_q: u64 = 10
+    for q in 0..n_q {
+        let cid = (q * 5) % n_cl
+        let qv = centers[cid]
+        let (qi16, qinv) = quantize_query_i16_padded(qv.view_of(), ivf.dim_padded)
+        let exact = ivf.search_topk_range(qi16.view_of(), qinv, 0, ivf.n_vecs, 10, .None, .None)
+        let approx = ivf.search_topk(qv.view_of(), 10, .None, .None)
+        assert approx.len() == 10
+        let aset: Set<u32> = Set.new()
+        for pair in approx { aset.insert(pair.0) }
+        for pair in exact { if aset.contains(pair.0) { hits_tot += 1 } }
+    }
+    // Recall@10 >= 0.95 across 10 cluster-center queries.
+    assert hits_tot >= 95
+
+    // 2. Delta overlay update + tombstone test + fast single-line index.md update.
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let r = "delta_root"
+        std.sys.Fs.make_dir_all("${r}/notes")?
+        let p0 = "---\nid: note-a\ntitle: Original Title\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [bench]\n---\n\nOriginal marker oldtokxyz.\n"
+        std.sys.write_text("${r}/notes/note-a.md", p0)?
+        let _ = sync_index_unlocked(r, false)
+        let db = bsqlite.Database.open_memory_rw()?
+        let p1 = "---\nid: note-a\ntitle: Updated Title\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-26\nupdated: 2026-12-26\ntags: [bench]\n---\n\nUpdated marker newtokxyz.\n"
+        let ok = try {
+            let _ = sync_into(mut db, r, IndexOptions { rebuild: true, in_memory: true }, false)?
+            let mi = build_l2_mem_index(mut db)?
+            let _ = try { std.sys.write_text("${r}/notes/note-a.md", p1)? }
+            let fast_idx = sync_index_after_page_write_unlocked(r, "notes/note-a.md", p1)
+            assert fast_idx.ok && fast_idx.in_sync
+            let full_idx = sync_index_unlocked(r, true)
+            assert full_idx.ok && full_idx.in_sync
+
+            let sf = FileSig { rel: "notes/note-a.md", mtime_ns: 2i64, ctime_ns: 2i64, inode: 1i64, size_bytes: p1.len().to_i64() }
+            let .Some(pd) = parse_scanned_doc(r, sf) else { assert false }
+            let .Some(delta) = L2DeltaOverlay.with_patched(L2DeltaOverlay.empty(), mi, pd) else { assert false }
+            let empty_v = empty_flat_vec_index(mi.n_docs)
+            let h_new = mi.search_hybrid_with_delta(delta, empty_v, "newtokxyz", SearchOptions { top: 5, min_score: 0.0 }, [])
+            let h_old = mi.search_hybrid_with_delta(delta, empty_v, "oldtokxyz", SearchOptions { top: 5, min_score: 0.0 }, [])
+            assert h_new.len() == 1 && h_new[0].id == "note-a"
+            assert h_old.len() == 0
+            true
+        }
+        bsqlite.Database.close(move db)
+        assert ok?
+        let after_fast = std.sys.Fs.read_text("${r}/index.md")?
+        assert after_fast.contains("Updated Title")
+    }
+}
+
+test "L2MemIndex BMW pivot advance terminates with duplicate cur_doc at pivot" {
+    provide { std.sys.MemFs } {
+        let r = "bmw_pivot_root"
+        std.sys.Fs.make_dir_all("${r}/notes")?
+        for i in 0..20 {
+            let body = if i < 6 { "rare pivotalpha commonbeta sharedgamma" }
+                else if i < 14 { "commonbeta sharedgamma" }
+                else { "sharedgamma" }
+            let doc = "---\nid: d-${i}\ntitle: Doc ${i}\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [bmw]\n---\n\n${body}.\n"
+            std.sys.write_text("${r}/notes/d-${i}.md", doc)?
+        }
+        let db = bsqlite.Database.open_memory_rw()?
+        let ok = try {
+            let _ = sync_into(mut db, r, IndexOptions { rebuild: true, in_memory: true }, false)?
+            let mi = build_l2_mem_index(mut db)?
+            let q = "pivotalpha commonbeta sharedgamma"
+            let ref_h = query_candidates(mut db, q, SearchOptions { top: 3, min_score: 0.0, mode: "recall" })?
+            let got_h = mi.search(q, SearchOptions { top: 3, min_score: 0.0, mode: "recall" })
+            assert got_h.len() == ref_h.len() && got_h.len() == 3
+            assert got_h[0].id == ref_h[0].id
+            true
+        }
+        bsqlite.Database.close(move db)
+        assert ok?
+    }
+}
+
+test "Wave 6: digit-word SIMD guard, alnum phrase masks, and unit_qw/low-signal score parity" {
+    let dcases = [
+        ("cluster07", "cluster07", true),
+        ("record in cluster07 today", "cluster07", true),
+        ("domain042 record", "domain042", true),
+        ("vitamin b12 deficiency", "vitamin b12", true),
+        ("volume 12,345 units", "12345 units", true),
+        ("temp 37°C indoors", "37c indoors", true),
+        ("cluster071 is different", "cluster07", false),
+    ]
+    for c in dcases {
+        let fast = contains_word_ci_fast(c.0, c.1)
+        let ref_v = contains_word_ci(norm_text(c.0), c.1)
+        assert fast == ref_v && fast == c.2
+    }
+    provide { std.sys.MemFs } {
+        let r = "w6_root"
+        std.sys.Fs.make_dir_all("${r}/notes")?
+        for i in 0..10 {
+            let doc = "---\nid: w-${i}\ntitle: Consensus cluster0${i}\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [w6]\n---\n\nConsensus cluster0${i} and alpha protocol notes for testing.\n"
+            std.sys.write_text("${r}/notes/w-${i}.md", doc)?
+        }
+        let db = bsqlite.Database.open_memory_rw()?
+        let ok = try {
+            let _ = sync_into(mut db, r, IndexOptions { rebuild: true, in_memory: true }, false)?
+            let mi = build_l2_mem_index(mut db)?
+            assert BMW_BLOCK_SIZE == 32
+            assert mi.post_score.len() == mi.post_doc.len()
+            assert mi.post_hits.len() == mi.post_doc.len()
+            let t0 = mi.term_to_id.lookup("consensus") ?? 0u32
+            let t1 = mi.term_to_id.lookup("cluster07") ?? 0u32
+            let cs: Vec<TermCursor> = [
+                TermCursor {
+                    term_idx: t0.to_u64(), q_weight: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
+                    pos: 0, end: 1, blk_pos: 0, blk_end: 1, cur_doc: 0u32, blk_max: 1.0f32, blk_last: 0u32,
+                    max_imp: 1.0f32, c_mask: 1u64, c_idf_ub: 1.0f32, q_bit: 1u64, is_spec: true,
+                },
+                TermCursor {
+                    term_idx: t1.to_u64(), q_weight: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
+                    pos: 0, end: 1, blk_pos: 0, blk_end: 1, cur_doc: 0u32, blk_max: 1.0f32, blk_last: 0u32,
+                    max_imp: 1.0f32, c_mask: 2u64, c_idf_ub: 1.0f32, q_bit: 2u64, is_spec: true,
+                },
+            ]
+            let pspecs = compile_phrase_specs(mi, ["consensus cluster07", "consensus missing99"], cs)
+            assert pspecs.len() == 2
+            assert !pspecs[0].impossible && pspecs[0].req_mask == 3u64
+            assert pspecs[1].impossible
+            // Query mixing unit_qw=true and low-signal (0.35) token "for" / "and".
+            let q = "consensus cluster07 and alpha"
+            let ref_h = query_candidates(mut db, q, SearchOptions { top: 5, min_score: 0.0, mode: "recall" })?
+            let got_h = mi.search(q, SearchOptions { top: 5, min_score: 0.0, mode: "recall" })
+            assert got_h.len() == ref_h.len() && got_h.len() >= 1
+            assert got_h[0].id == "w-7" && ref_h[0].id == "w-7"
+            true
+        }
+        bsqlite.Database.close(move db)
+        assert ok?
+    }
+}
+
+test "BBQ 4b x 1b prefilter matches exact VPMADDWD Recall@10 >= 0.95 on 384-dim clustered vectors" {
+    let n: u64 = 2000
+    let dim: u64 = 384
+    let n_cl: u64 = 32
+    let centers: Vec<Vec<f64>> = []
+    for c in 0..n_cl {
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            let phase = (c * 17 + j * 11).to_f64() * 0.29
+            v.push(std.f64.sin(phase) + 0.4 * std.f64.cos(phase * 1.7))
+        }
+        centers.push(v)
+    }
+    let vm: Map<str, Vec<u8>> = Map.new()
+    let ids: Vec<str> = Vec.with_capacity(n)
+    let doms: Vec<u16> = Vec.filled(n, 0u16)
+    let flags: Vec<u8> = Vec.filled(n, 1u8)
+    for i in 0..n {
+        let cid = i % n_cl
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            let noise = std.f64.sin((i * 23 + j * 31).to_f64() * 0.07) * 0.15
+            v.push(centers[cid][j] + noise)
+        }
+        let id = "b${i}"
+        ids.push(id.clone())
+        vm.insert(id, quantize_l2_i8(v.view_of()))
+    }
+    let raw = build_flat_vec_index_from_map(n, ids, doms, flags, vm)
+    let bbq = build_bbq_index_min(move raw, 512)
+    assert bbq.bbq_words == 6 && bbq.bbq_pop15.len() == n
+    let hits_tot: u64 = 0
+    for q in 0..10 {
+        let cid = (q * 3) % n_cl
+        let qv = centers[cid]
+        let (qi16, qinv) = quantize_query_i16_padded(qv.view_of(), bbq.dim_padded)
+        let exact = bbq.search_topk_range(qi16.view_of(), qinv, 0, bbq.n_vecs, 10, .None, .None)
+        let approx = bbq.search_topk(qv.view_of(), 10, .None, .None)
+        assert approx.len() == 10
+        let aset: Set<u32> = Set.new()
+        for pair in approx { aset.insert(pair.0) }
+        for pair in exact { if aset.contains(pair.0) { hits_tot += 1 } }
+    }
+    assert hits_tot >= 95
+}

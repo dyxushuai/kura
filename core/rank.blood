@@ -145,7 +145,7 @@ priv fn rank_candidates_core(
     let avg_b = if avgdl > 0.0 { std.num.max(avg_b_cand * 0.5, avgdl * 0.85) } else { avg_b_cand }
     let avg_u = std.num.max(avg_b * 0.25, sum_u.to_f64() / nc)
 
-    let hits: Vec<SearchHit> = []
+    let hits: Vec<(SearchHit, u64)> = []
     let strict_cands: Vec<(f64, str)> = []
     for di in filtered_idx {
         let doc = candidates[di]
@@ -352,9 +352,7 @@ priv fn rank_candidates_core(
         let chosen_score = if !collect_strict_set && eff_mode == .Strict { strict_score } else { recall_score }
         if doc.status.len() > 0 && doc.status != "active" { reasons.push("status-w=${s_w}") }
 
-        let snip_src = if doc.body_verified.trim().len() > 0 { doc.body_verified } else { doc.body_unverified }
-        let snip = best_snippet(snip_src, if high_q.len() > 0 { high_q } else { raw_toks })
-        hits.push(SearchHit {
+        hits.push((SearchHit {
             id: doc.doc_id.clone(),
             title: doc.title.clone(),
             path: doc.path.clone(),
@@ -365,26 +363,30 @@ priv fn rank_candidates_core(
             observed_at: doc.observed_at.clone(),
             score: round3(chosen_score),
             reasons,
-            snippet: snip,
-        })
+            snippet: "",
+        }, di))
     }
 
     hits.sort_by { a, b =>
-        if a.score > b.score { Ordering.Less }
-        else if a.score < b.score { Ordering.Greater }
-        else { a.id.cmp(b.id) }
+        if a.0.score > b.0.score { Ordering.Less }
+        else if a.0.score < b.0.score { Ordering.Greater }
+        else { a.0.id.cmp(b.0.id) }
     }
+    let snip_q = if high_q.len() > 0 { high_q } else { raw_toks }
     let out: Vec<SearchHit> = []
     let limit = std.num.min(opts.top, hits.len())
     for i in 0..limit {
-        let h = hits[i]
+        let h = hits[i].0
+        let doc = candidates[hits[i].1]
+        let snip_src = if doc.body_verified.trim().len() > 0 { doc.body_verified } else { doc.body_unverified }
+        let snip = best_snippet(snip_src, snip_q)
         let rs: Vec<str> = []
         for r in h.reasons { rs.push(r.clone()) }
         out.push(SearchHit {
             id: h.id.clone(), title: h.title.clone(), path: h.path.clone(),
             domain: h.domain.clone(), kind: h.kind.clone(), status: h.status.clone(),
             confidence: h.confidence.clone(), observed_at: h.observed_at.clone(),
-            score: h.score, reasons: rs, snippet: h.snippet.clone(),
+            score: h.score, reasons: rs, snippet: snip,
         })
     }
     let strict_ids: Set<str> = Set.new()

@@ -1,0 +1,198 @@
+/// Lightweight in-memory delta overlay for sub-5ms single-doc writes without rebuilding L2MemIndex.
+namespace kura_core
+
+pub const L2_DELTA_MAX_DOCS: u64 = 32
+
+pub struct L2DeltaOverlay {
+    pub tombstones: Vec<u32>,
+    pub docs: Vec<DocRecord>,
+}
+
+pub fn L2DeltaOverlay.empty() -> L2DeltaOverlay {
+    L2DeltaOverlay { tombstones: [], docs: [] }
+}
+
+pub fn L2DeltaOverlay.is_empty(d: L2DeltaOverlay) -> bool {
+    d.tombstones.len() == 0 && d.docs.len() == 0
+}
+
+pub fn clone_doc_record(r: DocRecord) -> DocRecord {
+    DocRecord {
+        doc_id: r.doc_id.clone(), path: r.path.clone(), title: r.title.clone(),
+        kind: r.kind.clone(), domain: r.domain.clone(), status: r.status.clone(),
+        confidence: r.confidence.clone(), event_date: r.event_date.clone(),
+        observed_at: r.observed_at.clone(),
+        tags: r.tags.clone(), aliases: r.aliases.clone(), wallets: r.wallets.clone(),
+        title_toks: r.title_toks.clone(), meta_toks: r.meta_toks.clone(),
+        body_toks: r.body_toks.clone(), unverified_toks: r.unverified_toks.clone(),
+        body_verified: r.body_verified.clone(), body_unverified: r.body_unverified.clone(),
+    }
+}
+
+pub fn L2DeltaOverlay.duplicate(d: L2DeltaOverlay) -> L2DeltaOverlay {
+    let docs: Vec<DocRecord> = Vec.with_capacity(d.docs.len())
+    for r in d.docs { docs.push(clone_doc_record(r)) }
+    L2DeltaOverlay { tombstones: d.tombstones.clone(), docs }
+}
+
+pub fn parsed_doc_to_record(pd: ParsedDoc) -> DocRecord {
+    DocRecord {
+        doc_id: pd.doc_id.clone(), path: pd.rel.clone(), title: pd.title.clone(),
+        kind: pd.kind.clone(), domain: pd.domain.clone(), status: pd.status.clone(),
+        confidence: pd.confidence.clone(), event_date: pd.event_date.clone(),
+        observed_at: pd.observed_at.clone(),
+        tags: pd.tags.clone(), aliases: pd.aliases.clone(), wallets: pd.wallets.clone(),
+        title_toks: pd.t_toks.clone(), meta_toks: pd.m_toks.clone(),
+        body_toks: pd.b_toks.clone(), unverified_toks: pd.u_toks.clone(),
+        body_verified: pd.body_ver.clone(), body_unverified: pd.body_unver.clone(),
+    }
+}
+
+/// Return true when `pd` keeps the exact same `doc_id`, `path`, normalized `aliases`, and `wallets`
+/// as the indexed document in `base`, so `kura.sqlite`'s collision tables remain valid without a write.
+pub fn l2_doc_keys_unchanged(base: L2MemIndex, pd: ParsedDoc) -> bool {
+    let .Some(bi_u32) = base.doc_id_to_idx.lookup(ascii_lower(pd.doc_id)) else { return false }
+    let bi = bi_u32.to_u64()
+    if bi >= base.paths.len() || base.paths[bi] != pd.rel { return false }
+    let exp_al = base.aliases_by_doc[bi]
+    let ai: u64 = 0
+    for al in pd.aliases {
+        let an = norm_text(al)
+        if an.len() == 0 { continue }
+        if ai >= exp_al.len() || exp_al[ai] != an { return false }
+        ai += 1
+    }
+    if ai != exp_al.len() { return false }
+    let exp_w = base.wallets_by_doc[bi]
+    let wi: u64 = 0
+    for w in pd.wallets {
+        let wl = ascii_lower(w.trim())
+        if wl.len() == 0 { continue }
+        if wi >= exp_w.len() || exp_w[wi] != wl { return false }
+        wi += 1
+    }
+    wi == exp_w.len()
+}
+
+/// Apply one updated/created `ParsedDoc` on top of immutable `base` and `prev` overlay.
+/// Returns `.None` once the overlay reaches `L2_DELTA_MAX_DOCS` so caller compacts cleanly.
+pub fn L2DeltaOverlay.with_patched(prev: L2DeltaOverlay, base: L2MemIndex, pd: ParsedDoc) -> Option<L2DeltaOverlay> {
+    if prev.docs.len() >= L2_DELTA_MAX_DOCS { return .None }
+    let tombs: Vec<u32> = prev.tombstones.clone()
+    let did_low = ascii_lower(pd.doc_id)
+    if base.doc_id_to_idx.lookup(did_low) is .Some(bi) {
+        if !tombs.contains(bi) { tombs.push(bi) }
+    }
+    for i in 0..base.paths.len() {
+        if base.paths[i] == pd.rel {
+            let bi = i.to_u32()
+            if !tombs.contains(bi) { tombs.push(bi) }
+            break
+        }
+    }
+    let next_docs: Vec<DocRecord> = Vec.with_capacity(prev.docs.len() + 1)
+    for r in prev.docs {
+        if r.path == pd.rel || ascii_lower(r.doc_id) == did_low { continue }
+        next_docs.push(clone_doc_record(r))
+    }
+    next_docs.push(parsed_doc_to_record(pd))
+    .Some(L2DeltaOverlay { tombstones: tombs, docs: next_docs })
+}
+
+priv fn build_delta_df_map(base: L2MemIndex, query: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for t in tokenize(query) {
+        if base.term_to_id.lookup(t) is .Some(tid) {
+            out.insert(t.clone(), base.term_df[tid.to_u64()].to_u64())
+        }
+    }
+    for c in extract_concepts(query) {
+        for alt in c.alts {
+            if !out.contains(alt) {
+                if base.term_to_id.lookup(alt) is .Some(tid) {
+                    out.insert(alt.clone(), base.term_df[tid.to_u64()].to_u64())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn merge_delta_base_hits(
+    idx: L2MemIndex,
+    delta: L2DeltaOverlay,
+    query: str,
+    opts: SearchOptions,
+    base_hits: Vec<SearchHit>,
+    over_top: u64,
+) -> Vec<SearchHit> {
+    let tomb_ids: Set<str> = Set.new()
+    for bi in delta.tombstones {
+        let i = bi.to_u64()
+        if i < idx.doc_ids.len() { tomb_ids.insert(idx.doc_ids[i].clone()) }
+    }
+    let merged: Vec<SearchHit> = Vec.with_capacity(over_top)
+    for h in base_hits {
+        if tomb_ids.contains(h.id) { continue }
+        merged.push(h.clone())
+    }
+    if delta.docs.len() > 0 && query.trim().len() > 0 {
+        let df_map = build_delta_df_map(idx, query)
+        let n_tot = idx.n_docs + delta.docs.len()
+        let delta_hits = rank_candidates_with_avgdl(query, n_tot, idx.avgdl.to_f64(), delta.docs, df_map, opts)
+        for dh in delta_hits {
+            merged.push(dh.clone())
+        }
+    }
+    merged.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less }
+        else if a.score < b.score { Ordering.Greater }
+        else { a.id.cmp(b.id) }
+    }
+    let lim = std.num.min(opts.top, merged.len())
+    let out: Vec<SearchHit> = Vec.with_capacity(lim)
+    for i in 0..lim { out.push(merged[i].clone()) }
+    out
+}
+
+/// Hybrid search using a precomputed `vec_top` (e.g. parallel multi-core exact SIMD) with optional `L2DeltaOverlay`.
+pub fn L2MemIndex.search_hybrid_with_delta_vec_top(
+    idx: L2MemIndex,
+    delta: L2DeltaOverlay,
+    query: str,
+    opts: SearchOptions,
+    vec_top: Vec<(u32, f32)>,
+) -> Vec<SearchHit> {
+    if delta.is_empty() {
+        return idx.search_hybrid_with_vec_top(query, opts, vec_top)
+    }
+    let over_top = opts.top + delta.tombstones.len() + delta.docs.len()
+    let base_opts = SearchOptions {
+        domain: opts.domain.clone(), top: over_top, min_score: opts.min_score,
+        active_only: opts.active_only, mode: opts.mode.clone(),
+    }
+    let base_hits = idx.search_hybrid_with_vec_top(query, base_opts, vec_top)
+    merge_delta_base_hits(idx, delta, query, opts, base_hits, over_top)
+}
+
+/// Hybrid search combining immutable `L2MemIndex` + `FlatVecIndex` with optional live `L2DeltaOverlay`.
+/// Fast path when `delta` is empty delegates directly with zero overhead.
+pub fn L2MemIndex.search_hybrid_with_delta(
+    idx: L2MemIndex,
+    delta: L2DeltaOverlay,
+    vec_idx: FlatVecIndex,
+    query: str,
+    opts: SearchOptions,
+    query_vec: [f64],
+) -> Vec<SearchHit> {
+    if delta.is_empty() {
+        return idx.search_hybrid(vec_idx, query, opts, query_vec)
+    }
+    let over_top = opts.top + delta.tombstones.len() + delta.docs.len()
+    let base_opts = SearchOptions {
+        domain: opts.domain.clone(), top: over_top, min_score: opts.min_score,
+        active_only: opts.active_only, mode: opts.mode.clone(),
+    }
+    let base_hits = idx.search_hybrid(vec_idx, query, base_opts, query_vec)
+    merge_delta_base_hits(idx, delta, query, opts, base_hits, over_top)
+}

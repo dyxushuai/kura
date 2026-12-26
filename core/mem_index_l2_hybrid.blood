@@ -1,0 +1,123 @@
+/// L2MemIndex result materialization and integer-ID hybrid RRF fusion with FlatVecIndex.
+namespace kura_core
+
+priv fn make_l2_hit(idx: L2MemIndex, di: u64, score: f64, move reasons: Vec<str>, snip_q: Vec<str>) -> SearchHit {
+    let snip = if idx.bodies_in_ram {
+        let src = if idx.body_ver[di].trim().len() > 0 { idx.body_ver[di] } else { idx.body_unver[di] }
+        best_snippet(src, snip_q)
+    } else { "" }
+    SearchHit {
+        id: idx.doc_ids[di].clone(), title: idx.titles[di].clone(), path: idx.paths[di].clone(),
+        domain: idx.domains[di].clone(), kind: idx.kinds[di].clone(), status: idx.statuses[di].clone(),
+        confidence: idx.confidences[di].clone(), observed_at: idx.observed_ats[di].clone(),
+        score, reasons: move reasons, snippet: snip,
+    }
+}
+
+pub fn L2MemIndex.search(idx: L2MemIndex, query: str, opts: SearchOptions) -> Vec<SearchHit> {
+    let (scored, _, high_q) = idx.search_ranked_ids(query, opts, false)
+    let lim = std.num.min(opts.top, scored.len())
+    let snip_q = if high_q.len() > 0 { high_q } else { tokenize(query) }
+    let out: Vec<SearchHit> = Vec.with_capacity(lim)
+    for i in 0..lim {
+        let rec = scored[i].rec
+        let rs = build_reasons(idx, rec)
+        out.push(make_l2_hit(idx, rec.doc_idx.to_u64(), scored[i].score, move rs, snip_q))
+    }
+    out
+}
+
+pub fn L2MemIndex.search_hybrid_with_vec_top(
+    idx: L2MemIndex,
+    query: str,
+    opts: SearchOptions,
+    vec_top: Vec<(u32, f32)>,
+) -> Vec<SearchHit> {
+    let has_q = query.trim().len() > 0
+    if !has_q {
+        let out: Vec<SearchHit> = Vec.with_capacity(vec_top.len())
+        for pair in vec_top {
+            let di = pair.0.to_u64()
+            let rs: Vec<str> = ["vec-cos"]
+            out.push(make_l2_hit(idx, di, round3(pair.1.to_f64()), move rs, []))
+        }
+        return out
+    }
+    let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
+    let top_cand = std.num.max(opts.top * 10, 64)
+    let opts_lex = SearchOptions { domain: opts.domain.clone(), top: top_cand, min_score: opts.min_score, active_only: opts.active_only, mode: opts.mode.clone() }
+    let (lex_cands, strict_ids, high_q) = idx.search_ranked_ids(query, opts_lex, enforce_strict)
+
+    let l_rank: Map<u32, u64> = Map.new()
+    let l_rec: Map<u32, L2HeapRec> = Map.new()
+    let seen: Set<u32> = Set.new()
+    let all_docs: Vec<u32> = []
+    let l_lim = std.num.min(top_cand, lex_cands.len())
+    for i in 0..l_lim {
+        let rec = lex_cands[i].rec
+        let d = rec.doc_idx
+        l_rank.insert(d, i + 1)
+        l_rec.insert(d, rec)
+        if seen.insert(d) { all_docs.push(d) }
+    }
+    let v_rank: Map<u32, u64> = Map.new()
+    let v_cos: Map<u32, f64> = Map.new()
+    for i in 0..vec_top.len() {
+        let d = vec_top[i].0
+        v_rank.insert(d, i + 1)
+        v_cos.insert(d, vec_top[i].1.to_f64())
+        if seen.insert(d) { all_docs.push(d) }
+    }
+    let fused: Vec<(u32, f64, u64)> = []
+    for d in all_docs {
+        let lr = l_rank.get(d) ?? 0
+        let vr = v_rank.get(d) ?? 0
+        let cos = v_cos.get(d) ?? 0.0
+        if enforce_strict && !strict_ids.contains(d) && cos < 0.65 { continue }
+        let l_s = if lr > 0 { 1.0 / (60.0 + lr.to_f64()) } else { 0.0 }
+        let v_s = if vr > 0 { 1.0 / (60.0 + vr.to_f64()) } else { 0.0 }
+        let bonus = if lr > 0 && vr > 0 { 0.002 } else { 0.0 }
+        fused.push((d, round3((l_s + v_s + bonus) * 100.0), vr))
+    }
+    fused.sort_by { a, b =>
+        if a.1 > b.1 { Ordering.Less }
+        else if a.1 < b.1 { Ordering.Greater }
+        else { idx.doc_ids[a.0.to_u64()].cmp(idx.doc_ids[b.0.to_u64()]) }
+    }
+    let lim = std.num.min(opts.top, fused.len())
+    let snip_q = if high_q.len() > 0 { high_q } else { tokenize(query) }
+    let out: Vec<SearchHit> = Vec.with_capacity(lim)
+    for i in 0..lim {
+        let d = fused[i].0
+        let rs: Vec<str> = match l_rec.lookup(d) {
+            .Some(rec) => build_reasons(idx, rec),
+            .None => [],
+        }
+        if fused[i].2 > 0 { rs.push("vec-rrf") }
+        out.push(make_l2_hit(idx, d.to_u64(), fused[i].1, move rs, snip_q))
+    }
+    out
+}
+
+pub fn L2MemIndex.search_hybrid(
+    idx: L2MemIndex,
+    vec_idx: FlatVecIndex,
+    query: str,
+    opts: SearchOptions,
+    query_vec: [f64],
+) -> Vec<SearchHit> {
+    let has_q = query.trim().len() > 0
+    let has_v = query_vec.len > 0 && vec_idx.n_vecs > 0
+    if !has_v { return idx.search(query, opts) }
+    let filter_dom = opts.domain.len() > 0
+    let want_dom: u16 = 0u16
+    if filter_dom {
+        let .Some(did) = idx.domain_to_id.lookup(opts.domain) else { return [] }
+        want_dom = did
+    }
+    let dom_opt: Option<u16> = if filter_dom { .Some(want_dom) } else { .None }
+    let flag_opt: Option<u8> = if opts.active_only { .Some(1u8) } else { .None }
+    let want_k = if !has_q { opts.top } else { std.num.max(opts.top * 10, 64) }
+    let vec_top = vec_idx.search_topk(query_vec, want_k, dom_opt, flag_opt)
+    idx.search_hybrid_with_vec_top(query, opts, vec_top)
+}

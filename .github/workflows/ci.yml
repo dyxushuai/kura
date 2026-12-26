@@ -78,7 +78,7 @@ jobs:
         run: blood test
 
       - name: Build
-        run: blood build kura_cli.main -o kura
+        run: blood build kura_cli.main --release --opt 3 --lto thin -o kura
 
       - name: E2E tests
         run: python3 scripts/run_e2e.py --bin ./kura -v

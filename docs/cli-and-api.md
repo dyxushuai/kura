@@ -53,6 +53,7 @@ Global flag: `--no-telemetry` disables telemetry for that invocation.
 | `kura stats` | Summarize local JSONL telemetry. Flags: `--root DIR`, `--days N`, `--json`. |
 | `kura serve` | Start HTTP REST and Streamable HTTP MCP server. Flags: `--root DIR`, `--host ADDR`, `--port PORT`, `--token TOK`, `--allow-unauthenticated`, `--maintain-interval DUR`, `--maintain-stale-days N`, `--maintain-inbox-days N`, `--no-maintain-optimize`, `--soul-sync`, `--soul-config PATH`, `--run-on-start`, `--no-telemetry`. |
 | `kura mcp` | Start stdio MCP server, or HTTP MCP server when `--http` is set. Accepts the HTTP flags above when `--http` is passed. |
+| `kura bench-engine` | Internal stdin/stdout NDJSON benchmark driver over the compiled in-memory engine (used by `bench/bench_vs_engines.py`). |
 
 ## MCP server reference
 
@@ -102,6 +103,7 @@ All routes except `/health` and `OPTIONS /mcp` enforce bearer authentication whe
 | `POST`, `DELETE`, `GET`, `OPTIONS` | `/mcp` | Streamable HTTP MCP endpoint with localhost CORS. |
 | `GET` | `/api/pages` | List pages (`domain`, `kind`, `status`). |
 | `GET` | `/api/search` | Read-only L2 search (`q`, `domain`, `top`, `min_score`, `active_only`, `mode`). Rejects `rebuild=true` and `no_cache=true` with HTTP `400`. |
+| `POST` | `/api/search` | Read-only L2 lexical, pure-vector, or hybrid RRF search (`query`, `domain`, `top`, `min_score`, `active_only`, `mode`, `query_vec`, `query_vec_f32_b64`). Rejects invalid base64 or non-multiple-of-4 bytes with HTTP `400`. |
 | `GET` | `/api/page` | Read one page (`target`). |
 | `POST` | `/api/write` | CAS write (`path`, `content`, `expected_sha256`, `dry_run`, `sync_index`). Returns `409` on conflict. |
 | `POST` | `/api/inbox` | Drop draft (`slug`, `content`, `agent`). |

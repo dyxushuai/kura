@@ -125,15 +125,17 @@ Nine presets are built in. See [Integrations guide](docs/integrations.md) for Cl
 
 ## Verified benchmarks
 
-Measured on commit `9163a65` (2026-12-26). See [Benchmarks](bench/README.md) for full breakdowns and reproduction commands.
+Measured on 2026-12-26 (`--release --opt 3 --lto thin`, 5 interleaved rounds, 0 errors) against tuned Apache Lucene 10.1.0 (JDK 21 Panama Vector SIMD + `MMapDirectory` + `forceMerge(1)` + HNSW) and LanceDB 0.42.1 (Rust/Arrow FTS + IVF-PQ + RRF). See [Benchmarks](bench/README.md) for full tables, ranges, and reproduction commands.
 
 | Suite | Metric | `kura` result | Notes |
 | --- | --- | --- | --- |
-| BEIR SciFact (5,183 docs) | `nDCG@10` | `0.6800` lexical / `0.7039` hybrid | Lucene BM25 ref `0.665`; hybrid ref `0.688` |
-| BEIR NFCorpus (3,633 docs) | `nDCG@10` | `0.3265` lexical / `0.3517` hybrid | Lucene BM25 ref `0.325`; hybrid ref `0.350` |
+| NFCorpus (3,633 docs) | Lex / Vec / Hybrid `p50` | `0.019` / `0.046` / `0.107 ms` | `0.3271` / `0.3518` `nDCG@10`; `65.9 MB` RSS |
+| SciFact (5,183 docs) | Lex / Vec / Hybrid `p50` | `0.158` / `0.070` / `0.360 ms` | `0.6804` / `0.7039` `nDCG@10`; `c8` vec `63,391 QPS` |
+| Scale 25K (25,000 docs) | Update / Vec / Hybrid `p50` | `1.07` / `0.299` / `0.609 ms` | Vec `Recall@10` `0.9050` (vs `0.4190` Lucene, `0.2137` LanceDB); `107.7 MB` RSS |
+| BEIR SciFact / NFCorpus | Hybrid `nDCG@10` (HTTP) | `0.7041` / `0.3518` | `1.8 ms` / `1.3 ms` HTTP `p50` (vs `0.688` / `0.350` ref) |
 | MemoryAgentBench `sh_6k` / `sh_32k` | Top-1 accuracy | `0.9900` / `0.9500` | `0` stale-fact leaks (`1.0000` with `forget_save`) |
 | LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0`) | `0.9104` | `0.8667` abstention rate at default `0.5` |
-| Tier 3 (1,000 docs) | Warm HTTP / stdio MCP `p50` | `5.86 ms` / `3.97 ms` | Peak RSS `14.21 MB`; 8-process CAS 0 corruption |
+| Tier 3 (1,000 docs) | Warm HTTP / stdio MCP `p50` | `0.16` / `0.17 ms` | Peak RSS `15.15 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
 
 ## How kura compares
 

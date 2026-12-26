@@ -304,17 +304,19 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331</code></pre>
     </section>
 
     <section aria-labelledby="bench-heading">
-      <h2 id="bench-heading">Verified benchmarks (commit 9163a65)</h2>
+      <h2 id="bench-heading">Verified benchmarks (5 interleaved rounds, 0 errors)</h2>
       <table>
         <thead>
           <tr><th>Suite</th><th>Metric</th><th>kura result</th><th>Reference or note</th></tr>
         </thead>
         <tbody>
-          <tr><td>BEIR SciFact (5,183 docs)</td><td>nDCG@10</td><td>0.6800 lexical / 0.7039 hybrid</td><td>Lucene BM25 0.665; hybrid ref 0.688</td></tr>
-          <tr><td>BEIR NFCorpus (3,633 docs)</td><td>nDCG@10</td><td>0.3265 lexical / 0.3517 hybrid</td><td>Lucene BM25 0.325; hybrid ref 0.350</td></tr>
+          <tr><td>NFCorpus (3,633 docs)</td><td>Lex / Vec / Hybrid p50</td><td>0.019 / 0.046 / 0.107 ms</td><td>0.3271 / 0.3518 nDCG@10; 65.9 MB RSS</td></tr>
+          <tr><td>SciFact (5,183 docs)</td><td>Lex / Vec / Hybrid p50</td><td>0.158 / 0.070 / 0.360 ms</td><td>0.6804 / 0.7039 nDCG@10; c8 vec 63,391 QPS</td></tr>
+          <tr><td>Scale 25K (25,000 docs)</td><td>Update / Vec / Hybrid p50</td><td>1.07 / 0.299 / 0.609 ms</td><td>Vec R@10 0.9050 vs 0.4190 Lucene / 0.2137 LanceDB</td></tr>
+          <tr><td>BEIR SciFact / NFCorpus</td><td>Hybrid nDCG@10 (HTTP)</td><td>0.7041 / 0.3518</td><td>1.8 ms / 1.3 ms HTTP p50 (0.688 / 0.350 ref)</td></tr>
           <tr><td>MemoryAgentBench sh_6k / sh_32k</td><td>Top-1 accuracy</td><td>0.9900 / 0.9500</td><td>0 stale leaks; forget_save 1.0000</td></tr>
           <tr><td>LongMemEval-S (500 instances)</td><td>Recall@5 (min_score=0.0)</td><td>0.9104</td><td>0.8667 abstention rate at default 0.5</td></tr>
-          <tr><td>Tier 3 (1,000 docs)</td><td>Serve / stdio MCP p50</td><td>5.86 ms / 3.97 ms</td><td>14.21 MB peak RSS; 8-process CAS passed</td></tr>
+          <tr><td>Tier 3 (1,000 docs)</td><td>Serve / stdio MCP p50</td><td>0.16 / 0.17 ms</td><td>15.15 MB peak RSS; 12/12 CI gates passed</td></tr>
         </tbody>
       </table>
     </section>

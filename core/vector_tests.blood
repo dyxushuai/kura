@@ -290,11 +290,12 @@ test "KuraSessionCache caches vectors, invalidates cleanly, and single-scan sync
         assert (write_page_cas(root, WriteRequest { path: "systems/beta-node.md", content: p_b, sync_index: false })) is .Ok
         let r3 = cache.search_wiki("Beta", SearchOptions { top: 5 }, IndexOptions {})
         assert r3.index.total == 2 && r3.index.indexed == 1 && r3.index.skipped == 1
+        let _ = cache.search_memory("Alpha", MemorySearchOptions { top: 5 })
 
         cache.ensure_l2_vecs()
         cache.ensure_l1_vecs()
-        assert cache.l2_vec_valid && cache.l2_vecs.len() == 0
-        assert cache.l1_vec_valid && cache.l1_vecs.len() == 0
+        assert cache.l2_vec_valid && cache.l2_vec_idx.n_vecs == 0
+        assert cache.l1_vec_valid && cache.l1_vec_idx.n_vecs == 0
 
         let .Some(afm) = parse_frontmatter(p_a).fm else { assert false; return }
         let (abv, abu) = split_verified_body(strip_md_link_targets_keep_label(strip_fenced_code(afm.body)))
@@ -308,15 +309,15 @@ test "KuraSessionCache caches vectors, invalidates cleanly, and single-scan sync
 
         cache.ensure_l2_vecs()
         cache.ensure_l1_vecs()
-        assert cache.l2_vecs.len() == 1 && cache.l2_vecs.contains("alpha-node")
-        assert cache.l1_vecs.len() == 1 && cache.l1_vecs.contains(m1)
+        assert cache.l2_vec_idx.n_vecs == 1
+        assert cache.l1_vec_idx.n_vecs == 1
 
         // Warm cache hit must NOT reload from SQLite.
-        cache.l2_vecs.insert("__sentinel", [1u8])
-        cache.l1_vecs.insert("__sentinel", [1u8])
+        cache.l2_vec_idx.inv_norms.push(0.5f32)
+        cache.l1_vec_idx.inv_norms.push(0.5f32)
         cache.ensure_l2_vecs()
         cache.ensure_l1_vecs()
-        assert cache.l2_vecs.contains("__sentinel") && cache.l1_vecs.contains("__sentinel")
+        assert cache.l2_vec_idx.inv_norms.len() == 2 && cache.l1_vec_idx.inv_norms.len() == 2
 
         // Invalidation forces reload on next ensure.
         cache.invalidate_wiki()
@@ -324,8 +325,8 @@ test "KuraSessionCache caches vectors, invalidates cleanly, and single-scan sync
         assert !cache.l2_vec_valid && !cache.l1_vec_valid
         cache.ensure_l2_vecs()
         cache.ensure_l1_vecs()
-        assert !cache.l2_vecs.contains("__sentinel") && cache.l2_vecs.len() == 1
-        assert !cache.l1_vecs.contains("__sentinel") && cache.l1_vecs.len() == 1
+        assert cache.l2_vec_idx.inv_norms.len() == 1 && cache.l2_vec_idx.n_vecs == 1
+        assert cache.l1_vec_idx.inv_norms.len() == 1 && cache.l1_vec_idx.n_vecs == 1
 
         // Removing the vector DB clears cached maps.
         let vdb = join_rel(join_rel(root, ".cache"), "kura-vectors.sqlite")
@@ -334,8 +335,8 @@ test "KuraSessionCache caches vectors, invalidates cleanly, and single-scan sync
         let _ = try std.sys.Fs.remove("${vdb}-shm")
         cache.ensure_l2_vecs()
         cache.ensure_l1_vecs()
-        assert cache.l2_vec_valid && cache.l2_vecs.len() == 0 && !cache.l2_vec_db_sig.exists
-        assert cache.l1_vec_valid && cache.l1_vecs.len() == 0 && !cache.l1_vec_db_sig.exists
+        assert cache.l2_vec_valid && cache.l2_vec_idx.n_vecs == 0 && !cache.l2_vec_db_sig.exists
+        assert cache.l1_vec_valid && cache.l1_vec_idx.n_vecs == 0 && !cache.l1_vec_db_sig.exists
     }
 }
 

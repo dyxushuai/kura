@@ -1,0 +1,297 @@
+/// Direct in-process engine benchmark server matching LuceneBenchServer.java's stdin/stdout NDJSON protocol.
+namespace kura_cli
+
+priv struct SharedBenchCtx {
+    mem_idx: kura_core.L2MemIndex,
+    vec_idx: kura_core.FlatVecIndex,
+    qtexts: Vec<str>,
+    qvecs: Vec<Vec<f64>>,
+}
+
+priv struct BenchState {
+    root: str,
+    shared: std.sync.Shared<SharedBenchCtx>,
+    delta: kura_core.L2DeltaOverlay,
+}
+
+priv fn read_proc_kb(key: str) -> u64 needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text("/proc/self/status")? } catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+    }
+    for ln in txt.lines() {
+        if ln.starts_with(key) {
+            for part in ln[key.len()..ln.len()].trim().split(" ") {
+                let t = part.trim()
+                if t.len() == 0 { continue }
+                let v: Option<u64> = try { std.num.parse_u64(t)? }
+                return v ?? 0
+            }
+        }
+    }
+    0
+}
+
+priv fn unesc_tsv(s: str) -> str {
+    s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+}
+
+priv fn load_bench_queries(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    for ln in txt.lines() {
+        if ln.len() == 0 { continue }
+        let parts = ln.split("\t")
+        if parts.len() >= 2 { out.push(unesc_tsv(parts[1])) }
+    }
+    out
+}
+
+priv fn load_f32_matrix(path: str) -> Vec<Vec<f64>> needs { std.sys.Fs } {
+    let out: Vec<Vec<f64>> = []
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return out }
+    if raw.len() < 8 { return out }
+    let rs = raw.view_of()
+    let rows = std.bytes.load_u32_le(rs, 0).to_u64()
+    let cols = std.bytes.load_u32_le(rs, 4).to_u64()
+    if raw.len() < 8 + rows * cols * 4 { return out }
+    let off: u64 = 8
+    for _r in 0..rows {
+        let row: Vec<f64> = Vec.with_capacity(cols)
+        for _c in 0..cols {
+            row.push(std.f32.from_bits(std.bytes.load_u32_le(rs, off)).to_f64())
+            off += 4
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn bench_pct(sorted: Vec<f64>, p: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let idx = (p / 100.0) * (sorted.len() - 1).to_f64()
+    let lo = idx.to_u64()
+    let hi = std.num.min(sorted.len() - 1, lo + 1)
+    let w = idx - lo.to_f64()
+    sorted[lo] * (1.0 - w) + sorted[hi] * w
+}
+
+priv fn run_one_bench_query(
+    idx: kura_core.L2MemIndex,
+    delta: kura_core.L2DeltaOverlay,
+    vidx: kura_core.FlatVecIndex,
+    mode: str,
+    qtxt: str,
+    qvec: [f64],
+    top: u64,
+) -> Vec<str> {
+    let opts = kura_core.SearchOptions { domain: "", top, min_score: 0.0, active_only: false, mode: "recall" }
+    let hits = if mode == "lex" {
+        idx.search_hybrid_with_delta(delta, vidx, qtxt, opts, [])
+    } else if mode == "vec" {
+        idx.search_hybrid_with_delta(delta, vidx, "", opts, qvec)
+    } else {
+        idx.search_hybrid_with_delta(delta, vidx, qtxt, opts, qvec)
+    }
+    let ids: Vec<str> = Vec.with_capacity(hits.len())
+    for h in hits { ids.push(h.id.clone()) }
+    ids
+}
+
+priv fn json_ids_arr(ids: Vec<str>) -> str {
+    std.json.encode(ids)
+}
+
+priv fn handle_bench_open(parts: Vec<str>) -> Result<BenchState, str> needs { std.sys.Fs } {
+    if parts.len() < 4 { return .Err("open requires wiki_root, queries_tsv, query_vecs_bin") }
+    let root = parts[1].clone()
+    let db_path = kura_core.join_rel(root, ".cache/kura.sqlite")
+    let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { return .Err("failed to open kura.sqlite") }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let mi_res = try { kura_core.build_l2_mem_index(mut db)? }
+    bsqlite.Database.close(move db)
+    let .Ok(mem_idx) = mi_res else { return .Err("failed to build L2MemIndex") }
+    let vdb = kura_core.join_rel(kura_core.join_rel(root, ".cache"), "kura-vectors.sqlite")
+    let vec_idx = if kura_core.fs_exists(vdb) {
+        mem_idx.build_vec_index(kura_core.load_vectors_for_kind(root, "doc"))
+    } else { kura_core.empty_flat_vec_index(mem_idx.n_docs) }
+    let qtexts = load_bench_queries(parts[2])
+    let qvecs = load_f32_matrix(parts[3])
+    let shared = std.sync.Shared.new(SharedBenchCtx { mem_idx: move mem_idx, vec_idx: move vec_idx, qtexts, qvecs })
+    .Ok(BenchState { root, shared: move shared, delta: kura_core.L2DeltaOverlay.empty() })
+}
+
+priv fn handle_bench_run(st: BenchState, mode: str, top: u64, warmup: u64, repeat: u64, keep_hits: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let n = std.sync.Shared.with<SharedBenchCtx, u64>(st.shared, { ctx => ctx.qtexts.len() })
+    if n == 0 { let _ = write_stdout("{\"ok\":false,\"error\":\"no queries loaded\"}\n"); return }
+    let (lats, hits_all, wall_ms) = std.sync.Shared.with<SharedBenchCtx, (Vec<f64>, Vec<Vec<str>>, f64)>(st.shared, { ctx =>
+        let empty_v: Vec<f64> = []
+        for i in 0..warmup {
+            let qi = i % n
+            let qv = if qi < ctx.qvecs.len() { ctx.qvecs[qi].view_of() } else { empty_v.view_of() }
+            let _ = run_one_bench_query(ctx.mem_idx, st.delta, ctx.vec_idx, mode, ctx.qtexts[qi], qv, top)
+        }
+        let lats_v: Vec<f64> = Vec.with_capacity(n * repeat)
+        let hits_v: Vec<Vec<str>> = if keep_hits { Vec.with_capacity(n) } else { [] }
+        let tw0 = std.perf.now_ns()
+        for r in 0..repeat {
+            for i in 0..n {
+                let qv = if i < ctx.qvecs.len() { ctx.qvecs[i].view_of() } else { empty_v.view_of() }
+                let t0 = std.perf.now_ns()
+                let ids = run_one_bench_query(ctx.mem_idx, st.delta, ctx.vec_idx, mode, ctx.qtexts[i], qv, top)
+                lats_v.push((std.perf.now_ns() - t0).to_f64() / 1_000_000.0)
+                if keep_hits && r == 0 { hits_v.push(ids) }
+            }
+        }
+        (lats_v, hits_v, (std.perf.now_ns() - tw0).to_f64() / 1_000_000.0)
+    })
+    lats.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let qps = lats.len().to_f64() / std.num.max(0.000001, wall_ms / 1000.0)
+    let p50 = bench_pct(lats, 50.0)
+    let p95 = bench_pct(lats, 95.0)
+    let p99 = bench_pct(lats, 99.0)
+    let hits_j = if keep_hits { std.json.encode(hits_all) } else { "[]" }
+    let rss = read_proc_kb("VmRSS:")
+    let hwm = read_proc_kb("VmHWM:")
+    let _ = write_stdout("{\"ok\":true,\"mode\":\"${mode}\",\"n\":${lats.len()},\"wall_ms\":${wall_ms},\"qps\":${qps},\"p50_ms\":${p50},\"p95_ms\":${p95},\"p99_ms\":${p99},\"rss_kb\":${rss},\"hwm_kb\":${hwm},\"hits\":${hits_j}}\n")
+}
+
+priv fn handle_bench_concurrent(st: BenchState, mode: str, top: u64, workers: u64, total_q: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let n = std.sync.Shared.with<SharedBenchCtx, u64>(st.shared, { ctx => ctx.qtexts.len() })
+    let per = std.num.max(1, total_q / std.num.max(1, workers))
+    let mode_s = mode.clone()
+    let delta_s = std.sync.Shared.new(st.delta.duplicate())
+    let tw0 = std.perf.now_ns()
+    let counts = std.tasks.run_workers<u64>(workers, { wi =>
+        let sc = std.sync.Shared.share(st.shared)
+        let sd = std.sync.Shared.share(delta_s)
+        defer { std.sync.Shared.release(move sc); std.sync.Shared.release(move sd) }
+        std.sync.Shared.with<SharedBenchCtx, u64>(sc, { ctx =>
+            std.sync.Shared.with<kura_core.L2DeltaOverlay, u64>(sd, { dlt =>
+                let empty_v: Vec<f64> = []
+                for i in 0..per {
+                    let qi = (wi * 31 + i) % n
+                    let qv = if qi < ctx.qvecs.len() { ctx.qvecs[qi].view_of() } else { empty_v.view_of() }
+                    let _ = run_one_bench_query(ctx.mem_idx, dlt, ctx.vec_idx, mode_s, ctx.qtexts[qi], qv, top)
+                }
+                per
+            })
+        })
+    })
+    let wall_ms = (std.perf.now_ns() - tw0).to_f64() / 1_000_000.0
+    std.sync.Shared.release(move delta_s)
+    let done: u64 = 0
+    for c in counts { done += c }
+    let qps = done.to_f64() / std.num.max(0.000001, wall_ms / 1000.0)
+    let rss = read_proc_kb("VmRSS:")
+    let hwm = read_proc_kb("VmHWM:")
+    let _ = write_stdout("{\"ok\":true,\"mode\":\"${mode}\",\"workers\":${workers},\"queries\":${done},\"wall_ms\":${wall_ms},\"qps\":${qps},\"rss_kb\":${rss},\"hwm_kb\":${hwm}}\n")
+}
+
+priv fn handle_bench_update(mut st: BenchState, doc_id: str, title: str, body: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let pg = kura_core.read_page(st.root, doc_id)
+    if !pg.ok { let _ = write_stdout("{\"ok\":false,\"error\":\"doc not found\"}\n"); return }
+    let md = "---\nid: ${doc_id}\ntitle: ${title}\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-26\ntags: [bench]\n---\n\n${body}\n"
+    let t0 = std.perf.now_ns()
+    let req = kura_core.WriteRequest { path: pg.path, content: md, expected_sha256: pg.sha256, dry_run: false, sync_index: true }
+    let out = std.sync.Shared.with<SharedBenchCtx, kura_core.WriteOutcome>(st.shared, { ctx =>
+        kura_core.write_page_cas_with_l2(st.root, req, ctx.mem_idx, st.delta)
+    })
+    if out is .Ok { path, .. } {
+        let fast_patched = if kura_core.parse_single_doc_from_disk(st.root, path) is .Some((pd, _)) {
+            let prev_d = st.delta.duplicate()
+            let next_d = std.sync.Shared.with<SharedBenchCtx, Option<kura_core.L2DeltaOverlay>>(st.shared, { ctx =>
+                if !kura_core.l2_doc_keys_unchanged(ctx.mem_idx, pd) { return .None }
+                kura_core.L2DeltaOverlay.with_patched(prev_d, ctx.mem_idx, pd)
+            })
+            if next_d is .Some(nd) { st.delta = nd; true } else { false }
+        } else { false }
+        if !fast_patched {
+            if kura_core.sync_single_doc_to_db(st.root, path) is .Ok(.Some((pd, _))) {
+                let prev_d = st.delta.duplicate()
+                let next_d = std.sync.Shared.with<SharedBenchCtx, Option<kura_core.L2DeltaOverlay>>(st.shared, { ctx =>
+                    kura_core.L2DeltaOverlay.with_patched(prev_d, ctx.mem_idx, pd)
+                })
+                if next_d is .Some(nd) { st.delta = nd }
+            }
+        }
+    }
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let rss = read_proc_kb("VmRSS:")
+    let hwm = read_proc_kb("VmHWM:")
+    let _ = write_stdout("{\"ok\":true,\"update_ms\":${ms},\"rss_kb\":${rss},\"hwm_kb\":${hwm}}\n")
+}
+
+pub fn cmd_bench_engine(_args: Vec<str>, _root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let st_opt: Option<BenchState> = .None
+    defer {
+        match move st_opt {
+            .Some(s) => { let BenchState { root: _, shared, delta: _ } = move s; std.sync.Shared.release(move shared) },
+            .None => (),
+        }
+    }
+    let reader = std.io.StdinLineReader.new(.{})
+    while true {
+        let ln_res = try { reader.next_line()? } catch {
+            std.sys.IoError { .. } => break,
+            std.Malformed { .. } => break,
+            std.io.TooLong { .. } => break,
+        }
+        let .Some(raw_ln) = ln_res else { break }
+        let line = raw_ln.trim_end()
+        if line.len() == 0 { continue }
+        let parts = line.split("\t")
+        let cmd = parts[0]
+        if cmd == "quit" { break }
+        if cmd == "open" {
+            match handle_bench_open(parts) {
+                .Ok(ns) => {
+                    let (nd, nv) = std.sync.Shared.with<SharedBenchCtx, (u64, u64)>(ns.shared, { ctx => (ctx.mem_idx.n_docs, ctx.vec_idx.n_vecs) })
+                    let rss = read_proc_kb("VmRSS:")
+                    let hwm = read_proc_kb("VmHWM:")
+                    let old = std.mem.replace(mut st_opt, .Some(move ns))
+                    match move old {
+                        .Some(os) => { let BenchState { root: _, shared, delta: _ } = move os; std.sync.Shared.release(move shared) },
+                        .None => (),
+                    }
+                    let _ = write_stdout("{\"ok\":true,\"docs\":${nd},\"vecs\":${nv},\"rss_kb\":${rss},\"hwm_kb\":${hwm}}\n")
+                },
+                .Err(msg) => { let _ = write_stdout("{\"ok\":false,\"error\":\"${msg}\"}\n") },
+            }
+            continue
+        }
+        let ref_st = match std.mem.replace(mut st_opt, .None) {
+            .Some(s) => move s,
+            .None => { let _ = write_stdout("{\"ok\":false,\"error\":\"not opened\"}\n"); continue },
+        }
+        if cmd == "bench" && parts.len() >= 6 {
+            let top_o: Option<u64> = try { std.num.parse_u64(parts[2])? }
+            let warm_o: Option<u64> = try { std.num.parse_u64(parts[3])? }
+            let rep_o: Option<u64> = try { std.num.parse_u64(parts[4])? }
+            handle_bench_run(ref_st, parts[1], top_o ?? 10, warm_o ?? 30, rep_o ?? 1, parts[5] == "true")
+        } else if cmd == "concurrent" && parts.len() >= 5 {
+            let top_o: Option<u64> = try { std.num.parse_u64(parts[2])? }
+            let wk_o: Option<u64> = try { std.num.parse_u64(parts[3])? }
+            let tot_o: Option<u64> = try { std.num.parse_u64(parts[4])? }
+            handle_bench_concurrent(ref_st, parts[1], top_o ?? 10, wk_o ?? 8, tot_o ?? 512)
+        } else if cmd == "update" && parts.len() >= 4 {
+            handle_bench_update(mut ref_st, parts[1], unesc_tsv(parts[2]), unesc_tsv(parts[3]))
+        } else if cmd == "stats" {
+            let nd = std.sync.Shared.with<SharedBenchCtx, u64>(ref_st.shared, { ctx => ctx.mem_idx.n_docs })
+            let rss = read_proc_kb("VmRSS:")
+            let hwm = read_proc_kb("VmHWM:")
+            let _ = write_stdout("{\"ok\":true,\"rss_kb\":${rss},\"hwm_kb\":${hwm},\"num_docs\":${nd}}\n")
+        } else {
+            let _ = write_stdout("{\"ok\":false,\"error\":\"unknown command\"}\n")
+        }
+        let put_old = std.mem.replace(mut st_opt, .Some(move ref_st))
+        match move put_old {
+            .Some(os) => { let BenchState { root: _, shared, delta: _ } = move os; std.sync.Shared.release(move shared) },
+            .None => (),
+        }
+    }
+    0u8
+}

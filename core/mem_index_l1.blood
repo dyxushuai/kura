@@ -1,0 +1,487 @@
+/// Compiled immutable in-memory CSR inverted index and hybrid RRF search for L1 memories.
+namespace kura_core
+
+pub struct L1MemIndex {
+    pub n_docs: u64,
+    pub avgdl: f32,
+    pub mem_ids: Vec<str>,
+    pub paths: Vec<str>,
+    pub scopes: Vec<str>,
+    pub kinds: Vec<str>,
+    pub states: Vec<str>,
+    pub observed_ats: Vec<str>,
+    pub updateds: Vec<str>,
+    pub whys: Vec<str>,
+    pub wiki_targets: Vec<str>,
+    pub text_bodies: Vec<str>,
+    pub obs_days: Vec<i64>,
+    pub has_cjk: Vec<u8>,
+    pub norm_dl: Vec<f32>,
+    pub state_w: Vec<f32>,
+    pub kind_boost: Vec<f32>,
+    pub state_flag: Vec<u8>,
+    pub scope_counts_active: Map<str, u32>,
+    pub scope_counts_ac: Map<str, u32>,
+    pub scope_counts_aa: Map<str, u32>,
+    pub scope_counts_all: Map<str, u32>,
+
+    pub term_to_id: Map<str, u32>,
+    pub term_df: Vec<u32>,
+    pub term_post_start: Vec<u32>,
+    pub term_post_len: Vec<u32>,
+    pub post_doc: Vec<u32>,
+    pub post_tf_packed: Vec<u32>,
+}
+
+priv fn add_l1_packed_tf(mut tfs: Map<u32, u32>, mut order: Vec<u32>, tid: u32, shift: u32) {
+    let cur = tfs.get(tid) ?? 0u32
+    if cur == 0u32 { order.push(tid) }
+    let field = (cur >> shift) & 0xffu32
+    if field < 255u32 {
+        let next = (cur & (0xffffffffu32 ^ (0xffu32 << shift))) | ((field + 1u32) << shift)
+        tfs.insert(tid, next)
+    }
+}
+
+priv fn bump_scope_count(mut m: Map<str, u32>, sc: str) {
+    let prev = m.get(sc) ?? 0u32
+    m.insert(sc.clone(), prev + 1u32)
+}
+
+priv fn l1_has_cjk(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i + 2 < b.len {
+        let b0 = b[i]
+        if b0 >= 0xe4u8 && b0 <= 0xe9u8 && (b[i + 1] & 0xc0u8) == 0x80u8 && (b[i + 2] & 0xc0u8) == 0x80u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT mem_id, path, scope, kind, state, observed_at, updated, why, wiki_target, text_body, tags_toks, why_toks, text_toks, tok_count FROM memories ORDER BY id")?
+    let n_docs = rows.len()
+
+    let mem_ids: Vec<str> = Vec.with_capacity(n_docs)
+    let paths: Vec<str> = Vec.with_capacity(n_docs)
+    let scopes: Vec<str> = Vec.with_capacity(n_docs)
+    let kinds: Vec<str> = Vec.with_capacity(n_docs)
+    let states: Vec<str> = Vec.with_capacity(n_docs)
+    let observed_ats: Vec<str> = Vec.with_capacity(n_docs)
+    let updateds: Vec<str> = Vec.with_capacity(n_docs)
+    let whys: Vec<str> = Vec.with_capacity(n_docs)
+    let wiki_targets: Vec<str> = Vec.with_capacity(n_docs)
+    let text_bodies: Vec<str> = Vec.with_capacity(n_docs)
+    let obs_days: Vec<i64> = Vec.with_capacity(n_docs)
+    let has_cjk: Vec<u8> = Vec.with_capacity(n_docs)
+    let tok_counts: Vec<i64> = Vec.with_capacity(n_docs)
+    let state_w: Vec<f32> = Vec.with_capacity(n_docs)
+    let kind_boost: Vec<f32> = Vec.with_capacity(n_docs)
+    let state_flag: Vec<u8> = Vec.with_capacity(n_docs)
+
+    let sc_active: Map<str, u32> = Map.new()
+    let sc_ac: Map<str, u32> = Map.new()
+    let sc_aa: Map<str, u32> = Map.new()
+    let sc_all: Map<str, u32> = Map.new()
+
+    let term_to_id: Map<str, u32> = Map.new()
+    let term_docs: Vec<Vec<u32>> = []
+    let term_tfs: Vec<Vec<u32>> = []
+    let doc_tfs: Map<u32, u32> = Map.new()
+    let doc_terms: Vec<u32> = []
+    let sum_toks: u64 = 0
+
+    for di in 0..n_docs {
+        let r = rows.rows[di]
+        let d_u32 = di.to_u32()
+        let mid = cell_str(r, 0)
+        let path = cell_str(r, 1)
+        let sc = cell_str(r, 2)
+        let kd = cell_str(r, 3)
+        let st = cell_str(r, 4)
+        let obs = cell_str(r, 5)
+        let upd = cell_str(r, 6)
+        let why = cell_str(r, 7)
+        let wt = cell_str(r, 8)
+        let txt = cell_str(r, 9)
+        let t_tags = cell_str(r, 10)
+        let t_why = cell_str(r, 11)
+        let t_txt = cell_str(r, 12)
+        let tc = cell_i64(r, 13)
+
+        bump_scope_count(mut sc_all, sc)
+        if st == "active" {
+            bump_scope_count(mut sc_active, sc)
+            bump_scope_count(mut sc_ac, sc)
+            bump_scope_count(mut sc_aa, sc)
+        } else if st == "candidate" {
+            bump_scope_count(mut sc_ac, sc)
+        } else if st == "archived" || st == "superseded" {
+            bump_scope_count(mut sc_aa, sc)
+        }
+
+        mem_ids.push(mid); paths.push(path); scopes.push(sc); kinds.push(kd.clone()); states.push(st.clone())
+        observed_ats.push(obs.clone()); updateds.push(upd); whys.push(why.clone()); wiki_targets.push(wt); text_bodies.push(txt.clone())
+        obs_days.push(match validate_iso_date(obs) { .Some(od) => od.to_epoch_days(), .None => -1i64 })
+        has_cjk.push(if l1_has_cjk(txt) || l1_has_cjk(why) { 1u8 } else { 0u8 })
+        tok_counts.push(tc)
+        if tc > 0i64 { sum_toks += tc.to_u64() }
+        let sw: f64 = if st == "active" { 1.0 } else if st == "candidate" { 0.75 } else { 0.4 }
+        state_w.push(sw.to_f32())
+        kind_boost.push(mem_kind_boost(kd).to_f32())
+        state_flag.push(if st == "active" { 1u8 } else { 0u8 })
+
+        doc_tfs = Map.new()
+        doc_terms.clear()
+        for tok in t_tags.split(" ") {
+            if tok.len() == 0 { continue }
+            let tid = match term_to_id.lookup(tok) { .Some(id) => id, .None => { let id = term_to_id.len().to_u32(); term_to_id.insert(tok.clone(), id); term_docs.push([]); term_tfs.push([]); id } }
+            add_l1_packed_tf(mut doc_tfs, mut doc_terms, tid, 16u32)
+        }
+        for tok in t_why.split(" ") {
+            if tok.len() == 0 { continue }
+            let tid = match term_to_id.lookup(tok) { .Some(id) => id, .None => { let id = term_to_id.len().to_u32(); term_to_id.insert(tok.clone(), id); term_docs.push([]); term_tfs.push([]); id } }
+            add_l1_packed_tf(mut doc_tfs, mut doc_terms, tid, 8u32)
+        }
+        for tok in t_txt.split(" ") {
+            if tok.len() == 0 { continue }
+            let tid = match term_to_id.lookup(tok) { .Some(id) => id, .None => { let id = term_to_id.len().to_u32(); term_to_id.insert(tok.clone(), id); term_docs.push([]); term_tfs.push([]); id } }
+            add_l1_packed_tf(mut doc_tfs, mut doc_terms, tid, 0u32)
+        }
+        for tid in doc_terms {
+            let ti = tid.to_u64()
+            term_docs[ti].push(d_u32)
+            term_tfs[ti].push(doc_tfs.get(tid) ?? 0u32)
+        }
+    }
+
+    let avgdl: f32 = if n_docs > 0 && sum_toks > 0 { (sum_toks.to_f64() / n_docs.to_f64()).to_f32() } else { 1.0f32 }
+    let norm_dl: Vec<f32> = Vec.with_capacity(n_docs)
+    for d in 0..n_docs {
+        norm_dl.push(1.0f32 - 0.75f32 + 0.75f32 * (tok_counts[d].to_f32() / avgdl))
+    }
+
+    let n_terms = term_docs.len()
+    let term_df: Vec<u32> = Vec.with_capacity(n_terms)
+    let term_post_start: Vec<u32> = Vec.with_capacity(n_terms)
+    let term_post_len: Vec<u32> = Vec.with_capacity(n_terms)
+    let tot_p: u64 = 0
+    for ti in 0..n_terms { tot_p += term_docs[ti].len() }
+    let post_doc: Vec<u32> = Vec.with_capacity(tot_p)
+    let post_tf_packed: Vec<u32> = Vec.with_capacity(tot_p)
+    for ti in 0..n_terms {
+        let dl = term_docs[ti]
+        let tfl = term_tfs[ti]
+        term_post_start.push(post_doc.len().to_u32())
+        term_post_len.push(dl.len().to_u32())
+        term_df.push(dl.len().to_u32())
+        for j in 0..dl.len() {
+            post_doc.push(dl[j])
+            post_tf_packed.push(tfl[j])
+        }
+    }
+
+    L1MemIndex {
+        n_docs, avgdl, mem_ids, paths, scopes, kinds, states, observed_ats, updateds,
+        whys, wiki_targets, text_bodies, obs_days, has_cjk, norm_dl, state_w, kind_boost,
+        state_flag, scope_counts_active: sc_active, scope_counts_ac: sc_ac,
+        scope_counts_aa: sc_aa, scope_counts_all: sc_all,
+        term_to_id, term_df, term_post_start, term_post_len, post_doc, post_tf_packed,
+    }
+}
+
+pub fn L1MemIndex.build_vec_index(idx: L1MemIndex, vec_map: Map<str, Vec<u8>>) -> FlatVecIndex {
+    let empty_dom: Vec<u16> = Vec.filled(idx.n_docs, 0u16)
+    build_flat_vec_index_from_map(idx.n_docs, idx.mem_ids, empty_dom, idx.state_flag, vec_map)
+}
+
+pub fn L1MemIndex.scope_warnings(idx: L1MemIndex, opts: MemorySearchOptions) -> Vec<str> {
+    if opts.all_scopes || opts.project.trim().len() == 0 { return [] }
+    let .Ok(pk) = normalize_project_key(opts.project) else { return [] }
+    let sc = "project:${pk}"
+    let cnt = if opts.include_candidates && opts.include_archived {
+        idx.scope_counts_all.get(sc) ?? 0u32
+    } else if opts.include_candidates {
+        idx.scope_counts_ac.get(sc) ?? 0u32
+    } else if opts.include_archived {
+        idx.scope_counts_aa.get(sc) ?? 0u32
+    } else {
+        idx.scope_counts_active.get(sc) ?? 0u32
+    }
+    if cnt == 0u32 {
+        ["no memories in scope '${sc}' (returned global matches only; verify host/owner/repo from git remote or omit project)"]
+    } else { [] }
+}
+
+priv fn l1_digits_only(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 2 { return false }
+    for c in b { if c < 48u8 || c > 57u8 { return false } }
+    true
+}
+
+priv fn make_l1_hit(idx: L1MemIndex, di: u64, score: f64) -> MemorySearchHit {
+    MemorySearchHit {
+        id: idx.mem_ids[di].clone(), path: idx.paths[di].clone(), scope: idx.scopes[di].clone(),
+        kind: idx.kinds[di].clone(), state: idx.states[di].clone(), observed_at: idx.observed_ats[di].clone(),
+        updated: idx.updateds[di].clone(), wiki_target: idx.wiki_targets[di].clone(),
+        score, text: idx.text_bodies[di].clone(), why: idx.whys[di].clone(),
+    }
+}
+
+pub fn L1MemIndex.search_ranked_ids(
+    idx: L1MemIndex,
+    query: str,
+    opts: MemorySearchOptions,
+    as_of_days: i64,
+    collect_strict: bool,
+) -> (Vec<(u32, f64)>, Set<u32>) {
+    let empty_s: Set<u32> = Set.new()
+    if query.trim().len() == 0 || idx.n_docs == 0 { return ([], empty_s) }
+    let norm_proj = ""
+    if opts.project.trim().len() > 0 {
+        let .Ok(pk) = normalize_project_key(opts.project) else { return ([], empty_s) }
+        norm_proj = pk
+    }
+    let q_norm = norm_text(query.trim())
+    let raw_toks = tokenize(query)
+    if raw_toks.len() == 0 { return ([], empty_s) }
+    let seen_q: Set<str> = Set.new()
+    let uniq_q: Vec<str> = []
+    for t in raw_toks { if seen_q.insert(t.clone()) { uniq_q.push(t.clone()) } }
+
+    let concepts = extract_concepts(query)
+    let q_phrases = extract_raw_query_bigrams_contiguous(q_norm)
+    let idf_n = if idx.n_docs < 5 { 5u64 } else { idx.n_docs }
+    let n_c = concepts.len()
+    let has_cjk_c = false
+    let has_asc_c = false
+
+    let doc_term_tf: Map<u32, Vec<(u32, u32)>> = Map.new()
+    let cand_docs: Vec<u32> = []
+    let seen_d: Set<u32> = Set.new()
+    let df_by_tid: Map<u32, u64> = Map.new()
+    let idf_by_tok: Map<str, f64> = Map.new()
+    let cov_idf_by_tok: Map<str, f64> = Map.new()
+
+    let gather_toks: Vec<str> = uniq_q.clone()
+    for c in concepts {
+        let b: [u8] = c.label
+        if b.len > 0 && b[0] < 128u8 { has_asc_c = true } else { has_cjk_c = true }
+        for alt in c.alts { if seen_q.insert(alt.clone()) { gather_toks.push(alt.clone()) } }
+    }
+
+    let kind_filter = ascii_lower(opts.kind.trim())
+    for tok in gather_toks {
+        let df_v: u64 = match idx.term_to_id.lookup(tok) {
+            .Some(tid) => {
+                let ti = tid.to_u64()
+                let df = idx.term_df[ti].to_u64()
+                df_by_tid.insert(tid, df)
+                let ps = idx.term_post_start[ti].to_u64()
+                let pe = ps + idx.term_post_len[ti].to_u64()
+                for p in ps..pe {
+                    let d = idx.post_doc[p]
+                    let di = d.to_u64()
+                    if !mem_scope_allowed(idx.scopes[di], opts, norm_proj) { continue }
+                    if !mem_state_allowed(idx.states[di], opts) { continue }
+                    if kind_filter.len() > 0 && idx.kinds[di] != kind_filter { continue }
+                    let tfp = idx.post_tf_packed[p]
+                    if seen_d.insert(d) { cand_docs.push(d) }
+                    if doc_term_tf.lookup(d) is .Some(lst) {
+                        let nl = lst
+                        nl.push((tid, tfp))
+                        doc_term_tf.insert(d, nl)
+                    } else {
+                        doc_term_tf.insert(d, [(tid, tfp)])
+                    }
+                }
+                df
+            },
+            .None => 0,
+        }
+        idf_by_tok.insert(tok.clone(), lucene_idf(idf_n, df_v))
+        cov_idf_by_tok.insert(tok.clone(), lucene_idf(idf_n, if idx.n_docs < 50 && df_v == 0 { 1 } else { df_v }))
+    }
+    if cand_docs.len() == 0 { return ([], empty_s) }
+
+    let eff_mode = resolve_search_mode(opts.mode, opts.min_score)
+    let hits: Vec<(u32, f64)> = []
+    let strict_ids: Set<u32> = Set.new()
+    for d in cand_docs {
+        let di = d.to_u64()
+        let tf_pairs = doc_term_tf.get(d) ?? []
+        let tf_map: Map<u32, u32> = Map.new()
+        for pair in tf_pairs { tf_map.insert(pair.0, pair.1) }
+        let ndl = idx.norm_dl[di].to_f64()
+
+        let raw_s: f64 = 0.0
+        let matched_c: u64 = 0
+        let total_idf: f64 = 0.0
+        let matched_idf: f64 = 0.0
+        let matched_asc_c: u64 = 0
+        let total_asc_idf: f64 = 0.0
+        let matched_asc_idf: f64 = 0.0
+        let matched_rare_asc: u64 = 0
+        let missed_digit: u64 = 0
+
+        if n_c > 0 {
+            for c in concepts {
+                let lb: [u8] = c.label
+                let is_asc = lb.len > 0 && lb[0] < 128u8
+                let c_max_cov: f64 = 0.0
+                let best_bm: f64 = 0.0
+                let hit_c = false
+                let hit_rare = false
+                for alt in c.alts {
+                    let idf = idf_by_tok.get(alt) ?? 0.0
+                    let c_idf = cov_idf_by_tok.get(alt) ?? idf
+                    if c_idf > c_max_cov { c_max_cov = c_idf }
+                    let .Some(tid) = idx.term_to_id.lookup(alt) else { continue }
+                    let .Some(tfp) = tf_map.lookup(tid) else { continue }
+                    let ftg = ((tfp >> 16) & 0xffu32).to_f64()
+                    let fwh = ((tfp >> 8) & 0xffu32).to_f64()
+                    let ftx = (tfp & 0xffu32).to_f64()
+                    let tf_w = ftg * 3.0 + fwh * 1.2 + ftx * 1.5
+                    if tf_w > 0.0 {
+                        hit_c = true
+                        let bm = idf * (((tf_w * 2.2) / (tf_w + 1.2 * ndl)) + 0.25)
+                        if bm > best_bm { best_bm = bm }
+                        if is_asc && (df_by_tid.get(tid) ?? 0) * 4 <= idx.n_docs { hit_rare = true }
+                    }
+                }
+                total_idf += c_max_cov
+                if is_asc { total_asc_idf += c_max_cov }
+                if hit_c {
+                    matched_c += 1; matched_idf += c_max_cov; raw_s += best_bm
+                    if is_asc { matched_asc_c += 1; matched_asc_idf += c_max_cov; if hit_rare { matched_rare_asc += 1 } }
+                } else if l1_digits_only(c.label) { missed_digit += 1 }
+            }
+        } else {
+            for t in uniq_q {
+                let .Some(tid) = idx.term_to_id.lookup(t) else { continue }
+                let .Some(tfp) = tf_map.lookup(tid) else { continue }
+                let tf_w = ((tfp >> 16) & 0xffu32).to_f64() * 3.0 + ((tfp >> 8) & 0xffu32).to_f64() * 1.2 + (tfp & 0xffu32).to_f64() * 1.5
+                if tf_w <= 0.0 { continue }
+                matched_c += 1
+                let idf = idf_by_tok.get(t) ?? 0.0
+                raw_s += idf * (((tf_w * 2.2) / (tf_w + 1.2 * ndl)) + 0.25)
+            }
+        }
+        if matched_c == 0 { continue }
+        let idf_cov = if total_idf > 0.0 { matched_idf / total_idf } else { 0.0 }
+        let asc_cov = if total_asc_idf > 0.0 { matched_asc_idf / total_asc_idf } else { 0.0 }
+        let xling_ok = has_cjk_c && has_asc_c && idx.has_cjk[di] == 0u8 && matched_asc_c >= 2
+            && ((asc_cov >= 0.70 && matched_rare_asc >= 1) || (asc_cov >= 0.60 && matched_rare_asc >= 2))
+
+        let cov_r = if n_c > 0 { 0.35 + 0.65 * idf_cov } else { 1.0 }
+        let cov_s = if n_c > 0 { if xling_ok { 0.4 + 0.6 * asc_cov } else { 0.4 + 0.6 * idf_cov } } else { 1.0 }
+        let pass_sg = if n_c > 0 {
+            let ok_d = !(idx.n_docs >= 50 && missed_digit > 0)
+            let mc = if idx.n_docs >= 50 { if n_c >= 3 { 0.72 } else { 0.65 } } else { 0.45 }
+            let sm_ok = idx.n_docs < 50 && n_c >= 3 && matched_c * 2 >= n_c && matched_rare_asc >= 2 && idf_cov >= 0.35
+            ok_d && (xling_ok || sm_ok || !((n_c >= 2 && idf_cov < mc) || (n_c >= 3 && matched_c < 2)))
+        } else { true }
+        if q_phrases.len() > 0 {
+            let ph = count_adjacent_phrase_hits(q_phrases, "", norm_text(idx.text_bodies[di]))
+            if ph > 0 { raw_s += 2.5 * std.num.min(ph, 3).to_f64() }
+        }
+        let decay: f64 = if (idx.kinds[di] == "fact" || idx.kinds[di] == "episode") && idx.obs_days[di] >= 0i64 && (as_of_days - idx.obs_days[di]) > 90i64 { 0.85 } else { 1.0 }
+        let mult = idx.state_w[di].to_f64() * idx.kind_boost[di].to_f64() * decay
+        let rs = raw_s * cov_r * mult
+        let ss = raw_s * cov_s * mult
+        let pass_s = pass_sg && ss >= opts.min_score
+        if collect_strict && pass_s { strict_ids.insert(d) }
+        let emit = if collect_strict { true } else if eff_mode == .Strict { pass_s } else { opts.min_score <= 0.0 || rs >= opts.min_score }
+        if !emit { continue }
+        hits.push((d, round3(if !collect_strict && eff_mode == .Strict { ss } else { rs })))
+    }
+    hits.sort_by { a, b =>
+        if a.1 > b.1 { Ordering.Less }
+        else if a.1 < b.1 { Ordering.Greater }
+        else { idx.mem_ids[a.0.to_u64()].cmp(idx.mem_ids[b.0.to_u64()]) }
+    }
+    (hits, strict_ids)
+}
+
+pub fn L1MemIndex.search(idx: L1MemIndex, query: str, opts: MemorySearchOptions, as_of_days: i64) -> Vec<MemorySearchHit> {
+    let (ranked, _) = idx.search_ranked_ids(query, opts, as_of_days, false)
+    let lim = std.num.min(opts.top, ranked.len())
+    let out: Vec<MemorySearchHit> = Vec.with_capacity(lim)
+    for i in 0..lim { out.push(make_l1_hit(idx, ranked[i].0.to_u64(), ranked[i].1)) }
+    out
+}
+
+pub fn L1MemIndex.search_hybrid(
+    idx: L1MemIndex,
+    vec_idx: FlatVecIndex,
+    query: str,
+    opts: MemorySearchOptions,
+    as_of_days: i64,
+    query_vec: [f64],
+) -> Vec<MemorySearchHit> {
+    if query_vec.len == 0 || vec_idx.n_vecs == 0 { return idx.search(query, opts, as_of_days) }
+    let norm_proj = ""
+    if opts.project.trim().len() > 0 {
+        let .Ok(pk) = normalize_project_key(opts.project) else { return [] }
+        norm_proj = pk
+    }
+    let kind_filter = ascii_lower(opts.kind.trim())
+    let top_cand = std.num.max(opts.top * 10, 64)
+    let opts_lex = MemorySearchOptions {
+        project: opts.project.clone(), agent: opts.agent.clone(), kind: opts.kind.clone(),
+        include_candidates: opts.include_candidates, include_archived: opts.include_archived,
+        all_scopes: opts.all_scopes, top: top_cand, min_score: opts.min_score, mode: opts.mode.clone(),
+    }
+    let (lex_cands, strict_ids) = idx.search_ranked_ids(query, opts_lex, as_of_days, true)
+    let active_only = !opts.include_candidates && !opts.include_archived
+    let flag_opt: Option<u8> = if active_only { .Some(1u8) } else { .None }
+    let v_raw = vec_idx.search_topk(query_vec, if opts.all_scopes && kind_filter.len() == 0 { top_cand } else { std.num.max(top_cand * 4, 256) }, .None, flag_opt)
+    let l_rank: Map<u32, u64> = Map.new()
+    let seen: Set<u32> = Set.new()
+    let all_docs: Vec<u32> = []
+    let l_lim = std.num.min(top_cand, lex_cands.len())
+    for i in 0..l_lim {
+        let d = lex_cands[i].0
+        l_rank.insert(d, i + 1)
+        if seen.insert(d) { all_docs.push(d) }
+    }
+    let v_rank: Map<u32, u64> = Map.new()
+    let v_cos: Map<u32, f64> = Map.new()
+    let vr_pos: u64 = 0
+    for pair in v_raw {
+        let di = pair.0.to_u64()
+        if !mem_scope_allowed(idx.scopes[di], opts, norm_proj) { continue }
+        if !mem_state_allowed(idx.states[di], opts) { continue }
+        if kind_filter.len() > 0 && idx.kinds[di] != kind_filter { continue }
+        vr_pos += 1
+        v_rank.insert(pair.0, vr_pos)
+        v_cos.insert(pair.0, pair.1.to_f64())
+        if seen.insert(pair.0) { all_docs.push(pair.0) }
+        if vr_pos >= top_cand { break }
+    }
+    let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
+    let fused: Vec<(u32, f64)> = []
+    for d in all_docs {
+        let lr = l_rank.get(d) ?? 0
+        let vr = v_rank.get(d) ?? 0
+        let cos = v_cos.get(d) ?? 0.0
+        if enforce_strict && !strict_ids.contains(d) && cos < 0.65 { continue }
+        let s = (if lr > 0 { 1.0 / (60.0 + lr.to_f64()) } else { 0.0 })
+            + (if vr > 0 { 1.0 / (60.0 + vr.to_f64()) } else { 0.0 })
+            + (if lr > 0 && vr > 0 { 0.002 } else { 0.0 })
+        fused.push((d, round3(s * 100.0)))
+    }
+    fused.sort_by { a, b =>
+        if a.1 > b.1 { Ordering.Less }
+        else if a.1 < b.1 { Ordering.Greater }
+        else { idx.mem_ids[a.0.to_u64()].cmp(idx.mem_ids[b.0.to_u64()]) }
+    }
+    let lim = std.num.min(opts.top, fused.len())
+    let out: Vec<MemorySearchHit> = Vec.with_capacity(lim)
+    for i in 0..lim { out.push(make_l1_hit(idx, fused[i].0.to_u64(), fused[i].1)) }
+    out
+}

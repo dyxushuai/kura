@@ -13,6 +13,7 @@ priv struct MemSearchApiArgs {
     top: Option<u64> = .None,
     min_score: Option<f64> = .None,
     mode: Option<str> = .None,
+    query_vec: Option<Vec<f64>> = .None,
 }
 
 @derive(std.Json)
@@ -62,6 +63,7 @@ priv struct RecallApiArgs {
     include_candidates: Option<bool> = .None,
     active_only_wiki: Option<bool> = .None,
     mode: Option<str> = .None,
+    query_vec: Option<Vec<f64>> = .None,
 }
 
 @derive(std.Json)
@@ -110,7 +112,12 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         .None => if mode_val == .Recall { 0.0 } else { 0.5 },
     }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: args.query.clone(), url_override: "" })
+    let caller_vec = args.query_vec ?? []
+    let qvec: Vec<f64> = if caller_vec.len() > 0 {
+        caller_vec
+    } else if KuraEmbedder.resolve_url("").len() > 0 {
+        embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: args.query.clone(), url_override: "" })
+    } else { [] }
     let proj_str = args.project ?? ""
     let resp = cache.search_memory(args.query, kura_core.MemorySearchOptions {
         project: proj_str.clone(),
@@ -244,7 +251,12 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, te
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let proj_str = args.project ?? ""
     let q_log = args.query.clone()
-    let qvec = embed_query_for_recall(root, args.query, "")
+    let caller_vec = args.query_vec ?? []
+    let qvec: Vec<f64> = if caller_vec.len() > 0 {
+        caller_vec
+    } else if KuraEmbedder.resolve_url("").len() > 0 {
+        embed_query_for_recall(root, args.query, "")
+    } else { [] }
     let res = cache.recall(kura_core.RecallRequest {
         query: args.query,
         project: proj_str.clone(),

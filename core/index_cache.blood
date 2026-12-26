@@ -1,4 +1,4 @@
-/// Snapshot-verified read cache for persistent HTTP/MCP servers with strict file + user_version freshness.
+/// Zero-SQL snapshot read cache for persistent stdio MCP servers using compiled CSR + Block-Max WAND + SIMD vectors.
 namespace kura_core
 
 pub struct KuraSessionCache {
@@ -6,35 +6,34 @@ pub struct KuraSessionCache {
     pub telemetry_enabled: bool,
     pub l2_valid: bool,
     pub l2_sigs: Vec<FileSig>,
+    pub l2_dir_paths: Vec<str>,
+    pub l2_dir_sigs: Vec<DbStatSig>,
     pub l2_db_sig: DbStatSig,
     pub l2_wal_sig: DbStatSig,
-    pub l2_user_ver: i64,
-    pub l2_n_docs: u64,
-    pub l2_avgdl: f64,
+    pub l2_last_scan_ns: u64,
     pub l2_stats: IndexSyncStats,
-    pub l2_vecs: Map<str, Vec<u8>>,
+    pub l2_mem_idx: Option<L2MemIndex>,
     pub l2_vec_valid: bool,
     pub l2_vec_db_sig: DbStatSig,
     pub l2_vec_wal_sig: DbStatSig,
+    pub l2_vec_idx: FlatVecIndex,
     pub l1_valid: bool,
     pub l1_sigs: Vec<FileSig>,
+    pub l1_dir_paths: Vec<str>,
+    pub l1_dir_sigs: Vec<DbStatSig>,
     pub l1_db_sig: DbStatSig,
     pub l1_wal_sig: DbStatSig,
-    pub l1_user_ver: i64,
-    pub l1_n_docs: u64,
-    pub l1_avgdl: f64,
+    pub l1_last_scan_ns: u64,
     pub l1_stats: IndexSyncStats,
-    pub l1_vecs: Map<str, Vec<u8>>,
+    pub l1_mem_idx: Option<L1MemIndex>,
     pub l1_vec_valid: bool,
     pub l1_vec_db_sig: DbStatSig,
     pub l1_vec_wal_sig: DbStatSig,
+    pub l1_vec_idx: FlatVecIndex,
 }
 
 pub fn empty_sync_stats() -> IndexSyncStats {
-    IndexSyncStats {
-        mode: "", db_path: "", total: 0, indexed: 0, skipped: 0,
-        deleted: 0, optimized: false, db_bytes: 0, err: "",
-    }
+    IndexSyncStats { mode: "", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "" }
 }
 
 pub fn KuraSessionCache.new(root: str) -> KuraSessionCache {
@@ -43,32 +42,17 @@ pub fn KuraSessionCache.new(root: str) -> KuraSessionCache {
 
 pub fn KuraSessionCache.new_with_telemetry(root: str, telemetry_enabled: bool) -> KuraSessionCache {
     KuraSessionCache {
-        root: root.clone(),
-        telemetry_enabled,
-        l2_valid: false,
-        l2_sigs: [],
-        l2_db_sig: empty_stat_sig(),
-        l2_wal_sig: empty_stat_sig(),
-        l2_user_ver: 0i64,
-        l2_n_docs: 0,
-        l2_avgdl: 0.0,
-        l2_stats: empty_sync_stats(),
-        l2_vecs: Map.new(),
-        l2_vec_valid: false,
-        l2_vec_db_sig: empty_stat_sig(),
-        l2_vec_wal_sig: empty_stat_sig(),
-        l1_valid: false,
-        l1_sigs: [],
-        l1_db_sig: empty_stat_sig(),
-        l1_wal_sig: empty_stat_sig(),
-        l1_user_ver: 0i64,
-        l1_n_docs: 0,
-        l1_avgdl: 1.0,
-        l1_stats: empty_sync_stats(),
-        l1_vecs: Map.new(),
-        l1_vec_valid: false,
-        l1_vec_db_sig: empty_stat_sig(),
-        l1_vec_wal_sig: empty_stat_sig(),
+        root: root.clone(), telemetry_enabled,
+        l2_valid: false, l2_sigs: [], l2_dir_paths: [], l2_dir_sigs: [],
+        l2_db_sig: empty_stat_sig(), l2_wal_sig: empty_stat_sig(), l2_last_scan_ns: 0u64,
+        l2_stats: empty_sync_stats(), l2_mem_idx: .None,
+        l2_vec_valid: false, l2_vec_db_sig: empty_stat_sig(), l2_vec_wal_sig: empty_stat_sig(),
+        l2_vec_idx: empty_flat_vec_index(0),
+        l1_valid: false, l1_sigs: [], l1_dir_paths: [], l1_dir_sigs: [],
+        l1_db_sig: empty_stat_sig(), l1_wal_sig: empty_stat_sig(), l1_last_scan_ns: 0u64,
+        l1_stats: empty_sync_stats(), l1_mem_idx: .None,
+        l1_vec_valid: false, l1_vec_db_sig: empty_stat_sig(), l1_vec_wal_sig: empty_stat_sig(),
+        l1_vec_idx: empty_flat_vec_index(0),
     }
 }
 
@@ -84,50 +68,38 @@ pub fn KuraSessionCache.invalidate_memory(mut c: KuraSessionCache) {
 
 pub fn KuraSessionCache.ensure_l2_vecs(mut c: KuraSessionCache) needs { std.sys.Fs } {
     if has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura-vectors.sqlite") {
-        if c.l2_vecs.len() > 0 { c.l2_vecs = Map.new() }
-        c.l2_vec_db_sig = empty_stat_sig()
-        c.l2_vec_wal_sig = empty_stat_sig()
+        c.l2_vec_idx = empty_flat_vec_index(0)
+        c.l2_vec_db_sig = empty_stat_sig(); c.l2_vec_wal_sig = empty_stat_sig()
         c.l2_vec_valid = false
         return
     }
     let vdb = join_rel(join_rel(c.root, ".cache"), "kura-vectors.sqlite")
     let cur_vdb = stat_file_sig(vdb)
     let cur_vwal = stat_file_sig("${vdb}-wal")
-    if c.l2_vec_valid && !sig_changed(cur_vdb, c.l2_vec_db_sig) && !sig_changed(cur_vwal, c.l2_vec_wal_sig) {
-        return
+    if c.l2_vec_valid && !sig_changed(cur_vdb, c.l2_vec_db_sig) && !sig_changed(cur_vwal, c.l2_vec_wal_sig) { return }
+    c.l2_vec_idx = match c.l2_mem_idx {
+        .Some(mi) => if cur_vdb.exists { mi.build_vec_index(load_vectors_for_kind(c.root, "doc")) } else { empty_flat_vec_index(mi.n_docs) },
+        .None => empty_flat_vec_index(0),
     }
-    if !cur_vdb.exists {
-        if c.l2_vecs.len() > 0 { c.l2_vecs = Map.new() }
-    } else {
-        c.l2_vecs = load_vectors_for_kind(c.root, "doc")
-    }
-    c.l2_vec_db_sig = cur_vdb
-    c.l2_vec_wal_sig = cur_vwal
-    c.l2_vec_valid = true
+    c.l2_vec_db_sig = cur_vdb; c.l2_vec_wal_sig = cur_vwal; c.l2_vec_valid = true
 }
 
 pub fn KuraSessionCache.ensure_l1_vecs(mut c: KuraSessionCache) needs { std.sys.Fs } {
     if has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura-vectors.sqlite") {
-        if c.l1_vecs.len() > 0 { c.l1_vecs = Map.new() }
-        c.l1_vec_db_sig = empty_stat_sig()
-        c.l1_vec_wal_sig = empty_stat_sig()
+        c.l1_vec_idx = empty_flat_vec_index(0)
+        c.l1_vec_db_sig = empty_stat_sig(); c.l1_vec_wal_sig = empty_stat_sig()
         c.l1_vec_valid = false
         return
     }
     let vdb = join_rel(join_rel(c.root, ".cache"), "kura-vectors.sqlite")
     let cur_vdb = stat_file_sig(vdb)
     let cur_vwal = stat_file_sig("${vdb}-wal")
-    if c.l1_vec_valid && !sig_changed(cur_vdb, c.l1_vec_db_sig) && !sig_changed(cur_vwal, c.l1_vec_wal_sig) {
-        return
+    if c.l1_vec_valid && !sig_changed(cur_vdb, c.l1_vec_db_sig) && !sig_changed(cur_vwal, c.l1_vec_wal_sig) { return }
+    c.l1_vec_idx = match c.l1_mem_idx {
+        .Some(mi) => if cur_vdb.exists { mi.build_vec_index(load_vectors_for_kind(c.root, "mem")) } else { empty_flat_vec_index(mi.n_docs) },
+        .None => empty_flat_vec_index(0),
     }
-    if !cur_vdb.exists {
-        if c.l1_vecs.len() > 0 { c.l1_vecs = Map.new() }
-    } else {
-        c.l1_vecs = load_vectors_for_kind(c.root, "mem")
-    }
-    c.l1_vec_db_sig = cur_vdb
-    c.l1_vec_wal_sig = cur_vwal
-    c.l1_vec_valid = true
+    c.l1_vec_db_sig = cur_vdb; c.l1_vec_wal_sig = cur_vwal; c.l1_vec_valid = true
 }
 
 pub fn KuraSessionCache.search_wiki(mut c: KuraSessionCache, query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse needs { std.sys.Fs } {
@@ -135,107 +107,64 @@ pub fn KuraSessionCache.search_wiki(mut c: KuraSessionCache, query: str, opts: S
 }
 
 pub fn KuraSessionCache.search_wiki_vec(mut c: KuraSessionCache, query: str, opts: SearchOptions, idx_opts: IndexOptions, query_vec: [f64]) -> SearchResponse needs { std.sys.Fs } {
-    if idx_opts.rebuild || idx_opts.in_memory || idx_opts.optimize {
-        c.l2_valid = false
+    if idx_opts.rebuild || idx_opts.in_memory || idx_opts.optimize
+        || has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura.sqlite")
+    {
+        c.l2_valid = false; c.l2_vec_valid = false
         return search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec)
     }
     let db_path = join_rel(c.root, ".cache/kura.sqlite")
-    if has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura.sqlite") {
-        c.l2_valid = false
-        return search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec)
-    }
-    let cur_sigs = scan_domain_sigs(c.root)
-    let cur_db_sig = stat_file_sig(db_path)
-    let cur_wal_sig = stat_file_sig("${db_path}-wal")
+    let cur_db = stat_file_sig(db_path)
+    let cur_wal = stat_file_sig("${db_path}-wal")
+    let now_ns = std.perf.now_ns()
     let need_vec = query_vec.len > 0
 
-    if c.l2_valid && cur_db_sig.exists
-        && cur_db_sig == c.l2_db_sig
-        && cur_wal_sig == c.l2_wal_sig
-        && file_sigs_equal(cur_sigs, c.l2_sigs)
-    {
-        let fast_res: Result<Option<Vec<SearchHit>>, bsqlite.Error> = .Ok(.None)
-        if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
-            let uv_ok = (try { read_user_version(mut db)? == c.l2_user_ver }) is .Ok(true)
-            if uv_ok {
-                let use_vec = if need_vec {
-                    c.ensure_l2_vecs()
-                    c.l2_vecs.len() > 0
-                } else { false }
-                fast_res = try {
-                    let hs = if use_vec {
-                        query_wiki_db_hybrid_with_vecs(mut db, query, opts, c.l2_n_docs, c.l2_avgdl, query_vec, c.l2_vecs)?
-                    } else {
-                        query_candidates_with_stats(mut db, query, opts, c.l2_n_docs, c.l2_avgdl)?
-                    }
-                    Option<Vec<SearchHit>>.Some(hs)
-                }
-            }
-            bsqlite.Database.close(move db)
-            if fast_res is .Ok(.Some(hits)) {
-                let st = IndexSyncStats {
-                    mode: c.l2_stats.mode.clone(),
-                    db_path: db_path.clone(),
-                    total: c.l2_n_docs,
-                    indexed: 0,
-                    skipped: c.l2_n_docs,
-                    deleted: 0,
-                    optimized: false,
-                    db_bytes: c.l2_stats.db_bytes,
-                    err: "",
-                }
-                return SearchResponse { query: query.clone(), index: st, results: hits }
+    if c.l2_valid && cur_db.exists && cur_db == c.l2_db_sig && cur_wal == c.l2_wal_sig && stat_dir_paths_match(c.l2_dir_paths, c.l2_dir_sigs) {
+        if c.l2_mem_idx is .Some(mi) {
+            let sigs_ok = if mi.n_docs <= 256 || (now_ns >= c.l2_last_scan_ns && (now_ns - c.l2_last_scan_ns) >= 5_000_000_000u64) {
+                let cs = scan_domain_sigs(c.root)
+                let ok = file_sigs_equal(cs, c.l2_sigs)
+                if ok { c.l2_last_scan_ns = now_ns }
+                ok
+            } else { true }
+            if sigs_ok {
+                if need_vec { c.ensure_l2_vecs() }
+                let hits = mi.search_hybrid(c.l2_vec_idx, query, opts, query_vec)
+                return SearchResponse { query: query.clone(), index: c.l2_stats.clone(), results: hits }
             }
         }
     }
 
-    c.l2_valid = false
-    c.l2_vec_valid = false
-    let mk_ok = try std.sys.Fs.make_dir_all(join_rel(c.root, ".cache"))
-    if mk_ok is .Ok {
+    c.l2_valid = false; c.l2_vec_valid = false
+    let cur_sigs = scan_domain_sigs(c.root)
+    let (cur_dir_paths, cur_dirs) = scan_domain_dirs(c.root)
+    if (try std.sys.Fs.make_dir_all(join_rel(c.root, ".cache"))) is .Ok {
         if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
             db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
             let run_res = try {
                 let _ = db.exec("PRAGMA journal_mode=WAL")?
                 let st = sync_into_with_sigs(mut db, c.root, cur_sigs.view_of(), idx_opts, true)?
-                let (n_docs, avgdl) = read_wiki_corpus_stats(mut db)?
-                let uv = read_user_version(mut db)?
-                (st, n_docs, avgdl, uv)
+                let mi = build_l2_mem_index(mut db)?
+                (st, move mi)
             }
-            if run_res is .Ok((st, n_docs, avgdl, uv)) {
-                let use_vec = if need_vec {
-                    c.ensure_l2_vecs()
-                    c.l2_vecs.len() > 0
-                } else { false }
-                let q_res = try {
-                    if use_vec {
-                        query_wiki_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, query_vec, c.l2_vecs)?
-                    } else {
-                        query_candidates_with_stats(mut db, query, opts, n_docs, avgdl)?
-                    }
+            bsqlite.Database.close(move db)
+            if run_res is .Ok((st, mi)) {
+                let db_b = db_file_size(db_path)
+                let stats = IndexSyncStats {
+                    mode: "disk", db_path: db_path.clone(), total: st.0, indexed: st.1,
+                    skipped: st.2, deleted: st.3, optimized: st.4, db_bytes: db_b, err: "",
                 }
-                bsqlite.Database.close(move db)
-                if q_res is .Ok(hits) {
-                    let db_b = db_file_size(db_path)
-                    let stats = IndexSyncStats {
-                        mode: "disk", db_path: db_path.clone(), total: st.0, indexed: st.1,
-                        skipped: st.2, deleted: st.3, optimized: st.4, db_bytes: db_b, err: "",
-                    }
-                    c.l2_sigs = cur_sigs
-                    c.l2_db_sig = stat_file_sig(db_path)
-                    c.l2_wal_sig = stat_file_sig("${db_path}-wal")
-                    c.l2_user_ver = uv
-                    c.l2_n_docs = n_docs
-                    c.l2_avgdl = avgdl
-                    c.l2_stats = IndexSyncStats {
-                        mode: "disk", db_path: db_path.clone(), total: st.0, indexed: 0,
-                        skipped: st.0, deleted: 0, optimized: false, db_bytes: db_b, err: "",
-                    }
-                    c.l2_valid = true
+                c.l2_sigs = cur_sigs; c.l2_dir_paths = cur_dir_paths; c.l2_dir_sigs = cur_dirs
+                c.l2_db_sig = stat_file_sig(db_path); c.l2_wal_sig = stat_file_sig("${db_path}-wal")
+                c.l2_last_scan_ns = now_ns
+                c.l2_stats = IndexSyncStats { mode: "disk", db_path: db_path.clone(), total: st.0, indexed: 0, skipped: st.0, deleted: 0, optimized: false, db_bytes: db_b, err: "" }
+                c.l2_mem_idx = .Some(move mi)
+                c.l2_valid = true
+                if need_vec { c.ensure_l2_vecs() }
+                if c.l2_mem_idx is .Some(mi_ref) {
+                    let hits = mi_ref.search_hybrid(c.l2_vec_idx, query, opts, query_vec)
                     return SearchResponse { query: query.clone(), index: stats, results: hits }
                 }
-            } else {
-                bsqlite.Database.close(move db)
             }
         }
     }
@@ -253,93 +182,59 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
         }
     }
     let as_of_days = today_utc_date().to_epoch_days()
-    let db_path = join_rel(join_rel(c.root, ".cache"), "kura-memory.sqlite")
     if has_symlink_component(c.root, ".cache") || has_symlink_component(c.root, ".cache/kura-memory.sqlite") {
-        c.l1_valid = false
+        c.l1_valid = false; c.l1_vec_valid = false
         return search_memories_hybrid(c.root, query, opts, IndexOptions {}, query_vec)
     }
-    let cur_sigs = scan_memory_sigs(c.root)
-    let cur_db_sig = stat_file_sig(db_path)
-    let cur_wal_sig = stat_file_sig("${db_path}-wal")
+    let db_path = join_rel(join_rel(c.root, ".cache"), "kura-memory.sqlite")
+    let cur_db = stat_file_sig(db_path)
+    let cur_wal = stat_file_sig("${db_path}-wal")
+    let now_ns = std.perf.now_ns()
     let need_vec = query_vec.len > 0
 
-    if c.l1_valid && cur_db_sig.exists
-        && cur_db_sig == c.l1_db_sig
-        && cur_wal_sig == c.l1_wal_sig
-        && file_sigs_equal(cur_sigs, c.l1_sigs)
-    {
-        let fast_res: Result<Option<(Vec<MemorySearchHit>, Vec<str>)>, bsqlite.Error> = .Ok(.None)
-        if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
-            let uv_ok = (try { read_user_version(mut db)? == c.l1_user_ver }) is .Ok(true)
-            if uv_ok {
-                let use_vec = if need_vec {
-                    c.ensure_l1_vecs()
-                    c.l1_vecs.len() > 0
-                } else { false }
-                fast_res = try {
-                    let hs = if use_vec {
-                        query_mem_db_hybrid_with_vecs(mut db, query, opts, c.l1_n_docs, c.l1_avgdl, as_of_days, query_vec, c.l1_vecs)?
-                    } else {
-                        query_mem_db_with_stats(mut db, query, opts, c.l1_n_docs, c.l1_avgdl, as_of_days)?
-                    }
-                    let ws = mem_scope_warnings(mut db, opts)
-                    Option<(Vec<MemorySearchHit>, Vec<str>)>.Some((hs, ws))
-                }
-            }
-            bsqlite.Database.close(move db)
-            if fast_res is .Ok(.Some((hits, warns))) {
-                let st = IndexSyncStats {
-                    mode: "disk", db_path: db_path.clone(), total: c.l1_n_docs,
-                    indexed: 0, skipped: c.l1_n_docs, deleted: 0, optimized: false,
-                    db_bytes: c.l1_stats.db_bytes, err: "",
-                }
-                return MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: warns }
+    if c.l1_valid && cur_db.exists && cur_db == c.l1_db_sig && cur_wal == c.l1_wal_sig && stat_dir_paths_match(c.l1_dir_paths, c.l1_dir_sigs) {
+        if c.l1_mem_idx is .Some(mi) {
+            let sigs_ok = if mi.n_docs <= 256 || (now_ns >= c.l1_last_scan_ns && (now_ns - c.l1_last_scan_ns) >= 5_000_000_000u64) {
+                let cs = scan_memory_sigs(c.root)
+                let ok = file_sigs_equal(cs, c.l1_sigs)
+                if ok { c.l1_last_scan_ns = now_ns }
+                ok
+            } else { true }
+            if sigs_ok {
+                if need_vec { c.ensure_l1_vecs() }
+                let hits = mi.search_hybrid(c.l1_vec_idx, query, opts, as_of_days, query_vec)
+                let warns = mi.scope_warnings(opts)
+                return MemorySearchResponse { query: query.clone(), index: c.l1_stats.clone(), results: hits, warnings: warns }
             }
         }
     }
 
-    c.l1_valid = false
-    c.l1_vec_valid = false
+    c.l1_valid = false; c.l1_vec_valid = false
+    let cur_sigs = scan_memory_sigs(c.root)
+    let (cur_dir_paths, cur_dirs) = scan_memory_dirs(c.root)
     if ensure_real_dir(c.root, ".cache") is .Ok(_) {
         if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
             db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
             let run_res = try {
                 let _ = db.exec("PRAGMA journal_mode=WAL")?
                 let st = sync_mem_db_with_sigs(mut db, c.root, "disk", db_path, cur_sigs.view_of(), IndexOptions {})?
-                let (n_docs, avgdl) = read_mem_corpus_stats(mut db)?
-                let uv = read_user_version(mut db)?
-                (st, n_docs, avgdl, uv)
+                let mi = build_l1_mem_index(mut db)?
+                (st, move mi)
             }
-            if run_res is .Ok((st, n_docs, avgdl, uv)) {
-                let use_vec = if need_vec {
-                    c.ensure_l1_vecs()
-                    c.l1_vecs.len() > 0
-                } else { false }
-                let q_res = try {
-                    let hs = if use_vec {
-                        query_mem_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, as_of_days, query_vec, c.l1_vecs)?
-                    } else {
-                        query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
-                    }
-                    (hs, mem_scope_warnings(mut db, opts))
-                }
-                bsqlite.Database.close(move db)
-                if q_res is .Ok((hits, warns)) {
-                    c.l1_sigs = cur_sigs
-                    c.l1_db_sig = stat_file_sig(db_path)
-                    c.l1_wal_sig = stat_file_sig("${db_path}-wal")
-                    c.l1_user_ver = uv
-                    c.l1_n_docs = n_docs
-                    c.l1_avgdl = avgdl
-                    c.l1_stats = IndexSyncStats {
-                        mode: "disk", db_path: db_path.clone(), total: st.total, indexed: 0,
-                        skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "",
-                    }
-                    c.l1_valid = true
+            bsqlite.Database.close(move db)
+            if run_res is .Ok((st, mi)) {
+                c.l1_sigs = cur_sigs; c.l1_dir_paths = cur_dir_paths; c.l1_dir_sigs = cur_dirs
+                c.l1_db_sig = stat_file_sig(db_path); c.l1_wal_sig = stat_file_sig("${db_path}-wal")
+                c.l1_last_scan_ns = now_ns
+                c.l1_stats = IndexSyncStats { mode: "disk", db_path: db_path.clone(), total: st.total, indexed: 0, skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "" }
+                c.l1_mem_idx = .Some(move mi)
+                c.l1_valid = true
+                if need_vec { c.ensure_l1_vecs() }
+                if c.l1_mem_idx is .Some(mi_ref) {
+                    let hits = mi_ref.search_hybrid(c.l1_vec_idx, query, opts, as_of_days, query_vec)
+                    let warns = mi_ref.scope_warnings(opts)
                     return MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: warns }
                 }
-            } else {
-                bsqlite.Database.close(move db)
             }
         }
     }
