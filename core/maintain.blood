@@ -317,6 +317,17 @@ pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str
     .Ok(latest_md)
 }
 
+priv fn utf8_char_count(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        if (b[i] & 0xc0u8) != 0x80u8 { n += 1 }
+        i += 1
+    }
+    n
+}
+
 pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
     let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, as_of: .Some(as_of_date) }, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
@@ -344,7 +355,7 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
             std.Malformed { .. } => .None,
         }
     }
-    let idx_chars: u64 = match idx_opt { .Some(s) => s.len(), .None => 0 }
+    let idx_chars: u64 = match idx_opt { .Some(s) => utf8_char_count(s), .None => 0 }
     if dom_pages.len() >= 80 {
         actions.push(ActionItem { severity: "medium", category: "scaling", path: "index.md", message: "domain page count ${dom_pages.len()} approaching split threshold 100" })
     }

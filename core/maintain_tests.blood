@@ -140,3 +140,37 @@ test "write_maintain_reports persists latest and prunes kura history beyond 30 e
         assert !fs_exists(join_rel(hist_dir, "kura-2025-01-01.md"))
     }
 }
+
+test "run_maintain_at counts index.md scaling footprint by UTF-8 characters not bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-idxchars-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        m_write(join_rel(root, "log.md"), "# Log\n\n## [2026-12-25] lint | check\n\n- Ok.\n")?
+        let .Some(as_of) = validate_iso_date("2026-12-25") else { assert false }
+
+        let hdr = "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n"
+        let cjk_buf = std.bytes.Bytes.new()
+        cjk_buf.push_str(hdr)
+        for _ in 0..1200 { cjk_buf.push_str("中") }
+        let cjk_idx = cjk_buf.to_str() ?? ""
+        assert cjk_idx.len() > 3600
+        m_write(join_rel(root, "index.md"), cjk_idx)?
+
+        let r_cjk = run_maintain_at(root, MaintainOptions {}, as_of)
+        assert r_cjk.index_chars == hdr.len() + 1200
+        assert r_cjk.index_chars < 1500
+        assert !has_action_cat(r_cjk, "scaling")
+
+        let asc_buf = std.bytes.Bytes.new()
+        asc_buf.push_str(hdr)
+        for _ in 0..3200 { asc_buf.push_str("a") }
+        m_write(join_rel(root, "index.md"), asc_buf.to_str() ?? "")?
+
+        let r_asc = run_maintain_at(root, MaintainOptions {}, as_of)
+        assert r_asc.index_chars == hdr.len() + 3200
+        assert r_asc.index_chars >= 3200
+        assert has_action_cat(r_asc, "scaling")
+    }
+}
