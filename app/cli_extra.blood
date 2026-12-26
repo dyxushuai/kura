@@ -138,7 +138,7 @@ priv fn cmd_timer(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
     0u8
 }
 
-priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
     let root = root0.clone()
     let tel_on = tel0
     let use_http = !allow_http_flag
@@ -148,6 +148,13 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
     let has_token_flag = false
     let allow_unauth = false
     let saw_http_only = false
+    let maintain_interval: u64 = 0u64
+    let stale_days: i64 = 90i64
+    let inbox_days: i64 = 7i64
+    let optimize = true
+    let soul_sync = false
+    let soul_config = ""
+    let run_on_start = false
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -157,30 +164,27 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
                 if !allow_http_flag { write_stderr("ERROR: unknown serve option: --http"); return 2u8 }
                 use_http = true
             },
-            "--host" => {
-                saw_http_only = true
-                i += 1
-                let .Some(v) = opt_val(args, i, a) else { return 2u8 }
-                host = v
-            },
+            "--host" => { saw_http_only = true; i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; host = v },
             "--port" => {
-                saw_http_only = true
-                i += 1
+                saw_http_only = true; i += 1
                 let .Some(p) = parse_u64_opt(args, i, a) else { return 2u8 }
                 if p > 65535 { write_stderr("ERROR: --port must be in 0..65535"); return 2u8 }
                 port = p.to_u16()
             },
-            "--token" => {
-                saw_http_only = true
-                has_token_flag = true
-                i += 1
+            "--token" => { saw_http_only = true; has_token_flag = true; i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; token = v },
+            "--allow-unauthenticated" => { saw_http_only = true; allow_unauth = true },
+            "--maintain-interval" => {
+                saw_http_only = true; i += 1
                 let .Some(v) = opt_val(args, i, a) else { return 2u8 }
-                token = v
+                let .Some(secs) = parse_duration_secs(v) else { write_stderr("ERROR: invalid --maintain-interval: ${v}"); return 2u8 }
+                maintain_interval = secs
             },
-            "--allow-unauthenticated" => {
-                saw_http_only = true
-                allow_unauth = true
-            },
+            "--maintain-stale-days" => { saw_http_only = true; i += 1; let .Some(v) = parse_i64_opt(args, i, a) else { return 2u8 }; stale_days = v },
+            "--maintain-inbox-days" => { saw_http_only = true; i += 1; let .Some(v) = parse_i64_opt(args, i, a) else { return 2u8 }; inbox_days = v },
+            "--no-maintain-optimize" => { saw_http_only = true; optimize = false },
+            "--soul-sync" => { saw_http_only = true; soul_sync = true },
+            "--soul-config" => { saw_http_only = true; i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; soul_config = expand_home(v) },
+            "--run-on-start" => { saw_http_only = true; run_on_start = true },
             "--no-telemetry" => tel_on = false,
             _ => {
                 let kind = if allow_http_flag { "mcp" } else { "serve" }
@@ -192,24 +196,34 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
     }
     if !use_http {
         if saw_http_only {
-            write_stderr("ERROR: --host/--port/--token/--allow-unauthenticated require --http")
+            write_stderr("ERROR: HTTP/scheduler options require --http")
             return 2u8
         }
         return run_mcp_stdio(root, tel_on)
+    }
+    if maintain_interval == 0u64 && (soul_sync || run_on_start) {
+        write_stderr("ERROR: --soul-sync and --run-on-start require --maintain-interval > 0")
+        return 2u8
     }
     if !has_token_flag {
         if std.sys.Env.var("KURA_TOKEN") is .Some(ev) {
             token = ev.trim()
         }
     }
-    run_http_server(HttpServerConfig { root, host, port, token, allow_unauthenticated: allow_unauth, telemetry_enabled: tel_on })
+    let resolved_soul_cfg = if soul_config.len() > 0 { soul_config } else { default_soul_config_path() }
+    let scheduler = SchedulerConfig {
+        root: root.clone(), interval_secs: maintain_interval, stale_days,
+        inbox_warn_days: inbox_days, optimize, soul_sync,
+        soul_config_path: resolved_soul_cfg, run_on_start,
+    }
+    run_http_server(HttpServerConfig { root, host, port, token, allow_unauthenticated: allow_unauth, telemetry_enabled: tel_on, scheduler })
 }
 
-priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
     parse_and_run_http(args, root0, false, tel0)
 }
 
-priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
     parse_and_run_http(args, root0, true, tel0)
 }
 

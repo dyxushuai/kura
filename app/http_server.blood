@@ -5,17 +5,14 @@ pub const DEFAULT_HTTP_PORT: u16 = 7331u16
 pub const DEFAULT_HTTP_MAX_BODY: u64 = 4_194_304
 
 pub struct HttpServerConfig {
-    pub root: str,
-    pub host: str = "127.0.0.1",
-    pub port: u16 = DEFAULT_HTTP_PORT,
-    pub token: str = "",
-    pub allow_unauthenticated: bool = false,
-    pub telemetry_enabled: bool = true,
-    pub max_body_bytes: u64 = DEFAULT_HTTP_MAX_BODY,
+    pub root: str, pub host: str = "127.0.0.1", pub port: u16 = DEFAULT_HTTP_PORT,
+    pub token: str = "", pub allow_unauthenticated: bool = false,
+    pub telemetry_enabled: bool = true, pub max_body_bytes: u64 = DEFAULT_HTTP_MAX_BODY,
+    pub scheduler: SchedulerConfig = SchedulerConfig {},
 }
 
 @derive(std.Json)
-priv struct HealthPayload { ok: bool, service: str, version: str, transport: str }
+priv struct HealthPayload { ok: bool, service: str, version: str, transport: str, scheduler: SchedulerStatus }
 
 @derive(std.Json)
 priv struct HttpErrorPayload { ok: bool, error: str }
@@ -320,6 +317,11 @@ priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(.Post, "/api/recall", 25u32)?
     b.add(.Post, "/api/embed/sync", 26u32)?
     b.add(.Get, "/api/stats", 27u32)?
+    b.add(.Get, "/api/scheduler", 28u32)?
+}
+
+priv fn default_disabled_status() -> SchedulerStatus {
+    initial_scheduler_status(false, 0u64, false)
 }
 
 priv fn dispatch_http_route(
@@ -328,11 +330,12 @@ priv fn dispatch_http_route(
     token: str,
     tel_on: bool,
     cache: KuraHttpCache,
+    sched_status: SchedulerStatus,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     if http.unmatched_response(req) is .Some(answer) { return answer }
     if req.route_id == 1u32 {
         return json_raw_resp(200u16, std.json.encode(HealthPayload {
-            ok: true, service: "kura", version: kura_core.version(), transport: "http",
+            ok: true, service: "kura", version: kura_core.version(), transport: "http", scheduler: clone_scheduler_status(sched_status),
         }))
     }
     if req.route_id == 5u32 {
@@ -413,66 +416,48 @@ priv fn dispatch_http_route(
         25u32 => handle_api_recall(req, root, cache, tel_on),
         26u32 => handle_api_embed_sync(req, root, cache),
         27u32 => handle_api_stats(req, root),
+        28u32 => json_raw_resp(200u16, std.json.encode(sched_status)),
         _ => http.Response.status(404u16),
     }
+}
+
+priv fn dispatch_with_live_sched(
+    mut req: http.Request, root: str, token: str, tel_on: bool, cache: KuraHttpCache, sched: SchedulerHandle,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let sst = if req.route_id == 1u32 || req.route_id == 28u32 { sched.snapshot() } else { default_disabled_status() }
+    dispatch_http_route(mut req, root, token, tel_on, cache, sst)
 }
 
 layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let cache: KuraHttpCache = KuraHttpCache.new(root, true)
     defer release_http_cache(move cache)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { dispatch_http_route(mut req, root, token, true, cache) }
+    fn handle(mut req: http.Request) -> http.Response { dispatch_http_route(mut req, root, token, true, cache, default_disabled_status()) }
 }
 
 layer KuraHttpAppLive(root: str, token: str, telemetry_enabled: bool): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let cache: KuraHttpCache = KuraHttpCache.new(root, telemetry_enabled)
     defer release_http_cache(move cache)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { dispatch_http_route(mut req, root, token, telemetry_enabled, cache) }
+    fn handle(mut req: http.Request) -> http.Response { dispatch_http_route(mut req, root, token, telemetry_enabled, cache, default_disabled_status()) }
 }
 
-pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
-    let .Some(addr) = parse_ipv4_host(cfg.host) else {
-        write_stderr("ERROR: invalid IPv4 --host address: ${cfg.host}")
-        return 2u8
-    }
-    if !is_loopback_u32(addr) && cfg.token.len() == 0 && !cfg.allow_unauthenticated {
-        write_stderr("ERROR: refusing non-loopback bind (${cfg.host}) without --token (or $$KURA_TOKEN) or --allow-unauthenticated")
-        return 2u8
-    }
-    let listener = try { http.listen_on(addr, cfg.port)? } catch {
-        std.sys.IoError { .. } => {
-            write_stderr("ERROR: failed to listen on ${cfg.host}:${cfg.port}")
-            return 1u8
-        },
-    }
-    defer { std.sys.Net.close_quiet(move listener) }
-    let bound_port = try { std.sys.Net.local_port(listener)? } catch {
-        std.sys.IoError { .. } => cfg.port,
-    }
-    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch {
-        std.sys.IoError { .. } => {
-            write_stderr("ERROR: failed to register signal watcher")
-            return 1u8
-        },
-    }
-    defer { signals.close() ?? () }
-    write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root})")
-    let serve_opts = http.ServeOptions {
-        addr,
-        config: http.Config { max_body: cfg.max_body_bytes },
-        drain_ms: 2000,
-    }
-    let rc: u8 = try {
-        provide { KuraHttpAppLive(cfg.root, cfg.token, cfg.telemetry_enabled) } {
+layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: KuraHttpCache, sched: SchedulerHandle): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { dispatch_with_live_sched(mut req, root, token, telemetry_enabled, cache, sched) }
+}
+
+priv fn serve_reactor_shared(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, serve_opts: http.ServeOptions,
+    cfg: HttpServerConfig, cache: KuraHttpCache, sched: SchedulerHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+    try {
+        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
             http.serve_on_signals(listener, signals, serve_opts, { _ => http.TickAction.Continue })?
         }
         0u8
     } catch {
-        std.sys.IoError { .. } => {
-            write_stderr("ERROR: HTTP server I/O failure")
-            1u8
-        },
+        std.sys.IoError { .. } => { write_stderr("ERROR: HTTP server I/O failure"); 1u8 },
         http.RouteConflict.Duplicate { .. } => { write_stderr("ERROR: duplicate HTTP route"); 1u8 },
         http.RouteConflict.AmbiguousParam { .. } => { write_stderr("ERROR: ambiguous HTTP route parameter"); 1u8 },
         http.RouteConflict.AmbiguousAffix { .. } => { write_stderr("ERROR: ambiguous HTTP route affix"); 1u8 },
@@ -480,5 +465,35 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
         http.RouteConflict.InvalidPattern { .. } => { write_stderr("ERROR: invalid HTTP route pattern"); 1u8 },
         http.RouteConflict.BacktrackLimitExceeded { .. } => { write_stderr("ERROR: HTTP route backtrack limit exceeded"); 1u8 },
     }
-    rc
+}
+
+pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+    let .Some(addr) = parse_ipv4_host(cfg.host) else { write_stderr("ERROR: invalid IPv4 --host address: ${cfg.host}"); return 2u8 }
+    if !is_loopback_u32(addr) && cfg.token.len() == 0 && !cfg.allow_unauthenticated {
+        write_stderr("ERROR: refusing non-loopback bind (${cfg.host}) without --token (or $$KURA_TOKEN) or --allow-unauthenticated"); return 2u8
+    }
+    let listener = try { http.listen_on(addr, cfg.port)? } catch { std.sys.IoError { .. } => { write_stderr("ERROR: failed to listen on ${cfg.host}:${cfg.port}"); return 1u8 } }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => cfg.port }
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => { write_stderr("ERROR: failed to register signal watcher"); return 1u8 } }
+    defer { signals.close() ?? () }
+    let cache = KuraHttpCache.new(cfg.root, cfg.telemetry_enabled)
+    let sched = SchedulerHandle.new(cfg.scheduler)
+    defer { release_http_cache(move cache); sched.release() }
+    write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, maintain_interval=${cfg.scheduler.interval_secs}s)")
+    let serve_opts = http.ServeOptions { addr, config: http.Config { max_body: cfg.max_body_bytes }, drain_ms: 2000 }
+    if cfg.scheduler.interval_secs == 0u64 { return serve_reactor_shared(listener, signals, serve_opts, cfg, cache, sched) }
+    scope {
+        let bg: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let bg_sched = sched.share()
+            let bg_cache = cache.share()
+            defer bg_sched.release()
+            defer release_http_cache(move bg_cache)
+            scheduler_loop(clone_scheduler_config(cfg.scheduler), bg_sched, bg_cache)
+        }
+        let rc = serve_reactor_shared(listener, signals, serve_opts, cfg, cache, sched)
+        sched.request_stop()
+        std.tasks.Task.join_ok<()>(move bg)
+        rc
+    }
 }

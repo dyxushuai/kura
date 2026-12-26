@@ -49,6 +49,14 @@ pub fn KuraHttpCache.new(root: str, telemetry_enabled: bool) -> KuraHttpCache {
     }
 }
 
+pub fn KuraHttpCache.share(c: KuraHttpCache) -> KuraHttpCache {
+    KuraHttpCache {
+        root: c.root.clone(), telemetry_enabled: c.telemetry_enabled,
+        l2: std.sync.Shared.share(c.l2), l1: std.sync.Shared.share(c.l1),
+        l2_sync_lock: std.sync.Shared.share(c.l2_sync_lock), l1_sync_lock: std.sync.Shared.share(c.l1_sync_lock),
+    }
+}
+
 pub fn release_http_cache(move c: KuraHttpCache) {
     let KuraHttpCache { root: _, telemetry_enabled: _, l2, l1, l2_sync_lock, l1_sync_lock } = move c
     std.sync.Shared.release_mutex_with<Option<std.sync.Shared<L2ReadSnap>>>(move l2, { move opt =>

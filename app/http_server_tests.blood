@@ -43,6 +43,7 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
             let h = http.call_req(http.TestReq.get("/health"))
             assert h.status == 200u16
             assert (h.body_text()?).contains("\"service\":\"kura\"")
+            assert (h.body_text()?).contains("\"scheduler\"")
 
             // Missing or wrong bearer returns 401.
             let u1 = http.call_req(http.TestReq.post("/mcp").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
@@ -268,5 +269,52 @@ test "KuraHttpCache concurrent unlocked reads, mode strict|recall, telemetry opt
             )
             assert ssrf.status == 400u16
         }
+    }
+}
+
+test "parse_duration_secs and run_scheduler_cycle maintain + soul sync" {
+    assert parse_duration_secs("0") is .Some(0u64)
+    assert parse_duration_secs("45") is .Some(45u64)
+    assert parse_duration_secs("15s") is .Some(15u64)
+    assert parse_duration_secs("2m") is .Some(120u64)
+    assert parse_duration_secs("24h") is .Some(86400u64)
+    assert parse_duration_secs("3d") is .Some(259200u64)
+    assert parse_duration_secs("") is .None
+    assert parse_duration_secs("s") is .None
+    assert parse_duration_secs("-5s") is .None
+    assert parse_duration_secs("5x") is .None
+    assert parse_duration_secs("9999999999999999999d") is .None
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-sched-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = kura_core.init_wiki(root, "Scheduler Test")
+        std.sys.write_text(kura_core.join_rel(root, "soul.md"), "# Soul\nTest rule.\n")?
+        let target_md = kura_core.join_rel(root, "agent-target.md")
+        let soul_cfg_path = kura_core.join_rel(root, "soul.json")
+        let soul_cfg = kura_core.SoulConfig {
+            version: 1,
+            root: root.clone(),
+            targets: [kura_core.SoulTarget { agent: "claude", path: target_md.clone(), mode: "fence", enabled: true }],
+        }
+        assert save_soul_config(soul_cfg_path, soul_cfg) is .Ok
+
+        let scfg = SchedulerConfig {
+            root: root.clone(),
+            interval_secs: 60u64,
+            soul_sync: true,
+            soul_config_path: soul_cfg_path,
+            run_on_start: true,
+        }
+        let h = SchedulerHandle.new(scfg)
+        let cache = KuraHttpCache.new(root, false)
+        defer { h.release(); release_http_cache(move cache) }
+        run_scheduler_cycle(scfg, h, cache)
+        let snap = h.snapshot()
+        assert snap.enabled && snap.soul_sync_enabled && snap.runs == 1u64
+        assert snap.last_ok && snap.last_soul_changed == 1u64 && snap.last_soul_errors == 0u64
+        assert kura_core.fs_exists(kura_core.join_rel(root, ".cache/kura-maintenance-latest.json"))
+        assert (std.sys.Fs.read_text(target_md)?).contains("Test rule.")
     }
 }
