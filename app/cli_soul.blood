@@ -1,0 +1,476 @@
+/// CLI handler for `kura soul`: config-driven agent soul sync, presets, status, diff, and render.
+namespace kura_cli
+
+priv struct SoulPreset {
+    agent: str,
+    rel_path: str,
+    detect_dir: str,
+    mode: str,
+    frontmatter: str,
+}
+
+priv fn soul_presets() -> Vec<SoulPreset> {
+    let cursor_fm = "---\ndescription: Kura L0 soul rules\nalwaysApply: true\n---"
+    [
+        SoulPreset { agent: "claude", rel_path: ".claude/CLAUDE.md", detect_dir: ".claude", mode: "fence", frontmatter: "" },
+        SoulPreset { agent: "codex", rel_path: ".codex/AGENTS.md", detect_dir: ".codex", mode: "fence", frontmatter: "" },
+        SoulPreset { agent: "agy", rel_path: ".gemini/GEMINI.md", detect_dir: ".gemini", mode: "fence", frontmatter: "" },
+        SoulPreset { agent: "pi", rel_path: ".pi/agent/AGENTS.md", detect_dir: ".pi/agent", mode: "fence", frontmatter: "" },
+        SoulPreset { agent: "opencode", rel_path: ".config/opencode/AGENTS.md", detect_dir: ".config/opencode", mode: "fence", frontmatter: "" },
+        SoulPreset { agent: "cursor", rel_path: ".cursor/rules/kura-soul.mdc", detect_dir: ".cursor", mode: "replace", frontmatter: cursor_fm },
+        SoulPreset { agent: "copilot", rel_path: ".copilot/copilot-instructions.md", detect_dir: ".copilot", mode: "fence", frontmatter: "" },
+        SoulPreset { agent: "droid", rel_path: ".factory/AGENTS.md", detect_dir: ".factory", mode: "fence", frontmatter: "" },
+        SoulPreset { agent: "goose", rel_path: ".config/goose/.goosehints", detect_dir: ".config/goose", mode: "fence", frontmatter: "" },
+    ]
+}
+
+priv fn lookup_preset(agent: str) -> Option<SoulPreset> {
+    for p in soul_presets() {
+        if p.agent == agent {
+            return .Some(SoulPreset {
+                agent: p.agent.clone(),
+                rel_path: p.rel_path.clone(),
+                detect_dir: p.detect_dir.clone(),
+                mode: p.mode.clone(),
+                frontmatter: p.frontmatter.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn clone_target(t: kura_core.SoulTarget) -> kura_core.SoulTarget {
+    kura_core.SoulTarget {
+        agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(),
+        enabled: t.enabled, frontmatter: t.frontmatter.clone(),
+    }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(v) {
+        if v.trim().len() > 0 { return v.trim() }
+    }
+    ""
+}
+
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let p = path.trim()
+    let home = home_dir()
+    if home.len() == 0 { return p }
+    if p == "~" { return home }
+    if p.starts_with("~/") {
+        let h = if home.ends_with("/") { home[0..(home.len() - 1)].clone() } else { home }
+        return "${h}${p[1..p.len()].clone()}"
+    }
+    p
+}
+
+priv fn default_soul_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("KURA_SOUL_CONFIG") is .Some(v) {
+        if v.trim().len() > 0 { return expand_home(v.trim()) }
+    }
+    let home = home_dir()
+    if home.len() > 0 { return "${home}/.config/kura/soul.json" }
+    ".config/kura/soul.json"
+}
+
+priv fn load_soul_config(cfg_path: str) -> Result<kura_core.SoulConfig, str> needs { std.sys.Fs } {
+    if !kura_core.fs_exists(cfg_path) {
+        return .Err("soul config not found: ${cfg_path} (run 'kura soul init --root <wiki>' first)")
+    }
+    match kura_core.check_regular_or_missing(cfg_path) {
+        .Ok(_) => (),
+        .Err(msg) => return .Err(msg),
+    }
+    let raw = try { std.sys.Fs.read_text(cfg_path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read soul config: ${cfg_path}"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in soul config: ${cfg_path}"),
+    }
+    match (try { std.json.decode<kura_core.SoulConfig>(raw)? }) {
+        .Ok(cfg) => .Ok(cfg),
+        .Err(_) => .Err("invalid JSON in soul config: ${cfg_path}"),
+    }
+}
+
+priv fn save_soul_config(cfg_path: str, cfg: kura_core.SoulConfig) -> Result<(), str> needs { std.sys.Fs } {
+    match kura_core.check_regular_or_missing(cfg_path) {
+        .Ok(_) => (),
+        .Err(msg) => return .Err(msg),
+    }
+    let parent = kura_core.path_parent_rel(cfg_path)
+    if parent.len() > 0 {
+        let mk_ok = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk_ok { return .Err("failed to create config directory: ${parent}") }
+    }
+    let payload = "${std.json.encode(cfg)}\n"
+    let wr_ok = try { std.sys.Fs.write_atomic(cfg_path, payload)?; true } catch { std.sys.IoError { .. } => false }
+    if !wr_ok { return .Err("failed to write soul config: ${cfg_path}") }
+    .Ok(())
+}
+
+priv fn soul_usage() needs { std.sys.Stdio } {
+    let _ = write_stdout("Usage: kura soul <subcommand> [options]\n\nSubcommands:\n  init [--root DIR] [--config PATH] [--force] [--json]\n  add <agent> [path] [--mode fence|replace] [--frontmatter STR] [--disabled] [--config PATH] [--json]\n  rm <agent> [--clean] [--config PATH] [--json]\n  enable|disable <agent> [--config PATH]\n  status [--check] [--json] [--config PATH]\n  diff [agent] [--config PATH]\n  render [agent] [--root DIR] [--config PATH]\n  sync [agent] [--dry-run] [--check] [--quiet] [--json] [--config PATH]\n  presets [--json]\n")
+}
+
+priv fn cmd_soul_presets(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--json" { as_json = true } else {
+            write_stderr("ERROR: unknown presets option: ${args[i]}")
+            return 2u8
+        }
+        i += 1
+    }
+    let home = home_dir()
+    let rows: Vec<kura_core.SoulTarget> = []
+    for p in soul_presets() {
+        let full = if home.len() > 0 { "${home}/${p.rel_path}" } else { "~/${p.rel_path}" }
+        rows.push(kura_core.SoulTarget { agent: p.agent, path: full, mode: p.mode, enabled: true, frontmatter: p.frontmatter })
+    }
+    if as_json { let _ = write_stdout("${std.json.encode(rows)}\n"); return 0u8 }
+    for r in rows { let _ = write_stdout("${r.agent}\t${r.mode}\t${r.path}\n") }
+    0u8
+}
+
+priv fn cmd_soul_init(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = root0.clone()
+    let cfg_path = default_soul_config_path()
+    let force = false
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = expand_home(v) },
+            "--config" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; cfg_path = expand_home(v) },
+            "--force" => force = true,
+            "--json" => as_json = true,
+            _ => { write_stderr("ERROR: unknown soul init option: ${a}"); return 2u8 },
+        }
+        i += 1
+    }
+    if kura_core.fs_exists(cfg_path) && !force {
+        write_stderr("ERROR: soul config already exists at ${cfg_path} (use 'kura soul add' or pass --force)")
+        return 1u8
+    }
+    let home = home_dir()
+    if home.len() == 0 {
+        write_stderr("ERROR: HOME environment variable is not set")
+        return 1u8
+    }
+    let targets: Vec<kura_core.SoulTarget> = []
+    for p in soul_presets() {
+        let det = "${home}/${p.detect_dir}"
+        let full = "${home}/${p.rel_path}"
+        if kura_core.fs_exists(det) || kura_core.fs_exists(full) {
+            targets.push(kura_core.SoulTarget {
+                agent: p.agent, path: full, mode: p.mode, enabled: true, frontmatter: p.frontmatter,
+            })
+        }
+    }
+    let cfg = kura_core.SoulConfig { version: 1, root: root.clone(), targets }
+    if save_soul_config(cfg_path, cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
+    if as_json { let _ = write_stdout("${std.json.encode(cfg)}\n") } else {
+        let _ = write_stdout("OK: wrote ${cfg_path} (root=${root}, detected=${cfg.targets.len()} target(s))\n")
+        for t in cfg.targets { let _ = write_stdout("  - ${t.agent} (${t.mode}): ${t.path}\n") }
+        if cfg.targets.len() == 0 {
+            let _ = write_stdout("  (no known agent dirs detected; add targets with 'kura soul add <agent> [path]')\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_soul_add(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = default_soul_config_path()
+    let agent = ""
+    let custom_path = ""
+    let mode = ""
+    let frontmatter = ""
+    let has_fm = false
+    let enabled = true
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--config" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; cfg_path = expand_home(v) },
+            "--mode" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; mode = v },
+            "--frontmatter" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; frontmatter = v; has_fm = true },
+            "--disabled" => enabled = false,
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown soul add option: ${a}"); return 2u8 }
+                if agent.len() == 0 { agent = a.clone() }
+                else if custom_path.len() == 0 { custom_path = expand_home(a) }
+                else { write_stderr("ERROR: unexpected argument: ${a}"); return 2u8 }
+            },
+        }
+        i += 1
+    }
+    if !kura_core.is_valid_soul_agent(agent) {
+        write_stderr("ERROR: invalid or missing agent name '${agent}'")
+        return 2u8
+    }
+    let cfg = match load_soul_config(cfg_path) {
+        .Ok(c) => c,
+        .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
+    }
+    let resolved_path = custom_path.clone()
+    let resolved_mode = mode.clone()
+    let resolved_fm = frontmatter.clone()
+    if lookup_preset(agent) is .Some(p) {
+        if resolved_path.len() == 0 {
+            let home = home_dir()
+            if home.len() == 0 { write_stderr("ERROR: HOME not set; pass explicit <path>"); return 1u8 }
+            resolved_path = "${home}/${p.rel_path}"
+        }
+        if resolved_mode.len() == 0 { resolved_mode = p.mode }
+        if !has_fm { resolved_fm = p.frontmatter }
+    } else if resolved_path.len() == 0 {
+        write_stderr("ERROR: custom agent '${agent}' requires explicit <path> (or see 'kura soul presets')")
+        return 2u8
+    }
+    if resolved_mode.len() == 0 { resolved_mode = "fence" }
+    if resolved_mode != "fence" && resolved_mode != "replace" {
+        write_stderr("ERROR: invalid mode '${resolved_mode}' (expected 'fence' or 'replace')")
+        return 2u8
+    }
+    let next_targets: Vec<kura_core.SoulTarget> = []
+    let replaced = false
+    for t in cfg.targets {
+        if t.agent == agent {
+            next_targets.push(kura_core.SoulTarget { agent: agent.clone(), path: resolved_path.clone(), mode: resolved_mode.clone(), enabled, frontmatter: resolved_fm.clone() })
+            replaced = true
+        } else {
+            next_targets.push(clone_target(t))
+        }
+    }
+    if !replaced {
+        next_targets.push(kura_core.SoulTarget { agent: agent.clone(), path: resolved_path.clone(), mode: resolved_mode.clone(), enabled, frontmatter: resolved_fm.clone() })
+    }
+    let next_cfg = kura_core.SoulConfig { version: cfg.version, root: cfg.root, targets: next_targets }
+    if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
+    if as_json { let _ = write_stdout("${std.json.encode(next_cfg)}\n") } else {
+        let verb = if replaced { "updated" } else { "added" }
+        let _ = write_stdout("OK: ${verb} ${agent} (${resolved_mode}): ${resolved_path}\n")
+    }
+    0u8
+}
+
+priv fn cmd_soul_rm(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = default_soul_config_path()
+    let agent = ""
+    let clean = false
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--config" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; cfg_path = expand_home(v) },
+            "--clean" => clean = true,
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown soul rm option: ${a}"); return 2u8 }
+                if agent.len() == 0 { agent = a.clone() } else { write_stderr("ERROR: unexpected argument: ${a}"); return 2u8 }
+            },
+        }
+        i += 1
+    }
+    if agent.len() == 0 { write_stderr("ERROR: soul rm requires <agent>"); return 2u8 }
+    let cfg = match load_soul_config(cfg_path) {
+        .Ok(c) => c,
+        .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
+    }
+    let next_targets: Vec<kura_core.SoulTarget> = []
+    let removed_opt: Option<kura_core.SoulTarget> = .None
+    for t in cfg.targets {
+        if t.agent == agent { removed_opt = .Some(clone_target(t)) } else { next_targets.push(clone_target(t)) }
+    }
+    let .Some(removed) = removed_opt else {
+        write_stderr("ERROR: soul target '${agent}' not found")
+        return 1u8
+    }
+    let cleaned_note = "no"
+    if clean {
+        let exists = match kura_core.check_regular_or_missing(removed.path) {
+            .Ok(b) => b,
+            .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
+        }
+        if exists {
+            if removed.mode == "fence" {
+                let raw = try { std.sys.Fs.read_text(removed.path)? } catch {
+                    std.sys.IoError { .. } => { write_stderr("ERROR: failed to read ${removed.path}"); return 1u8 },
+                    std.Malformed { .. } => { write_stderr("ERROR: invalid UTF-8 in ${removed.path}"); return 1u8 },
+                }
+                let stripped = match kura_core.strip_soul_fence(raw) {
+                    .Ok(s) => s,
+                    .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
+                }
+                let wr_ok = try { std.sys.Fs.write_atomic(removed.path, stripped)?; true } catch { std.sys.IoError { .. } => false }
+                if !wr_ok { write_stderr("ERROR: failed to update ${removed.path}"); return 1u8 }
+                cleaned_note = "fence_stripped"
+            } else {
+                let rm_ok = try { std.sys.Fs.remove(removed.path)?; true } catch { std.sys.IoError { .. } => false }
+                if !rm_ok { write_stderr("ERROR: failed to remove ${removed.path}"); return 1u8 }
+                cleaned_note = "file_removed"
+            }
+        }
+    }
+    let next_cfg = kura_core.SoulConfig { version: cfg.version, root: cfg.root, targets: next_targets }
+    if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
+    if as_json { let _ = write_stdout("${std.json.encode(next_cfg)}\n") }
+    else { let _ = write_stdout("OK: removed ${agent} (clean=${cleaned_note})\n") }
+    0u8
+}
+
+priv fn cmd_soul_toggle(args: Vec<str>, target_enabled: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = default_soul_config_path()
+    let agent = ""
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--config" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; cfg_path = expand_home(v) },
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown option: ${a}"); return 2u8 }
+                if agent.len() == 0 { agent = a.clone() } else { write_stderr("ERROR: unexpected argument: ${a}"); return 2u8 }
+            },
+        }
+        i += 1
+    }
+    if agent.len() == 0 { write_stderr("ERROR: missing <agent>"); return 2u8 }
+    let cfg = match load_soul_config(cfg_path) {
+        .Ok(c) => c,
+        .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
+    }
+    let next_targets: Vec<kura_core.SoulTarget> = []
+    let found = false
+    for t in cfg.targets {
+        if t.agent == agent {
+            found = true
+            next_targets.push(kura_core.SoulTarget { agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(), enabled: target_enabled, frontmatter: t.frontmatter.clone() })
+        } else {
+            next_targets.push(clone_target(t))
+        }
+    }
+    if !found { write_stderr("ERROR: soul target '${agent}' not found"); return 1u8 }
+    let next_cfg = kura_core.SoulConfig { version: cfg.version, root: cfg.root, targets: next_targets }
+    if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
+    let st = if target_enabled { "enabled" } else { "disabled" }
+    let _ = write_stdout("OK: ${agent} ${st}\n")
+    0u8
+}
+
+priv fn cmd_soul_render(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = default_soul_config_path()
+    let root = ""
+    let agent = ""
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = expand_home(v) },
+            "--config" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; cfg_path = expand_home(v) },
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown soul render option: ${a}"); return 2u8 }
+                if agent.len() == 0 { agent = a.clone() } else { write_stderr("ERROR: unexpected argument: ${a}"); return 2u8 }
+            },
+        }
+        i += 1
+    }
+    if root.len() == 0 {
+        if kura_core.fs_exists(cfg_path) {
+            match load_soul_config(cfg_path) {
+                .Ok(cfg) => root = cfg.root,
+                .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
+            }
+        } else {
+            root = root0.clone()
+        }
+    }
+    match kura_core.render_soul_for_agent(root, agent) {
+        .Ok(txt) => { let _ = write_stdout(txt); 0u8 },
+        .Err(msg) => { write_stderr("ERROR: ${msg}"); 1u8 },
+    }
+}
+
+priv fn cmd_soul_report(args: Vec<str>, kind: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = default_soul_config_path()
+    let agent_filter = ""
+    let dry_run = false
+    let check_only = kind == "diff"
+    let check_flag = false
+    let quiet = false
+    let as_json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--config" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; cfg_path = expand_home(v) },
+            "--dry-run" => dry_run = true,
+            "--check" => { check_only = true; check_flag = true },
+            "--quiet" => quiet = true,
+            "--json" => as_json = true,
+            _ => {
+                if a.starts_with("-") { write_stderr("ERROR: unknown soul ${kind} option: ${a}"); return 2u8 }
+                if agent_filter.len() == 0 { agent_filter = a.clone() } else { write_stderr("ERROR: unexpected argument: ${a}"); return 2u8 }
+            },
+        }
+        i += 1
+    }
+    let cfg = match load_soul_config(cfg_path) {
+        .Ok(c) => c,
+        .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 },
+    }
+    let rep = kura_core.sync_soul_targets(cfg.root, cfg.targets, kura_core.SoulSyncOptions { dry_run, check_only: kind == "status" || check_only }, agent_filter)
+    if as_json {
+        let _ = write_stdout("${std.json.encode(rep)}\n")
+    } else if kind == "diff" {
+        for r in rep.results {
+            if r.err.len() > 0 { write_stderr("ERROR [${r.agent}]: ${r.err}") }
+            else if r.diff.len() > 0 { let _ = write_stdout(r.diff) }
+        }
+    } else if !quiet {
+        for w in rep.warnings { write_stderr("WARN: ${w}") }
+        for r in rep.results {
+            if r.err.len() > 0 {
+                write_stderr("${r.agent}\t${r.status}\t${r.mode}\t${r.bytes}B\t${r.path}\t(${r.err})")
+            } else {
+                let _ = write_stdout("${r.agent}\t${r.status}\t${r.mode}\t${r.bytes}B\t${r.path}\n")
+            }
+        }
+    } else {
+        for r in rep.results {
+            if r.err.len() > 0 { write_stderr("ERROR [${r.agent}]: ${r.err}") }
+        }
+    }
+    if kind == "status" && !check_flag {
+        return if rep.errors == 0 { 0u8 } else { 1u8 }
+    }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_soul(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 { soul_usage(); return 2u8 }
+    match args[1] {
+        "help" => { soul_usage(); 0u8 },
+        "--help" => { soul_usage(); 0u8 },
+        "-h" => { soul_usage(); 0u8 },
+        "presets" => cmd_soul_presets(args),
+        "init" => cmd_soul_init(args, root0),
+        "add" => cmd_soul_add(args),
+        "rm" => cmd_soul_rm(args),
+        "enable" => cmd_soul_toggle(args, true),
+        "disable" => cmd_soul_toggle(args, false),
+        "status" => cmd_soul_report(args, "status"),
+        "diff" => cmd_soul_report(args, "diff"),
+        "render" => cmd_soul_render(args, root0),
+        "sync" => cmd_soul_report(args, "sync"),
+        _ => {
+            write_stderr("ERROR: unknown soul subcommand: ${args[1]}")
+            soul_usage()
+            2u8
+        },
+    }
+}

@@ -126,11 +126,11 @@ pub fn is_domain_rel(rel: str) -> bool {
 
 priv fn is_allowed_read_rel(norm: str) -> bool {
     if has_dot_segment(norm) { return false }
-    if norm == "index.md" || norm == "log.md" || norm == "README.md" || norm == "AGENTS.md" || norm == "skills/wiki/SKILL.md" {
+    if norm == "index.md" || norm == "log.md" || norm == "README.md" || norm == "AGENTS.md" || norm == "soul.md" || norm == "skills/wiki/SKILL.md" {
         return true
     }
     let first = first_path_segment(norm)
-    is_domain_name(first) || first == "inbox" || first == "sources"
+    is_domain_name(first) || first == "inbox" || first == "sources" || first == "soul"
 }
 
 pub fn is_regular_file_nofollow(root: str, rel: str) -> bool needs { std.sys.Fs } {

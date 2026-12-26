@@ -320,6 +320,9 @@ priv fn handle_non_tool_request(root: str, req: jsonrpc.Request) -> str needs { 
                 McpResourceEntry { uri: "kura://log", name: "log", description: "Append-only operation log (log.md)" },
                 McpResourceEntry { uri: "kura://memories", name: "memories", description: "Active L1 memories catalog" },
             ]
+            if fs_exists(join_rel(root, "soul.md")) && is_regular_file_nofollow(root, "soul.md") {
+                entries.push(McpResourceEntry { uri: "kura://soul", name: "soul", description: "Always-on L0 soul rules (soul.md)" })
+            }
             for p in list_pages(root, ListOptions {}).pages {
                 entries.push(McpResourceEntry { uri: "kura://page/${p.id}", name: p.id.clone(), description: p.title.clone() })
             }
@@ -333,6 +336,22 @@ priv fn handle_non_tool_request(root: str, req: jsonrpc.Request) -> str needs { 
                 return encode_resp_ok(req.id, std.json.encode(McpResourceRead {
                     contents: [McpResourceContent { uri, text: render_memories_resource(root) }],
                 }))
+            }
+            if uri == "kura://soul" || uri.starts_with("kura://soul/") {
+                let agent_part = if uri == "kura://soul" {
+                    ""
+                } else {
+                    uri[12..uri.len()].clone()
+                }
+                if agent_part.len() > 0 && !is_valid_soul_agent(agent_part) {
+                    return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
+                }
+                match render_soul_for_agent(root, agent_part) {
+                    .Ok(stxt) => return encode_resp_ok(req.id, std.json.encode(McpResourceRead {
+                        contents: [McpResourceContent { uri, text: stxt }],
+                    })),
+                    .Err(_) => return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found")),
+                }
             }
             let target = if uri == "kura://index" {
                 "index.md"

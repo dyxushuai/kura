@@ -1,0 +1,129 @@
+namespace kura_core
+
+test "apply_soul_fence inserts, updates idempotently, preserves text, and rejects bad markers" {
+    let f1 = apply_soul_fence("", "# Soul\nBe concise.\n")
+    let .Ok(t1) = f1 else { assert false }
+    assert t1.contains(SOUL_FENCE_BEGIN)
+    assert t1.contains("# Soul\nBe concise.\n")
+    assert t1.contains(SOUL_FENCE_END)
+
+    let pre = "# Header\nKeep me.\n"
+    let post = "\n# Footer\nAlso keep.\n"
+    let .Ok(t2) = apply_soul_fence("${pre}${post}", "# Soul v1") else { assert false }
+    assert t2.starts_with(pre)
+    assert t2.contains("# Footer\nAlso keep.\n")
+    assert t2.contains("# Soul v1")
+
+    let .Ok(t3) = apply_soul_fence(t2, "# Soul v2") else { assert false }
+    assert t3.starts_with(pre)
+    assert !t3.contains("# Soul v1")
+    assert t3.contains("# Soul v2")
+    assert t3.contains("Also keep.\n")
+
+    let .Ok(t4) = apply_soul_fence(t3, "# Soul v2") else { assert false }
+    assert t4 == t3
+
+    assert (apply_soul_fence("${SOUL_FENCE_BEGIN}\norphan\n", "ok")) is .Err(_)
+    assert (apply_soul_fence("${SOUL_FENCE_END}\norphan\n", "ok")) is .Err(_)
+    assert (apply_soul_fence("${SOUL_FENCE_BEGIN}\na\n${SOUL_FENCE_END}\n${SOUL_FENCE_BEGIN}\nb\n${SOUL_FENCE_END}\n", "ok")) is .Err(_)
+    assert (apply_soul_fence("${SOUL_FENCE_END}\n${SOUL_FENCE_BEGIN}\n", "ok")) is .Err(_)
+    assert (apply_soul_fence("", "bad\n${SOUL_FENCE_BEGIN}\n")) is .Err(_)
+}
+
+test "strip_soul_fence removes only managed block and keeps user content" {
+    let .Ok(only) = apply_soul_fence("", "body") else { assert false }
+    let .Ok(s_only) = strip_soul_fence(only) else { assert false }
+    assert s_only == ""
+
+    let plain = "# Just user text\n"
+    let .Ok(s_plain) = strip_soul_fence(plain) else { assert false }
+    assert s_plain == plain
+
+    let .Ok(mixed) = apply_soul_fence("# Top\n\nkeep top\n", "managed") else { assert false }
+    let .Ok(s_mixed) = strip_soul_fence("${mixed}\n# Bottom\n") else { assert false }
+    assert !s_mixed.contains(SOUL_FENCE_BEGIN)
+    assert !s_mixed.contains("managed")
+    assert s_mixed.contains("# Top")
+    assert s_mixed.contains("# Bottom")
+    assert (strip_soul_fence("${SOUL_FENCE_BEGIN}\n")) is .Err(_)
+}
+
+test "compose_target_content supports replace with frontmatter and rejects unknown mode" {
+    let .Ok(r1) = compose_target_content(SoulComposeRequest { existing: "old", mode: "replace", frontmatter: "---\nalwaysApply: true\n---", body: "# Soul" }) else { assert false }
+    assert r1 == "---\nalwaysApply: true\n---\n\n# Soul\n"
+
+    let .Ok(r2) = compose_target_content(SoulComposeRequest { existing: "old", mode: "replace", frontmatter: "", body: "# Soul\n" }) else { assert false }
+    assert r2 == "# Soul\n"
+
+    assert (compose_target_content(SoulComposeRequest { existing: "", mode: "unknown", frontmatter: "", body: "# Soul" })) is .Err(_)
+}
+
+test "render_soul_for_agent, sync_soul_targets, and validate_soul_files on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("w/soul")?
+        std.sys.write_text("w/soul.md", "# Base Soul\nBe direct.\n")?
+        std.sys.write_text("w/soul/agy.md", "## AGY Rules\nShort bullets.\n")?
+
+        let .Ok(base_only) = render_soul_for_agent("w", "") else { assert false }
+        assert base_only == "# Base Soul\nBe direct.\n"
+
+        let .Ok(agy) = render_soul_for_agent("w", "agy") else { assert false }
+        assert agy.contains("# Base Soul")
+        assert agy.contains("## AGY Rules")
+
+        let .Ok(fallback) = render_soul_for_agent("w", "claude") else { assert false }
+        assert fallback == "# Base Soul\nBe direct.\n"
+
+        assert (render_soul_for_agent("w", "../escape")) is .Err(_)
+        assert (render_soul_for_agent("w", "a/b")) is .Err(_)
+
+        std.sys.write_text("target_claude.md", "# My Custom Notes\n")?
+        let targets: Vec<SoulTarget> = [
+            SoulTarget { agent: "claude", path: "target_claude.md", mode: "fence", enabled: true },
+            SoulTarget { agent: "cursor", path: "cursor/kura-soul.mdc", mode: "replace", enabled: true, frontmatter: "---\nalwaysApply: true\n---" },
+            SoulTarget { agent: "pi", path: "target_pi.md", mode: "fence", enabled: false },
+        ]
+
+        let dry = sync_soul_targets("w", targets, SoulSyncOptions { dry_run: true }, "")
+        assert dry.ok && dry.changed == 2 && !dry.in_sync
+        assert (std.sys.Fs.read_text("target_claude.md")?) == "# My Custom Notes\n"
+
+        let applied = sync_soul_targets("w", targets, SoulSyncOptions {}, "")
+        assert applied.ok && applied.changed == 2 && applied.errors == 0
+        let claude_after = std.sys.Fs.read_text("target_claude.md")?
+        assert claude_after.contains("# My Custom Notes")
+        assert claude_after.contains(SOUL_FENCE_BEGIN)
+        let cursor_after = std.sys.Fs.read_text("cursor/kura-soul.mdc")?
+        assert cursor_after.starts_with("---\nalwaysApply: true\n---\n\n# Base Soul")
+
+        let chk = sync_soul_targets("w", targets, SoulSyncOptions { check_only: true }, "")
+        assert chk.ok && chk.in_sync && chk.drifted == 0 && chk.changed == 0
+
+        let bad_filter = sync_soul_targets("w", targets, SoulSyncOptions { check_only: true }, "missing-agent")
+        assert !bad_filter.ok && bad_filter.errors == 1
+
+        // Oversized soul warns (> 4096B)
+        let big = std.bytes.Bytes.new()
+        let k: u64 = 0
+        while k < 4200 { big.push_byte(97u8); k += 1 }
+        std.sys.Fs.make_dir_all("wbig")?
+        std.sys.write_text("wbig/soul.md", big.to_str() ?? "")?
+        let errs: Vec<str> = []
+        let warns: Vec<str> = []
+        validate_soul_files("wbig", mut errs, mut warns)
+        assert errs.len() == 0
+        assert warns.len() == 1
+
+        // Secret rejected by render and validate
+        let tok = "gh"
+        tok.push("p_")
+        tok.push("1234567890123456789012345678901234")
+        std.sys.Fs.make_dir_all("wsec")?
+        std.sys.write_text("wsec/soul.md", "leaked ${tok}\n")?
+        assert (render_soul_for_agent("wsec", "")) is .Err(_)
+        let s_errs: Vec<str> = []
+        let s_warns: Vec<str> = []
+        validate_soul_files("wsec", mut s_errs, mut s_warns)
+        assert s_errs.len() >= 1
+    }
+}

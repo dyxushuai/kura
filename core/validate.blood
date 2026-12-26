@@ -314,6 +314,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
     } else {
         0
     }
+    validate_soul_files_opts(root, false, mut errors, mut warnings)
 
     let link_docs: Vec<str> = []
     for p in pages { link_docs.push(p.clone()) }

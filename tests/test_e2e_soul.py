@@ -1,0 +1,194 @@
+"""End-to-end tests for config-driven `kura soul` CLI, validation, and MCP resources."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from e2e_helpers import (
+    McpStdioClient,
+    make_synthetic_pat_secret,
+    resolve_kura_bin,
+    run_cmd,
+    seed_synthetic_wiki,
+)
+
+
+class KuraSoulE2ETest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.kura_bin = resolve_kura_bin()
+
+    def _run_with_home(self, args: list[str], home: Path, *, cfg: Path | None = None):
+        env = os.environ.copy()
+        env["HOME"] = str(home)
+        env["KURA_NO_TELEMETRY"] = "1"
+        env.pop("KURA_SOUL_CONFIG", None)
+        full = [str(self.kura_bin), *args]
+        if cfg is not None:
+            full.extend(["--config", str(cfg)])
+        return run_cmd(full, env=env)
+
+    def test_soul_lifecycle_presets_init_add_sync_drift_diff_rm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wiki = base / "wiki"
+            home = base / "home"
+            seed_synthetic_wiki(wiki)
+            (home / ".claude").mkdir(parents=True)
+            (home / ".cursor").mkdir(parents=True)
+            claude_md = home / ".claude" / "CLAUDE.md"
+            claude_md.write_text("# Local Claude Note\nKeep this.\n", encoding="utf-8")
+
+            (wiki / "soul.md").write_text("# Base Soul\nBe concise and verify.\n", encoding="utf-8")
+            (wiki / "soul").mkdir()
+            (wiki / "soul" / "claude.md").write_text("## Claude Override\nUse tools directly.\n", encoding="utf-8")
+
+            # presets
+            p = self._run_with_home(["soul", "presets", "--json"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            presets = json.loads(p.stdout)
+            names = {row["agent"] for row in presets}
+            self.assertTrue({"claude", "codex", "agy", "pi", "cursor"}.issubset(names))
+
+            # init auto-detects only claude and cursor
+            p = self._run_with_home(["soul", "init", "--root", str(wiki), "--json"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            cfg = json.loads(p.stdout)
+            self.assertEqual({t["agent"] for t in cfg["targets"]}, {"claude", "cursor"})
+
+            # add custom agent
+            custom_file = home / ".custom" / "RULES.md"
+            p = self._run_with_home(["soul", "add", "mybot", str(custom_file)], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+            # disable mybot
+            p = self._run_with_home(["soul", "disable", "mybot"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+            # dry-run leaves files untouched
+            p = self._run_with_home(["soul", "sync", "--dry-run", "--json"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            dry = json.loads(p.stdout)
+            self.assertTrue(dry["ok"])
+            self.assertEqual(dry["changed"], 2)
+            self.assertEqual(claude_md.read_text(encoding="utf-8"), "# Local Claude Note\nKeep this.\n")
+
+            # sync writes claude (fence) and cursor (replace + frontmatter), skips disabled mybot
+            p = self._run_with_home(["soul", "sync", "--quiet"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout, "")
+            self.assertFalse(custom_file.exists())
+
+            c_txt = claude_md.read_text(encoding="utf-8")
+            self.assertIn("# Local Claude Note\nKeep this.", c_txt)
+            self.assertIn("<!-- kura:soul:begin", c_txt)
+            self.assertIn("## Claude Override", c_txt)
+
+            cur_txt = (home / ".cursor" / "rules" / "kura-soul.mdc").read_text(encoding="utf-8")
+            self.assertTrue(cur_txt.startswith("---\ndescription: Kura L0 soul rules\nalwaysApply: true\n---"))
+            self.assertIn("# Base Soul", cur_txt)
+            self.assertNotIn("## Claude Override", cur_txt)
+
+            # status --check green
+            p = self._run_with_home(["soul", "status", "--check"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("in_sync", p.stdout)
+
+            # drift triggers exit 1 for status --check and diff
+            (wiki / "soul.md").write_text("# Base Soul\nBe concise and verify twice.\n", encoding="utf-8")
+            p = self._run_with_home(["soul", "status", "--check"], home)
+            self.assertEqual(p.returncode, 1)
+            p = self._run_with_home(["soul", "diff", "claude"], home)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("verify twice", p.stdout)
+
+            # render standalone
+            p = self._run_with_home(["soul", "render", "claude"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("verify twice", p.stdout)
+            self.assertIn("## Claude Override", p.stdout)
+
+            # enable mybot and sync
+            self.assertEqual(self._run_with_home(["soul", "enable", "mybot"], home).returncode, 0)
+            self.assertEqual(self._run_with_home(["soul", "sync"], home).returncode, 0)
+            self.assertTrue(custom_file.exists())
+
+            # rm --clean strips fence (claude) and removes replace file (cursor)
+            self.assertEqual(self._run_with_home(["soul", "rm", "claude", "--clean"], home).returncode, 0)
+            after_rm = claude_md.read_text(encoding="utf-8")
+            self.assertIn("# Local Claude Note\nKeep this.", after_rm)
+            self.assertNotIn("kura:soul:begin", after_rm)
+
+            self.assertEqual(self._run_with_home(["soul", "rm", "cursor", "--clean"], home).returncode, 0)
+            self.assertFalse((home / ".cursor" / "rules" / "kura-soul.mdc").exists())
+
+    def test_soul_rejects_secrets_symlinks_and_exposes_mcp_resources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wiki = base / "wiki"
+            home = base / "home"
+            home.mkdir()
+            seed_synthetic_wiki(wiki)
+
+            # Without soul.md, kura://soul is NOT listed
+            with McpStdioClient(self.kura_bin, wiki) as client:
+                rlist = client.request("resources/list", {})
+                uris = {r["uri"] for r in rlist["result"]["resources"]}
+                self.assertNotIn("kura://soul", uris)
+
+            (wiki / "soul.md").write_text("# Clean Soul\nSafe rules.\n", encoding="utf-8")
+            (wiki / "soul").mkdir()
+            (wiki / "soul" / "pi.md").write_text("## Pi\nMinimal.\n", encoding="utf-8")
+
+            # Validate passes cleanly
+            v = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph"])
+            self.assertEqual(v.returncode, 0, v.stderr + v.stdout)
+
+            # MCP exposes kura://soul and kura://soul/<agent>
+            with McpStdioClient(self.kura_bin, wiki) as client:
+                rlist = client.request("resources/list", {})
+                uris = {r["uri"] for r in rlist["result"]["resources"]}
+                self.assertIn("kura://soul", uris)
+
+                rbase = client.request("resources/read", {"uri": "kura://soul"})
+                self.assertIn("# Clean Soul", rbase["result"]["contents"][0]["text"])
+
+                rpi = client.request("resources/read", {"uri": "kura://soul/pi"})
+                ptxt = rpi["result"]["contents"][0]["text"]
+                self.assertIn("# Clean Soul", ptxt)
+                self.assertIn("## Pi", ptxt)
+
+                rbad = client.request("resources/read", {"uri": "kura://soul/../index"})
+                self.assertIn("error", rbad)
+
+            # Symlink target rejected by sync
+            decoy = base / "decoy.md"
+            decoy.write_text("do not touch\n", encoding="utf-8")
+            link = home / "linked.md"
+            os.symlink(decoy, link)
+            self.assertEqual(self._run_with_home(["soul", "init", "--root", str(wiki)], home).returncode, 0)
+            self.assertEqual(self._run_with_home(["soul", "add", "linked", str(link)], home).returncode, 0)
+            ps = self._run_with_home(["soul", "sync"], home)
+            self.assertEqual(ps.returncode, 1)
+            self.assertEqual(decoy.read_text(encoding="utf-8"), "do not touch\n")
+
+            # Oversized soul warns in validate
+            (wiki / "soul.md").write_text("# Big\n" + ("x" * 4200) + "\n", encoding="utf-8")
+            vw = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph", "--json"])
+            self.assertEqual(vw.returncode, 0, vw.stderr)
+            wdata = json.loads(vw.stdout)
+            self.assertTrue(any("4096B" in w for w in wdata["warnings"]))
+
+            # Secret in soul.md rejected by render and validate
+            (wiki / "soul.md").write_text(f"# Leak\n{make_synthetic_pat_secret()}\n", encoding="utf-8")
+            self.assertEqual(self._run_with_home(["soul", "render", "--root", str(wiki)], home).returncode, 1)
+            vs = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph"])
+            self.assertEqual(vs.returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

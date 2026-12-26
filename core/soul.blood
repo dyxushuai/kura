@@ -1,0 +1,475 @@
+/// Config-driven L0 soul rendering, fence composition, atomic sync, and validation.
+namespace kura_core
+
+pub const SOUL_FENCE_BEGIN: str = "<!-- kura:soul:begin · managed by kura soul sync -->"
+pub const SOUL_FENCE_END: str = "<!-- kura:soul:end -->"
+pub const SOUL_WARN_BYTES: u64 = 4096
+
+@derive(std.Json)
+pub struct SoulTarget {
+    pub agent: str,
+    pub path: str,
+    pub mode: str = "fence",
+    pub enabled: bool = true,
+    pub frontmatter: str = "",
+}
+
+@derive(std.Json)
+pub struct SoulConfig {
+    pub version: u64 = 1,
+    pub root: str,
+    pub targets: Vec<SoulTarget>,
+}
+
+@derive(std.Json)
+pub struct SoulTargetResult {
+    pub agent: str,
+    pub path: str,
+    pub mode: str,
+    pub enabled: bool,
+    pub status: str,
+    pub bytes: u64,
+    pub changed: bool,
+    pub warn: str,
+    pub diff: str,
+    pub err: str,
+}
+
+@derive(std.Json)
+pub struct SoulSyncReport {
+    pub ok: bool,
+    pub root: str,
+    pub dry_run: bool,
+    pub check_only: bool,
+    pub in_sync: bool,
+    pub changed: u64,
+    pub drifted: u64,
+    pub errors: u64,
+    pub warnings: Vec<str>,
+    pub results: Vec<SoulTargetResult>,
+}
+
+pub fn is_valid_soul_agent(agent: str) -> bool {
+    let b: [u8] = agent
+    if b.len == 0 || b.len > 64 { return false }
+    if agent.contains("..") { return false }
+    for ch in b {
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 45u8
+            || ch == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn trim_trailing_newlines(s: str) -> str {
+    let n = s.len()
+    let b: [u8] = s
+    while n > 0 && (b[n - 1] == 10u8 || b[n - 1] == 13u8) {
+        n -= 1
+    }
+    if n == s.len() { s.clone() } else { s[0..n].clone() }
+}
+
+priv fn trim_leading_newlines(s: str) -> str {
+    let i: u64 = 0
+    let b: [u8] = s
+    while i < b.len && (b[i] == 10u8 || b[i] == 13u8) {
+        i += 1
+    }
+    if i == 0 { s.clone() } else { s[i..s.len()].clone() }
+}
+
+priv fn line_matches_marker(line: str, marker: str) -> bool {
+    let trimmed = if line.ends_with("\r") {
+        line[0..(line.len() - 1)].clone()
+    } else {
+        line.clone()
+    }
+    trimmed == marker
+}
+
+@derive(Copy)
+pub struct SoulSyncOptions {
+    pub dry_run: bool = false,
+    pub check_only: bool = false,
+}
+
+pub struct SoulComposeRequest {
+    pub existing: str,
+    pub mode: str,
+    pub frontmatter: str = "",
+    pub body: str,
+}
+
+@derive(Copy)
+priv struct FenceSpan {
+    has_pair: bool,
+    begin_start: u64,
+    end_after: u64,
+}
+
+/// Locate a single valid paired soul fence on exact marker lines.
+priv fn find_soul_fence(text: str) -> Result<FenceSpan, str> {
+    let b: [u8] = text
+    let pos: u64 = 0
+    let begin_count: u64 = 0
+    let end_count: u64 = 0
+    let begin_start: u64 = 0
+    let begin_idx: u64 = 0
+    let end_idx: u64 = 0
+    let end_after: u64 = 0
+    let line_idx: u64 = 0
+    while pos < b.len {
+        let lstart = pos
+        let lend = pos
+        while lend < b.len && b[lend] != 10u8 { lend += 1 }
+        let after = if lend < b.len { lend + 1 } else { lend }
+        let line = text[lstart..lend].clone()
+        if line_matches_marker(line, SOUL_FENCE_BEGIN) {
+            begin_count += 1
+            if begin_count == 1 {
+                begin_start = lstart
+                begin_idx = line_idx
+            }
+        } else if line_matches_marker(line, SOUL_FENCE_END) {
+            end_count += 1
+            if end_count == 1 {
+                end_after = after
+                end_idx = line_idx
+            }
+        }
+        pos = after
+        line_idx += 1
+    }
+    if begin_count == 0 && end_count == 0 {
+        return .Ok(FenceSpan { has_pair: false, begin_start: 0, end_after: 0 })
+    }
+    if begin_count != end_count {
+        return .Err("unpaired kura soul fence markers (begin=${begin_count}, end=${end_count})")
+    }
+    if begin_count > 1 {
+        return .Err("duplicate kura soul fence markers (${begin_count} pairs found)")
+    }
+    if end_idx <= begin_idx {
+        return .Err("kura soul fence end marker appears before begin marker")
+    }
+    .Ok(FenceSpan { has_pair: true, begin_start, end_after })
+}
+
+priv fn has_soul_marker_line(text: str) -> bool {
+    let b: [u8] = text
+    let pos: u64 = 0
+    while pos < b.len {
+        let lstart = pos
+        let lend = pos
+        while lend < b.len && b[lend] != 10u8 { lend += 1 }
+        let line = text[lstart..lend].clone()
+        if line_matches_marker(line, SOUL_FENCE_BEGIN) || line_matches_marker(line, SOUL_FENCE_END) {
+            return true
+        }
+        pos = if lend < b.len { lend + 1 } else { lend }
+    }
+    false
+}
+
+/// Insert or replace the managed soul fence while preserving all surrounding text.
+pub fn apply_soul_fence(existing: str, body: str) -> Result<str, str> {
+    if has_soul_marker_line(body) {
+        return .Err("rendered soul body must not contain kura soul fence markers")
+    }
+    let clean_body = trim_trailing_newlines(body)
+    let fenced = if clean_body.len() == 0 {
+        "${SOUL_FENCE_BEGIN}\n${SOUL_FENCE_END}\n"
+    } else {
+        "${SOUL_FENCE_BEGIN}\n${clean_body}\n${SOUL_FENCE_END}\n"
+    }
+    let span = find_soul_fence(existing)?
+    if span.has_pair {
+        let before = existing[0..span.begin_start].clone()
+        let after = existing[span.end_after..existing.len()].clone()
+        return .Ok("${before}${fenced}${after}")
+    }
+    if existing.len() == 0 {
+        return .Ok(fenced)
+    }
+    let sep = if existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with("\n") {
+        "\n"
+    } else {
+        "\n\n"
+    }
+    .Ok("${existing}${sep}${fenced}")
+}
+
+/// Remove the managed soul fence while preserving all surrounding content.
+pub fn strip_soul_fence(existing: str) -> Result<str, str> {
+    let span = find_soul_fence(existing)?
+    if !span.has_pair {
+        return .Ok(existing.clone())
+    }
+    let before = existing[0..span.begin_start].clone()
+    let after = existing[span.end_after..existing.len()].clone()
+    let joined = if before.len() == 0 {
+        trim_leading_newlines(after)
+    } else if after.len() == 0 {
+        let tb = trim_trailing_newlines(before)
+        if tb.len() == 0 { "" } else { "${tb}\n" }
+    } else if before.ends_with("\n\n") && after.starts_with("\n") {
+        "${before}${trim_leading_newlines(after)}"
+    } else {
+        "${before}${after}"
+    }
+    if joined.trim().len() == 0 { .Ok("") } else { .Ok(joined) }
+}
+
+/// Compose target file contents according to target mode (`fence` or `replace`).
+pub fn compose_target_content(req: SoulComposeRequest) -> Result<str, str> {
+    if req.mode == "fence" {
+        return apply_soul_fence(req.existing, req.body)
+    }
+    if req.mode == "replace" {
+        let clean_body = trim_trailing_newlines(req.body)
+        let body_nl = if clean_body.len() == 0 { "" } else { "${clean_body}\n" }
+        let fm = trim_trailing_newlines(req.frontmatter)
+        if fm.len() == 0 {
+            return .Ok(body_nl)
+        }
+        return .Ok("${fm}\n\n${body_nl}")
+    }
+    .Err("invalid soul target mode '${req.mode}' (expected 'fence' or 'replace')")
+}
+
+/// Verify target path is either a regular file or nonexistent (reject symlinks/dirs/special files).
+pub fn check_regular_or_missing(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let st_res = try { std.sys.Fs.lstat(path)? }
+    match st_res {
+        .Ok(st) => {
+            if st.kind is .File {
+                .Ok(true)
+            } else {
+                .Err("target is not a regular file (symlink or special file rejected): ${path}")
+            }
+        },
+        .Err(e) => {
+            if e.kind is .NotFound { .Ok(false) } else { .Err("failed to stat target: ${path}") }
+        },
+    }
+}
+
+priv fn read_soul_rel(root: str, rel: str) -> Result<str, str> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) {
+        return .Err("symlink rejected: ${rel}")
+    }
+    if !is_regular_file_nofollow(root, rel) {
+        return .Err("not a regular file: ${rel}")
+    }
+    try { .Ok(std.sys.Fs.read_text(join_rel(root, rel))?) } catch {
+        std.sys.IoError { .. } => .Err("failed to read ${rel}"),
+        std.Malformed { .. } => .Err("invalid UTF-8 in ${rel}"),
+    }
+}
+
+/// Render L0 soul for `agent` (empty string returns base `soul.md` only).
+/// Fails closed if `soul.md` or `soul/<agent>.md` is a symlink, unreadable, or contains a secret.
+pub fn render_soul_for_agent(root: str, agent: str) -> Result<str, str> needs { std.sys.Fs } {
+    if agent.len() > 0 && !is_valid_soul_agent(agent) {
+        return .Err("invalid soul agent name: '${agent}'")
+    }
+    let base_abs = join_rel(root, "soul.md")
+    if has_symlink_component(root, "soul.md") {
+        return .Err("soul.md is a symlink")
+    }
+    if !fs_exists(base_abs) {
+        return .Err("soul.md not found in ${root}")
+    }
+    let base_raw = read_soul_rel(root, "soul.md")?
+    let combined = trim_trailing_newlines(base_raw)
+    if has_soul_marker_line(combined) {
+        return .Err("soul.md must not contain kura soul fence markers")
+    }
+    if agent.len() > 0 {
+        let ov_rel = "soul/${agent}.md"
+        if has_symlink_component(root, ov_rel) {
+            return .Err("symlink rejected: ${ov_rel}")
+        }
+        if fs_exists(join_rel(root, ov_rel)) {
+            let ov_raw = read_soul_rel(root, ov_rel)?
+            let ov_clean = trim_trailing_newlines(ov_raw)
+            if has_soul_marker_line(ov_clean) {
+                return .Err("${ov_rel} must not contain kura soul fence markers")
+            }
+            if ov_clean.len() > 0 {
+                if combined.len() > 0 {
+                    combined = "${combined}\n\n${ov_clean}"
+                } else {
+                    combined = ov_clean
+                }
+            }
+        }
+    }
+    let out = if combined.len() == 0 { "" } else { "${combined}\n" }
+    let hits = scan_secrets_in_text(out)
+    if hits.len() > 0 {
+        return .Err("potential secret detected in rendered soul (${hits[0]})")
+    }
+    .Ok(out)
+}
+
+priv fn make_target_err(t: SoulTarget, msg: str) -> SoulTargetResult {
+    SoulTargetResult {
+        agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(),
+        enabled: t.enabled, status: "error", bytes: 0, changed: false,
+        warn: "", diff: "", err: msg.clone(),
+    }
+}
+
+priv fn read_target_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("failed to read ${path}"),
+        std.Malformed { .. } => .Err("invalid UTF-8 in ${path}"),
+    }
+}
+
+priv fn make_target_res(t: SoulTarget, status: str, bytes: u64, changed: bool, warn: str, diff_s: str, err: str) -> SoulTargetResult {
+    SoulTargetResult {
+        agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(),
+        enabled: t.enabled, status: status.clone(), bytes, changed,
+        warn: warn.clone(), diff: diff_s.clone(), err: err.clone(),
+    }
+}
+
+/// Sync or check all matching configured soul targets.
+pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOptions, agent_filter: str) -> SoulSyncReport needs { std.sys.Fs } {
+    let results: Vec<SoulTargetResult> = []
+    let warnings: Vec<str> = []
+    let changed: u64 = 0
+    let drifted: u64 = 0
+    let errors: u64 = 0
+    let matched: u64 = 0
+    for t in targets {
+        if agent_filter.len() > 0 && t.agent != agent_filter { continue }
+        matched += 1
+        if !t.enabled { results.push(make_target_res(t, "disabled", 0, false, "", "", "")); continue }
+        if !is_valid_soul_agent(t.agent) { errors += 1; results.push(make_target_err(t, "invalid agent name '${t.agent}'")); continue }
+        if t.path.trim().len() == 0 { errors += 1; results.push(make_target_err(t, "empty target path for '${t.agent}'")); continue }
+        let rendered = match render_soul_for_agent(root, t.agent) {
+            .Ok(s) => s,
+            .Err(msg) => { errors += 1; results.push(make_target_err(t, msg)); continue },
+        }
+        let warn = if rendered.len() > SOUL_WARN_BYTES {
+            let wmsg = "${t.agent}: rendered soul is ${rendered.len()} bytes (exceeds ${SOUL_WARN_BYTES}B budget)"
+            warnings.push(wmsg.clone())
+            wmsg
+        } else { "" }
+        let exists = match check_regular_or_missing(t.path) {
+            .Ok(b) => b,
+            .Err(msg) => { errors += 1; results.push(make_target_err(t, msg)); continue },
+        }
+        let existing = if exists {
+            match read_target_text(t.path) {
+                .Ok(s) => s,
+                .Err(msg) => { errors += 1; results.push(make_target_err(t, msg)); continue },
+            }
+        } else { "" }
+        let next_text = match compose_target_content(SoulComposeRequest { existing: existing.clone(), mode: t.mode.clone(), frontmatter: t.frontmatter.clone(), body: rendered.clone() }) {
+            .Ok(s) => s,
+            .Err(msg) => { errors += 1; results.push(make_target_err(t, msg)); continue },
+        }
+        let sec_hits = scan_secrets_in_text(next_text)
+        if sec_hits.len() > 0 && t.mode == "replace" {
+            errors += 1; results.push(make_target_err(t, "potential secret detected in target content (${sec_hits[0]})")); continue
+        }
+        if t.mode == "fence" && scan_secrets_in_text(t.frontmatter).len() > 0 {
+            errors += 1; results.push(make_target_err(t, "potential secret detected in target frontmatter")); continue
+        }
+        if exists && existing == next_text {
+            results.push(make_target_res(t, "in_sync", rendered.len(), false, warn, "", "")); continue
+        }
+        let d = diff.format_unified(existing, next_text, t.path, "${t.path} (kura soul)", 3).to_str() ?? ""
+        if opts.check_only {
+            drifted += 1; results.push(make_target_res(t, "drifted", rendered.len(), false, warn, d, "")); continue
+        }
+        if opts.dry_run {
+            changed += 1; results.push(make_target_res(t, "would_update", rendered.len(), true, warn, d, "")); continue
+        }
+        let parent = path_parent_rel(t.path)
+        if parent.len() > 0 {
+            let mk_ok = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+            if !mk_ok { errors += 1; results.push(make_target_err(t, "failed to create parent directory '${parent}'")); continue }
+        }
+        let wr_ok = try { std.sys.Fs.write_atomic(t.path, next_text)?; true } catch { std.sys.IoError { .. } => false }
+        if !wr_ok { errors += 1; results.push(make_target_err(t, "atomic write failed for '${t.path}'")); continue }
+        changed += 1
+        results.push(make_target_res(t, "updated", rendered.len(), true, warn, d, ""))
+    }
+    if agent_filter.len() > 0 && matched == 0 {
+        errors += 1
+        results.push(SoulTargetResult {
+            agent: agent_filter.clone(), path: "", mode: "", enabled: false,
+            status: "error", bytes: 0, changed: false, warn: "", diff: "",
+            err: "soul target '${agent_filter}' not found in config",
+        })
+    }
+    let ok = errors == 0 && (!opts.check_only || drifted == 0)
+    SoulSyncReport {
+        ok, root: root.clone(), dry_run: opts.dry_run, check_only: opts.check_only,
+        in_sync: errors == 0 && drifted == 0 && (!opts.dry_run || changed == 0),
+        changed, drifted, errors, warnings, results,
+    }
+}
+
+/// Validate `soul.md` and `soul/*.md` files. Set `check_secrets=false` when caller already scans tree.
+pub fn validate_soul_files_opts(root: str, check_secrets: bool, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    let base_abs = join_rel(root, "soul.md")
+    let base_bytes: u64 = 0
+    if has_symlink_component(root, "soul.md") { errors.push("soul.md: symlink rejected") }
+    else if fs_exists(base_abs) {
+        if !is_regular_file_nofollow(root, "soul.md") { errors.push("soul.md: must be a regular file") }
+        else {
+            match read_soul_rel(root, "soul.md") {
+                .Ok(txt) => {
+                    let clean = trim_trailing_newlines(txt)
+                    base_bytes = clean.len()
+                    if has_soul_marker_line(clean) { errors.push("soul.md: must not contain kura soul fence markers") }
+                    if check_secrets { for sk in scan_secrets_in_text(txt) { errors.push("soul.md: potential secret detected (${sk})") } }
+                    if base_bytes > SOUL_WARN_BYTES { warnings.push("soul.md: ${base_bytes} bytes exceeds ${SOUL_WARN_BYTES}B L0 budget") }
+                },
+                .Err(msg) => errors.push("soul.md: ${msg}"),
+            }
+        }
+    }
+    let soul_dir = join_rel(root, "soul")
+    if has_symlink_component(root, "soul") { errors.push("soul: symlink rejected"); return }
+    if !fs_exists(soul_dir) { return }
+    let entries = try { std.sys.Fs.list(soul_dir)? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with(".") { continue }
+        let rel = "soul/${name}"
+        if (entry.kind is .Symlink) || has_symlink_component(root, rel) { errors.push("${rel}: symlink rejected"); continue }
+        if !(entry.kind is .File) || !name.ends_with(".md") { continue }
+        let stem = name[0..(name.len() - 3)].clone()
+        if !is_valid_soul_agent(stem) { errors.push("${rel}: invalid soul agent filename '${stem}'"); continue }
+        match read_soul_rel(root, rel) {
+            .Ok(txt) => {
+                let clean = trim_trailing_newlines(txt)
+                if has_soul_marker_line(clean) { errors.push("${rel}: must not contain kura soul fence markers") }
+                if check_secrets { for sk in scan_secrets_in_text(txt) { errors.push("${rel}: potential secret detected (${sk})") } }
+                let combined_len = if base_bytes > 0 && clean.len() > 0 { base_bytes + 2 + clean.len() } else { base_bytes + clean.len() }
+                if combined_len > SOUL_WARN_BYTES && base_bytes <= SOUL_WARN_BYTES {
+                    warnings.push("${rel}: combined soul for '${stem}' is ${combined_len} bytes (exceeds ${SOUL_WARN_BYTES}B L0 budget)")
+                }
+            },
+            .Err(msg) => errors.push("${rel}: ${msg}"),
+        }
+    }
+}
+
+/// Fail-closed standalone validator for `soul.md` and `soul/*.md`.
+pub fn validate_soul_files(root: str, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    validate_soul_files_opts(root, true, mut errors, mut warnings)
+}

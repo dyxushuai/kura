@@ -61,6 +61,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
     out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
     out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
+    out.push_str("  soul <init|add|rm|enable|disable|status|diff|render|sync|presets> [options]\n")
     out.push_str("  embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--json]\n")
     out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--mode strict|recall] [--no-telemetry] [--json]\n")
     out.push_str("  stats [--root DIR] [--days N] [--json]\n")
@@ -424,6 +425,7 @@ pub fn main() -> u8 {
                 "maintain" => cmd_maintain(args, root),
                 "timer" => cmd_timer(args, root),
                 "memory" => cmd_memory(args, root, tel_on),
+                "soul" => cmd_soul(args, root),
                 "embed" => cmd_embed(args, root),
                 "recall" => cmd_recall(args, root, tel_on),
                 "stats" => cmd_stats(args, root),
