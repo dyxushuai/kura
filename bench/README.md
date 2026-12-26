@@ -46,8 +46,21 @@ Five interleaved rounds per workload (0 errors across all engines and rounds), g
 
 **Measured limiters:**
 - `kura` direct beats both Lucene 10.1.0 and LanceDB 0.42.1 on single-query `p50` across all 9 cells (lex, vec, and hybrid on NFCorpus, SciFact, and `scale_25k`), updates (`33x` vs Lucene, `12x` vs LanceDB on `scale_25k`), peak RSS (`6.1x` vs Lucene, `5.4x` vs LanceDB on `scale_25k`), and `scale_25k` vector `Recall@10` (`0.9700` vs `0.4190` Lucene, `0.2043` LanceDB).
-- On `scale_25k` `c8` concurrent lexical throughput, Lucene (`40,535 QPS`) still leads `kura` direct (`28,281 QPS`) due to JVM thread-pool scaling on the synthetic corpus, and on small corpora (`NFCorpus` and `SciFact`), LanceDB builds pure Arrow tables faster (`246` / `359 ms` vs `1,403` / `1,060 ms`).
-- On `kura-http`, TCP loopback, HTTP/1.1 parsing, and JSON encoding add `~0.11 to 0.34 ms` per call.
+- On the busy 5-round host (external compile load `> 25` on 16 cores), `scale_25k` `c8` concurrent lexical throughput favored Lucene (`40,535` vs `28,281 QPS`); on an idle 16-thread AMD Ryzen 7 8845HS host (see below), `kura` direct reached `56,365 QPS`. On small corpora (`NFCorpus` and `SciFact`), LanceDB builds pure Arrow tables faster (`246` / `359 ms` vs `1,403` / `1,060 ms`).
+- On `kura-http`, TCP loopback, HTTP/1.1 parsing, and JSON encoding add `~0.11 to 0.34 ms` per call; Python's `ThreadPoolExecutor` client also caps `kura-http` `c8` runs around `5,000 to 6,000 QPS`.
+
+#### Scaling on idle 16-thread host: 25K (BBQ) vs 100K (IVF-Flat)
+
+Three rounds per workload (`seed=42`, 300 queries, 384-dim clustered vectors, `top=10`, 0 errors) on an idle AMD Ryzen 7 8845HS Linux host (load average `0.37 to 0.51`).
+
+| Workload (engine path) | Build (ms) | Peak RSS (MB) | Update p50 (ms) | Lex p50 [range] (ms) | Lex c8 QPS | Vec p50 [range] (ms) | Vec c8 QPS | Vec `Recall@10` | Hybrid p50 [range] (ms) |
+| --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | --- |
+| `scale_25000` (3-stage BBQ) | `1,667.4` | `108.6` | `1.05` | `0.084` `[0.083..0.084]` | `56,365` | `0.207` `[0.201..0.209]` | `16,537` | `0.9700` | `0.491` `[0.489..0.495]` |
+| `scale_100000` (IVF-Flat) | `7,360.1` | `347.2` | `4.26` | `0.270` `[0.267..0.280]` | `18,984` | `0.285` `[0.285..0.298]` | `16,795` | `0.2967` | `0.983` `[0.977..0.985]` |
+
+**Measured limiters at 100K:**
+- `IVF-Flat` activates at `>= 65,536` vectors (`nlist=128`, `nprobe=16` unfiltered). On the synthetic high-noise generator (`std=0.25` in 384-D, noise norm `4.90` vs unit cluster center `1.0`), `nprobe=16/128` yields `Recall@10 = 0.2967` (matching a pure float32 replica at `0.2873`). Keep `nprobe` tuning or BBQ fallback in mind for near-isotropic 100K+ corpora.
+- Update `p50` above reports steady-state writes #2 through #5 (`1.05 ms` at 25K, `4.26 ms` at 100K); the first cold write after process open takes `165.4 ms` / `663.8 ms`.
 
 ### Tier 2: BEIR
 
