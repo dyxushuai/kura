@@ -1,108 +1,116 @@
 # kura
 
-Pure-Blood (`0.0.23`), zero-`unsafe`, zero-C-FFI Markdown wiki engine with stdio MCP, Streamable HTTP MCP, and a REST JSON API.
+`kura` is a local Markdown knowledge base, scoped memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in pure Blood (`0.0.23`), with zero C FFI in the engine and zero runtime dependencies.
 
-`kura` operates on any Markdown wiki directory containing `index.md`, `log.md`, `sources/`, and atomic domain pages (`markets/`, `systems/`, `ops/`, `notes/`). It keeps the engine completely decoupled from your personal knowledge repository and runs standalone or behind Magpie.
+It ships a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API. All data stays in plain Markdown files on disk under a directory you choose, while SQLite FTS5 indexes and local caches live under `.cache/`.
 
-## Features
+## Three layers of knowledge
 
-- **CAS optimistic locking (`wiki_write`)**: requires `expected_sha256` on updates (`""` or `"new"` for creates), serializes writes under a fail-closed exclusive advisory `flock` (`.cache/kura-write.lock` opened with `O_NOFOLLOW`), rejects symlinks/dotfiles/disallowed extensions, validates frontmatter/secrets/global uniqueness (including duplicate `wallets` across `active` `entity` pages) before touching disk, and returns a unified diff (`pkg/diff`) on conflict.
-- **Collision-free staging (`wiki_inbox_drop`)**: writes `inbox/<YYYYMMDD-HHMMSS>-<agent>-<slug>.md` with `O_CREAT|O_EXCL`, capped agent/slug lengths, symlink checks, failure cleanup, and suffix retries (`-2`, `-3`, ...).
-- **Safe `index.md` sync (`sync-index`)**: supports 3 modes (with `--check-index` and `--json` CLI reporting) so hand-curated catalogs are never overwritten:
-  1. Auto-generated when `index.md` is missing or contains `<!-- kura:generated-index -->` (sorted by `(domain, kind, id)`).
-  2. Partial update when `index.md` contains `<!-- kura:catalog:start -->` and `<!-- kura:catalog:end -->` (preserves surrounding prose).
-  3. Preserve-only check when `index.md` has no markers (never overwrites; reports missing page links in `diff_text`).
-- **Incremental `bsqlite` FTS5 hybrid search (`wiki_search`)**: WAL-backed `.cache/kura.sqlite` with `mtime`/`ctime`/`inode`/`size`/`tok_count` incremental sync, batch SQLite `IN(...)` sync and incremental DF maintenance, persistent `serve`/MCP snapshot caching, Porter1 stemming and compound subword tokenization, read-only `:memory:` fallback, Lucene-smoothed IDF from `term_df`, BM25+, a pure-Blood Okapi BM25 tiebreaker matching SQLite FTS5 `bm25()`, and verified vs `## 尚未验证` section weighting.
-- **Optional local vector hybrid RRF**: setting `KURA_EMBED_URL` enables quantized `i8` vector storage (`.cache/kura-vectors.sqlite`), `POST /api/embed/sync` syncing, and RRF fusion over lexical + dense candidates while keeping `kura_core` strictly network-free.
-- **Scoped L1 memory store (`memories/`)**: per-file Markdown records (`profile`, `preference`, `rule`, `fact`, `procedure`, `episode`, `wiki_pointer`) with normalized scopes (`global`, `project:<host/owner/repo>` or `project:dir:<abs>`, `agent:<name>`), dedicated WAL-backed `.cache/kura-memory.sqlite` (schema v1) and `.cache/kura-memory.lock`, secret scanning, byte caps (`800 B` standard, `240 B` `wiki_pointer`), write-time similarity guard (`force` override), CAS updates, soft archive (`memory_forget`), cross-tier `memory_promote`, and budgeted `kura_recall`.
-- **MCP server (`mcp`, `mcp --http`, `serve`)**: supports both newline-delimited JSON-RPC 2.0 over stdio and Streamable HTTP (`POST /mcp` JSON/SSE, `202` notifications, `DELETE /mcp` `204`, `GET /mcp` `405`, `OPTIONS /mcp` localhost CORS) via `pkg/http` and `pkg/jsonrpc` (rejects invalid UTF-8 with `-32700`, preserves `-32600` for batch `[]`, caps frame size at `16 MiB`, supports Unicode-escaped keys), MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`, normalizing omitted/`null` arguments to `{}`, exposing `resources/list` and `resources/read` (`kura://index`, `kura://log`, `kura://memories`, `kura://page/<id>`), and 15 tools:
-  - Wiki (L2): `wiki_search`, `wiki_read`, `wiki_write`, `wiki_inbox_drop`, `wiki_validate`, `wiki_sync_index`, `wiki_maintain`, `wiki_list`, `wiki_log_append`
-  - Memory (L1) and bridge: `memory_search`, `memory_save`, `memory_forget`, `memory_list`, `memory_promote`, `kura_recall`
-- **Wiki lifecycle, observability & REST API**: `kura init`, `kura list`, `kura log`, `kura memory <save|search|read|list|forget|promote>`, `kura recall`, `kura stats`, plus `/health`, `/api/{pages,search,page,write,inbox,log,validate,maintain,stats}`, `/api/memory/{list,search,save,forget,promote}`, and `/api/recall` on `kura serve`. Every search/recall/write emits a best-effort JSONL event to `.cache/kura-telemetry.jsonl` (`5 MB` rotation, secret-scrubbed query previews, silent no-op on read-only dirs), summarized by `kura stats [--days N] [--json]`, `GET /api/stats`, and `kura maintain` (`telemetry_7d`). Non-loopback binds refuse to start without `--token` (`$KURA_TOKEN`) or `--allow-unauthenticated`; unauthenticated loopback mode rejects non-localhost `Origin` headers with `403`.
+Organize agent context by how often it needs to be read and how large it can grow.
 
-## Build, lint, test, and install
+| Layer | Directory or files | Size limit | Purpose |
+| --- | --- | --- | --- |
+| L0 soul | `soul.md`, `soul/<agent>.md` | 4 KB per agent | Rules loaded into every session for each coding agent. |
+| L1 memories | `memories/` | 800 B (`240 B` for `wiki_pointer`) | Short facts, rules, preferences, and procedures scoped to global, project, or agent. |
+| L2 wiki | `markets/`, `systems/`, `ops/`, `notes/` | 350 lines and 16 KB per page | Full compiled reference pages linked from `index.md` and `log.md`. |
 
-Requires Blood `0.0.23` (`~/.blood/bin/blood`; workspace stores live in `<cache>/v1/ws/`):
+## Quickstart
+
+In five steps you will build `kura`, initialize a directory, save and recall a memory, and connect a coding agent.
+
+1. Build and install `kura` with Blood `0.0.23`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood check --all-errors
-blood lint core/ app/
-blood test
+blood pkg fetch
 blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-All dependencies (`bsqlite`, `jsonrpc`, `diff`, `html`, `http`, `schedule`, `tls`, `tls.io`) are pinned in `package.lock`. `diff` declares `allow_ffi`/`allow_callbacks` strictly for its optional C-ABI export metadata (0 C sources, 0 linked libraries). `kura_core` stays network-free (`caps: [.Clock, .Fs, .Stdio]`).
+	Verify the binary with `kura --version`. You should see `kura 0.1.0`.
 
-## Root resolution and CLI
-
-`kura` resolves the wiki root in order: `--root DIR`, `$KURA_ROOT`, `$WIKI_ROOT`, then `.`.
+2. Initialize a knowledge directory:
 
 ```sh
-kura --version
-kura init --root /path/to/wiki --title "My Wiki"
-kura list --root /path/to/wiki --domain notes --json
-kura log --root /path/to/wiki --verb ingest --summary "added page" --detail "source checked"
-kura validate --root /path/to/wiki --strict-graph
-kura maintain --root /path/to/wiki --optimize --write-report
-kura timer render --root /path/to/wiki
-kura search "keyword" --root /path/to/wiki --json
-kura read page-id --root /path/to/wiki --json
-kura memory save --root /path/to/wiki --scope global --kind rule --text "Concise rule."
-kura memory search "rule" --root /path/to/wiki --project github.com/owner/repo --json
-kura recall "topic" --root /path/to/wiki --budget 8192 --json
-python3 scripts/migrate_magpie_memory.py --magpie-dir ~/.config/magpie/memory --wiki-root /path/to/wiki --dry-run
-kura mcp --root /path/to/wiki
-kura serve --root /path/to/wiki --host 127.0.0.1 --port 7331
-kura mcp --http --root /path/to/wiki --host 127.0.0.1 --port 7331 --token "$KURA_TOKEN"
+kura init --root ~/my-wiki --title "Engineering Wiki"
 ```
 
-## Scheduled maintenance (`systemd --user`)
+	`kura` creates `index.md`, `log.md`, `inbox/`, `sources/`, `memories/`, and domain directories.
 
-`kura maintain --write-report` writes deterministic reports (with a 16-hex content fingerprint) to `.cache/kura-maintenance-latest.{md,json}` and rotates dated history under `.cache/maintenance/kura-YYYY-MM-DD.{md,json}` (keeping the newest 30 per extension).
-
-Install a daily `systemd --user` timer for any wiki directory:
+3. Save an L1 memory and recall it:
 
 ```sh
-./scripts/install_timer.sh --root /path/to/wiki
-./scripts/install_timer.sh --root /path/to/other --name other --on-calendar "*-*-* 05:30:00"
-./scripts/install_timer.sh --name other --uninstall
+kura memory save --root ~/my-wiki --scope global --kind rule --text "Run unit tests before opening a pull request."
+kura recall "pull request tests" --root ~/my-wiki --budget 4096 --json
 ```
 
-## End-to-end tests
+	The JSON output sets `"ok": true` and lists the saved memory under `"memories"`.
+
+4. Start the local HTTP and MCP server:
 
 ```sh
-python3 scripts/run_e2e.py -v
-python3 scripts/run_e2e.py --parity-root /path/to/wiki -v
+kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 ```
 
-The default suite (`test_e2e_kura.py`, `test_e2e_security.py`, `test_e2e_http.py`, `test_e2e_memory.py`, `test_e2e_ranking.py`, and `test_e2e_hybrid.py`) runs solely against isolated synthetic temp directories. Passing `--parity-root` optionally verifies retrieval parity against an external wiki repo that provides `tests/retrieval_eval.json`.
+	In another terminal, check `http://127.0.0.1:7331/health`. You should receive JSON with `"ok": true` and `"service": "kura"`.
 
-## Benchmarks (`bench/`)
+5. Connect your coding agent over Streamable HTTP or stdio.
 
-Reproducible external and scaling harnesses live under `bench/` (datasets and embedding caches are gitignored under `.cache/bench/`):
+	For a Streamable HTTP client such as Claude Code or Codex, point the client at `http://127.0.0.1:7331/mcp`:
 
-- **Tier 2 external benchmarks (`bench/run_tier2.py`)**: BEIR (`SciFact`, `NFCorpus`), `LongMemEval-S` (500 instances, optional `--hybrid` via `bench/embed_server.py`), and `MemoryAgentBench` conflict-resolution subsets.
-- **Tier 3 scaling and concurrency (`bench/perf.py`)**: synthetic `100`, `1,000`, and `10,000` doc + memory benchmarks (persistent `serve` vs CLI cold latency, incremental sync, cold rebuild, peak RSS) and 8-process CAS write contention races.
+```json
+{
+	"mcpServers": {
+		"wiki": {
+			"type": "http",
+			"url": "http://127.0.0.1:7331/mcp"
+		}
+	}
+}
+```
 
-See [bench/README.md](bench/README.md) for usage and architectural trigger thresholds.
+	If you prefer stdio without a background daemon, run `kura mcp --root ~/my-wiki` directly:
 
-## Magpie MCP registration
+```json
+{
+	"mcpServers": {
+		"wiki": {
+			"command": "kura",
+			"args": ["mcp", "--root", "~/my-wiki"]
+		}
+	}
+}
+```
 
-Stdio (default, managed by Magpie):
+## Sync shared agent instructions
+
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file. Nine presets are built in: `claude`, `codex`, `agy`, `pi`, `opencode`, `cursor`, `copilot`, `droid`, and `goose`.
 
 ```sh
-magpie library mcp add wiki "$HOME/.local/bin/kura" agents=agy,claude,codex --local -- mcp --root /path/to/wiki
+kura soul presets
+kura soul init --root ~/my-wiki
+kura soul sync
 ```
 
-Or Streamable HTTP (pointing Magpie at a running `kura serve` instance):
+`kura soul sync` writes between managed markers in `fence` mode (or replaces the whole file in `replace` mode, as used for Cursor rules). Run `kura soul status --check` to detect drift.
 
-```sh
-magpie library mcp add wiki http://127.0.0.1:7331/mcp agents=agy,claude,codex --local
-```
+## What else is included
 
-## Current limits
+- **Safe atomic writes.** `wiki_write` uses `expected_sha256` compare-and-swap locking under an advisory `flock`, rejects secrets and symlinks, and returns a unified diff on conflict.
+- **Fast local search.** Incremental WAL-backed SQLite FTS5 indexes support English stemming, CJK bigrams, BM25+ scoring, strict abstention, and optional local vector fusion via `KURA_EMBED_URL`.
+- **15 MCP tools and resources.** Expose L1 memory, L2 wiki, `kura_recall`, and `kura://` resources over stdio or Streamable HTTP.
+- **Built-in scheduler.** `kura serve` can run periodic maintenance and `kura soul sync` without an external cron daemon.
+- **Local observability.** Optional JSONL telemetry under `.cache/kura-telemetry.jsonl` summarizes call counts, latency percentiles, zero-hit queries, and write conflicts via `kura stats`.
 
-- `bsqlite` FTS5 does not support `OR` in `MATCH`, so multi-term candidate discovery issues one quoted single-term `MATCH` per unique token.
-- When `bsqlite` cannot execute FTS5 `'merge'` or `PRAGMA wal_checkpoint(TRUNCATE)` over SQL, `kura` reports `optimized=false` instead of masking the failure.
+## Documentation
+
+- [Architecture and design](docs/architecture.md): Why the three-layer model exists, how search and ranking work, and how concurrency and safety are enforced.
+- [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI command, the 15 MCP tools, resource URIs, and REST endpoints.
+- [Operations guide](docs/operations.md): Running `kura serve` in the background, bearer auth, vector embeddings, telemetry, timers, and tests.
+- [Benchmarks](bench/README.md): Public external suites (BEIR, LongMemEval-S, MemoryAgentBench) and scaling and contention checks.
+- [Contributing](CONTRIBUTING.md): Prerequisites, local checks, and pull request workflow.
+- [Security](SECURITY.md): Network boundaries, filesystem isolation, and vulnerability reporting.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
