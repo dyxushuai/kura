@@ -3,6 +3,10 @@ namespace kura_core
 
 pub const MEMORY_INDEX_SCHEMA_VERSION: str = "2"
 
+pub fn memory_index_schema_signature() -> str {
+    "${MEMORY_INDEX_SCHEMA_VERSION}:${tokenizer_schema_tag()}"
+}
+
 pub struct MemorySearchOptions {
     pub project: str = "", pub agent: str = "", pub kind: str = "",
     pub include_candidates: bool = false, pub include_archived: bool = false, pub all_scopes: bool = false,
@@ -124,7 +128,7 @@ priv fn reset_mem_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails
         let _ = db.exec("DROP TABLE IF EXISTS memories")?
         let _ = db.exec("DROP TABLE IF EXISTS mem_meta")?
         init_mem_schema(mut db)?
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(MEMORY_INDEX_SCHEMA_VERSION)]
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(memory_index_schema_signature())]
         let _ = db.exec_params("INSERT OR REPLACE INTO mem_meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
         bump_user_version(mut db)?
         let _ = db.exec("COMMIT")?
@@ -173,7 +177,7 @@ pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_
     let ver_ok = if opts.rebuild { false } else {
         match (try {
             let vr = db.query("SELECT value FROM mem_meta WHERE key = 'schema_version'")?
-            vr.len() > 0 && cell_str(vr.rows[0], 0) == MEMORY_INDEX_SCHEMA_VERSION
+            vr.len() > 0 && cell_str(vr.rows[0], 0) == memory_index_schema_signature()
         }) {
             .Ok(ok) => ok,
             .Err(_) => false,

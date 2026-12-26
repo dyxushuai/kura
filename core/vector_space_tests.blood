@@ -154,10 +154,12 @@ test "index schema version bump rebuilds stale L2 and L1 SQLite indexes on searc
         let r0 = sync_and_search(root, "对冲", SearchOptions { top: 5, min_score: 0.0, mode: "strict" }, IndexOptions {})
         assert r0.results.len() == 1
 
-        // Simulate pre-bump L2 DB (schema_version=3 with stripped bigram token).
+        // Simulate stale tokenizer fingerprint with same schema integer (a482729 failure mode).
+        assert index_schema_signature().starts_with("${INDEX_SCHEMA_VERSION}:")
+        assert index_schema_signature().ends_with(tokenizer_schema_tag())
         let l2 = bsqlite.Database.open_rw(join_rel(root, ".cache/kura.sqlite"))?
         let l2r = try {
-            let _ = l2.exec("UPDATE meta SET value = '3' WHERE key = 'schema_version'")?
+            let _ = l2.exec("UPDATE meta SET value = '${INDEX_SCHEMA_VERSION}:000000000000' WHERE key = 'schema_version'")?
             let _ = l2.exec("UPDATE docs SET body_toks = '策略 分析' WHERE doc_id = 'hedge-note'")?
         }
         bsqlite.Database.close(move l2)
@@ -165,14 +167,14 @@ test "index schema version bump rebuilds stale L2 and L1 SQLite indexes on searc
         let r1 = sync_and_search(root, "对冲", SearchOptions { top: 5, min_score: 0.0, mode: "strict" }, IndexOptions {})
         assert r1.results.len() == 1 && r1.results[0].id == "hedge-note"
 
-        // Simulate pre-bump L1 DB (schema_version=1 with stripped bigram token).
+        // Simulate stale tokenizer fingerprint on L1 DB without bumping MEMORY_INDEX_SCHEMA_VERSION.
         let .Saved { id: mid, .. } = save_memory(root, SaveMemoryRequest {
             scope: "global", kind: "fact", text: "对冲策略必须检查成交命中率。",
         }) else { assert false; return }
         let _ = sync_memory_index(root, IndexOptions {})
         let l1 = bsqlite.Database.open_rw(join_rel(root, ".cache/kura-memory.sqlite"))?
         let l1r = try {
-            let _ = l1.exec("UPDATE mem_meta SET value = '1' WHERE key = 'schema_version'")?
+            let _ = l1.exec("UPDATE mem_meta SET value = '${MEMORY_INDEX_SCHEMA_VERSION}:000000000000' WHERE key = 'schema_version'")?
             let _ = l1.exec("UPDATE memories SET text_toks = '策略 必须 检查'")?
         }
         bsqlite.Database.close(move l1)

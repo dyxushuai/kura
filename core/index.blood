@@ -3,6 +3,10 @@ namespace kura_core
 
 pub const INDEX_SCHEMA_VERSION: str = "4"
 
+pub fn index_schema_signature() -> str {
+    "${INDEX_SCHEMA_VERSION}:${tokenizer_schema_tag()}"
+}
+
 @derive(Copy)
 pub struct IndexOptions { pub rebuild: bool = false, pub in_memory: bool = false, pub optimize: bool = false }
 
@@ -82,7 +86,7 @@ priv fn reset_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { b
         let _ = db.exec("DROP TABLE IF EXISTS docs")?
         let _ = db.exec("DROP TABLE IF EXISTS meta")?
         init_schema(mut db)?
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(INDEX_SCHEMA_VERSION)]
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(index_schema_signature())]
         let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
         bump_user_version(mut db)?
     }
@@ -218,7 +222,7 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
     let ver_ok = if idx_opts.rebuild { false } else {
         match (try {
             let vr = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
-            vr.len() > 0 && cell_str(vr.rows[0], 0) == INDEX_SCHEMA_VERSION
+            vr.len() > 0 && cell_str(vr.rows[0], 0) == index_schema_signature()
         }) {
             .Ok(ok) => ok,
             .Err(_) => false,

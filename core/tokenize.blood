@@ -375,3 +375,9 @@ pub fn is_high_signal_token(tok: str) -> bool {
     }
     true
 }
+
+/// Deterministic fingerprint of tokenizer output so index schemas self-invalidate on tokenizer edits.
+pub fn tokenizer_schema_tag() -> str {
+    let probe = "的了在是和与或有个把被将对中里谁会这那吗呢为什么 中国 对冲 命中 对齐 Studies queue-jumping priority_fee 12,345 12°C @handle 0xabcdef1234567890 2026-12-26 don't"
+    sha256_hex(std.text.join(tokenize(probe), "\n"))[0..12].clone()
+}
