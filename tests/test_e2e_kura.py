@@ -345,6 +345,8 @@ class TestKuraE2E(unittest.TestCase):
                 "render",
                 "--root",
                 str(root),
+                "--bin",
+                str(self.kura_bin),
                 "--name",
                 "sample",
                 "--out-dir",
