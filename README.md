@@ -33,7 +33,17 @@ Organize agent context by how often it is read and how large it can grow.
 
 In five steps you will build `kura`, initialize a directory, save and recall a memory, and connect a coding agent.
 
-1. Build and install `kura` with Blood `0.0.23`:
+1. Install `kura` (prebuilt Linux `x86_64` release or build from source with Blood `0.0.23`):
+
+	Prebuilt Linux `x86_64`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
+```
+
+	Pass `--version v0.1.0`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
+
+	Or build from source with Blood `0.0.23`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
