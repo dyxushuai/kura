@@ -36,13 +36,13 @@ VECTOR_SYNC_ALLOWED_FNS = {"sync_one_kind", "sync_embeddings"}
 def _iter_repo_files(root: Path) -> list[str]:
     if (root / ".git").exists():
         r = subprocess.run(
-            ["git", "-C", str(root), "ls-files"],
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard"],
             capture_output=True, text=True, check=False,
         )
         if r.returncode == 0:
-            return sorted(line.strip() for line in r.stdout.splitlines() if line.strip())
+            return sorted(set(line.strip() for line in r.stdout.splitlines() if line.strip()))
     found: list[str] = []
-    for sub in ("core", "app", "scripts", "tests", "bench", "docs"):
+    for sub in ("core", "app", "scripts", "tests", "bench", "docs", ".github"):
         d = root / sub
         if not d.is_dir():
             continue
@@ -130,6 +130,47 @@ def _check_embed_client_funs(rel: str, text: str, today: dt.date, errors: list[s
             cur_fn = ""
 
 
+BLOOD_TRAPS = (
+    ("i8x32.sdot", "core_or_app", "std.simd.i8x32.sdot is not a hardware intrinsic in Blood 0.0.23; use std.simd.i16x16.madd + i16x16.widen_i8 in core/vec_simd.blood"),
+    ("PRAGMA temp_store", "core_nontest", "bsqlite rejects PRAGMA temp_store at runtime"),
+    ("VALUES('rebuild')", "core_nontest", "bsqlite rejects FTS5 rebuild command at runtime"),
+    ("SELECT COUNT(*) FROM docs", "core_nontest", "full-table COUNT(*) scans docs; read meta('doc_count') in core/index.blood"),
+    ("std.tasks.", "core_nontest", "kura_core keeps caps [.Clock, .Fs, .Stdio] with zero std.tasks"),
+    ("std.sys.Net", "core_nontest", "kura_core keeps caps [.Clock, .Fs, .Stdio] with zero network access"),
+)
+CACHE_MUTEX_SYSCALLS = (
+    "stat_dir_paths_match(",
+    "scan_domain_sigs(",
+    "scan_memory_sigs(",
+    "stat_file_sig(",
+)
+
+
+def _check_cache_mutex_syscalls(rel: str, text: str, today: dt.date, errors: list[str]) -> None:
+    lines = text.splitlines()
+    marker = "with_mutex<L2SnapSlot"
+    for i, ln in enumerate(lines):
+        if marker not in ln:
+            continue
+        depth = 0
+        seen_open = False
+        for j in range(i, len(lines)):
+            cur = lines[j]
+            depth += cur.count("{")
+            if "{" in cur:
+                seen_open = True
+            depth -= cur.count("}")
+            if seen_open:
+                for call in CACHE_MUTEX_SYSCALLS:
+                    if call in cur and not _line_has_valid_exception(cur, rel, j + 1, today, errors):
+                        errors.append(
+                            f"[no_syscalls_under_cache_mutex] {rel}:{j + 1}: filesystem call '{call}' inside "
+                            "L2SnapSlot mutex; copy metadata out and stat outside the lock"
+                        )
+            if seen_open and depth <= 0:
+                break
+
+
 def check_repo(root: Path, today: dt.date) -> list[str]:
     errors: list[str] = []
     files = _iter_repo_files(root)
@@ -139,7 +180,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
         if not p.is_file():
             continue
         is_code = rel.endswith((".blood", ".py"))
-        is_text = rel.endswith((".blood", ".py", ".md"))
+        is_text = rel.endswith((".blood", ".py", ".md", ".sh", ".yml", ".yaml"))
         if not is_text:
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
@@ -214,9 +255,35 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                         "use kura_core.upsert_vector_batch_in_space from core/vector_space.blood"
                     )
 
+            # 8. blood_runtime_traps
+            if rel.endswith(".blood") and not is_test and (rel.startswith("core/") or rel.startswith("app/")):
+                for needle, scope, reason in BLOOD_TRAPS:
+                    if scope == "core_nontest" and not rel.startswith("core/"):
+                        continue
+                    if needle in ln and not exc_ok:
+                        errors.append(f"[blood_runtime_traps] {rel}:{idx}: forbidden '{needle}': {reason}")
+
+            # 9. single_vec_cos_threshold
+            if (
+                rel.startswith("core/")
+                and rel.endswith(".blood")
+                and not is_test
+                and rel != "core/vector_rank.blood"
+                and "cos < 0.65" in ln
+                and not exc_ok
+            ):
+                errors.append(
+                    f"[single_vec_cos_threshold] {rel}:{idx}: hardcoded 'cos < 0.65'; "
+                    "use effective_vec_cos_threshold(..., DEFAULT_VEC_COS_THRESHOLD) from core/vector_rank.blood"
+                )
+
         # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in app/)
         if rel.startswith("app/") and rel.endswith(".blood") and not is_test:
             _check_embed_client_funs(rel, text, today, errors)
+
+        # 10. no_syscalls_under_cache_mutex
+        if rel == "app/http_cache.blood":
+            _check_cache_mutex_syscalls(rel, text, today, errors)
 
         # 4. http_get_readonly
         if rel in ("app/http_server.blood", "app/http_search.blood"):

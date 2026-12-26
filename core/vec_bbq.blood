@@ -1,4 +1,4 @@
-/// Asymmetric Better Binary Quantization (4-bit query x 1-bit sign doc) prefilter with exact i8x32.sdot rerank.
+/// Asymmetric Better Binary Quantization (1-bit XOR Hamming / 4-bit BBQ) prefilter with exact AVX2 VPMADDWD rerank.
 namespace kura_core
 
 pub const BBQ_MIN_VECS: u64 = 8192

@@ -325,6 +325,21 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 f"token {fake_tok}\npath {fake_home}\nlog {bad_rot}\ndash {em_dash}\n// {exc_tag}\n",
                 encoding="utf-8",
             )
+            # 8. blood_runtime_traps + 9. single_vec_cos_threshold + 10. no_syscalls_under_cache_mutex + untracked/.sh coverage
+            (fake / "scripts").mkdir()
+            (fake / "scripts" / "bad_install.sh").write_text(f"echo {fake_home}\n", encoding="utf-8")
+            sdot = "i8x32" + ".sdot"
+            pragma_ts = "PRAGMA " + "temp_store"
+            cnt_sql = "SELECT COUNT(*) " + "FROM docs"
+            tasks_ns = "std." + "tasks." + "run_workers"
+            cos_lit = "cos < " + "0.65"
+            (fake / "core" / "bad_traps.blood").write_text(
+                f"fn g() {{ {sdot}(1); {pragma_ts}; {cnt_sql}; {tasks_ns}; if {cos_lit} {{}} }}\n", encoding="utf-8"
+            )
+            (fake / "app" / "http_cache.blood").write_text(
+                "fn h() { with_mutex<L2SnapSlot, ()>(c.l2, { slot => stat_dir_paths_match(a, b) }) }\n", encoding="utf-8"
+            )
+            run_cmd(["git", "init", "-q", str(fake)])
             bad_res = run_cmd([sys.executable, str(script), "--root", str(fake), "--today", "2026-12-26"])
             self.assertNotEqual(bad_res.returncode, 0)
             out = bad_res.stderr
@@ -337,8 +352,13 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 "[no_typographic_dashes]",
                 "[canonical_telemetry_rotation]",
                 "[exception_expired]",
+                "[blood_runtime_traps]",
+                "[single_vec_cos_threshold]",
+                "[no_syscalls_under_cache_mutex]",
             ):
                 self.assertIn(rule, out, f"missing {rule} in:\n{out}")
+            self.assertIn("scripts/bad_install.sh", out)
+            self.assertIn("core/too_long.blood", out)
 
 
 if __name__ == "__main__":
