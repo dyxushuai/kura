@@ -114,9 +114,12 @@ pub fn write_timer_units(cfg: TimerConfig, out_dir: str) -> Result<RenderedTimer
     if !rendered.ok { return .Err(rendered.err) }
     let dir = out_dir.trim()
     if dir.len() == 0 { return .Err("empty --out-dir") }
+    let _ = check_dir_or_missing_nofollow(dir)?
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return .Err("failed to create timer output directory") }
     let svc_path = join_rel(dir, rendered.service_name)
     let tmr_path = join_rel(dir, rendered.timer_name)
+    let _ = check_regular_or_missing(svc_path)?
+    let _ = check_regular_or_missing(tmr_path)?
     try { std.sys.Fs.write_atomic(svc_path, rendered.service_content)? } catch { std.sys.IoError { .. } => return .Err("failed to write service unit") }
     try { std.sys.Fs.write_atomic(tmr_path, rendered.timer_content)? } catch { std.sys.IoError { .. } => return .Err("failed to write timer unit") }
     .Ok(rendered)

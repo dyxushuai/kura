@@ -301,151 +301,69 @@ pub fn is_valid_sha256_hex(s: str) -> bool {
     true
 }
 
-priv fn count_run_after(b: [u8], pos: u64, allow_dash: bool, allow_under: bool) -> u64 {
-    let i = pos
-    while i < b.len {
-        let c = b[i]
-        let ok = is_ascii_digit(c) || is_ascii_alpha(c) || (allow_dash && c == 45u8) || (allow_under && c == 95u8)
-        if !ok { break }
-        i += 1
+/// Verify `path` contains no '..' segments and no symlink ancestor directories.
+/// Depth-1 OS aliases (/tmp, /var, /home, /etc) are skipped when non-leaf ancestors.
+pub fn check_no_symlink_ancestors(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return .Err("empty path rejected")
     }
-    i - pos
-}
-
-priv fn find_prefix_with_run(text: str, prefix: str, min_len: u64, allow_dash: bool, allow_under: bool) -> bool {
-    let b: [u8] = text
-    let p: [u8] = prefix
-    if p.len == 0 || b.len < p.len + min_len { return false }
-    let i: u64 = 0
-    while i + p.len + min_len <= b.len {
-        let matched = for k in 0..p.len {
-            if b[i + k] != p[k] { break false }
-        } else { true }
-        if matched && count_run_after(b, i + p.len, allow_dash, allow_under) >= min_len {
-            return true
+    let is_abs = path.starts_with("/")
+    let parts: Vec<str> = []
+    for raw in path.split("/") {
+        if raw.len() == 0 || raw == "." { continue }
+        if raw == ".." {
+            return .Err("path traversal segment '..' rejected: ${path}")
         }
-        i += 1
+        parts.push(raw.clone())
     }
-    false
-}
-
-priv fn has_evm_privkey_assign(text: str) -> bool {
-    let low = ascii_lower(text)
-    let names: Vec<str> = ["private_key", "private-key", "privatekey", "priv_key", "priv-key", "secret_key", "wallet_key"]
-    let b: [u8] = low
-    for name in names {
-        let nb: [u8] = name
-        let i: u64 = 0
-        while i + nb.len + 64 <= b.len {
-            let matched = for k in 0..nb.len {
-                if b[i + k] != nb[k] { break false }
-            } else { true }
-            if matched {
-                let j = i + nb.len
-                while j < b.len && (b[j] == 32u8 || b[j] == 9u8) { j += 1 }
-                if j < b.len && (b[j] == 34u8 || b[j] == 39u8) {
-                    j += 1
-                    while j < b.len && (b[j] == 32u8 || b[j] == 9u8) { j += 1 }
-                }
-                if j < b.len && (b[j] == 58u8 || b[j] == 61u8) {
-                    j += 1
-                    while j < b.len && (b[j] == 32u8 || b[j] == 9u8 || b[j] == 39u8 || b[j] == 34u8) { j += 1 }
-                    if j + 1 < b.len && b[j] == 48u8 && b[j + 1] == 120u8 { j += 2 }
-                    if j + 64 <= b.len {
-                        let hex_ok = for h in 0..64 {
-                            if !is_ascii_hex(b[j + h]) { break false }
-                        } else { true }
-                        if hex_ok { return true }
+    if parts.len() <= 1 {
+        return .Ok(())
+    }
+    let cur = ""
+    let idx: u64 = 0
+    while idx + 1 < parts.len() {
+        let part = parts[idx]
+        cur = if cur.len() == 0 {
+            if is_abs { "/${part}" } else { part.clone() }
+        } else {
+            "${cur}/${part}"
+        }
+        let skip_os_alias = is_abs && idx == 0 && (part == "tmp" || part == "var" || part == "home" || part == "etc")
+        if !skip_os_alias {
+            let st_res = try { std.sys.Fs.lstat(cur)? }
+            match st_res {
+                .Ok(st) => {
+                    if st.kind is .Symlink {
+                        return .Err("symlink ancestor rejected: ${cur}")
                     }
-                }
+                },
+                .Err(e) => {
+                    if e.kind is .NotFound { return .Ok(()) }
+                    return .Err("failed to stat ancestor: ${cur}")
+                },
             }
-            i += 1
         }
+        idx += 1
     }
-    false
+    .Ok(())
 }
 
-/// Detect credential prefixes, PEM blocks, and EVM private key assignments.
-/// Prefixes are assembled at runtime so the repo secret scanner does not flag this file.
-pub fn scan_secrets_in_text(text: str) -> Vec<str> {
-    let hits: Vec<str> = []
-    let p_ghp = "gh"
-    p_ghp.push("p_")
-    if find_prefix_with_run(text, p_ghp, 30, false, false) { hits.push("github_classic_pat") }
-
-    let p_gho = "gh"
-    p_gho.push("o_")
-    if find_prefix_with_run(text, p_gho, 30, false, false) { hits.push("github_oauth_token") }
-
-    let p_ghu = "gh"
-    p_ghu.push("u_")
-    let p_ghs = "gh"
-    p_ghs.push("s_")
-    let p_ghr = "gh"
-    p_ghr.push("r_")
-    if find_prefix_with_run(text, p_ghu, 20, false, false) || find_prefix_with_run(text, p_ghs, 20, false, false) || find_prefix_with_run(text, p_ghr, 20, false, false) {
-        hits.push("github_app_token")
+/// Verify directory path has no symlink ancestors and is either a real directory or missing.
+pub fn check_dir_or_missing_nofollow(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    check_no_symlink_ancestors(path)?
+    let st_res = try { std.sys.Fs.lstat(path)? }
+    match st_res {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                .Ok(true)
+            } else {
+                .Err("directory path is not a real directory (symlink or file rejected): ${path}")
+            }
+        },
+        .Err(e) => {
+            if e.kind is .NotFound { .Ok(false) } else { .Err("failed to stat directory: ${path}") }
+        },
     }
-
-    let p_fpat = "github"
-    p_fpat.push("_pat_")
-    if find_prefix_with_run(text, p_fpat, 30, false, true) { hits.push("github_fine_pat") }
-
-    let p_oai = "sk-"
-    p_oai.push("proj-")
-    let p_svc = "sk-"
-    p_svc.push("svcacct-")
-    if find_prefix_with_run(text, p_oai, 20, true, true) || find_prefix_with_run(text, p_svc, 20, true, true) {
-        hits.push("openai_project_key")
-    }
-
-    let p_ant = "sk-"
-    p_ant.push("ant-")
-    if find_prefix_with_run(text, p_ant, 20, true, true) { hits.push("anthropic_key") }
-
-    let p_goo = "AI"
-    p_goo.push("za")
-    if find_prefix_with_run(text, p_goo, 35, true, true) { hits.push("google_api_key") }
-
-    let p_aws1 = "AK"
-    p_aws1.push("IA")
-    let p_aws2 = "AS"
-    p_aws2.push("IA")
-    if find_prefix_with_run(text, p_aws1, 16, false, false) || find_prefix_with_run(text, p_aws2, 16, false, false) {
-        hits.push("aws_access_key")
-    }
-
-    let slk_kinds: Vec<str> = ["b-", "p-", "a-", "o-"]
-    for sk in slk_kinds {
-        let p_slk = "xox"
-        p_slk.push(sk)
-        if find_prefix_with_run(text, p_slk, 10, true, false) {
-            hits.push("slack_token")
-            break
-        }
-    }
-
-    let p_beg = "-----"
-    p_beg.push("BEGIN ")
-    let p_pk = "PRIVATE"
-    p_pk.push(" KEY")
-    for line in text.lines() {
-        let .Ok(bi) = (try line.find(p_beg)) else { continue }
-        let rest = line[(bi + p_beg.len())..line.len()].clone()
-        let .Ok(pi) = (try rest.find(p_pk)) else { continue }
-        let mid: [u8] = rest[0..pi]
-        let mid_ok = for ch in mid {
-            if !((ch >= 65u8 && ch <= 90u8) || is_ascii_digit(ch) || ch == 32u8) { break false }
-        } else { true }
-        let after = rest[(pi + p_pk.len())..rest.len()].clone()
-        if mid_ok && (after.starts_with("-----") || after.starts_with(" BLOCK-----")) {
-            hits.push("private_key_block")
-            break
-        }
-    }
-
-    if has_evm_privkey_assign(text) { hits.push("evm_private_key_assignment") }
-    hits
 }
 
 /// Return true if any existing path component under `root` along `rel` is a symlink or unreadable.

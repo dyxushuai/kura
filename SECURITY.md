@@ -11,13 +11,16 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 - CORS headers apply only to `/mcp` routes for allowed localhost origins. REST routes under `/api/*` do not emit CORS headers.
 - `GET /api/search` is read-only. Requests that pass `rebuild=true` or `no_cache=true` receive HTTP `400` and are directed to `POST /api/maintain`.
 - `POST /api/embed/sync` rejects caller-supplied `embed_url` overrides over HTTP to prevent server-side request forgery. Configure `KURA_EMBED_URL` on the server process instead.
+- `KURA_EMBED_URL` allows loopback and private-network HTTP endpoints so local embedding servers work without extra flags. Set `KURA_EMBED_URL` only in trusted server environments.
+- `GET /health` is unauthenticated and reports version and scheduler counters. Restrict network exposure or place a reverse proxy in front when binding beyond `127.0.0.1`.
 
 ## Filesystem and data boundaries
 
-- Advisory lock files (`.cache/kura-write.lock`, `.cache/kura-memory.lock`, and `.cache/kura-telemetry.lock`) open with `O_NOFOLLOW`.
+- `kura` targets single-user local workspaces. Advisory lock files (`.cache/kura-write.lock`, `.cache/kura-memory.lock`, and `.cache/kura-telemetry.lock`) open with `O_NOFOLLOW`.
 - Reads and writes reject symlinks, dotfiles, path-traversal segments, and disallowed extensions across wiki, memory, soul, and cache directories.
+- `kura soul` configs, `kura soul` targets, and `kura timer render --out-dir` verify both ancestor directories and leaf paths before reading, writing, or deleting. Local multi-user TOCTOU races between `lstat` and `open` on regular files are outside the single-user threat model.
 - `kura_core` declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`). Optional embedding requests live only in `kura_cli`.
-- Secret scanning runs before writing wiki pages, memories, and soul files. Detected secret literals block the write.
+- Secret scanning runs before writing wiki pages, memories, and soul files. Detected literals block the write. Patterns cover GitHub tokens, OpenAI project, service, and legacy `sk-` keys, Anthropic keys, Google API keys, AWS keys, Slack tokens, PEM private keys, EVM private key assignments, and `Authorization: Bearer` headers.
 - Telemetry previews and scope strings run through secret scanning before writing `.cache/kura-telemetry.jsonl`. Matching values are stored as `[redacted]`.
 - Vector metadata in `.cache/kura-vectors.sqlite` stores a `sha256:` digest of the embedding endpoint and model identifier instead of the raw URL.
 

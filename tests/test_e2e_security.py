@@ -120,6 +120,59 @@ class KuraSecurityE2ETests(unittest.TestCase):
             self.assertIn("evm_private_key_assignment", joined)
             self.assertIn("private_key_block", joined)
 
+            # Legacy sk- key and Authorization: Bearer token rejected; env var placeholder allowed.
+            root2 = seed_synthetic_wiki(base / "w-bearer")
+            legacy_sk = "sk" + "-" + ("9" * 24)
+            auth_hdr = "Authori" + "zation: Bea" + "rer "
+            (root2 / "inbox" / "legacy.txt").write_text(f"token={legacy_sk}\n", encoding="utf-8")
+            (root2 / "inbox" / "hdr.txt").write_text(f"{auth_hdr}tok_abcdef1234567890abcd\n", encoding="utf-8")
+            (root2 / "inbox" / "safe.txt").write_text(f"{auth_hdr}$KURA_TOKEN\n", encoding="utf-8")
+            res2 = run_cmd([str(self.bin), "validate", "--root", str(root2), "--json"])
+            self.assertEqual(res2.returncode, 1)
+            joined2 = "\n".join(json.loads(res2.stdout)["errors"])
+            self.assertIn("openai_legacy_key", joined2)
+            self.assertIn("http_bearer_token", joined2)
+            self.assertNotIn("safe.txt", joined2)
+
+    def test_v5_timer_and_migrate_symlinks_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-tmr-sym-") as td:
+            base = Path(td)
+            wiki = seed_synthetic_wiki(base / "w")
+            outside_dir = base / "outside"
+            outside_dir.mkdir()
+            sym_dir = base / "sym-units"
+            sym_dir.symlink_to(outside_dir)
+            r_dir = run_cmd([str(self.bin), "timer", "render", "--root", str(wiki), "--out-dir", str(sym_dir)])
+            self.assertEqual(r_dir.returncode, 1)
+            self.assertFalse((outside_dir / "kura-maintain.service").exists())
+
+            real_dir = base / "units"
+            real_dir.mkdir()
+            decoy_svc = base / "decoy.service"
+            decoy_svc.write_text("KEEP_DECOY\n", encoding="utf-8")
+            (real_dir / "kura-maintain.service").symlink_to(decoy_svc)
+            r_file = run_cmd([str(self.bin), "timer", "render", "--root", str(wiki), "--out-dir", str(real_dir)])
+            self.assertEqual(r_file.returncode, 1)
+            self.assertEqual(decoy_svc.read_text(encoding="utf-8"), "KEEP_DECOY\n")
+
+            mig_script = REPO_ROOT / "scripts" / "migrate_magpie_memory.py"
+            mag_sym = base / "magpie-sym"
+            outside_mag = base / "outside-mag"
+            outside_mag.mkdir()
+            mag_sym.symlink_to(outside_mag)
+            r_mag_dir = run_cmd([sys.executable, str(mig_script), "--magpie-dir", str(mag_sym), "--wiki-root", str(wiki), "--dry-run"])
+            self.assertNotEqual(r_mag_dir.returncode, 0)
+
+            real_mag = base / "real-mag"
+            real_mag.mkdir()
+            outside_mem = base / "outside.md"
+            outside_mem.write_text("---\nstatus: active\nkind: fact\norigin: agent\n---\n\nOUTSIDE_SECRET_MEM\n", encoding="utf-8")
+            (real_mag / "m_escape.md").symlink_to(outside_mem)
+            r_mag_file = run_cmd([sys.executable, str(mig_script), "--magpie-dir", str(real_mag), "--wiki-root", str(wiki), "--dry-run"])
+            self.assertEqual(r_mag_file.returncode, 0, r_mag_file.stderr)
+            self.assertIn("0 memories planned", r_mag_file.stdout)
+            self.assertIn("skipping symlinked memory file", r_mag_file.stderr)
+
     def test_v5_deleted_manifest_payload_rejected(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-man-") as td:
             root = seed_synthetic_wiki(Path(td) / "w")

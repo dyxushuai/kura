@@ -176,6 +176,34 @@ class KuraSoulE2ETest(unittest.TestCase):
             self.assertEqual(ps.returncode, 1)
             self.assertEqual(decoy.read_text(encoding="utf-8"), "do not touch\n")
 
+            # Symlinked ancestor directory rejected by sync and rm --clean
+            outside_dir = base / "outside-dir"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "CLAUDE.md"
+            outside_file.write_text("keep outside\n", encoding="utf-8")
+            linked_dir = home / ".linked-dir"
+            os.symlink(outside_dir, linked_dir)
+            anc_target = linked_dir / "CLAUDE.md"
+            self.assertEqual(self._run_with_home(["soul", "add", "anc", str(anc_target)], home).returncode, 0)
+            ps_anc = self._run_with_home(["soul", "sync", "anc"], home)
+            self.assertEqual(ps_anc.returncode, 1)
+            self.assertIn("symlink ancestor rejected", ps_anc.stdout + ps_anc.stderr)
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "keep outside\n")
+            rm_anc = self._run_with_home(["soul", "rm", "anc", "--clean"], home)
+            self.assertEqual(rm_anc.returncode, 1)
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "keep outside\n")
+
+            # Symlinked --config parent directory rejected
+            outside_cfg_dir = base / "outside-cfg"
+            outside_cfg_dir.mkdir()
+            linked_cfg_dir = home / ".linked-cfg"
+            os.symlink(outside_cfg_dir, linked_cfg_dir)
+            bad_cfg = linked_cfg_dir / "soul.json"
+            init_bad = self._run_with_home(["soul", "init", "--root", str(wiki)], home, cfg=bad_cfg)
+            self.assertEqual(init_bad.returncode, 1)
+            self.assertIn("symlink ancestor rejected", init_bad.stdout + init_bad.stderr)
+            self.assertFalse((outside_cfg_dir / "soul.json").exists())
+
             # Oversized soul warns in validate
             (wiki / "soul.md").write_text("# Big\n" + ("x" * 4200) + "\n", encoding="utf-8")
             vw = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph", "--json"])

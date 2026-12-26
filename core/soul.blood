@@ -243,8 +243,9 @@ pub fn compose_target_content(req: SoulComposeRequest) -> Result<str, str> {
     .Err("invalid soul target mode '${req.mode}' (expected 'fence' or 'replace')")
 }
 
-/// Verify target path is either a regular file or nonexistent (reject symlinks/dirs/special files).
+/// Verify target path has no symlink ancestors and is a regular file or nonexistent.
 pub fn check_regular_or_missing(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    check_no_symlink_ancestors(path)?
     let st_res = try { std.sys.Fs.lstat(path)? }
     match st_res {
         .Ok(st) => {

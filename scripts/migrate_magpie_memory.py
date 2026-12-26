@@ -82,12 +82,16 @@ def sanitize_tags(raw_tags: list[str]) -> list[str]:
 
 
 def index_wiki_pages(wiki_root: Path) -> set[str]:
+    if wiki_root.is_symlink():
+        raise SystemExit(f"ERROR: refusing symlinked --wiki-root: {wiki_root}")
     ids: set[str] = set()
     for dom in WIKI_DOMAINS:
         dd = wiki_root / dom
-        if not dd.is_dir():
+        if dd.is_symlink() or not dd.is_dir():
             continue
         for md in dd.rglob("*.md"):
+            if md.is_symlink():
+                continue
             ids.add(md.stem)
     return ids
 
@@ -119,9 +123,14 @@ def compact_bytes(text: str, max_bytes: int) -> str:
 
 
 def build_plan(magpie_dir: Path, wiki_root: Path, include_inferred: bool) -> list[dict[str, Any]]:
+    if magpie_dir.is_symlink():
+        raise SystemExit(f"ERROR: refusing symlinked --magpie-dir: {magpie_dir}")
     known_ids = index_wiki_pages(wiki_root)
     plan: list[dict[str, Any]] = []
     for fp in sorted(magpie_dir.glob("m_*.md")):
+        if fp.is_symlink():
+            print(f"WARN: skipping symlinked memory file: {fp.name}", file=sys.stderr)
+            continue
         rec = parse_magpie_memory(fp)
         if rec is None or rec.get("status") != "active":
             continue

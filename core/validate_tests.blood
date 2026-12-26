@@ -402,3 +402,39 @@ test "save_memory and validate_memories_at enforce MAX_WHY_BYTES (512B)" {
         assert !rep.ok && has_err(rep, "512-byte limit")
     }
 }
+
+test "scan_secrets_in_text catches legacy sk- and bearer headers without false positives" {
+    let legacy = "sk"
+    legacy.push("-")
+    legacy.push("1234567890abcdef1234567890abcdef")
+    let legacy_hits = scan_secrets_in_text("key=${legacy}")
+    assert legacy_hits.len() == 1 && legacy_hits[0] == "openai_legacy_key"
+
+    let proj = "sk"
+    proj.push("-proj-1234567890abcdef1234567890")
+    let proj_hits = scan_secrets_in_text("key=${proj}")
+    assert proj_hits.len() == 1 && proj_hits[0] == "openai_project_key"
+
+    let ant = "sk"
+    ant.push("-ant-1234567890abcdef1234567890")
+    let ant_hits = scan_secrets_in_text("key=${ant}")
+    assert ant_hits.len() == 1 && ant_hits[0] == "anthropic_key"
+
+    let benign_id = scan_secrets_in_text("ticket=task-12345678901234567890 disk-12345678901234567890")
+    assert benign_id.len() == 0
+
+    let hdr = "Authori"
+    hdr.push("zation: Bea")
+    hdr.push("rer ")
+    let real_bearer = "${hdr}eyJhbGciOiJIUzI1NiJ9.abcdef1234567890"
+    let b_hits = scan_secrets_in_text(real_bearer)
+    assert b_hits.len() == 1 && b_hits[0] == "http_bearer_token"
+
+    assert scan_secrets_in_text("${hdr}$$KURA_TOKEN").len() == 0
+    assert scan_secrets_in_text("${hdr}example-placeholder-header-text").len() == 0
+
+    provide { std.sys.MemFs } {
+        assert (check_no_symlink_ancestors("a/../b.md")) is .Err(_)
+        assert (check_no_symlink_ancestors("/tmp/../etc/passwd")) is .Err(_)
+    }
+}
