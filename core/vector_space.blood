@@ -1,0 +1,173 @@
+/// Atomic hashed vector-space identity (`sha256:`) and dimension isolation for `.cache/kura-vectors.sqlite`.
+namespace kura_core
+
+pub fn hash_vector_space_key(raw_key: str) -> str {
+    let t = raw_key.trim()
+    if t.len() == 0 { return "" }
+    "sha256:${sha256_hex(t)}"
+}
+
+priv fn read_vec_meta_key(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    match (try { db.query_params("SELECT val FROM vec_meta WHERE key = ? LIMIT 1", p.view_of())? }) {
+        .Ok(rs) => if rs.rows.len() > 0 { .Some(cell_str(rs.rows[0], 0)) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn write_vec_meta_key(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(val)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO vec_meta(key, val) VALUES (?, ?)", p.view_of())?
+}
+
+priv fn read_stored_vec_dim(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } {
+    if read_vec_meta_key(mut db, "dim") is .Some(s) {
+        let parsed: Option<u64> = try { std.num.parse_u64(s)? }
+        if parsed is .Some(d) { if d > 0 { return d } }
+    }
+    if (try { db.query("SELECT dim FROM vec_items LIMIT 1")? }) is .Ok(rs) {
+        if rs.rows.len() > 0 {
+            if rs.rows[0].vals.get_view(0) is .Some(v) {
+                if v is .Int(n) { if n > 0i64 { return n.to_u64() } }
+            }
+        }
+    }
+    0
+}
+
+priv fn vec_items_nonempty(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    match (try { db.query("SELECT 1 FROM vec_items LIMIT 1")? }) {
+        .Ok(rs) => rs.rows.len() > 0,
+        .Err(_) => false,
+    }
+}
+
+/// Fast existence check for vector records of `kind` ('mem' or 'doc') without touching the network.
+pub fn has_vectors(root: str, kind: str) -> bool needs { std.sys.Fs } {
+    has_vectors_for_space(root, kind, "")
+}
+
+/// Checks vector existence for `kind`; rejects unkeyed legacy DBs or mismatched hashed `space_key`.
+pub fn has_vectors_for_space(root: str, kind: str, space_key: str) -> bool needs { std.sys.Fs } {
+    let db_path = vectors_db_path(root)
+    if !fs_exists(db_path) { return false }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") { return false }
+    let sk = hash_vector_space_key(space_key)
+    match (try { bsqlite.Database.open(db_path)? }) {
+        .Ok(db) => {
+            let res = try {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
+                let rs = db.query_params("SELECT 1 FROM vec_items WHERE kind = ? LIMIT 1", p.view_of())?
+                if rs.len() == 0 { false } else if sk.len() == 0 { true } else {
+                    match read_vec_meta_key(mut db, "space_key") {
+                        .Some(old_k) => old_k.len() > 0 && old_k == sk,
+                        .None => false,
+                    }
+                }
+            }
+            bsqlite.Database.close(move db)
+            res is .Ok(true)
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Ensures `.cache/kura-vectors.sqlite` tracks hashed `(space_key, dim)`; clears `vec_items` on mismatch.
+/// Call only from explicit sync flows (`kura embed sync`), never from single-item write hooks.
+pub fn ensure_vector_space(root: str, space_key: str, dim: u64) -> Result<bool, str> needs { std.sys.Fs } {
+    let sk = hash_vector_space_key(space_key)
+    if sk.len() == 0 && dim == 0 { return .Ok(false) }
+    match ensure_real_dir(root, ".cache") { .Ok(_) => (), .Err(m) => return .Err(m) }
+    let db = open_vec_rw(root)?
+    let cleared = false
+    let wr = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        init_vec_schema(mut db)?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            let has_rows = vec_items_nonempty(mut db)
+            let old_key = read_vec_meta_key(mut db, "space_key") ?? ""
+            let old_dim = read_stored_vec_dim(mut db)
+            let unkeyed = has_rows && sk.len() > 0 && old_key.len() == 0
+            let key_chg = sk.len() > 0 && old_key.len() > 0 && old_key != sk
+            let dim_chg = dim > 0 && old_dim > 0 && old_dim != dim
+            if unkeyed || key_chg || dim_chg {
+                let _ = db.exec("DELETE FROM vec_items")?
+                if (unkeyed || key_chg) && dim == 0 { let _ = db.exec("DELETE FROM vec_meta WHERE key = 'dim'")? }
+                cleared = true
+            }
+            if sk.len() > 0 { write_vec_meta_key(mut db, "space_key", sk)? }
+            if dim > 0 { write_vec_meta_key(mut db, "dim", "${dim}")? }
+            let _ = db.exec("COMMIT")?
+        }
+        if tx is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
+    }
+    bsqlite.Database.close(move db)
+    match wr { .Ok(_) => .Ok(cleared), .Err(e) => .Err("vector space check failed: ${std.text.show(e)}") }
+}
+
+/// Atomically verifies hashed `space_key` and `dim` inside the same `BEGIN IMMEDIATE` write transaction.
+/// When `space_key` is non-empty, mismatches fail without clearing existing vectors.
+pub fn upsert_vector_batch_in_space(
+    root: str,
+    kind: str,
+    space_key: str,
+    entries: Vec<VectorUpsertEntry>,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if kind != "mem" && kind != "doc" { return .Err("invalid vector kind: ${kind}") }
+    if entries.len() == 0 { return .Ok(0) }
+    match ensure_real_dir(root, ".cache") { .Ok(_) => (), .Err(m) => return .Err(m) }
+    let sk = hash_vector_space_key(space_key)
+    let db = open_vec_rw(root)?
+    let count: u64 = 0
+    let reject_msg = ""
+    let wr = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        init_vec_schema(mut db)?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            let first_dim: u64 = 0
+            for ent in entries {
+                if ent.vec.len() > 0 { first_dim = ent.vec.len(); break }
+            }
+            let has_rows = vec_items_nonempty(mut db)
+            let old_key = read_vec_meta_key(mut db, "space_key") ?? ""
+            let old_dim = read_stored_vec_dim(mut db)
+            if sk.len() > 0 {
+                if has_rows && (old_key.len() == 0 || old_key != sk) {
+                    reject_msg = "vector space mismatch; run kura embed sync"
+                } else if has_rows && first_dim > 0 && old_dim > 0 && old_dim != first_dim {
+                    reject_msg = "vector dimension mismatch; run kura embed sync"
+                } else {
+                    write_vec_meta_key(mut db, "space_key", sk)?
+                }
+            } else if first_dim > 0 && old_dim > 0 && old_dim != first_dim {
+                let _ = db.exec("DELETE FROM vec_items")?
+            }
+            if reject_msg.len() > 0 {
+                let _ = db.exec("ROLLBACK")?
+            } else {
+                if first_dim > 0 { write_vec_meta_key(mut db, "dim", "${first_dim}")? }
+                for ent in entries {
+                    if ent.vec.len() == 0 || (first_dim > 0 && ent.vec.len() != first_dim) { continue }
+                    let q = quantize_l2_i8(ent.vec.view_of())
+                    let dim = ent.vec.len().to_i64()
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(kind),
+                        bsqlite.OwnedVal.text(ent.item_id),
+                        bsqlite.OwnedVal.text(ent.content_sha),
+                        bsqlite.OwnedVal.Int(dim),
+                        bsqlite.OwnedVal.blob(q.view_of()),
+                    ]
+                    let _ = db.exec_params("INSERT OR REPLACE INTO vec_items(kind, item_id, content_sha, dim, qvec) VALUES (?, ?, ?, ?, ?)", params.view_of())?
+                    count += 1
+                }
+                let _ = db.exec("COMMIT")?
+            }
+        }
+        if tx is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
+    }
+    bsqlite.Database.close(move db)
+    if reject_msg.len() > 0 { return .Err(reject_msg) }
+    match wr { .Ok(_) => .Ok(count), .Err(e) => .Err("vector upsert failed: ${std.text.show(e)}") }
+}

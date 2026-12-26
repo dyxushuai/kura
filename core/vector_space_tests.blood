@@ -72,3 +72,112 @@ test "ensure_vector_space and upsert_vector_batch isolate model spaces and dimen
         assert (loaded.get(m1) ?? []).len() == 8
     }
 }
+
+test "hashed space_key avoids raw credentials, rejects unkeyed legacy DB, and never wipes on upsert mismatch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-vec-hash-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let .Saved { id: m1, new_sha256: s1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Hashed vector space check memory.",
+        }) else { assert false; return }
+
+        // 1. Legacy unkeyed DB with rows must NOT be accepted under a named space key.
+        assert (upsert_vector_batch(root, "mem", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+        assert !has_vectors_for_space(root, "mem", "http://emb-a?token=secret-embed-token")
+        assert upsert_vector_batch_in_space(root, "mem", "http://emb-a?token=secret-embed-token", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [0.0, 1.0, 0.0, 0.0] },
+        ]) is .Err
+        assert has_vectors(root, "mem")
+
+        // 2. Explicit ensure_vector_space clears unkeyed legacy DB and stores sha256: hash (never raw URL/token).
+        let raw_url = "http://emb-a?token=secret-embed-token"
+        assert ensure_vector_space(root, raw_url, 4) is .Ok(true)
+        assert (upsert_vector_batch_in_space(root, "mem", raw_url, [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+        let db = bsqlite.Database.open(vectors_db_path(root))?
+        let qr = try { db.query("SELECT val FROM vec_meta WHERE key = 'space_key'")? }
+        bsqlite.Database.close(move db)
+        let rs = qr?
+        assert rs.rows.len() == 1
+        let stored_key = cell_str(rs.rows[0], 0)
+        assert stored_key.starts_with("sha256:") && !stored_key.contains("secret-embed-token")
+
+        // 3. Mismatched space_key or dim on upsert_vector_batch_in_space fails WITHOUT wiping vec_items.
+        assert upsert_vector_batch_in_space(root, "mem", "http://emb-b", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [0.0, 1.0, 0.0, 0.0] },
+        ]) is .Err
+        assert upsert_vector_batch_in_space(root, "mem", raw_url, [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1, vec: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ]) is .Err
+        assert has_vectors_for_space(root, "mem", raw_url)
+        assert (load_vectors_for_kind(root, "mem").get(m1) ?? []).len() == 4
+    }
+}
+
+test "pack_recall_response reserves budget for top-1 wiki hit against lower-ranked memories" {
+    let m1 = MemorySearchHit {
+        id: "m1", path: "memories/global/m1.md", scope: "global", kind: "fact",
+        state: "active", observed_at: "2026-12-26", updated: "2026-12-26", wiki_target: "",
+        score: 3.0, text: "top memory", why: "",
+    }
+    let m2 = MemorySearchHit {
+        id: "m2", path: "memories/global/m2.md", scope: "global", kind: "fact",
+        state: "active", observed_at: "2026-12-26", updated: "2026-12-26", wiki_target: "",
+        score: 1.0, text: "filler memory that should not crowd out wiki #1", why: "",
+    }
+    let w1 = SearchHit {
+        id: "w1", title: "Top Wiki", path: "systems/w1.md", domain: "systems",
+        kind: "note", status: "active", confidence: "high", observed_at: "2026-12-26",
+        score: 4.0, reasons: ["bm25"], snippet: "top wiki hit",
+    }
+    let budget = std.json.encode(m1).len() + std.json.encode(w1).len() + 16
+    let packed = pack_recall_response("q", budget, [m1, m2], [w1])
+    assert packed.truncated
+    assert packed.memories.len() == 1 && packed.memories[0].id == "m1"
+    assert packed.wiki_hits.len() == 1 && packed.wiki_hits[0].id == "w1"
+    assert packed.used_bytes <= budget
+}
+
+test "index schema version bump rebuilds stale L2 and L1 SQLite indexes on search" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-schema-bump-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Schema Bump Wiki")
+        let p = "---\nid: hedge-note\ntitle: Hedge Strategy\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-26\ntags: [hedge]\n---\n\n对冲 命中 策略分析。\n"
+        assert (write_page_cas(root, WriteRequest { path: "systems/hedge-note.md", content: p, sync_index: false })) is .Ok
+        let r0 = sync_and_search(root, "对冲", SearchOptions { top: 5, min_score: 0.0, mode: "strict" }, IndexOptions {})
+        assert r0.results.len() == 1
+
+        // Simulate pre-bump L2 DB (schema_version=3 with stripped bigram token).
+        let l2 = bsqlite.Database.open_rw(join_rel(root, ".cache/kura.sqlite"))?
+        let l2r = try {
+            let _ = l2.exec("UPDATE meta SET value = '3' WHERE key = 'schema_version'")?
+            let _ = l2.exec("UPDATE docs SET body_toks = '策略 分析' WHERE doc_id = 'hedge-note'")?
+        }
+        bsqlite.Database.close(move l2)
+        let _ = l2r?
+        let r1 = sync_and_search(root, "对冲", SearchOptions { top: 5, min_score: 0.0, mode: "strict" }, IndexOptions {})
+        assert r1.results.len() == 1 && r1.results[0].id == "hedge-note"
+
+        // Simulate pre-bump L1 DB (schema_version=1 with stripped bigram token).
+        let .Saved { id: mid, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "对冲策略必须检查成交命中率。",
+        }) else { assert false; return }
+        let _ = sync_memory_index(root, IndexOptions {})
+        let l1 = bsqlite.Database.open_rw(join_rel(root, ".cache/kura-memory.sqlite"))?
+        let l1r = try {
+            let _ = l1.exec("UPDATE mem_meta SET value = '1' WHERE key = 'schema_version'")?
+            let _ = l1.exec("UPDATE memories SET text_toks = '策略 必须 检查'")?
+        }
+        bsqlite.Database.close(move l1)
+        let _ = l1r?
+        let m1 = search_memories(root, "对冲", MemorySearchOptions { top: 5, min_score: 0.0, mode: "strict" }, IndexOptions {})
+        assert m1.results.len() == 1 && m1.results[0].id == mid
+    }
+}

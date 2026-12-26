@@ -47,6 +47,31 @@ pub struct RecallResponse {
     pub wiki_hits: Vec<SearchHit>,
     pub ok: bool = true,
     pub err: str = "",
+    pub warnings: Vec<str> = [],
+}
+
+pub fn with_recall_warnings(res: RecallResponse, warnings: Vec<str>) -> RecallResponse {
+    if warnings.len() == 0 { return res.clone() }
+    let out = res.warnings.clone()
+    for w in warnings {
+        if !out.contains(w) { out.push(w.clone()) }
+    }
+    RecallResponse {
+        query: res.query.clone(), budget_bytes: res.budget_bytes, used_bytes: res.used_bytes,
+        truncated: res.truncated, memories: res.memories.clone(), wiki_hits: res.wiki_hits.clone(),
+        ok: res.ok, err: res.err.clone(), warnings: out,
+    }
+}
+
+pub fn validate_recall_project_opt(req: RecallRequest) -> Option<RecallResponse> {
+    if req.project.trim().len() == 0 { return .None }
+    match normalize_project_key(req.project) {
+        .Ok(_) => .None,
+        .Err(msg) => .Some(RecallResponse {
+            query: req.query.clone(), budget_bytes: req.budget_bytes, used_bytes: 0,
+            truncated: false, memories: [], wiki_hits: [], ok: false, err: msg, warnings: [],
+        }),
+    }
 }
 
 pub fn finalize_recall_response(res: RecallResponse, mem_idx: IndexSyncStats, wiki_idx: IndexSyncStats) -> RecallResponse {
@@ -73,6 +98,7 @@ pub fn finalize_recall_response(res: RecallResponse, mem_idx: IndexSyncStats, wi
         wiki_hits: res.wiki_hits.clone(),
         ok: false,
         err: combined,
+        warnings: res.warnings.clone(),
     }
 }
 
@@ -316,20 +342,7 @@ pub fn promote_memory(root: str, req: PromoteMemoryRequest) -> PromoteMemoryResu
 }
 
 pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    if req.project.trim().len() > 0 {
-        if normalize_project_key(req.project) is .Err(msg) {
-            return RecallResponse {
-                query: req.query.clone(),
-                budget_bytes: req.budget_bytes,
-                used_bytes: 0,
-                truncated: false,
-                memories: [],
-                wiki_hits: [],
-                ok: false,
-                err: msg,
-            }
-        }
-    }
+    if validate_recall_project_opt(req) is .Some(err_r) { return err_r }
     let eff_mode = match parse_search_mode(req.mode) {
         .Ok(m) => m,
         .Err(_) => SearchMode.Strict,
@@ -352,11 +365,11 @@ pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { s
         mode: mode_str,
     }, IndexOptions {})
 
-    finalize_recall_response(
+    with_recall_warnings(finalize_recall_response(
         pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
         mem_resp.index,
         wiki_resp.index,
-    )
+    ), mem_resp.warnings)
 }
 
 priv fn load_wiki_status_by_id(root: str) -> Map<str, str> needs { std.sys.Fs } {

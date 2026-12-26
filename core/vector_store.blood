@@ -75,44 +75,16 @@ pub fn qvec_cosine(q_vals: [i64], q_norm: f64, doc_qvec: [u8]) -> f64 {
     dot.to_f64() / (q_norm * std.f64.sqrt(dsq.to_f64()))
 }
 
-priv fn vectors_db_path(root: str) -> str {
+pub fn vectors_db_path(root: str) -> str {
     join_rel(join_rel(root, ".cache"), "kura-vectors.sqlite")
 }
 
-priv fn init_vec_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn init_vec_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vec_items (kind TEXT NOT NULL, item_id TEXT NOT NULL, content_sha TEXT NOT NULL, dim INTEGER NOT NULL, qvec BLOB NOT NULL, PRIMARY KEY(kind, item_id))")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vec_meta (key TEXT PRIMARY KEY, val TEXT NOT NULL)")?
 }
 
-priv fn read_vec_meta_key(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } {
-    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
-    match (try { db.query_params("SELECT val FROM vec_meta WHERE key = ? LIMIT 1", p.view_of())? }) {
-        .Ok(rs) => if rs.rows.len() > 0 { .Some(cell_str(rs.rows[0], 0)) } else { .None },
-        .Err(_) => .None,
-    }
-}
-
-priv fn write_vec_meta_key(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(val)]
-    let _ = db.exec_params("INSERT OR REPLACE INTO vec_meta(key, val) VALUES (?, ?)", p.view_of())?
-}
-
-priv fn read_stored_vec_dim(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } {
-    if read_vec_meta_key(mut db, "dim") is .Some(s) {
-        let parsed: Option<u64> = try { std.num.parse_u64(s)? }
-        if parsed is .Some(d) { if d > 0 { return d } }
-    }
-    if (try { db.query("SELECT dim FROM vec_items LIMIT 1")? }) is .Ok(rs) {
-        if rs.rows.len() > 0 {
-            if rs.rows[0].vals.get_view(0) is .Some(v) {
-                if v is .Int(n) { if n > 0i64 { return n.to_u64() } }
-            }
-        }
-    }
-    0
-}
-
-priv fn open_vec_rw(root: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+pub fn open_vec_rw(root: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
     if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
         return .Err("vector store path is a symlink")
     }
@@ -134,67 +106,6 @@ priv fn cell_blob_bytes(row: bsqlite.OutRow, col: u64) -> Vec<u8> {
         },
         .None => [],
     }
-}
-
-/// Fast existence check for vector records of `kind` ('mem' or 'doc') without touching the network.
-pub fn has_vectors(root: str, kind: str) -> bool needs { std.sys.Fs } {
-    has_vectors_for_space(root, kind, "")
-}
-
-/// Checks vector existence for `kind` and ensures stored `vec_meta.space_key` matches when non-empty.
-pub fn has_vectors_for_space(root: str, kind: str, space_key: str) -> bool needs { std.sys.Fs } {
-    let db_path = vectors_db_path(root)
-    if !fs_exists(db_path) { return false }
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") { return false }
-    let sk = space_key.trim()
-    match (try { bsqlite.Database.open(db_path)? }) {
-        .Ok(db) => {
-            let res = try {
-                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
-                let rs = db.query_params("SELECT 1 FROM vec_items WHERE kind = ? LIMIT 1", p.view_of())?
-                if rs.len() == 0 { false } else if sk.len() == 0 { true } else {
-                    match read_vec_meta_key(mut db, "space_key") {
-                        .Some(old_k) => old_k.len() == 0 || old_k == sk,
-                        .None => true,
-                    }
-                }
-            }
-            bsqlite.Database.close(move db)
-            res is .Ok(true)
-        },
-        .Err(_) => false,
-    }
-}
-
-/// Ensures `.cache/kura-vectors.sqlite` tracks `(space_key, dim)`; clears `vec_items` on mismatch.
-pub fn ensure_vector_space(root: str, space_key: str, dim: u64) -> Result<bool, str> needs { std.sys.Fs } {
-    let sk = space_key.trim()
-    if sk.len() == 0 && dim == 0 { return .Ok(false) }
-    match ensure_real_dir(root, ".cache") { .Ok(_) => (), .Err(m) => return .Err(m) }
-    let db = open_vec_rw(root)?
-    let cleared = false
-    let wr = try {
-        let _ = db.exec("PRAGMA journal_mode=WAL")?
-        init_vec_schema(mut db)?
-        let _ = db.exec("BEGIN IMMEDIATE")?
-        let tx = try {
-            let old_key = read_vec_meta_key(mut db, "space_key") ?? ""
-            let old_dim = read_stored_vec_dim(mut db)
-            let key_chg = sk.len() > 0 && old_key.len() > 0 && old_key != sk
-            let dim_chg = dim > 0 && old_dim > 0 && old_dim != dim
-            if key_chg || dim_chg {
-                let _ = db.exec("DELETE FROM vec_items")?
-                if key_chg && dim == 0 { let _ = db.exec("DELETE FROM vec_meta WHERE key = 'dim'")? }
-                cleared = true
-            }
-            if sk.len() > 0 { write_vec_meta_key(mut db, "space_key", sk)? }
-            if dim > 0 { write_vec_meta_key(mut db, "dim", "${dim}")? }
-            let _ = db.exec("COMMIT")?
-        }
-        if tx is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
-    }
-    bsqlite.Database.close(move db)
-    match wr { .Ok(_) => .Ok(cleared), .Err(e) => .Err("vector space check failed: ${std.text.show(e)}") }
 }
 
 priv fn read_existing_vec_shas(root: str, kind: str) -> Map<str, str> needs { std.sys.Fs } {
@@ -272,52 +183,7 @@ pub fn list_missing_vector_items(root: str, kind: str) -> Vec<MissingVectorItem>
 
 /// Atomically upserts L2-normalized i8 quantized vectors into `.cache/kura-vectors.sqlite`.
 pub fn upsert_vector_batch(root: str, kind: str, entries: Vec<VectorUpsertEntry>) -> Result<u64, str> needs { std.sys.Fs } {
-    if kind != "mem" && kind != "doc" { return .Err("invalid vector kind: ${kind}") }
-    if entries.len() == 0 { return .Ok(0) }
-    match ensure_real_dir(root, ".cache") { .Ok(_) => (), .Err(m) => return .Err(m) }
-    let db = open_vec_rw(root)?
-    let count: u64 = 0
-    let wr = try {
-        let _ = db.exec("PRAGMA journal_mode=WAL")?
-        init_vec_schema(mut db)?
-        let _ = db.exec("BEGIN IMMEDIATE")?
-        let tx = try {
-            let first_dim: u64 = 0
-            for ent in entries {
-                if ent.vec.len() > 0 { first_dim = ent.vec.len(); break }
-            }
-            if first_dim > 0 {
-                let old_dim = read_stored_vec_dim(mut db)
-                if old_dim > 0 && old_dim != first_dim {
-                    let _ = db.exec("DELETE FROM vec_items")?
-                }
-                write_vec_meta_key(mut db, "dim", "${first_dim}")?
-            }
-            for ent in entries {
-                if ent.vec.len() == 0 || (first_dim > 0 && ent.vec.len() != first_dim) { continue }
-                let q = quantize_l2_i8(ent.vec.view_of())
-                let dim = ent.vec.len().to_i64()
-                let params: Vec<bsqlite.OwnedVal> = [
-                    bsqlite.OwnedVal.text(kind),
-                    bsqlite.OwnedVal.text(ent.item_id),
-                    bsqlite.OwnedVal.text(ent.content_sha),
-                    bsqlite.OwnedVal.Int(dim),
-                    bsqlite.OwnedVal.blob(q.view_of()),
-                ]
-                let _ = db.exec_params("INSERT OR REPLACE INTO vec_items(kind, item_id, content_sha, dim, qvec) VALUES (?, ?, ?, ?, ?)", params.view_of())?
-                count += 1
-            }
-            let _ = db.exec("COMMIT")?
-        }
-        if tx is .Err(e) {
-            match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
-        }
-    }
-    bsqlite.Database.close(move db)
-    match wr {
-        .Ok(_) => .Ok(count),
-        .Err(e) => .Err("vector upsert failed: ${std.text.show(e)}"),
-    }
+    upsert_vector_batch_in_space(root, kind, "", entries)
 }
 
 /// Loads live SHA-matching quantized vectors for `kind` from `.cache/kura-vectors.sqlite`.

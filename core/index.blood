@@ -1,7 +1,7 @@
 /// Incremental pure-Blood SQLite FTS5 index schema and streaming sync backed by pkg/bsqlite.
 namespace kura_core
 
-pub const INDEX_SCHEMA_VERSION: str = "3"
+pub const INDEX_SCHEMA_VERSION: str = "4"
 
 @derive(Copy)
 pub struct IndexOptions { pub rebuild: bool = false, pub in_memory: bool = false, pub optimize: bool = false }

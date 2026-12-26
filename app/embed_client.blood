@@ -135,30 +135,42 @@ pub fn embed_query_for_recall(root: str, query: str, url_override: str) -> Vec<f
 priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<u64, str>
     needs { std.sys.Fs, KuraEmbedder }
 {
-    let items = kura_core.list_missing_vector_items(root, kind)
-    if items.len() == 0 { return .Ok(0) }
-    let synced: u64 = 0
-    let batch_size: u64 = 64
-    let i: u64 = 0
-    while i < items.len() {
-        let end = std.num.min(i + batch_size, items.len())
-        let texts: Vec<str> = Vec.with_capacity(end - i)
-        for j in i..end { texts.push(items[j].text.clone()) }
-        let embs = KuraEmbedder.embed_batch(url, texts)?
-        let entries: Vec<kura_core.VectorUpsertEntry> = Vec.with_capacity(end - i)
-        for k in 0..(end - i) {
-            let item = items[i + k]
-            entries.push(kura_core.VectorUpsertEntry {
-                item_id: item.item_id.clone(),
-                content_sha: item.content_sha.clone(),
-                vec: embs[k].clone(),
-            })
+    let sk = embed_space_key(url)
+    for attempt in 0..2u64 {
+        let items = kura_core.list_missing_vector_items(root, kind)
+        if items.len() == 0 { return .Ok(0) }
+        let synced: u64 = 0
+        let batch_size: u64 = 64
+        let i: u64 = 0
+        let restart = false
+        while i < items.len() {
+            let end = std.num.min(i + batch_size, items.len())
+            let texts: Vec<str> = Vec.with_capacity(end - i)
+            for j in i..end { texts.push(items[j].text.clone()) }
+            let embs = KuraEmbedder.embed_batch(url, texts)?
+            if i == 0 && embs.len() > 0 && embs[0].len() > 0 {
+                let cleared = kura_core.ensure_vector_space(root, sk, embs[0].len())?
+                if cleared && attempt == 0 {
+                    restart = true
+                    break
+                }
+            }
+            let entries: Vec<kura_core.VectorUpsertEntry> = Vec.with_capacity(end - i)
+            for k in 0..(end - i) {
+                let item = items[i + k]
+                entries.push(kura_core.VectorUpsertEntry {
+                    item_id: item.item_id.clone(),
+                    content_sha: item.content_sha.clone(),
+                    vec: embs[k].clone(),
+                })
+            }
+            let n = kura_core.upsert_vector_batch_in_space(root, kind, sk, entries)?
+            synced += n
+            i = end
         }
-        let n = kura_core.upsert_vector_batch(root, kind, entries)?
-        synced += n
-        i = end
+        if !restart { return .Ok(synced) }
     }
-    .Ok(synced)
+    .Err("vector sync aborted after repeated space reset")
 }
 
 pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSyncResult
@@ -220,8 +232,7 @@ pub fn embed_saved_memory_if_enabled(root: str, mem_id: str)
     let text = if m.why.trim().len() > 0 { "${m.text}\n${m.why}" } else { m.text.clone() }
     if KuraEmbedder.embed_batch(url, [text]) is .Ok(vecs) {
         if vecs.len() == 1 {
-            let _ = kura_core.ensure_vector_space(root, embed_space_key(url), vecs[0].len())
-            let _ = kura_core.upsert_vector_batch(root, "mem", [kura_core.VectorUpsertEntry {
+            let _ = kura_core.upsert_vector_batch_in_space(root, "mem", embed_space_key(url), [kura_core.VectorUpsertEntry {
                 item_id: m.id,
                 content_sha: m.sha256,
                 vec: vecs[0].clone(),
@@ -267,8 +278,7 @@ pub fn embed_written_page_if_enabled(root: str, page_id: str)
     let sha = kura_core.sha256_hex(text)
     if KuraEmbedder.embed_batch(url, [text]) is .Ok(vecs) {
         if vecs.len() == 1 {
-            let _ = kura_core.ensure_vector_space(root, embed_space_key(url), vecs[0].len())
-            let _ = kura_core.upsert_vector_batch(root, "doc", [kura_core.VectorUpsertEntry {
+            let _ = kura_core.upsert_vector_batch_in_space(root, "doc", embed_space_key(url), [kura_core.VectorUpsertEntry {
                 item_id: did,
                 content_sha: sha,
                 vec: vecs[0].clone(),

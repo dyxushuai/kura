@@ -125,7 +125,7 @@ pub fn normalize_project_key(raw: str) -> Result<str, str> {
     }
     work = strip_git_suffix(trim_trailing_slashes(work))
     let parts = work.split("/")
-    if parts.len() != 3 { return .Err("project key must be host/owner/repo or dir:/abs/path: ${raw}") }
+    if parts.len() != 3 { return .Err("'${raw}' is not a repo key. Use host/owner/repo from git remote, or omit project for global-only recall") }
     let host = ascii_lower(parts[0])
     let owner = parts[1].clone()
     let repo = parts[2].clone()

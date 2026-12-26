@@ -216,27 +216,25 @@ priv fn query_l1_snap_unlocked(
     if (try db.exec("BEGIN DEFERRED")) is .Err(_) { bsqlite.Database.close(move db); return .None }
     let res = try {
         let uv = kura_core.read_user_version(mut db)?
-        if uv != s.user_ver { Option<Vec<kura_core.MemorySearchHit>>.None } else {
+        if uv != s.user_ver { Option<(Vec<kura_core.MemorySearchHit>, Vec<str>)>.None } else {
             let hs = if query_vec.len > 0 && s.vecs_loaded && s.vecs.len() > 0 {
                 kura_core.query_mem_db_hybrid_with_vecs(mut db, query, opts, s.n_docs, s.avgdl, as_of_days, query_vec, s.vecs)?
             } else {
                 kura_core.query_mem_db_with_stats(mut db, query, opts, s.n_docs, s.avgdl, as_of_days)?
             }
-            Option<Vec<kura_core.MemorySearchHit>>.Some(hs)
+            Option<(Vec<kura_core.MemorySearchHit>, Vec<str>)>.Some((hs, kura_core.mem_scope_warnings(mut db, opts)))
         }
     }
     let committed = end_read_tx(mut db, res is .Ok(.Some(_)))
     bsqlite.Database.close(move db)
-    if committed && res is .Ok(.Some(hits)) {
+    if committed && res is .Ok(.Some((hits, warns))) {
         let st = match move override_stats {
             .Some(ms) => move ms,
             .None => kura_core.IndexSyncStats {
-                mode: "disk", db_path: db_path.clone(), total: s.n_docs,
-                indexed: 0, skipped: s.n_docs, deleted: 0, optimized: false,
-                db_bytes: s.stats.db_bytes, err: "",
+                mode: "disk", db_path: db_path.clone(), total: s.n_docs, indexed: 0, skipped: s.n_docs, deleted: 0, optimized: false, db_bytes: s.stats.db_bytes, err: "",
             },
         }
-        return .Some(kura_core.MemorySearchResponse { query: query.clone(), index: st, results: hits })
+        return .Some(kura_core.MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: warns })
     }
     .None
 }
@@ -476,23 +474,14 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
 }
 
 pub fn KuraHttpCache.recall(c: KuraHttpCache, req: kura_core.RecallRequest, query_vec: [f64]) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    if kura_core.validate_recall_project_opt(req) is .Some(err_r) { return err_r }
     let eff_mode = kura_core.resolve_search_mode(req.mode, 1.0)
     let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
     let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
     let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
     let mem_resp = c.search_memory(req.query, kura_core.MemorySearchOptions {
-        project: req.project.clone(),
-        agent: req.agent.clone(),
-        include_candidates: req.include_candidates,
-        top: req.top_memories,
-        min_score: mem_min,
-        mode: mode_str.clone(),
+        project: req.project.clone(), agent: req.agent.clone(), include_candidates: req.include_candidates, top: req.top_memories, min_score: mem_min, mode: mode_str.clone(),
     }, query_vec)
-    let wiki_resp = c.search_wiki(req.query, kura_core.SearchOptions {
-        top: req.top_wiki,
-        min_score: wiki_min,
-        active_only: req.active_only_wiki,
-        mode: mode_str,
-    }, kura_core.IndexOptions {}, query_vec)
-    kura_core.finalize_recall_response(kura_core.pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results), mem_resp.index, wiki_resp.index)
+    let wiki_resp = c.search_wiki(req.query, kura_core.SearchOptions { top: req.top_wiki, min_score: wiki_min, active_only: req.active_only_wiki, mode: mode_str }, kura_core.IndexOptions {}, query_vec)
+    kura_core.with_recall_warnings(kura_core.finalize_recall_response(kura_core.pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results), mem_resp.index, wiki_resp.index), mem_resp.warnings)
 }

@@ -79,6 +79,7 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
 
     let total_events: u64 = 0
     let search_calls: u64 = 0
+    let ok_search_calls: u64 = 0
     let zero_hit_calls: u64 = 0
     let recall_truncated: u64 = 0
     let memory_fallbacks: u64 = 0
@@ -113,11 +114,14 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
         }
         if is_search_op(ev.op) {
             search_calls += 1
-            if ev.hits == 0 {
-                zero_hit_calls += 1
-                op_zeros.insert(ev.op.clone(), (op_zeros.lookup(ev.op) ?? 0) + 1)
-                if ev.q_preview.len() > 0 {
-                    zero_q.insert(ev.q_preview.clone(), (zero_q.lookup(ev.q_preview) ?? 0) + 1)
+            if ev.ok {
+                ok_search_calls += 1
+                if ev.hits == 0 {
+                    zero_hit_calls += 1
+                    op_zeros.insert(ev.op.clone(), (op_zeros.lookup(ev.op) ?? 0) + 1)
+                    if ev.q_preview.len() > 0 {
+                        zero_q.insert(ev.q_preview.clone(), (zero_q.lookup(ev.q_preview) ?? 0) + 1)
+                    }
                 }
             }
             for id in ev.top_ids {
@@ -174,7 +178,7 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
         }
         cold_memories.sort()
     }
-    let zr = if search_calls > 0 { round3(zero_hit_calls.to_f64() / search_calls.to_f64()) } else { 0.0 }
+    let zr = if ok_search_calls > 0 { round3(zero_hit_calls.to_f64() / ok_search_calls.to_f64()) } else { 0.0 }
     TelemetryStats {
         window_days: days, total_events, ops, search_calls, zero_hit_calls, zero_hit_rate: zr,
         recall_truncated, memory_fallbacks, write_similar, write_conflicts, write_invalid,

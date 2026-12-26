@@ -162,3 +162,26 @@ test "scrub_scope_field redacts secrets, flattens newlines, and caps UTF-8 at 12
         assert raw.contains("[redacted]")
     }
 }
+
+test "invalid_project telemetry sets error_code and is excluded from zero_hit_calls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-tel-errcode-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "ErrCode Telemetry Test")
+        let t0 = std.sys.Clock.now()
+        let bad_rc = RecallResponse {
+            query: "osh", budget_bytes: 512, used_bytes: 0, truncated: false,
+            memories: [], wiki_hits: [], ok: false,
+            err: "'oneshell-sh' is not a repo key. Use host/owner/repo from git remote, or omit project for global-only recall",
+        }
+        record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: "osh", scope: "oneshell-sh", start_ns: t0 }, bad_rc)
+        record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "kura_recall", transport: "mcp", ok: true, status: "ok", hits: 1, q_preview: "hit" })
+        record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "kura_recall", transport: "mcp", ok: true, status: "ok", hits: 0, q_preview: "miss" })
+
+        let raw = std.sys.Fs.read_text(join_rel(root, TELEMETRY_REL))?
+        assert raw.contains("\"error_code\":\"invalid_project\"")
+        let st = compute_telemetry_stats(root, 7i64)
+        assert st.search_calls == 3 && st.zero_hit_calls == 1 && st.zero_hit_rate == 0.5
+    }
+}

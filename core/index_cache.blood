@@ -268,7 +268,7 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
         && cur_wal_sig == c.l1_wal_sig
         && file_sigs_equal(cur_sigs, c.l1_sigs)
     {
-        let fast_res: Result<Option<Vec<MemorySearchHit>>, bsqlite.Error> = .Ok(.None)
+        let fast_res: Result<Option<(Vec<MemorySearchHit>, Vec<str>)>, bsqlite.Error> = .Ok(.None)
         if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
             let uv_ok = (try { read_user_version(mut db)? == c.l1_user_ver }) is .Ok(true)
             if uv_ok {
@@ -282,17 +282,18 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
                     } else {
                         query_mem_db_with_stats(mut db, query, opts, c.l1_n_docs, c.l1_avgdl, as_of_days)?
                     }
-                    Option<Vec<MemorySearchHit>>.Some(hs)
+                    let ws = mem_scope_warnings(mut db, opts)
+                    Option<(Vec<MemorySearchHit>, Vec<str>)>.Some((hs, ws))
                 }
             }
             bsqlite.Database.close(move db)
-            if fast_res is .Ok(.Some(hits)) {
+            if fast_res is .Ok(.Some((hits, warns))) {
                 let st = IndexSyncStats {
                     mode: "disk", db_path: db_path.clone(), total: c.l1_n_docs,
                     indexed: 0, skipped: c.l1_n_docs, deleted: 0, optimized: false,
                     db_bytes: c.l1_stats.db_bytes, err: "",
                 }
-                return MemorySearchResponse { query: query.clone(), index: st, results: hits }
+                return MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: warns }
             }
         }
     }
@@ -315,14 +316,15 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
                     c.l1_vecs.len() > 0
                 } else { false }
                 let q_res = try {
-                    if use_vec {
+                    let hs = if use_vec {
                         query_mem_db_hybrid_with_vecs(mut db, query, opts, n_docs, avgdl, as_of_days, query_vec, c.l1_vecs)?
                     } else {
                         query_mem_db_with_stats(mut db, query, opts, n_docs, avgdl, as_of_days)?
                     }
+                    (hs, mem_scope_warnings(mut db, opts))
                 }
                 bsqlite.Database.close(move db)
-                if q_res is .Ok(hits) {
+                if q_res is .Ok((hits, warns)) {
                     c.l1_sigs = cur_sigs
                     c.l1_db_sig = stat_file_sig(db_path)
                     c.l1_wal_sig = stat_file_sig("${db_path}-wal")
@@ -334,7 +336,7 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
                         skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "",
                     }
                     c.l1_valid = true
-                    return MemorySearchResponse { query: query.clone(), index: st, results: hits }
+                    return MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: warns }
                 }
             } else {
                 bsqlite.Database.close(move db)
@@ -349,6 +351,7 @@ pub fn KuraSessionCache.recall(mut c: KuraSessionCache, req: RecallRequest) -> R
 }
 
 pub fn KuraSessionCache.recall_vec(mut c: KuraSessionCache, req: RecallRequest, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    if validate_recall_project_opt(req) is .Some(err_r) { return err_r }
     let eff_mode = resolve_search_mode(req.mode, 1.0)
     let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
     let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
@@ -367,9 +370,9 @@ pub fn KuraSessionCache.recall_vec(mut c: KuraSessionCache, req: RecallRequest, 
         active_only: req.active_only_wiki,
         mode: mode_str,
     }, IndexOptions {}, query_vec)
-    finalize_recall_response(
+    with_recall_warnings(finalize_recall_response(
         pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
         mem_resp.index,
         wiki_resp.index,
-    )
+    ), mem_resp.warnings)
 }

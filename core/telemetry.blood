@@ -13,6 +13,7 @@ pub struct TelemetryEvent {
     pub scope: str = "",
     pub status: str = "ok",
     pub ok: bool = true,
+    pub error_code: str = "",
     pub hits: u64 = 0,
     pub top_ids: Vec<str> = [],
     pub top_score: f64 = 0.0,
@@ -150,6 +151,14 @@ pub struct MemSearchTelMeta {
     pub start_ns: u64,
 }
 
+priv fn classify_search_error_code(err_msg: str) -> str {
+    if err_msg.contains("not a repo key") || err_msg.contains("project key") || err_msg.contains("project path") {
+        return "invalid_project"
+    }
+    if err_msg.trim().len() > 0 { return "search_error" }
+    ""
+}
+
 pub fn record_memory_search_telemetry(root: str, meta: MemSearchTelMeta, resp: MemorySearchResponse) needs { std.sys.Fs, std.sys.Clock } {
     let top_sc = if resp.results.len() > 0 { resp.results[0].score } else { 0.0 }
     let is_ok = resp.index.mode != "error"
@@ -160,6 +169,7 @@ pub fn record_memory_search_telemetry(root: str, meta: MemSearchTelMeta, resp: M
         scope: scrub_scope_field(meta.scope),
         status: if is_ok { "ok" } else { "error" },
         ok: is_ok,
+        error_code: if is_ok { "" } else { classify_search_error_code(resp.index.err) },
         hits: resp.results.len(),
         top_ids: top_mem_ids(resp.results),
         top_score: top_sc,
@@ -185,6 +195,7 @@ pub fn record_recall_telemetry(root: str, meta: MemSearchTelMeta, resp: RecallRe
         scope: scrub_scope_field(meta.scope),
         status: if resp.ok { "ok" } else { "error" },
         ok: resp.ok,
+        error_code: if resp.ok { "" } else { classify_search_error_code(resp.err) },
         hits: total_hits,
         top_ids: ids,
         top_score: top_sc,

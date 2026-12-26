@@ -45,9 +45,14 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
             assert (h.body_text()?).contains("\"service\":\"kura\"")
             assert (h.body_text()?).contains("\"scheduler\"")
 
-            // Missing or wrong bearer returns 401.
-            let u1 = http.call_req(http.TestReq.post("/mcp").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+            // Missing or wrong bearer returns 401; localhost Origin on /mcp still gets CORS headers.
+            let u1 = http.call_req(
+                http.TestReq.post("/mcp")
+                    .header("Origin", "http://localhost:3000")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"),
+            )
             assert u1.status == 401u16
+            assert (u1.header("Access-Control-Allow-Origin") ?? "") == "http://localhost:3000"
             let u2 = http.call_req(http.TestReq.post("/mcp").bearer("wrong").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
             assert u2.status == 401u16
 
@@ -146,6 +151,10 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
             assert r_no_orig.header("Access-Control-Allow-Origin") is .None
             let r_reb = http.call_req(http.TestReq.get("/api/search?q=alpha&rebuild=true"))
             assert r_reb.status == 400u16 && (r_reb.body_text()?).contains("POST /api/maintain")
+            let r_nc = http.call_req(http.TestReq.get("/api/search?q=alpha&no_cache=true"))
+            assert r_nc.status == 400u16 && (r_nc.body_text()?).contains("POST /api/maintain")
+            let r_rest_cors = http.call_req(http.TestReq.get("/api/pages").header("Origin", "http://localhost:3000"))
+            assert r_rest_cors.status == 200u16 && r_rest_cors.header("Access-Control-Allow-Origin") is .None
             let r_opt = http.call_req(http.TestReq.options("/mcp").header("Origin", "http://127.0.0.1:7331"))
             assert r_opt.status == 204u16
             assert (r_opt.header("Access-Control-Allow-Origin") ?? "") == "http://127.0.0.1:7331"

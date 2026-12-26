@@ -197,6 +197,15 @@ pub fn search_memories_hybrid(
     idx_opts: IndexOptions,
     query_vec: [f64],
 ) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    if opts.project.trim().len() > 0 {
+        if normalize_project_key(opts.project) is .Err(msg) {
+            return MemorySearchResponse {
+                query: query.clone(),
+                index: IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg },
+                results: [],
+            }
+        }
+    }
     if query_vec.len == 0 || !has_vectors(root, "mem") {
         return search_memories(root, query, opts, idx_opts)
     }
@@ -213,11 +222,12 @@ pub fn search_memories_hybrid(
                             let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
                             let (n_docs, avgdl) = read_mem_corpus_stats(mut db)?
                             let hs = query_mem_db_hybrid_with_stats(mut db, root, query, opts, n_docs, avgdl, as_of_days, query_vec)?
-                            (st, hs)
+                            let ws = mem_scope_warnings(mut db, opts)
+                            (st, hs, ws)
                         }
                         bsqlite.Database.close(move db)
-                        if run_res is .Ok((stats, hits)) {
-                            return MemorySearchResponse { query: query.clone(), index: stats, results: hits }
+                        if run_res is .Ok((stats, hits, warns)) {
+                            return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: warns }
                         }
                     },
                     .Err(_) => (),
@@ -386,10 +396,14 @@ pub fn pack_recall_response(
     let budget = if budget_bytes == 0 { 8192 } else { budget_bytes }
     let used: u64 = 0
     let truncated = false
+    let wiki_first_est: u64 = if wiki_results.len() > 0 { std.json.encode(wiki_results[0]).len() + 1 } else { 0 }
+    let mem_cap: u64 = if wiki_first_est > 0 && budget > wiki_first_est { budget - wiki_first_est } else { budget }
     let kept_mems: Vec<MemorySearchHit> = []
-    for m in mem_results {
+    for i in 0..mem_results.len() {
+        let m = mem_results[i]
         let est = std.json.encode(m).len() + 1
-        if used + est > budget {
+        let cap = if i == 0 { budget } else { mem_cap }
+        if used + est > cap {
             truncated = true
             continue
         }
@@ -417,6 +431,7 @@ pub fn pack_recall_response(
 }
 
 pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    if validate_recall_project_opt(req) is .Some(err_r) { return err_r }
     let eff_mode = resolve_search_mode(mode, 1.0)
     let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
     let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
@@ -435,11 +450,11 @@ pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str,
         active_only: req.active_only_wiki,
         mode: mode_str,
     }, IndexOptions {}, query_vec)
-    finalize_recall_response(
+    with_recall_warnings(finalize_recall_response(
         pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
         mem_resp.index,
         wiki_resp.index,
-    )
+    ), mem_resp.warnings)
 }
 
 pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
