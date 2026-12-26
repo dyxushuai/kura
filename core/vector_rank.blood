@@ -431,30 +431,13 @@ pub fn pack_recall_response(
 }
 
 pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    if validate_recall_project_opt(req) is .Some(err_r) { return err_r }
-    let eff_mode = resolve_search_mode(mode, 1.0)
-    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
-    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
-    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
-    let mem_resp = search_memories_hybrid(root, req.query, MemorySearchOptions {
-        project: req.project.clone(),
-        agent: req.agent.clone(),
-        include_candidates: req.include_candidates,
-        top: req.top_memories,
-        min_score: mem_min,
-        mode: mode_str.clone(),
-    }, IndexOptions {}, query_vec)
-    let wiki_resp = search_wiki_hybrid(root, req.query, SearchOptions {
-        top: req.top_wiki,
-        min_score: wiki_min,
-        active_only: req.active_only_wiki,
-        mode: mode_str,
-    }, IndexOptions {}, query_vec)
-    with_recall_warnings(finalize_recall_response(
-        pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
-        mem_resp.index,
-        wiki_resp.index,
-    ), mem_resp.warnings)
+    let plan = match prepare_recall_plan(req, mode) {
+        .Ok(p) => p,
+        .Err(err_r) => return err_r,
+    }
+    let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec)
+    let wiki_resp = search_wiki_hybrid(root, req.query, plan.wiki_opts, IndexOptions {}, query_vec)
+    assemble_recall_response(req, mem_resp, wiki_resp)
 }
 
 pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {

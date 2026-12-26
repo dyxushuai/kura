@@ -474,14 +474,11 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
 }
 
 pub fn KuraHttpCache.recall(c: KuraHttpCache, req: kura_core.RecallRequest, query_vec: [f64]) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    if kura_core.validate_recall_project_opt(req) is .Some(err_r) { return err_r }
-    let eff_mode = kura_core.resolve_search_mode(req.mode, 1.0)
-    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
-    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
-    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
-    let mem_resp = c.search_memory(req.query, kura_core.MemorySearchOptions {
-        project: req.project.clone(), agent: req.agent.clone(), include_candidates: req.include_candidates, top: req.top_memories, min_score: mem_min, mode: mode_str.clone(),
-    }, query_vec)
-    let wiki_resp = c.search_wiki(req.query, kura_core.SearchOptions { top: req.top_wiki, min_score: wiki_min, active_only: req.active_only_wiki, mode: mode_str }, kura_core.IndexOptions {}, query_vec)
-    kura_core.with_recall_warnings(kura_core.finalize_recall_response(kura_core.pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results), mem_resp.index, wiki_resp.index), mem_resp.warnings)
+    let plan = match kura_core.prepare_recall_plan(req, "") {
+        .Ok(p) => p,
+        .Err(err_r) => return err_r,
+    }
+    let mem_resp = c.search_memory(req.query, plan.mem_opts, query_vec)
+    let wiki_resp = c.search_wiki(req.query, plan.wiki_opts, kura_core.IndexOptions {}, query_vec)
+    kura_core.assemble_recall_response(req, mem_resp, wiki_resp)
 }
