@@ -231,11 +231,12 @@ class _OnnxEmbedder:
             tok.padding = tokenizers.Padding(direction="right", pad_id=pad_id, pad_type_id=0, pad_token=pad_tok, length=None)
             return sess, tok.compile(), in_names
 
-        # Dedicated fast-lane session for small query requests so queries never queue behind bulk syncs.
+        # Dedicated fast-lane session for small query requests; pool_size=0 reuses it for all requests.
         self._query_worker = _make_worker()
-        self._pool: queue.Queue[tuple[Any, Any, set[str]]] = queue.Queue()
-        for _ in range(max(1, pool_size)):
-            self._pool.put(_make_worker())
+        self._pool: queue.Queue[tuple[Any, Any, set[str]]] | None = queue.Queue() if pool_size > 0 else None
+        if self._pool is not None:
+            for _ in range(pool_size):
+                self._pool.put(_make_worker())
 
         cache_db.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(cache_db), check_same_thread=False, timeout=30.0)
@@ -294,7 +295,7 @@ class _OnnxEmbedder:
         return (pooled / norms).astype(np.float32)
 
     def _encode_batch(self, texts: list[str]) -> Any:
-        if len(texts) <= 4:
+        if self._pool is None or len(texts) <= 4:
             with self._query_lock:
                 return self._run_worker(self._query_worker, texts)
         worker = self._pool.get()
@@ -400,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=0, help="Bind port (0=ephemeral)")
     parser.add_argument("--threads", type=int, default=2, help="ONNX intra-op thread count per worker")
-    parser.add_argument("--pool-size", type=int, default=8, help="Concurrent ONNX worker sessions")
+    parser.add_argument("--pool-size", type=int, default=8, help="Concurrent ONNX worker sessions (0=reuse single query session)")
     parser.add_argument("--batch-size", type=int, default=64, help="ONNX mini-batch size")
     parser.add_argument("--model-dir", default=None, help="Override ONNX model directory")
     parser.add_argument("--onnx-file", default=None, help="Override ONNX file relative to --model-dir")
