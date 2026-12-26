@@ -20,8 +20,6 @@ priv fn is_cjk_stopword_cp(cp: u32) -> bool {
         0x628au32 => true, // 把
         0x88abu32 => true, // 被
         0x5c06u32 => true, // 将
-        0x5bf9u32 => true, // 对
-        0x4e2du32 => true, // 中
         0x91ccu32 => true, // 里
         0x8c01u32 => true, // 谁
         0x4f1au32 => true, // 会

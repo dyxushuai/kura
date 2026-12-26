@@ -34,6 +34,17 @@ pub fn scrub_query_preview(raw_q: str) -> str {
     cleaned[0..end].clone()
 }
 
+pub fn scrub_scope_field(raw_scope: str) -> str {
+    let t = raw_scope.trim()
+    if t.len() == 0 { return "" }
+    if scan_secrets_in_text(t).len() > 0 { return "[redacted]" }
+    let flat = t.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let cleaned = flat.trim()
+    if cleaned.len() <= 128 { return cleaned.clone() }
+    let end = cleaned.floor_char_boundary(128)
+    cleaned[0..end].clone()
+}
+
 priv fn elapsed_ms_since(start_ns: u64) -> f64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if start_ns == 0u64 || now <= start_ns { return 0.0 }
@@ -146,7 +157,7 @@ pub fn record_memory_search_telemetry(root: str, meta: MemSearchTelMeta, resp: M
         ts_ms: now_epoch_ms(),
         op: "memory_search",
         transport: meta.transport.clone(),
-        scope: meta.scope.clone(),
+        scope: scrub_scope_field(meta.scope),
         status: if is_ok { "ok" } else { "error" },
         ok: is_ok,
         hits: resp.results.len(),
@@ -171,7 +182,7 @@ pub fn record_recall_telemetry(root: str, meta: MemSearchTelMeta, resp: RecallRe
         ts_ms: now_epoch_ms(),
         op: "kura_recall",
         transport: meta.transport.clone(),
-        scope: meta.scope.clone(),
+        scope: scrub_scope_field(meta.scope),
         status: if resp.ok { "ok" } else { "error" },
         ok: resp.ok,
         hits: total_hits,
@@ -209,7 +220,7 @@ pub fn record_mem_save_telemetry(root: str, transport: str, scope: str, out: Sav
     }
     record_telemetry(root, TelemetryEvent {
         ts_ms: now_epoch_ms(), op: "memory_save", transport: transport.clone(),
-        scope: scope.clone(), status, ok: is_ok, top_ids: ids, elapsed_ms: elapsed_ms_since(start_ns),
+        scope: scrub_scope_field(scope), status, ok: is_ok, top_ids: ids, elapsed_ms: elapsed_ms_since(start_ns),
     })
 }
 

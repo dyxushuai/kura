@@ -100,6 +100,10 @@ pub fn validate_memories_at(
         if rec.text.len() > cap {
             errors.push("${rel}: memory text exceeds ${cap}-byte limit (${rec.text.len()} bytes)")
         }
+        let why_t = rec.why.trim()
+        if why_t.len() > MAX_WHY_BYTES {
+            errors.push("${rel}: memory why exceeds ${MAX_WHY_BYTES}-byte limit (${why_t.len()} bytes)")
+        }
         if validate_iso_date(rec.observed_at) is .Some(od) {
             if od.to_epoch_days() > max_days {
                 errors.push("${rel}: observed_at date '${rec.observed_at}' is in the future")

@@ -133,3 +133,32 @@ test "record_recall_telemetry_reflects_ok_flag" {
         assert st.ops.len() == 1 && st.ops[0].errors == 1
     }
 }
+
+test "scrub_scope_field redacts secrets, flattens newlines, and caps UTF-8 at 128B" {
+    provide { std.sys.Host } {
+        let pfx = "gh"
+        let fake_tok = "${pfx}p_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        assert scrub_scope_field("project:${fake_tok}") == "[redacted]"
+        let flat = scrub_scope_field("project:acme/repo\nline2\tcol")
+        assert !flat.contains("\n") && !flat.contains("\t")
+        let long_buf = std.bytes.Bytes.new()
+        for _ in 0..50u64 { long_buf.push_str("中文测试") }
+        let capped = scrub_scope_field(long_buf.to_str() ?? "")
+        assert capped.len() <= 128 && capped.len() > 0
+
+        let tmp = std.r#test.TempDir.with_prefix("kura-tel-scope-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "Scope Telemetry Test")
+        let t0 = std.sys.Clock.now()
+        let bad_resp = RecallResponse {
+            query: "ok query", budget_bytes: 512, used_bytes: 0, truncated: false,
+            memories: [], wiki_hits: [], ok: true, err: "",
+        }
+        record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: "ok query", scope: fake_tok.clone(), start_ns: t0 }, bad_resp)
+        record_mem_save_telemetry(root, "mcp", fake_tok, SaveMemoryOutcome.Invalid { errors: ["bad"] }, t0)
+        let raw = std.sys.Fs.read_text(join_rel(root, TELEMETRY_REL))?
+        assert !raw.contains(fake_tok)
+        assert raw.contains("[redacted]")
+    }
+}

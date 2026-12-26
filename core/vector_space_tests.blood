@@ -1,0 +1,74 @@
+/// Unit tests for vector space/dim isolation and recall budget skip-oversized packing.
+namespace kura_core
+
+test "pack_recall_response skips oversized hits and packs smaller subsequent hits" {
+    let big_buf = std.bytes.Bytes.new()
+    for _ in 0..400u64 { big_buf.push_str("x") }
+    let big_mem = MemorySearchHit {
+        id: "mem-big", path: "memories/global/mem-big.md", scope: "global", kind: "fact",
+        state: "active", observed_at: "2026-12-26", updated: "2026-12-26", wiki_target: "",
+        score: 2.0, text: big_buf.to_str() ?? "", why: "",
+    }
+    let small_mem = MemorySearchHit {
+        id: "mem-small", path: "memories/global/mem-small.md", scope: "global", kind: "fact",
+        state: "active", observed_at: "2026-12-26", updated: "2026-12-26", wiki_target: "",
+        score: 1.5, text: "small fitting hit", why: "",
+    }
+    let budget = std.json.encode(small_mem).len() + 32
+    let packed = pack_recall_response("q", budget, [big_mem, small_mem], [])
+    assert packed.truncated
+    assert packed.memories.len() == 1 && packed.memories[0].id == "mem-small"
+    assert packed.used_bytes <= budget
+
+    let big_wiki = SearchHit {
+        id: "doc-big", title: "Big", path: "systems/doc-big.md", domain: "systems",
+        kind: "note", status: "active", confidence: "high", observed_at: "2026-12-26",
+        score: 3.0, reasons: ["bm25"], snippet: big_buf.to_str() ?? "",
+    }
+    let small_wiki = SearchHit {
+        id: "doc-small", title: "Small", path: "systems/doc-small.md", domain: "systems",
+        kind: "note", status: "active", confidence: "high", observed_at: "2026-12-26",
+        score: 1.0, reasons: ["bm25"], snippet: "short",
+    }
+    let w_budget = std.json.encode(small_wiki).len() + 32
+    let w_packed = pack_recall_response("q", w_budget, [], [big_wiki, small_wiki])
+    assert w_packed.truncated
+    assert w_packed.wiki_hits.len() == 1 && w_packed.wiki_hits[0].id == "doc-small"
+    assert w_packed.used_bytes <= w_budget
+}
+
+test "ensure_vector_space and upsert_vector_batch isolate model spaces and dimensions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-vec-space-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let .Saved { id: m1, new_sha256: s1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Vector space identity check memory.",
+        }) else { assert false; return }
+
+        assert ensure_vector_space(root, "http://emb-a#m1", 4) is .Ok(false)
+        assert (upsert_vector_batch(root, "mem", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+
+        assert has_vectors_for_space(root, "mem", "http://emb-a#m1")
+        assert !has_vectors_for_space(root, "mem", "http://emb-b#m2")
+
+        // Switching space_key clears existing vec_items atomically.
+        assert ensure_vector_space(root, "http://emb-b#m2", 0) is .Ok(true)
+        assert !has_vectors(root, "mem")
+        assert load_vectors_for_kind(root, "mem").len() == 0
+
+        // Insert dim-4 rows, then upsert dim-8: stale dim-4 rows are cleared automatically.
+        assert (upsert_vector_batch(root, "mem", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+        assert (upsert_vector_batch(root, "mem", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1, vec: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ])) is .Ok(1)
+        let loaded = load_vectors_for_kind(root, "mem")
+        assert loaded.len() == 1
+        assert (loaded.get(m1) ?? []).len() == 8
+    }
+}

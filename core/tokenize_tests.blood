@@ -71,3 +71,24 @@ test "tokenize handles contractions and expanded stopwords cleanly" {
     assert !toks.contains("have")
     assert !toks.contains("more")
 }
+
+test "tokenize preserves CJK compound words containing 中 and 对 while splitting particles" {
+    let toks = tokenize("中国 中文 中心 非对称扣费 对齐 对冲 为什么 分组会漏掉")
+    assert toks.contains("中国")
+    assert toks.contains("中文")
+    assert toks.contains("中心")
+    assert toks.contains("非对")
+    assert toks.contains("对称")
+    assert toks.contains("对齐")
+    assert toks.contains("对冲")
+    assert !toks.contains("为什")
+    assert !toks.contains("什么")
+    assert !toks.contains("组会")
+    assert !toks.contains("会漏")
+
+    let cs = extract_concepts("中国 对齐 中心")
+    assert cs.len() == 3
+    assert cs[0].label == "中国"
+    assert cs[1].label == "对齐"
+    assert cs[2].label == "中心"
+}

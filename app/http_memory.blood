@@ -70,6 +70,17 @@ priv struct EmbedSyncApiArgs {
     embed_url: Option<str> = .None,
 }
 
+priv fn attach_localhost_cors(orig_opt: Option<str>, move resp: http.Response) -> http.Response {
+    if orig_opt is .Some(orig) {
+        if is_allowed_localhost_origin(orig) {
+            return resp
+                .with_header("Access-Control-Allow-Origin", orig)
+                .with_header("Vary", "Origin")
+        }
+    }
+    resp
+}
+
 priv fn handle_api_memory_list(req: http.Request, root: str) -> http.Response needs { std.sys.Fs } {
     let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
     let res = kura_core.list_memories(root, kura_core.MemoryListOptions {

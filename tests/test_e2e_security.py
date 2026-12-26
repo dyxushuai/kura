@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -66,6 +67,26 @@ class KuraSecurityE2ETests(unittest.TestCase):
             v_res = run_cmd([str(self.bin), "validate", "--root", str(root), "--json"])
             self.assertEqual(v_res.returncode, 1)
             self.assertIn("symlink rejected", "\n".join(json.loads(v_res.stdout)["errors"]))
+
+            # Symlinked index.md and symlinked domain dir must be rejected without reading outside targets.
+            root2 = seed_synthetic_wiki(base / "w2")
+            outside_idx = base / "outside-index.md"
+            outside_idx.write_text("OUTSIDE_INDEX_MARKER\n", encoding="utf-8")
+            (root2 / "index.md").unlink()
+            (root2 / "index.md").symlink_to(outside_idx)
+            outside_dom = base / "outside-dom"
+            outside_dom.mkdir()
+            (outside_dom / "leak.md").write_text(make_note_md("leak", "Leak", "OUTSIDE_DOM_MARKER"), encoding="utf-8")
+            if (root2 / "markets").exists():
+                shutil.rmtree(root2 / "markets")
+            (root2 / "markets").symlink_to(outside_dom)
+            v2_res = run_cmd([str(self.bin), "validate", "--root", str(root2), "--json"])
+            self.assertEqual(v2_res.returncode, 1)
+            v2_errs = "\n".join(json.loads(v2_res.stdout)["errors"])
+            self.assertIn("index.md: symlink rejected", v2_errs)
+            self.assertIn("markets: symlink rejected", v2_errs)
+            self.assertNotIn("OUTSIDE_INDEX_MARKER", v2_errs)
+            self.assertNotIn("OUTSIDE_DOM_MARKER", v2_errs)
 
     def test_v3_fail_closed_lock_and_dry_run_skips_lock(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-lock-") as td:

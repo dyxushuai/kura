@@ -384,3 +384,21 @@ test "build_semantic_lint_bundle enforces max_bytes, keeps last 5 log entries, t
         let _ = std.text.from_utf8_slice(tight_bytes)?
     }
 }
+
+test "save_memory and validate_memories_at enforce MAX_WHY_BYTES (512B)" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        seed_clean_wiki("mw1")?
+        let big_why = std.bytes.Bytes.new()
+        for _ in 0..520u64 { big_why.push_str("w") }
+        let why_str = big_why.to_str() ?? ""
+        let saved = save_memory("mw1", SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Valid short memory.", why: why_str.clone(),
+        })
+        assert saved is .Invalid { .. }
+
+        let bad_mem = "---\nid: m_bigwhy\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\nwhy: \"${why_str}\"\n---\n\nValid short body.\n"
+        write_fixture_file("mw1/memories/global/m_bigwhy.md", bad_mem)?
+        let rep = validate_wiki_at("mw1", test_opts(), test_as_of())
+        assert !rep.ok && has_err(rep, "512-byte limit")
+    }
+}

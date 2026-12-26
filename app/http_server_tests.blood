@@ -137,6 +137,15 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"),
             )
             assert r_ok_orig.status == 200u16
+            assert (r_ok_orig.header("Access-Control-Allow-Origin") ?? "") == "http://localhost:3000"
+            assert (r_ok_orig.header("Vary") ?? "") == "Origin"
+            let r_no_orig = http.call_req(
+                http.TestReq.post("/mcp").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"),
+            )
+            assert r_no_orig.status == 200u16
+            assert r_no_orig.header("Access-Control-Allow-Origin") is .None
+            let r_reb = http.call_req(http.TestReq.get("/api/search?q=alpha&rebuild=true"))
+            assert r_reb.status == 400u16 && (r_reb.body_text()?).contains("POST /api/maintain")
             let r_opt = http.call_req(http.TestReq.options("/mcp").header("Origin", "http://127.0.0.1:7331"))
             assert r_opt.status == 204u16
             assert (r_opt.header("Access-Control-Allow-Origin") ?? "") == "http://127.0.0.1:7331"
@@ -154,6 +163,7 @@ priv layer MockHttpEmbedder: KuraEmbedder {
     fn resolve_url(override_url: str) -> str {
         if override_url.trim().len() > 0 { override_url.trim() } else { "http://mock-embed" }
     }
+    fn resolve_model() -> str { "" }
     fn embed_batch(url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str> {
         let _ = url
         let out: Vec<Vec<f64>> = []

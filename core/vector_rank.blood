@@ -391,7 +391,7 @@ pub fn pack_recall_response(
         let est = std.json.encode(m).len() + 1
         if used + est > budget {
             truncated = true
-            break
+            continue
         }
         used += est
         kept_mems.push(m.clone())
@@ -401,7 +401,7 @@ pub fn pack_recall_response(
         let est = std.json.encode(w).len() + 1
         if used + est > budget {
             truncated = true
-            break
+            continue
         }
         used += est
         kept_wiki.push(w.clone())

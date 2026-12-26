@@ -122,6 +122,10 @@ priv fn validate_promote_pointer(pointer_text: str, why: str, page_id: str) -> V
     for sk in scan_secrets_in_text(body) {
         errs.push("potential secret detected in memory text (${sk})")
     }
+    let why_t = why.trim()
+    if why_t.len() > MAX_WHY_BYTES {
+        errs.push("memory why exceeds ${MAX_WHY_BYTES}-byte limit (${why_t.len()} bytes)")
+    }
     for sk in scan_secrets_in_text(why) {
         errs.push("potential secret detected in memory why (${sk})")
     }

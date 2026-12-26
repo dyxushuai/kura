@@ -62,6 +62,7 @@ pub fn walk_tree_rel(root: str, rel_dir: str, mut files: Vec<str>, mut symlinks:
 pub fn list_domain_md_rel(root: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for dom in domain_names() {
+        if has_symlink_component(root, dom) { continue }
         let all: Vec<str> = []
         walk_files_rel(root, dom, mut all)
         for p in all {
@@ -253,7 +254,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
 
     if !fs_exists(join_rel(root, "index.md")) {
         errors.push("missing required file: index.md")
-    } else {
+    } else if !has_symlink_component(root, "index.md") {
         pages.push("index.md")
     }
     for dp in list_domain_md_rel(root) {
@@ -320,7 +321,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
     for p in pages { link_docs.push(p.clone()) }
     let extras: Vec<str> = ["README.md", "AGENTS.md", "log.md", "skills/wiki/SKILL.md"]
     for ex in extras {
-        if fs_exists(join_rel(root, ex)) {
+        if !has_symlink_component(root, ex) && fs_exists(join_rel(root, ex)) {
             let txt = try { std.sys.Fs.read_text(join_rel(root, ex))? } catch {
                 std.sys.IoError { .. } => { errors.push("${ex}: unreadable file"); continue },
                 std.Malformed { .. } => { errors.push("${ex}: invalid UTF-8"); continue },
