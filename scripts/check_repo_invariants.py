@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Static repository invariant checks for dyxushuai/kura (local and CI)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+MAX_LINES = 500
+EXCEPTION_RE = re.compile(
+    r"kura-invariant-ok:\s*(?P<reason>[^()]+?)\s*\(expires\s+(?P<expires>\d{4}-\d{2}-\d{2}),\s*approved\s+(?P<approved>[^)\s]+)\)"
+)
+SECRET_RES = [
+    ("ghp_token", re.compile(r"\bghp_[A-Za-z0-9]{36}\b")),
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("sk_token", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----")),
+]
+PERSONAL_TOKENS = (
+    "greencloud" + "-jpsb",
+    "shamu" + "22",
+    "192.168." + "1.1",
+)
+LEGACY_ROTATION_NAME = "kura-telemetry." + "prev.jsonl"
+RECALL_OWNER_ALLOW = {
+    "core/memory_bridge.blood",
+    "core/vector_rank.blood",
+}
+VECTOR_SYNC_ALLOWED_FNS = {"sync_one_kind", "sync_embeddings"}
+
+
+def _iter_repo_files(root: Path) -> list[str]:
+    if (root / ".git").exists():
+        r = subprocess.run(
+            ["git", "-C", str(root), "ls-files"],
+            capture_output=True, text=True, check=False,
+        )
+        if r.returncode == 0:
+            return sorted(line.strip() for line in r.stdout.splitlines() if line.strip())
+    found: list[str] = []
+    for sub in ("core", "app", "scripts", "tests", "bench"):
+        d = root / sub
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and "__pycache__" not in p.parts:
+                found.append(p.relative_to(root).as_posix())
+    for p in sorted(root.glob("*.md")):
+        if p.is_file():
+            found.append(p.relative_to(root).as_posix())
+    return sorted(set(found))
+
+
+def _line_has_valid_exception(line: str, rel: str, lineno: int, today: dt.date, errors: list[str]) -> bool:
+    if "kura-invariant-ok" not in line:
+        return False
+    m = EXCEPTION_RE.search(line)
+    if not m:
+        errors.append(
+            f"[exception_format] {rel}:{lineno}: malformed kura-invariant-ok; "
+            "expected 'kura-invariant-ok: <reason> (expires YYYY-MM-DD, approved <name>)'"
+        )
+        return False
+    try:
+        exp = dt.date.fromisoformat(m.group("expires"))
+    except ValueError:
+        errors.append(f"[exception_format] {rel}:{lineno}: invalid expiry date '{m.group('expires')}'")
+        return False
+    if exp < today:
+        errors.append(f"[exception_expired] {rel}:{lineno}: exception expired on {exp.isoformat()} (today {today.isoformat()})")
+        return False
+    return True
+
+
+def _extract_blood_fn_body(text: str, fn_name: str) -> tuple[int, str] | None:
+    lines = text.splitlines()
+    pat = re.compile(rf"^\s*(?:pub\s+|priv\s+)?fn\s+{re.escape(fn_name)}\b")
+    start_idx = None
+    for i, ln in enumerate(lines):
+        if pat.match(ln):
+            start_idx = i
+            break
+    if start_idx is None:
+        return None
+    depth = 0
+    seen_open = False
+    end_idx = len(lines)
+    for j in range(start_idx, len(lines)):
+        depth += lines[j].count("{")
+        if lines[j].count("{") > 0:
+            seen_open = True
+        depth -= lines[j].count("}")
+        if seen_open and depth <= 0:
+            end_idx = j + 1
+            break
+    return start_idx + 1, "\n".join(lines[start_idx:end_idx])
+
+
+def _check_embed_client_funs(rel: str, text: str, today: dt.date, errors: list[str]) -> None:
+    lines = text.splitlines()
+    cur_fn = ""
+    depth = 0
+    in_sig = False
+    fn_pat = re.compile(r"^\s*(?:pub\s+|priv\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+    for idx, ln in enumerate(lines, 1):
+        m = fn_pat.match(ln)
+        if m and depth == 0:
+            cur_fn = m.group(1)
+            in_sig = True
+        if "reset_vector_space_for_sync(" in ln and cur_fn not in VECTOR_SYNC_ALLOWED_FNS:
+            if not _line_has_valid_exception(ln, rel, idx, today, errors):
+                errors.append(
+                    f"[vector_space_boundary] {rel}:{idx}: reset_vector_space_for_sync( called in '{cur_fn}'; "
+                    "only sync_one_kind/sync_embeddings may reset vector space (use kura_core.upsert_vector_batch_in_space for single writes)"
+                )
+        # Skip `needs { ... }` effect-clause braces so cur_fn stays set for the body.
+        stripped = ln.strip()
+        if in_sig and "needs {" in ln:
+            pass
+        else:
+            depth += ln.count("{") - ln.count("}")
+            if in_sig and stripped.endswith("{"):
+                in_sig = False
+        if not in_sig and depth <= 0:
+            depth = 0
+            cur_fn = ""
+
+
+def check_repo(root: Path, today: dt.date) -> list[str]:
+    errors: list[str] = []
+    files = _iter_repo_files(root)
+    self_rel = "scripts/check_repo_invariants.py"
+    for rel in files:
+        p = root / rel
+        if not p.is_file():
+            continue
+        is_code = rel.endswith((".blood", ".py"))
+        is_text = rel.endswith((".blood", ".py", ".md"))
+        if not is_text:
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        is_test = rel.endswith("_tests.blood") or rel.startswith("tests/")
+
+        # 1. line_limit
+        if is_code and len(lines) > MAX_LINES:
+            errors.append(
+                f"[line_limit] {rel}: {len(lines)} lines exceeds {MAX_LINES}-line cap; "
+                "split cohesive helpers into a sibling module"
+            )
+
+        is_self = rel == self_rel
+        for idx, ln in enumerate(lines, 1):
+            # 6. no_typographic_dashes
+            if ("\u2014" in ln or "\u2013" in ln) and not _line_has_valid_exception(ln, rel, idx, today, errors):
+                errors.append(
+                    f"[no_typographic_dashes] {rel}:{idx}: contains em/en dash; replace with ASCII '-' or ':'"
+                )
+
+            if is_self:
+                continue
+
+            # Check malformed/expired exception even if no rule matched on this line.
+            if "kura-invariant-ok" in ln:
+                exc_ok = _line_has_valid_exception(ln, rel, idx, today, errors)
+            else:
+                exc_ok = False
+
+            # 7. canonical_telemetry_rotation
+            if LEGACY_ROTATION_NAME in ln and not exc_ok:
+                errors.append(
+                    f"[canonical_telemetry_rotation] {rel}:{idx}: uses legacy rotated filename '{LEGACY_ROTATION_NAME}'; "
+                    "use kura_core.TELEMETRY_PREV_REL ('.cache/kura-telemetry.jsonl.1')"
+                )
+
+            # 5. no_secrets_or_personal_data
+            for label, pat in SECRET_RES:
+                if pat.search(ln) and not exc_ok:
+                    errors.append(
+                        f"[no_secrets_or_personal_data] {rel}:{idx}: potential {label} literal; use synthetic fixtures only"
+                    )
+            for tok in PERSONAL_TOKENS:
+                if tok in ln and not exc_ok:
+                    errors.append(
+                        f"[no_secrets_or_personal_data] {rel}:{idx}: personal identifier '{tok}' found; use synthetic fixtures only"
+                    )
+
+            # 2. single_recall_owner
+            if (
+                rel.endswith(".blood")
+                and not is_test
+                and rel not in RECALL_OWNER_ALLOW
+                and ("pack_recall_response(" in ln or "finalize_recall_response(" in ln)
+                and not exc_ok
+            ):
+                errors.append(
+                    f"[single_recall_owner] {rel}:{idx}: direct recall assembly outside core/memory_bridge.blood; "
+                    "use kura_core.prepare_recall_plan + kura_core.assemble_recall_response"
+                )
+
+            # 3a. vector_space_boundary (no raw upsert_vector_batch in app/)
+            if rel.startswith("app/") and rel.endswith(".blood") and not is_test:
+                if "upsert_vector_batch(" in ln and not exc_ok:
+                    errors.append(
+                        f"[vector_space_boundary] {rel}:{idx}: raw upsert_vector_batch( in app/; "
+                        "use kura_core.upsert_vector_batch_in_space from core/vector_space.blood"
+                    )
+
+        # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in app/)
+        if rel.startswith("app/") and rel.endswith(".blood") and not is_test:
+            _check_embed_client_funs(rel, text, today, errors)
+
+        # 4. http_get_readonly
+        if rel == "app/http_server.blood":
+            res = _extract_blood_fn_body(text, "handle_api_search")
+            if res is not None:
+                start_ln, body = res
+                if "IndexOptions" in body and ("rebuild: false" not in body or "in_memory: false" not in body):
+                    errors.append(
+                        f"[http_get_readonly] {rel}:{start_ln}: handle_api_search must pass "
+                        "IndexOptions { rebuild: false, in_memory: false, ... } and reject mutating GET params "
+                        "(direct callers to POST /api/maintain)"
+                    )
+
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check dyxushuai/kura repository invariants.")
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--today", default=dt.date.today().isoformat())
+    args = parser.parse_args(argv)
+    today = dt.date.fromisoformat(args.today)
+    errs = check_repo(args.root.resolve(), today)
+    if errs:
+        for e in errs:
+            print(e, file=sys.stderr)
+        print(f"FAIL: {len(errs)} invariant violation(s)", file=sys.stderr)
+        return 1
+    print("OK: all kura repo invariants passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -234,6 +235,56 @@ class KuraSecurityE2ETests(unittest.TestCase):
             self.assertIn("Keep footer.", after)
             self.assertIn("markets/entities/alpha-trader.md", after)
             self.assertNotIn("\nold\n", after)
+
+    def test_v6_repo_invariants_script_catches_past_mistakes(self) -> None:
+        script = REPO_ROOT / "scripts" / "check_repo_invariants.py"
+        ok_res = run_cmd([sys.executable, str(script), "--root", str(REPO_ROOT)])
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr + ok_res.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="kura-inv-") as td:
+            fake = Path(td)
+            (fake / "core").mkdir()
+            (fake / "app").mkdir()
+            # 1. line_limit (>500 lines)
+            (fake / "core" / "too_long.blood").write_text("\n" * 501, encoding="utf-8")
+            # 2. single_recall_owner
+            pack_call = "pack_recall" + "_response("
+            (fake / "app" / "bad_recall.blood").write_text(f"fn f() {{ {pack_call}1) }}\n", encoding="utf-8")
+            # 3. vector_space_boundary (raw upsert + reset inside single-item write hook)
+            up_call = "upsert_vector" + "_batch("
+            rst_call = "reset_vector_space" + "_for_sync("
+            (fake / "app" / "embed_client.blood").write_text(
+                f"pub fn embed_saved_memory_if_enabled() {{\n  {rst_call}1)\n  {up_call}1)\n}}\n",
+                encoding="utf-8",
+            )
+            # 4. http_get_readonly
+            (fake / "app" / "http_server.blood").write_text(
+                "priv fn handle_api_search() {\n  let x = IndexOptions { rebuild: true, in_memory: true }\n}\n",
+                encoding="utf-8",
+            )
+            # 5. no_secrets_or_personal_data + 6. no_typographic_dashes + 7. canonical_telemetry_rotation + expired exception
+            fake_tok = "gh" + "p_" + ("A" * 36)
+            bad_rot = "kura-telemetry." + "prev.jsonl"
+            em_dash = "\u2014"
+            exc_tag = "kura-invariant" + "-ok: temp (expires 2020-01-01, approved qa)"
+            (fake / "README.md").write_text(
+                f"token {fake_tok}\nlog {bad_rot}\ndash {em_dash}\n// {exc_tag}\n",
+                encoding="utf-8",
+            )
+            bad_res = run_cmd([sys.executable, str(script), "--root", str(fake), "--today", "2026-12-26"])
+            self.assertNotEqual(bad_res.returncode, 0)
+            out = bad_res.stderr
+            for rule in (
+                "[line_limit]",
+                "[single_recall_owner]",
+                "[vector_space_boundary]",
+                "[http_get_readonly]",
+                "[no_secrets_or_personal_data]",
+                "[no_typographic_dashes]",
+                "[canonical_telemetry_rotation]",
+                "[exception_expired]",
+            ):
+                self.assertIn(rule, out, f"missing {rule} in:\n{out}")
 
 
 if __name__ == "__main__":

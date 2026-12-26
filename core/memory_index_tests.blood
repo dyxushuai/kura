@@ -239,7 +239,7 @@ test "memory_rank_cross_lingual_two_rare_ascii_allows_60pct_cov" {
 
         let .Saved { id: vps_id, .. } = save_memory(root, SaveMemoryRequest {
             scope: "global", kind: "rule",
-            text: "GreenCloud ToS on greencloud-jpsb permits only Reth and lightweight ingress sidecar.",
+            text: "Sample VPS policy on sample-vps-a permits only indexing and lightweight ingress sidecar.",
         }) else { assert false; return }
         for i in 0..16u64 {
             let _ = save_memory(root, SaveMemoryRequest {
@@ -248,7 +248,7 @@ test "memory_rank_cross_lingual_two_rare_ascii_allows_60pct_cov" {
             })
         }
 
-        let r_hit = search_memories(root, "greencloud-jpsb IP 允许 禁止", MemorySearchOptions { mode: "strict" }, IndexOptions {})
+        let r_hit = search_memories(root, "sample-vps-a IP 允许 禁止", MemorySearchOptions { mode: "strict" }, IndexOptions {})
         assert r_hit.results.len() == 1 && r_hit.results[0].id == vps_id
 
         let r_miss = search_memories(root, "missinghost IP 允许 禁止", MemorySearchOptions { mode: "strict" }, IndexOptions {})
