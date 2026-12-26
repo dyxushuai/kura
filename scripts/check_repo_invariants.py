@@ -21,9 +21,8 @@ SECRET_RES = [
     ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----")),
 ]
+PERSONAL_PATH_RE = re.compile(r"/(?:home|Users)/(?!user\b|runner\b|example\b)[a-zA-Z0-9._-]+/")
 PERSONAL_TOKENS = (
-    "greencloud" + "-jpsb",
-    "shamu" + "22",
     "192.168." + "1.1",
 )
 LEGACY_ROTATION_NAME = "kura-telemetry." + "prev.jsonl"
@@ -43,7 +42,7 @@ def _iter_repo_files(root: Path) -> list[str]:
         if r.returncode == 0:
             return sorted(line.strip() for line in r.stdout.splitlines() if line.strip())
     found: list[str] = []
-    for sub in ("core", "app", "scripts", "tests", "bench"):
+    for sub in ("core", "app", "scripts", "tests", "bench", "docs"):
         d = root / sub
         if not d.is_dir():
             continue
@@ -189,6 +188,10 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                     errors.append(
                         f"[no_secrets_or_personal_data] {rel}:{idx}: personal identifier '{tok}' found; use synthetic fixtures only"
                     )
+            if PERSONAL_PATH_RE.search(ln) and not exc_ok:
+                errors.append(
+                    f"[no_secrets_or_personal_data] {rel}:{idx}: hardcoded user home path found; use $HOME, ~, or /home/user/"
+                )
 
             # 2. single_recall_owner
             if (

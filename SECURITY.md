@@ -1,0 +1,32 @@
+# Security policy
+
+This document describes how `kura` isolates local data, protects HTTP endpoints, and handles vulnerability reports.
+
+## Network and HTTP boundaries
+
+- `kura serve` and `kura mcp --http` bind to `127.0.0.1:7331` by default.
+- Non-loopback binds refuse to start unless you pass `--token` (or set `KURA_TOKEN`) or explicitly pass `--allow-unauthenticated`.
+- Bearer token comparison uses constant-time equality (`std.crypto.ct_eq`).
+- Unauthenticated loopback mode accepts only localhost `Host` and `Origin` headers (`localhost`, `127.0.0.1`, and `[::1]`) and returns HTTP `403` for other values.
+- CORS headers apply only to `/mcp` routes for allowed localhost origins. REST routes under `/api/*` do not emit CORS headers.
+- `GET /api/search` is read-only. Requests that pass `rebuild=true` or `no_cache=true` receive HTTP `400` and are directed to `POST /api/maintain`.
+- `POST /api/embed/sync` rejects caller-supplied `embed_url` overrides over HTTP to prevent server-side request forgery. Configure `KURA_EMBED_URL` on the server process instead.
+
+## Filesystem and data boundaries
+
+- Advisory lock files (`.cache/kura-write.lock`, `.cache/kura-memory.lock`, and `.cache/kura-telemetry.lock`) open with `O_NOFOLLOW`.
+- Reads and writes reject symlinks, dotfiles, path-traversal segments, and disallowed extensions across wiki, memory, soul, and cache directories.
+- `kura_core` declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`). Optional embedding requests live only in `kura_cli`.
+- Secret scanning runs before writing wiki pages, memories, and soul files. Detected secret literals block the write.
+- Telemetry previews and scope strings run through secret scanning before writing `.cache/kura-telemetry.jsonl`. Matching values are stored as `[redacted]`.
+- Vector metadata in `.cache/kura-vectors.sqlite` stores a `sha256:` digest of the embedding endpoint and model identifier instead of the raw URL.
+
+## Supported versions
+
+Security fixes land on the `main` branch. Build from the latest commit on `main` when updating an installation.
+
+## Reporting a vulnerability
+
+Do not open a public GitHub issue for security bugs or exploit reproductions.
+
+Report vulnerabilities privately through GitHub Security Advisories on this repository. Include the commit hash, the minimal command or HTTP request that reproduces the issue, and the affected component. We will acknowledge receipt and coordinate a fix before public disclosure.

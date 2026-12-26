@@ -424,21 +424,21 @@ test "hybrid invalid project fails closed and valid empty project emits warning"
         ])) is .Ok(1)
 
         // P2-1: search_memories_hybrid fails closed even when vectors exist.
-        let hy = search_memories_hybrid(root, "alpha", MemorySearchOptions { project: "oneshell-sh", top: 5 }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
+        let hy = search_memories_hybrid(root, "alpha", MemorySearchOptions { project: "acme-org", top: 5 }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
         assert hy.index.mode == "error" && hy.index.err.contains("not a repo key")
 
         // Cached recall fails closed with zero wiki_hits on invalid project.
         let cache = KuraSessionCache.new(root)
-        let bad_rc = cache.recall_vec(RecallRequest { query: "alpha", project: "oneshell-sh", budget_bytes: 1024 }, [1.0, 0.0, 0.0, 0.0])
+        let bad_rc = cache.recall_vec(RecallRequest { query: "alpha", project: "acme-org", budget_bytes: 1024 }, [1.0, 0.0, 0.0, 0.0])
         assert !bad_rc.ok && bad_rc.wiki_hits.len() == 0 && bad_rc.memories.len() == 0
 
         // Valid empty project returns ok=true with explicit empty-scope warning.
-        let sm = search_memories(root, "alpha", MemorySearchOptions { project: "github.com/oneshell-sh/osh", top: 5 }, IndexOptions {})
+        let sm = search_memories(root, "alpha", MemorySearchOptions { project: "github.com/acme/demo", top: 5 }, IndexOptions {})
         assert sm.index.mode != "error" && sm.warnings.len() == 1
-        assert sm.warnings[0].contains("no memories in scope 'project:github.com/oneshell-sh/osh'")
+        assert sm.warnings[0].contains("no memories in scope 'project:github.com/acme/demo'")
 
-        let ok_rc = recall_context(root, RecallRequest { query: "alpha", project: "github.com/oneshell-sh/osh", budget_bytes: 1024 })
+        let ok_rc = recall_context(root, RecallRequest { query: "alpha", project: "github.com/acme/demo", budget_bytes: 1024 })
         assert ok_rc.ok && ok_rc.warnings.len() == 1
-        assert ok_rc.warnings[0].contains("no memories in scope 'project:github.com/oneshell-sh/osh'")
+        assert ok_rc.warnings[0].contains("no memories in scope 'project:github.com/acme/demo'")
     }
 }

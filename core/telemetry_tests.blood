@@ -171,11 +171,11 @@ test "invalid_project telemetry sets error_code and is excluded from zero_hit_ca
         let _ = init_wiki(root, "ErrCode Telemetry Test")
         let t0 = std.sys.Clock.now()
         let bad_rc = RecallResponse {
-            query: "osh", budget_bytes: 512, used_bytes: 0, truncated: false,
+            query: "demo", budget_bytes: 512, used_bytes: 0, truncated: false,
             memories: [], wiki_hits: [], ok: false,
-            err: "'oneshell-sh' is not a repo key. Use host/owner/repo from git remote, or omit project for global-only recall",
+            err: "'acme-org' is not a repo key. Use host/owner/repo from git remote, or omit project for global-only recall",
         }
-        record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: "osh", scope: "oneshell-sh", start_ns: t0 }, bad_rc)
+        record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: "demo", scope: "acme-org", start_ns: t0 }, bad_rc)
         record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "kura_recall", transport: "mcp", ok: true, status: "ok", hits: 1, q_preview: "hit" })
         record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "kura_recall", transport: "mcp", ok: true, status: "ok", hits: 0, q_preview: "miss" })
 

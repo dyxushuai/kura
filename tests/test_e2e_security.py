@@ -267,8 +267,9 @@ class KuraSecurityE2ETests(unittest.TestCase):
             bad_rot = "kura-telemetry." + "prev.jsonl"
             em_dash = "\u2014"
             exc_tag = "kura-invariant" + "-ok: temp (expires 2020-01-01, approved qa)"
+            fake_home = "/home/" + "alice/secret"
             (fake / "README.md").write_text(
-                f"token {fake_tok}\nlog {bad_rot}\ndash {em_dash}\n// {exc_tag}\n",
+                f"token {fake_tok}\npath {fake_home}\nlog {bad_rot}\ndash {em_dash}\n// {exc_tag}\n",
                 encoding="utf-8",
             )
             bad_res = run_cmd([sys.executable, str(script), "--root", str(fake), "--today", "2026-12-26"])
