@@ -466,3 +466,31 @@ test "session_cache drops stale vectors after external edit without touching vec
         assert r3.results.len() == 1 && r3.results[0].id == "order-page"
     }
 }
+
+test "effective_vec_cos_threshold blocks anisotropic noise while keeping isotropic 0.65" {
+    let empty_s: Set<str> = Set.new()
+    let aniso: Vec<(str, f64)> = [
+        ("n0", 0.82), ("n1", 0.81), ("n2", 0.80), ("n3", 0.79), ("n4", 0.79),
+        ("n5", 0.78), ("n6", 0.78), ("n7", 0.77), ("n8", 0.77), ("n9", 0.76),
+    ]
+    assert fuse_rrf_rank_mode([], aniso, empty_s, true, 0.0, DEFAULT_VEC_COS_THRESHOLD, 10).len() == 0
+    aniso.push(("strong", 0.90))
+    let kept = fuse_rrf_rank_mode([], aniso, empty_s, true, 0.0, DEFAULT_VEC_COS_THRESHOLD, 10)
+    assert kept.len() == 1 && kept[0].0 == "strong"
+    let iso: Vec<(str, f64)> = [
+        ("i0", 0.35), ("i1", 0.28), ("i2", 0.22), ("i3", 0.18), ("i4", 0.15),
+        ("i5", 0.12), ("i6", 0.10), ("i7", 0.08), ("i8", 0.05), ("match", 0.70),
+    ]
+    let ik = fuse_rrf_rank_mode([], iso, empty_s, true, 0.0, DEFAULT_VEC_COS_THRESHOLD, 10)
+    assert ik.len() == 1 && ik[0].0 == "match"
+}
+
+test "quantize_l2_i8 uses full max-abs i8 dynamic range on 384-dim unit vectors" {
+    let v: Vec<f64> = Vec.with_capacity(384)
+    let base = 1.0 / std.f64.sqrt(384.0)
+    for i in 0..384 { v.push(if i == 7 { base * 2.0 } else { base }) }
+    let q = quantize_l2_i8(v.view_of())
+    let mx: i64 = 0i64
+    for b in q { let a = decode_i8_byte(b); let ab = if a < 0i64 { -a } else { a }; if ab > mx { mx = ab } }
+    assert mx == 127i64
+}

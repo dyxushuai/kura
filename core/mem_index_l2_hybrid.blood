@@ -62,18 +62,22 @@ pub fn L2MemIndex.search_hybrid_with_vec_top(
     }
     let v_rank: Map<u32, u64> = Map.new()
     let v_cos: Map<u32, f64> = Map.new()
+    let v_cos_vals: Vec<f64> = Vec.with_capacity(vec_top.len())
     for i in 0..vec_top.len() {
         let d = vec_top[i].0
+        let cv = vec_top[i].1.to_f64()
         v_rank.insert(d, i + 1)
-        v_cos.insert(d, vec_top[i].1.to_f64())
+        v_cos.insert(d, cv)
+        v_cos_vals.push(cv)
         if seen.insert(d) { all_docs.push(d) }
     }
+    let eff_cos = if enforce_strict { effective_vec_cos_threshold(v_cos_vals.view_of(), DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
     let fused: Vec<(u32, f64, u64)> = []
     for d in all_docs {
         let lr = l_rank.get(d) ?? 0
         let vr = v_rank.get(d) ?? 0
         let cos = v_cos.get(d) ?? 0.0
-        if enforce_strict && !strict_ids.contains(d) && cos < 0.65 { continue }
+        if enforce_strict && !strict_ids.contains(d) && cos < eff_cos { continue }
         let l_s = if lr > 0 { 1.0 / (60.0 + lr.to_f64()) } else { 0.0 }
         let v_s = if vr > 0 { 1.0 / (60.0 + vr.to_f64()) } else { 0.0 }
         let bonus = if lr > 0 && vr > 0 { 0.002 } else { 0.0 }
