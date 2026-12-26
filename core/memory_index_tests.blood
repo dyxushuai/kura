@@ -201,3 +201,32 @@ test "memory_index_duplicate_id_and_resync_keep_df_exact" {
         assert rs.len() == 1 && cell_i64(rs.rows[0], 0) == 1i64
     }
 }
+
+test "memory_rank_small_corpus_rare_pair_does_not_falsely_abstain" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mem-small-rare-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let .Saved { id: g_id, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact",
+            text: "Standalone Blood engine kura manages markdown wiki pages cleanly.",
+        }) else { assert false; return }
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/acme/engine", kind: "rule",
+            text: "kura Blood bsqlite uses single-rowid seeks instead of IN lists.",
+        })
+        for i in 0..14u64 {
+            let _ = save_memory(root, SaveMemoryRequest {
+                scope: "global", kind: "fact", force: true,
+                text: "Filler memory number ${i} about unrelated topic${i}alpha.",
+            })
+        }
+
+        let r_hit = search_memories(root, "kura Blood bsqlite FTS5", MemorySearchOptions { mode: "strict" }, IndexOptions {})
+        assert r_hit.results.len() == 1 && r_hit.results[0].id == g_id
+
+        let r_miss = search_memories(root, "kura unrelated1 unrelated2 unrelated3", MemorySearchOptions { mode: "strict" }, IndexOptions {})
+        assert r_miss.results.len() == 0
+    }
+}

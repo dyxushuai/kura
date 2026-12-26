@@ -211,7 +211,8 @@ priv fn score_memory_core(
             let min_cov = if n_docs >= 50 {
                 if concepts.len() >= 3 { 0.72 } else { 0.65 }
             } else { 0.45 }
-            let ok_cov = cross_lingual_ok || !((concepts.len() >= 2 && idf_cov < min_cov) || (concepts.len() >= 3 && matched_c < 2))
+            let small_corpus_rare_ok = n_docs < 50 && concepts.len() >= 3 && matched_c * 2 >= concepts.len() && matched_rare_ascii >= 2 && idf_cov >= 0.35
+            let ok_cov = cross_lingual_ok || small_corpus_rare_ok || !((concepts.len() >= 2 && idf_cov < min_cov) || (concepts.len() >= 3 && matched_c < 2))
             pass_strict_gates = ok_digit && ok_cov
             cov_strict = if cross_lingual_ok { 0.4 + 0.6 * ascii_idf_cov } else { 0.4 + 0.6 * idf_cov }
         }
