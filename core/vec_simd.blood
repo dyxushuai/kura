@@ -69,7 +69,7 @@ pub fn quantize_query_i16_padded(qvec: [f64], dim_padded: u64) -> (Vec<i16>, f32
 }
 
 @overflow(wrap) @inline(always)
-priv fn dot1_i8_sliced(q: [i16], w: [u8], dim_padded: u64) -> i32
+pub fn dot1_i8_sliced(q: [i16], w: [u8], dim_padded: u64) -> i32
     requires q.len >= dim_padded && w.len >= dim_padded
 {
     let acc0 = std.simd.i32x8.splat(0i32)
@@ -95,7 +95,7 @@ pub fn simd_dot_i8_padded(q_i16: [i16], qvecs: [u8], row_off: u64, dim_padded: u
 }
 
 @overflow(wrap) @inline(always)
-priv fn dot4_i8_sliced(
+pub fn dot4_i8_sliced(
     q: [i16], w0: [u8], w1: [u8], w2: [u8], w3: [u8], dim_padded: u64,
 ) -> (i32, i32, i32, i32)
     requires q.len >= dim_padded

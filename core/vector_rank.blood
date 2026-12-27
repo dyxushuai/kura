@@ -31,6 +31,12 @@ pub fn rrf_score(lex_rank: u64, vec_rank: u64) -> f64 {
     rrf_fused_score(lex_rank, vec_rank, 0.0)
 }
 
+pub fn l2_hybrid_rrf_boost(exact_code: u8, lex_rank: u64, is_dominant: bool) -> f64 {
+    let exact_boost = if (exact_code & 63u8) != 0u8 { 0.025 } else if (exact_code & 64u8) != 0u8 && lex_rank == 1 { 0.020 } else { 0.0 }
+    let dom_boost = if exact_boost == 0.0 && lex_rank == 1 && is_dominant { 0.020 } else { 0.0 }
+    exact_boost + dom_boost
+}
+
 pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOptions, hits_len: u64) -> Vec<str> {
     if hits_len > 0 || opts.all_scopes || opts.project.trim().len() > 0 || query.trim().len() == 0 { return [] }
     let q_low = ascii_lower(query.trim())

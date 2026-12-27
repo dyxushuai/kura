@@ -125,10 +125,27 @@ priv fn collect_bbq_cands_two_stage(
     let hh = ham_hist.view_of_mut()
     let hams: Vec<u16> = Vec.with_capacity(n)
     let b_off: u64 = 0
-    for _r in 0..n {
+    let r: u64 = 0
+    let n4 = (n / 4) * 4
+    while r < n4 {
+        let h0 = bbq_row6_ham(bits_s, b_off, qs0, qs1, qs2, qs3, qs4, qs5)
+        let h1 = bbq_row6_ham(bits_s, b_off + 6, qs0, qs1, qs2, qs3, qs4, qs5)
+        let h2 = bbq_row6_ham(bits_s, b_off + 12, qs0, qs1, qs2, qs3, qs4, qs5)
+        let h3 = bbq_row6_ham(bits_s, b_off + 18, qs0, qs1, qs2, qs3, qs4, qs5)
+        b_off += 24
+        hams.push(h0.to_u16()); hams.push(h1.to_u16())
+        hams.push(h2.to_u16()); hams.push(h3.to_u16())
+        if h0 < hh.len { hh[h0] = hh[h0] + 1u32 }
+        if h1 < hh.len { hh[h1] = hh[h1] + 1u32 }
+        if h2 < hh.len { hh[h2] = hh[h2] + 1u32 }
+        if h3 < hh.len { hh[h3] = hh[h3] + 1u32 }
+        r += 4
+    }
+    while r < n {
         let h = bbq_row6_ham(bits_s, b_off, qs0, qs1, qs2, qs3, qs4, qs5)
         b_off += 6; hams.push(h.to_u16())
         if h < hh.len { hh[h] = hh[h] + 1u32 }
+        r += 1
     }
     let k1 = std.num.max(6144, k * 64)
     let cum1: u64 = 0; let thr_ham: u16 = 384u16
@@ -205,10 +222,22 @@ priv fn bbq_scan_all_scores(
     let max_bin = (BBQ_HIST_BINS - 1).to_i32()
     if words == 6 && qb0.len >= 6 && qb1.len >= 6 && qb2.len >= 6 && qb3.len >= 6 {
         let b_off: u64 = 0
-        for r in 0..n {
+        let r: u64 = 0
+        let n2 = (n / 2) * 2
+        while r < n2 {
+            let sc0 = bbq_row6_dot(bits_s, b_off, qb0, qb1, qb2, qb3).to_i32() - pop15_s[r]
+            let sc1 = bbq_row6_dot(bits_s, b_off + 6, qb0, qb1, qb2, qb3).to_i32() - pop15_s[r + 1]
+            b_off += 12
+            scores.push(sc0); scores.push(sc1)
+            bump_hist_clamped(mut hist, sc0, off_s, sh, max_bin)
+            bump_hist_clamped(mut hist, sc1, off_s, sh, max_bin)
+            r += 2
+        }
+        while r < n {
             let sc = bbq_row6_dot(bits_s, b_off, qb0, qb1, qb2, qb3).to_i32() - pop15_s[r]
             b_off += 6; scores.push(sc)
             bump_hist_clamped(mut hist, sc, off_s, sh, max_bin)
+            r += 1
         }
     } else {
         let b_off: u64 = 0

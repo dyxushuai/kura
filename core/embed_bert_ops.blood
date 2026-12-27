@@ -268,44 +268,6 @@ priv fn dot_2x4_i8(
 }
 
 @overflow(wrap) @inline(always)
-priv fn dot_1x4_i8(
-    q0: [i16], w0: [u8], w1: [u8], w2: [u8], w3: [u8], k_dim: u64,
-) -> (i32, i32, i32, i32)
-    requires q0.len >= k_dim && w0.len >= k_dim && w1.len >= k_dim && w2.len >= k_dim && w3.len >= k_dim
-{
-    let a0 = std.simd.i32x8.splat(0i32); let a1 = std.simd.i32x8.splat(0i32)
-    let a2 = std.simd.i32x8.splat(0i32); let a3 = std.simd.i32x8.splat(0i32)
-    let k: u64 = 0
-    while k + 32 <= k_dim {
-        let ql = std.simd.i16x16.load_slice(q0, k); let qh = std.simd.i16x16.load_slice(q0, k + 16)
-        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k))))
-        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, k))))
-        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, k))))
-        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, k))))
-        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k + 16))))
-        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, k + 16))))
-        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, k + 16))))
-        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, k + 16))))
-        k += 32
-    }
-    (std.simd.i32x8.reduce_add(a0), std.simd.i32x8.reduce_add(a1), std.simd.i32x8.reduce_add(a2), std.simd.i32x8.reduce_add(a3))
-}
-
-@overflow(wrap) @inline(always)
-priv fn dot_1x1_i8(q0: [i16], w0: [u8], k_dim: u64) -> i32
-    requires q0.len >= k_dim && w0.len >= k_dim
-{
-    let a0 = std.simd.i32x8.splat(0i32); let a1 = std.simd.i32x8.splat(0i32)
-    let k: u64 = 0
-    while k + 32 <= k_dim {
-        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(std.simd.i16x16.load_slice(q0, k), std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k))))
-        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(std.simd.i16x16.load_slice(q0, k + 16), std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k + 16))))
-        k += 32
-    }
-    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(a0, a1))
-}
-
-@overflow(wrap) @inline(always)
 priv fn store_4cols_row(
     mut out: [f32], y: u64, d0: i32, d1: i32, d2: i32, d3: i32,
     s0: f32, b0: f32, s1: f32, b1: f32, s2: f32, b2: f32, s3: f32, b3: f32,
@@ -367,7 +329,7 @@ priv fn linear_4cols_i8(
     }
     if t < seq_len {
         let x0 = t * k_dim
-        let (d0, d1, d2, d3) = dot_1x4_i8(q_x[x0..(x0 + k_dim)], ws0, ws1, ws2, ws3, k_dim)
+        let (d0, d1, d2, d3) = dot4_i8_sliced(q_x[x0..(x0 + k_dim)], ws0, ws1, ws2, ws3, k_dim)
         store_4cols_row(mut out, t * out_stride + col, d0, d1, d2, d3, s0, b0, s1, b1, s2, b2, s3, b3)
     }
 }
@@ -408,7 +370,7 @@ pub fn linear_i8_simd_range_w(
         let col = (n - n_start) + out_base
         for t in 0..seq_len {
             let x0 = t * k_dim
-            out_full[t * out_stride + col] = dot_1x1_i8(q_s[x0..(x0 + k_dim)], ws0, k_dim).to_f32() * sc + bi
+            out_full[t * out_stride + col] = dot1_i8_sliced(q_s[x0..(x0 + k_dim)], ws0, k_dim).to_f32() * sc + bi
         }
         n += 1
     }

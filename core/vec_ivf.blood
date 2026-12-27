@@ -3,8 +3,8 @@ namespace kura_core
 
 pub const IVF_MIN_VECS: u64 = 65536
 pub const IVF_NLIST: u64 = 128
-pub const IVF_NPROBE_UNFILTERED: u64 = 16
-pub const IVF_NPROBE_FILTERED: u64 = 24
+pub const IVF_NPROBE_UNFILTERED: u64 = 24
+pub const IVF_NPROBE_FILTERED: u64 = 32
 
 priv fn decode_i8_to_i16_row(qvecs: [u8], off: u64, dim_padded: u64, mut dst: Vec<i16>) {
     dst.clear()
@@ -79,6 +79,13 @@ priv fn quantize_f32_centroids(
     }
 }
 
+@overflow(wrap)
+priv fn ivf_jitter_offset(step: u64, span: u64) -> u64 {
+    if span <= 1 { return 0 }
+    let h = (step + 1u64) * 11400714819323198485u64
+    ((h ^ (h >> 30)) * 13787848793156543929u64 >> 32) % span
+}
+
 /// Partition `FlatVecIndex` arrays in-place into `IVF_NLIST` contiguous clusters when `n_vecs >= min_vecs`.
 pub fn build_ivf_flat_index_min(move idx: FlatVecIndex, min_vecs: u64) -> FlatVecIndex {
     let n = idx.n_vecs
@@ -89,39 +96,83 @@ pub fn build_ivf_flat_index_min(move idx: FlatVecIndex, min_vecs: u64) -> FlatVe
 
     let centroids: Vec<u8> = Vec.filled(nlist * dp, 0u8)
     let cent_inv_norms: Vec<f32> = Vec.filled(nlist, 0.0f32)
-    for c in 0..nlist {
-        let seed_r = (c * n) / nlist
-        let src_off = seed_r * dp
+    // Deterministic farthest-first (greedy k-means++) seeding across proportional intervals covering 0..n.
+    let pool_n = std.num.min(n, 1024)
+    let pool_rows: Vec<u64> = Vec.with_capacity(pool_n)
+    for p_step in 0..pool_n {
+        let lo = (p_step * n) / pool_n
+        let hi = ((p_step + 1) * n) / pool_n
+        if hi <= lo { continue }
+        let cand = lo + ivf_jitter_offset(p_step, hi - lo)
+        if idx.inv_norms[cand] > 0.0f32 { pool_rows.push(cand) }
+        else if idx.inv_norms[lo] > 0.0f32 { pool_rows.push(lo) }
+    }
+    if pool_rows.len() == 0 {
+        for r in 0..n {
+            if idx.inv_norms[r] > 0.0f32 {
+                pool_rows.push(r)
+                if pool_rows.len() >= pool_n { break }
+            }
+        }
+    }
+    let eff_pool = pool_rows.len()
+    if eff_pool == 0 { return move idx }
+    let best_sim: Vec<f32> = Vec.filled(eff_pool, -2.0f32)
+    let picked: Vec<u8> = Vec.filled(eff_pool, 0u8)
+    let q_tmp: Vec<i16> = Vec.with_capacity(dp)
+    let seed0 = pool_rows[0]
+    picked[0] = 1u8
+    for j in 0..dp { centroids[j] = idx.qvecs[seed0 * dp + j] }
+    cent_inv_norms[0] = idx.inv_norms[seed0]
+    for c in 1..nlist {
+        let prev_c = c - 1
+        let prev_off = prev_c * dp
+        let prev_inv = cent_inv_norms[prev_c]
+        let qv_s = idx.qvecs.view_of()
+        let found = false
+        let far_p: u64 = 0
+        let far_sim: f32 = 2.0f32
+        for p in 0..eff_pool {
+            if picked[p] == 1u8 { continue }
+            let row = pool_rows[p]
+            decode_i8_to_i16_row(qv_s, row * dp, dp, mut q_tmp)
+            let d = simd_dot_i8_padded(q_tmp.view_of(), centroids.view_of(), prev_off, dp)
+            let sim = d.to_f32() * idx.inv_norms[row] * prev_inv
+            if sim > best_sim[p] { best_sim[p] = sim }
+            if !found || best_sim[p] < far_sim { found = true; far_sim = best_sim[p]; far_p = p }
+        }
+        if !found { break }
+        picked[far_p] = 1u8
+        let seed_r = pool_rows[far_p]
         let dst_off = c * dp
-        for j in 0..dp { centroids[dst_off + j] = idx.qvecs[src_off + j] }
+        for j in 0..dp { centroids[dst_off + j] = idx.qvecs[seed_r * dp + j] }
         cent_inv_norms[c] = idx.inv_norms[seed_r]
     }
 
-    // 3 fast k-means iterations on deterministic strided subsample (<= 4,096 vectors).
-    let sub_n = std.num.min(n, 4096)
-    let stride = if sub_n > 0 { n / sub_n } else { 1 }
-    if stride == 0 { stride = 1 }
-    let q_tmp: Vec<i16> = Vec.with_capacity(dp)
+    // 5 fast Lloyd k-means iterations on deterministic proportional subsample covering 0..n (<= 8,192 vectors).
+    let sub_n = std.num.min(n, 8192)
     let sums: Vec<f32> = Vec.filled(nlist * dim, 0.0f32)
     let c_cnts: Vec<u32> = Vec.filled(nlist, 0u32)
 
-    for _iter in 0..3 {
+    for iter in 0..5 {
         for elem in mut sums { elem = 0.0f32 }
         for c in 0..nlist { c_cnts[c] = 0u32 }
         let qv_s = idx.qvecs.view_of()
         let cent_s = centroids.view_of()
         let cinv_s = cent_inv_norms.view_of()
-        let r: u64 = 0
-        while r < n {
-            decode_i8_to_i16_row(qv_s, r * dp, dp, mut q_tmp)
+        for step in 0..sub_n {
+            let lo = (step * n) / sub_n
+            let hi = ((step + 1) * n) / sub_n
+            if hi <= lo { continue }
+            let row = lo + ivf_jitter_offset(step + iter * 8193u64, hi - lo)
+            decode_i8_to_i16_row(qv_s, row * dp, dp, mut q_tmp)
             let best_c = nearest_centroid_i8(cent_s, cinv_s, nlist, dp, q_tmp.view_of())
             c_cnts[best_c] = c_cnts[best_c] + 1u32
             let base_s = best_c * dim
-            let rn = idx.inv_norms[r]
+            let rn = idx.inv_norms[row]
             for j in 0..dim {
                 sums[base_s + j] = sums[base_s + j] + q_tmp[j].to_f32() * rn
             }
-            r += stride
         }
         quantize_f32_centroids(sums, c_cnts, nlist, dim, dp, mut centroids, mut cent_inv_norms)
     }
@@ -186,34 +237,38 @@ pub fn build_ivf_flat_index(move idx: FlatVecIndex) -> FlatVecIndex {
     build_ivf_flat_index_min(move idx, IVF_MIN_VECS)
 }
 
-/// Select top `nprobe` IVF centroid IDs ordered descending by cosine dot product against `q_i16`.
+/// Select top `nprobe` non-empty IVF centroid IDs ordered descending by cosine dot product against `q_i16`.
 pub fn ivf_select_probes(idx: FlatVecIndex, q_i16: [i16], nprobe: u64) -> Vec<u64> {
     let nlist = idx.ivf_nlist
     let dp = idx.dim_padded
     let cent_s = idx.ivf_centroids.view_of()
     let cinv = idx.ivf_cent_inv_norms
+    let offs = idx.ivf_offsets
     let scores: Vec<(f32, u64)> = Vec.with_capacity(nlist)
     let n4 = (nlist / 4) * 4
     let c: u64 = 0
     while c < n4 {
         let (d0, d1, d2, d3) = simd_dot4_i8_padded(q_i16, cent_s, c * dp, (c + 1) * dp, (c + 2) * dp, (c + 3) * dp, dp)
-        scores.push((d0.to_f32() * cinv[c], c))
-        scores.push((d1.to_f32() * cinv[c + 1], c + 1))
-        scores.push((d2.to_f32() * cinv[c + 2], c + 2))
-        scores.push((d3.to_f32() * cinv[c + 3], c + 3))
+        if offs[c] < offs[c + 1] { scores.push((d0.to_f32() * cinv[c], c)) }
+        if offs[c + 1] < offs[c + 2] { scores.push((d1.to_f32() * cinv[c + 1], c + 1)) }
+        if offs[c + 2] < offs[c + 3] { scores.push((d2.to_f32() * cinv[c + 2], c + 2)) }
+        if offs[c + 3] < offs[c + 4] { scores.push((d3.to_f32() * cinv[c + 3], c + 3)) }
         c += 4
     }
     while c < nlist {
-        let d = simd_dot_i8_padded(q_i16, cent_s, c * dp, dp)
-        scores.push((d.to_f32() * cinv[c], c))
+        if offs[c] < offs[c + 1] {
+            let d = simd_dot_i8_padded(q_i16, cent_s, c * dp, dp)
+            scores.push((d.to_f32() * cinv[c], c))
+        }
         c += 1
     }
-    let lim = std.num.min(nprobe, nlist)
-    // Partial selection sort for top `nprobe` clusters (O(nlist * nprobe), zero alloc).
+    let m = scores.len()
+    let lim = std.num.min(nprobe, m)
+    // Partial selection sort for top `nprobe` clusters (O(m * nprobe), zero alloc).
     for i in 0..lim {
         let best = i
         let bs = scores[i].0
-        for j in (i + 1)..nlist {
+        for j in (i + 1)..m {
             if scores[j].0 > bs { best = j; bs = scores[j].0 }
         }
         if best != i {

@@ -214,9 +214,15 @@ pub fn replace_vector_space_atomic(
 ) -> Result<(u64, u64), str> needs { std.sys.Fs } {
     let sk = hash_vector_space_key(space_key)
     let first_dim: u64 = 0
-    for ent in mem_entries { if ent.vec.len() > 0 { first_dim = ent.vec.len(); break } }
-    if first_dim == 0 {
-        for ent in doc_entries { if ent.vec.len() > 0 { first_dim = ent.vec.len(); break } }
+    for ent in mem_entries {
+        if ent.vec.len() == 0 { return .Err("vector space swap rejected empty vector in mem_entries") }
+        if first_dim == 0 { first_dim = ent.vec.len() }
+        else if ent.vec.len() != first_dim { return .Err("vector space swap rejected dimension mismatch in mem_entries") }
+    }
+    for ent in doc_entries {
+        if ent.vec.len() == 0 { return .Err("vector space swap rejected empty vector in doc_entries") }
+        if first_dim == 0 { first_dim = ent.vec.len() }
+        else if ent.vec.len() != first_dim { return .Err("vector space swap rejected dimension mismatch in doc_entries") }
     }
     match ensure_real_dir(root, ".cache") { .Ok(_) => (), .Err(m) => return .Err(m) }
     let db = open_vec_rw(root)?
@@ -228,6 +234,7 @@ pub fn replace_vector_space_atomic(
         let tx = try {
             let _ = db.exec("DELETE FROM vec_items")?
             if sk.len() > 0 { write_vec_meta_key(mut db, "space_key", sk)? }
+            else { let _ = db.exec("DELETE FROM vec_meta WHERE key = 'space_key'")? }
             if first_dim > 0 { write_vec_meta_key(mut db, "dim", "${first_dim}")? }
             else { let _ = db.exec("DELETE FROM vec_meta WHERE key = 'dim'")? }
             mem_count = insert_vec_entries(mut db, "mem", first_dim, mem_entries)?
