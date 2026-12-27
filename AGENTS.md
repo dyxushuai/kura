@@ -1,6 +1,6 @@
 # Repository instructions
 
-`kura` is the standalone pure-Blood (`0.0.23`) dual-tier L1 memory (`memories/` + `.cache/kura-memory.sqlite`) and L2 Markdown wiki engine with stdio MCP (15 tools), Streamable HTTP MCP, and a REST JSON API. It must remain completely decoupled from any personal knowledge base data.
+`kura` is the standalone pure-Blood (`0.0.23`) three-layer engine managing L0 soul (`soul.md` via `kura soul`), L1 memory (`memories/` + `.cache/kura-memory.sqlite`), and L2 Markdown wiki (`.cache/kura.sqlite`, optional `.cache/kura-vectors.sqlite`), served via unified CSR in-memory indexes (`L1MemIndex` / `L2MemIndex`), optional pure-Blood GGUF inference (`kura embed local`, `--embed-gguf`, `KURA_EMBED_GGUF`), stdio MCP (15 tools), Streamable HTTP MCP, and a REST JSON API. It must remain completely decoupled from any personal knowledge base data.
 
 ## Hard rules
 
@@ -15,21 +15,24 @@
 | Rule | Enforced by |
 | --- | --- |
 | Every `.blood` and `.py` file `<= 500` lines (including untracked files before `git add`) | `scripts/check_repo_invariants.py` (`line_limit`, `git ls-files --cached --others --exclude-standard`) |
-| Single recall orchestration owner (`prepare_recall_plan` + `assemble_recall_response`) | Architecture (`core/memory_bridge.blood`) + `scripts/check_repo_invariants.py` (`single_recall_owner`) |
+| Single recall orchestration owner (`prepare_recall_plan` + `assemble_recall_response`) | Architecture (`core/memory_bridge.blood`, `core/vector_rank.blood`) + `scripts/check_repo_invariants.py` (`single_recall_owner`) |
 | Single semantic abstention owner & anisotropic cosine floor | Architecture (`effective_vec_cos_threshold` + `DEFAULT_VEC_COS_THRESHOLD` in `core/vector_rank.blood`) + `scripts/check_repo_invariants.py` (`single_vec_cos_threshold`) + `core/vector_tests.blood` |
 | Full-range max-abs `i8` quantization on dense vectors | Architecture (`quantize_l2_i8` in `core/vector_store.blood`) + `core/vector_tests.blood` |
 | Tokenizer edits auto-invalidate L1 & L2 SQLite indexes | Architecture (`tokenizer_schema_tag()` in `core/tokenize.blood`) + `core/vector_space_tests.blood` |
 | Vector space isolation & sync-only resets (`upsert_vector_batch_in_space`, `reset_vector_space_for_sync`) | Architecture (`core/vector_space.blood`) + `scripts/check_repo_invariants.py` (`vector_space_boundary`) |
 | No Blood `0.0.23` / `bsqlite` runtime traps (`i8x32.sdot`, `PRAGMA temp_store`, `VALUES('rebuild')`, `COUNT(*) FROM docs`, `std.tasks`/`std.sys.Net` in `core/`) | `scripts/check_repo_invariants.py` (`blood_runtime_traps`) + `tests/test_e2e_security.py` |
 | No filesystem syscalls inside `L2SnapSlot` mutex; unified `StaticEmbedder` across all HTTP shards | Architecture (`app/http_cache.blood`, `app/http_sharded.blood`) + `scripts/check_repo_invariants.py` (`no_syscalls_under_cache_mutex`) |
-| `GET /api/search` stays read-only (`rebuild: false, in_memory: false`) | `scripts/check_repo_invariants.py` (`http_get_readonly`) + `app/http_server_tests.blood` |
+| `GET /api/search` stays read-only (`rebuild: false, in_memory: false`) | `scripts/check_repo_invariants.py` (`http_get_readonly`) + `app/http_search.blood` + `app/http_server_tests.blood` |
 | No secrets or personal homelab/trader identifiers in `.blood`/`.py`/`.md`/`.sh`/`.yml` | `scripts/check_repo_invariants.py` (`no_secrets_or_personal_data`) |
 | No em/en dashes in `.blood`/`.py`/`.md`/`.sh`/`.yml` | `scripts/check_repo_invariants.py` (`no_typographic_dashes`) |
 | Canonical telemetry rotation name (`.cache/kura-telemetry.jsonl.1`) | `core/telemetry.blood` (`TELEMETRY_PREV_REL`) + `scripts/check_repo_invariants.py` (`canonical_telemetry_rotation`) |
 | Multilingual ONNX `embed_server.py` pad-token (`tokenizer.json`) & cache-key isolation | `bench/embed_server.py` (`resolve_pad_token`, `cache_key_for_text`) + `tests/test_e2e_embed_server.py` |
 | Zero compiler, ownership, and lint defects | `blood check --all-errors` + `blood lint core/ app/` |
+| Formal state-machine, differential BMW/SIMD, and loop-proof tests | `core/formal_verify_tests.blood` (`verify` test dep, 7 tests) + `core/vec_bbq.blood` |
+| Bug-regression property tests and 3 native fuzz targets | `core/prop_bug_tests.blood` (`fuzz_gguf_parser`, `fuzz_tokenize_and_frontmatter`, `fuzz_path_confinement`) + CI `blood test --fuzz 3s -k fuzz_` |
+| Pure-Blood GGUF BERT/XLM-R parity and runtime checks | `core/embed_bert_tests.blood` + `scripts/verify_embedded_gguf.py` (4 gates: tokenizer, cosine, latency, E2E) |
 | Latency, RSS, and 8-process CAS concurrency gates | `bench/perf.py --scales 100,1000` (12/12 gates in CI) |
-| `llms.txt`, `llms-full.txt`, metadata, links, and static SEO site | `scripts/build_llms_txt.py --check` (CI + Pages workflow) |
+| `llms.txt`, `llms-full.txt`, metadata, links, stale claims, and static SEO site | `scripts/build_llms_txt.py --check` (CI + Pages workflow) |
 
 ## Verification
 
@@ -38,7 +41,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check --all-errors
 blood lint core/ app/
 python3 scripts/check_repo_invariants.py
+python3 scripts/build_llms_txt.py --check
 blood test
-blood build kura_cli.main -o ./kura
-python3 scripts/run_e2e.py -v
+blood test --fuzz 3s -k fuzz_
+blood build kura_cli.main --release --opt 3 --lto thin -o ./kura
+python3 scripts/run_e2e.py --bin ./kura -v
 ```

@@ -51,6 +51,34 @@ NO_DASH_FILES = (
     "site/llms-full.txt",
 )
 
+STALE_CHECK_FILES = (
+    *LINK_CHECK_DOCS,
+    "AGENTS.md",
+    "CITATION.cff",
+    "codemeta.json",
+    "site/index.html",
+    "assets/social-preview.svg",
+)
+
+BANNED_STALE_PHRASES = (
+    "sqlite fts5",
+    "sqlite-fts5",
+    "bsqlite fts5",
+    "docs_fts",
+    "memories_fts",
+    "mem_term_df",
+    "term_df",
+    "fts5 index",
+    "fts5 search",
+    "fts5 sync",
+    "fts5 rebuild",
+    "fts5 'merge'",
+    "and token count",
+)
+
+REPO_PATH_RE = re.compile(r"`((?:core|app|bench|scripts)/[A-Za-z0-9_./-]+\.(?:blood|py|sh|java))`")
+VERSION_RE = re.compile(r'pub fn version\(\) -> str \{\s*"([^"]+)"\s*\}')
+
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
 REQUIRED_BOTS = ("OAI-SearchBot", "Claude-SearchBot", "PerplexityBot", "Googlebot")
 
@@ -218,11 +246,14 @@ def _check_site(root: Path, errors: list[str]) -> None:
         for key in ("og:title", "og:description", "og:image", "twitter:card"):
             if not parser.metas.get(key):
                 errors.append(f"[site] missing meta tag '{key}'")
+        og_desc = parser.metas.get("og:description", "")
+        if len(og_desc) > 200:
+            errors.append(f"[site] og:description length {len(og_desc)} exceeds 200 chars")
         if not parser.ld_blocks:
             errors.append("[site] missing JSON-LD block")
         else:
             types: set[str] = set()
-            faq_qs: list[str] = []
+            faq_pairs: list[tuple[str, str]] = []
             for blk in parser.ld_blocks:
                 try:
                     obj = json.loads(blk)
@@ -239,15 +270,19 @@ def _check_site(root: Path, errors: list[str]) -> None:
                     if t == "FAQPage":
                         for ent in node.get("mainEntity", []):
                             q = str(ent.get("name", "")).strip()
+                            a = str((ent.get("acceptedAnswer") or {}).get("text", "")).strip()
                             if q:
-                                faq_qs.append(q)
+                                faq_pairs.append((q, a))
             for req in ("SoftwareApplication", "FAQPage", "HowTo"):
                 if req not in types:
                     errors.append(f"[site] JSON-LD missing @type '{req}'")
             body_norm = " ".join(html.unescape("".join(parser.body_text_parts)).split())
-            for q in faq_qs:
+            for q, a in faq_pairs:
                 if q not in body_norm:
                     errors.append(f"[site] FAQPage question not visible in HTML body: {q}")
+                a_norm = " ".join(a.split())
+                if a_norm and a_norm not in body_norm:
+                    errors.append(f"[site] FAQPage answer not visible in HTML body: {q}")
 
     sm = root / "site" / "sitemap.xml"
     if not sm.is_file():
@@ -271,6 +306,66 @@ def _check_site(root: Path, errors: list[str]) -> None:
                 errors.append(f"[site] robots.txt missing entry for {bot}")
         if "Sitemap: https://dyxushuai.github.io/kura/sitemap.xml" not in rt:
             errors.append("[site] robots.txt missing Sitemap directive")
+
+
+def _check_version_parity(root: Path, errors: list[str]) -> None:
+    fm = root / "core" / "frontmatter.blood"
+    if not fm.is_file():
+        return
+    m = VERSION_RE.search(fm.read_text(encoding="utf-8"))
+    if not m:
+        errors.append("[version] could not parse version() in core/frontmatter.blood")
+        return
+    ver = m.group(1)
+    cff = root / "CITATION.cff"
+    if cff.is_file() and f"version: {ver}" not in cff.read_text(encoding="utf-8").splitlines():
+        errors.append(f"[version] CITATION.cff does not match core/frontmatter.blood ({ver})")
+    cm = root / "codemeta.json"
+    if cm.is_file():
+        try:
+            if json.loads(cm.read_text(encoding="utf-8")).get("version") != ver:
+                errors.append(f"[version] codemeta.json version != {ver}")
+        except json.JSONDecodeError:
+            pass
+    idx = root / "site" / "index.html"
+    if idx.is_file():
+        raw = idx.read_text(encoding="utf-8")
+        if f'"softwareVersion": "{ver}"' not in raw or f">v{ver} |" not in raw:
+            errors.append(f"[version] site/index.html missing matching version {ver}")
+
+
+def _check_stale_claims(root: Path, errors: list[str]) -> None:
+    for rel in STALE_CHECK_FILES:
+        fp = root / rel
+        if not fp.is_file():
+            continue
+        low = fp.read_text(encoding="utf-8").lower()
+        for phrase in BANNED_STALE_PHRASES:
+            if phrase in low:
+                errors.append(f"[stale_claim] {rel}: contains retired phrase '{phrase}'")
+
+
+def _check_repo_paths(root: Path, errors: list[str]) -> None:
+    for rel in (*LINK_CHECK_DOCS, "AGENTS.md"):
+        fp = root / rel
+        if not fp.is_file():
+            continue
+        for match in sorted(set(REPO_PATH_RE.findall(fp.read_text(encoding="utf-8")))):
+            if "*" in match or "<" in match:
+                continue
+            if not (root / match).exists():
+                errors.append(f"[missing_ref_path] {rel}: '{match}' does not exist")
+
+
+def _check_og_image_parity(root: Path, errors: list[str]) -> None:
+    src = root / "assets" / "social-preview.png"
+    dst = root / "site" / "og-image.png"
+    if not src.is_file() or not dst.is_file():
+        errors.append("[og_image] missing assets/social-preview.png or site/og-image.png")
+        return
+    sb, db = src.read_bytes(), dst.read_bytes()
+    if not sb or not db or sb != db:
+        errors.append("[og_image] assets/social-preview.png and site/og-image.png differ or are empty")
 
 
 def _check_no_dashes(root: Path, errors: list[str]) -> None:
@@ -312,6 +407,10 @@ def check_artifacts(root: Path) -> list[str]:
                 errors.append(f"[sync] missing generated file {target}")
             elif tp.read_text(encoding="utf-8") != exp:
                 errors.append(f"[sync] {target} is out of date; run 'python3 scripts/build_llms_txt.py --write'")
+    _check_version_parity(root, errors)
+    _check_stale_claims(root, errors)
+    _check_repo_paths(root, errors)
+    _check_og_image_parity(root, errors)
     _check_no_dashes(root, errors)
     return errors
 

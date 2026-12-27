@@ -1,16 +1,17 @@
 # kura
 
-> Local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. Compiles to one native binary in Blood `0.0.23` with zero external runtime dependencies, SQLite FTS5 search, optional `i8` vector fusion, 15 MCP tools (`stdio` and Streamable HTTP), and a local REST API.
+> Local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. Compiles to one native binary in Blood `0.0.23` with zero external runtime dependencies, CSR in-memory search (Block-Max WAND) backed by WAL-mode SQLite metadata caches, optional pure-Blood GGUF BERT/XLM-R or HTTP `i8` vector fusion, 15 MCP tools (`stdio` and Streamable HTTP), and a local REST API.
 
 Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
 
 ## Key facts for agents
 
-- Three layers: L0 soul (`soul.md`, `soul/<agent>.md`, 4 KB budget per agent), L1 memories (`memories/`, 800 B cap or 240 B for `wiki_pointer`), L2 wiki (`markets/`, `systems/`, `ops/`, `notes/`, 350 lines and 16 KB cap).
+- Three layers: L0 soul (`soul.md`, `soul/<agent>.md`, 4 KB budget per agent), L1 memories (`memories/`, 800 B cap, 512 B `why` cap, or 240 B for `wiki_pointer`), L2 wiki (`markets/`, `systems/`, `ops/`, `notes/`, 350 lines and 16 KB cap).
 - Scopes: `global`, `project:<host/owner/repo>` (short repo names are rejected), `project:dir:<abs>`, and `agent:<name>`.
 - Retrieval: `strict` mode (default) applies concept-coverage abstention; `recall` mode returns low-confidence candidates.
 - Concurrency: advisory `flock` opened with `O_NOFOLLOW` plus `expected_sha256` compare-and-swap returning unified diff on conflict (`HTTP 409`).
-- Core engine (`kura_core`) declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`). Optional embeddings live only in `kura_cli` when `KURA_EMBED_URL` is set.
+- Core engine (`kura_core`) declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`). Optional HTTP embeddings live only in `kura_cli` (`KURA_EMBED_URL`), while optional zero-network pure-Blood GGUF BERT/XLM-R inference runs in `core/embed_*.blood` + `app/embed_local.blood` (`--embed-gguf`, `KURA_EMBED_GGUF`, `kura embed local`).
+- Verification: `core/formal_verify_tests.blood` (7 state-machine and differential BMW/SIMD proofs), `core/prop_bug_tests.blood` (19 bug-regression property tests and 3 native fuzz targets), `scripts/export_bert_gguf.py`, and `scripts/verify_embedded_gguf.py`.
 - Nine built-in `kura soul` presets: `claude`, `codex`, `agy`, `pi`, `opencode`, `cursor`, `copilot`, `droid`, `goose`.
 
 ## Start here
@@ -21,7 +22,7 @@ Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
 
 ## Architecture and comparisons
 
-- [Architecture and design](docs/architecture.md): Rationale for L0/L1/L2, incremental WAL-backed SQLite FTS5 indexing, tokenization, BM25+ ranking, abstention, vector space isolation, and limitations.
+- [Architecture and design](docs/architecture.md): Rationale for L0/L1/L2, WAL-backed SQLite metadata caches and CSR in-memory indexing (Block-Max WAND), tokenization, BM25+ ranking, abstention, pure-Blood GGUF inference, vector space isolation, and limitations.
 - [How kura compares](docs/comparison.md): Objective architectural comparison against static prompt files, runtime-hosted local MCP servers, and database or cloud memory platforms, plus when not to use `kura`.
 
 ## Reference and operations

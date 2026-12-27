@@ -4,22 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>kura | Local Markdown Memory, Wiki, and Agent Instruction Sync</title>
-  <meta name="description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync for AI coding agents. One native binary with SQLite FTS5, stdio and HTTP MCP.">
+  <meta name="description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync for AI coding agents. CSR search, pure-Blood GGUF vectors, stdio and HTTP MCP.">
   <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
   <link rel="canonical" href="https://dyxushuai.github.io/kura/">
   <link rel="alternate" type="text/plain" title="LLMs Context Index" href="llms.txt">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="kura">
   <meta property="og:title" content="kura: Local Markdown Memory, Wiki, and Agent Instruction Sync">
-  <meta property="og:description" content="One native Blood binary giving Claude Code, Codex, Cursor, and six other coding agents shared Markdown memory, SQLite FTS5 search, CAS safety, and rule sync.">
+  <meta property="og:description" content="One native Blood binary giving Claude Code, Codex, Cursor, and six other coding agents shared Markdown memory, CSR Block-Max WAND search, local GGUF vectors, CAS safety, and rule sync.">
   <meta property="og:url" content="https://dyxushuai.github.io/kura/">
   <meta property="og:image" content="https://dyxushuai.github.io/kura/og-image.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="kura architecture diagram showing L0 soul, L1 scoped memory, and L2 Markdown wiki">
+  <meta property="og:image:alt" content="kura architecture diagram showing L0 soul, L1 scoped memory, and L2 Markdown wiki with CSR index and local GGUF/i8 vectors">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="kura: Local Markdown Memory, Wiki, and Agent Instruction Sync">
-  <meta name="twitter:description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync for AI coding agents in one native binary.">
+  <meta name="twitter:description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync with CSR search and pure-Blood GGUF vectors in one native binary.">
   <meta name="twitter:image" content="https://dyxushuai.github.io/kura/og-image.png">
   <script type="application/ld+json">
   {
@@ -28,14 +28,16 @@
       {
         "@type": ["SoftwareApplication", "SoftwareSourceCode"],
         "name": "kura",
-        "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with SQLite FTS5, optional i8 hybrid vectors, stdio and Streamable HTTP MCP, and local REST API.",
+        "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF BERT/XLM-R or HTTP i8 hybrid vectors, stdio and Streamable HTTP MCP, and local REST API.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS",
         "softwareVersion": "0.1.1",
+        "dateModified": "2026-12-27",
         "programmingLanguage": "Blood",
         "license": "https://spdx.org/licenses/MIT.html",
         "codeRepository": "https://github.com/dyxushuai/kura",
         "url": "https://dyxushuai.github.io/kura/",
+        "keywords": "mcp, ai-agents, agent-memory, markdown-wiki, csr-index, block-max-wand, gguf, embedded-inference, bm25, local-first, claude-code, codex, cursor, blood-lang",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -43,10 +45,11 @@
         },
         "featureList": [
           "L0 soul instruction sync across 9 coding agent presets",
-          "L1 scoped memories with 800-byte cap and wiki promotion",
+          "L1 scoped memories with 800-byte cap, 512-byte why field, and wiki promotion",
           "L2 linked Markdown wiki pages with Git-friendly diffs",
-          "Incremental WAL-backed SQLite FTS5 search with BM25+ and strict abstention",
-          "Optional quantized i8 hybrid vector search via KURA_EMBED_URL",
+          "Unified CSR in-memory search (Block-Max WAND for L2) backed by WAL-mode SQLite metadata caches with BM25+ and strict abstention",
+          "Optional quantized i8 hybrid vector search via in-process pure-Blood GGUF BERT/XLM-R (KURA_EMBED_GGUF / --embed-gguf), HTTP KURA_EMBED_URL, BBQ, and IVF-Flat",
+          "Formal state-machine and differential proofs, bug-regression property tests, and 3 native fuzz targets",
           "15 MCP tools and kura:// resources over stdio and Streamable HTTP",
           "Exclusive flock and expected_sha256 compare-and-swap locking",
           "Built-in periodic maintenance scheduler and secret scanning"
@@ -60,7 +63,7 @@
             "@type": "HowToStep",
             "position": 1,
             "name": "Build and install kura with Blood 0.0.23",
-            "text": "Run blood pkg fetch, blood build kura_cli.main -o ./kura, and install the binary into ~/.local/bin/kura."
+            "text": "Run blood pkg fetch, blood build kura_cli.main --release --opt 3 --lto thin -o ./kura, and install the binary into ~/.local/bin/kura."
           },
           {
             "@type": "HowToStep",
@@ -120,7 +123,15 @@
             "name": "Does kura require Docker, Python, Node.js, or an external vector database?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. The runtime is a single native binary with embedded SQLite FTS5 indexing under .cache/. Optional dense vector fusion activates only if you configure KURA_EMBED_URL."
+              "text": "No. The runtime is a single native binary with WAL-backed SQLite metadata caches and in-memory CSR indexing under .cache/. Optional dense vector fusion runs either offline in pure Blood via --embed-gguf / KURA_EMBED_GGUF or against an HTTP server via KURA_EMBED_URL."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can kura run multilingual dense embeddings completely offline without Python?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. kura includes a pure-Blood GGUF v3 BERT and XLM-R inference engine with AVX2 kernels. Point kura embed local, kura embed sync, or kura serve --embed-gguf at a local quantized GGUF model to enable hybrid RRF vector search with zero network calls and zero Python runtime."
             }
           },
           {
@@ -144,7 +155,7 @@
             "name": "Can I edit kura files in Obsidian or VS Code and track them in Git?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite FTS5 indexes from disk on the next query."
+              "text": "Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite metadata caches and in-memory CSR indexes from disk on the next query."
             }
           }
         ]
@@ -242,7 +253,7 @@
     <header>
       <span class="badge">v0.1.1 | Blood 0.0.23 | MIT</span>
       <h1>kura</h1>
-      <p class="lead">Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md / AGENTS.md sync manager for AI coding agents. Compiles to one native binary with SQLite FTS5 search, optional i8 hybrid vectors, 15 MCP tools over stdio and Streamable HTTP, and zero external runtime dependencies.</p>
+      <p class="lead">Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md / AGENTS.md sync manager for AI coding agents. Compiles to one native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF BERT/XLM-R or HTTP i8 hybrid vectors, 15 MCP tools over stdio and Streamable HTTP, and zero external runtime dependencies.</p>
       <div class="cta-row">
         <a class="btn btn-primary" href="https://github.com/dyxushuai/kura">View on GitHub</a>
         <a class="btn" href="llms.txt">llms.txt</a>
@@ -260,7 +271,7 @@
         </article>
         <article class="card">
           <h3>L1 memories (800 B)</h3>
-          <p>Short typed records scoped to <code>global</code>, <code>project:&lt;host/owner/repo&gt;</code>, or <code>agent:&lt;name&gt;</code>, with <code>240 B</code> pointers into L2 pages.</p>
+          <p>Short typed records scoped to <code>global</code>, <code>project:&lt;host/owner/repo&gt;</code>, or <code>agent:&lt;name&gt;</code>, with <code>512 B</code> <code>why</code> notes and <code>240 B</code> pointers into L2 pages.</p>
         </article>
         <article class="card">
           <h3>L2 wiki (16 KB)</h3>
@@ -273,13 +284,15 @@
       <h2 id="quickstart-heading">Quickstart</h2>
       <pre><code>export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch
-blood build kura_cli.main -o ./kura
+blood build kura_cli.main --release --opt 3 --lto thin -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 
 kura init --root ~/my-wiki --title "Engineering Wiki"
 kura memory save --root ~/my-wiki --scope global --kind rule --text "Run unit tests before opening a pull request."
 kura recall "pull request tests" --root ~/my-wiki --budget 4096 --json
-kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331</code></pre>
+kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
+# Optional zero-Python offline hybrid search:
+# kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331 --embed-gguf ~/.cache/kura-models/model-i8.gguf</code></pre>
       <p>Connect Claude Code, Codex CLI, or Cursor to <code>http://127.0.0.1:7331/mcp</code> over Streamable HTTP, or invoke <code>kura mcp --root ~/my-wiki</code> over stdio.</p>
     </section>
 
@@ -304,7 +317,8 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331</code></pre>
     </section>
 
     <section aria-labelledby="bench-heading">
-      <h2 id="bench-heading">Verified benchmarks (5 interleaved rounds, 0 errors)</h2>
+      <h2 id="bench-heading">Verified benchmarks (0 errors)</h2>
+      <p>Head-to-head, BEIR, MAB, and LongMemEval rows measured 2026-12-26 (5 interleaved rounds, pre-Wave 5); Tier 3 and pure-Blood GGUF rows refreshed 2026-12-27 (Wave 5, commit <code>594164b</code>).</p>
       <table>
         <thead>
           <tr><th>Suite</th><th>Metric</th><th>kura result</th><th>Reference or note</th></tr>
@@ -312,11 +326,12 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331</code></pre>
         <tbody>
           <tr><td>NFCorpus (3,633 docs)</td><td>Lex / Vec / Hybrid p50</td><td>0.017 / 0.052 / 0.119 ms</td><td>0.3271 / 0.3502 nDCG@10; 66.1 MB RSS</td></tr>
           <tr><td>SciFact (5,183 docs)</td><td>Lex / Vec / Hybrid p50</td><td>0.116 / 0.067 / 0.305 ms</td><td>0.6804 / 0.7021 nDCG@10; c8 vec 71,798 QPS</td></tr>
-          <tr><td>Scale 25K (25,000 docs)</td><td>Lex / Vec / Hybrid p50</td><td>0.090 / 0.211 / 0.439 ms</td><td>Vec R@10 0.9700 vs 0.4190 Lucene / 0.2043 LanceDB</td></tr>
+          <tr><td>Scale 25K (25,000 docs)</td><td>Lex / Vec / Hybrid p50</td><td>0.090 / 0.211 / 0.439 ms</td><td>Vec R@10 0.9700 vs 0.4190 Lucene / 0.2043 LanceDB; idle c8 lex 56,365 QPS</td></tr>
           <tr><td>BEIR SciFact / NFCorpus</td><td>Hybrid nDCG@10 (HTTP)</td><td>0.7023 / 0.3502</td><td>2.1 ms / 2.2 ms HTTP p50 (0.688 / 0.350 ref)</td></tr>
           <tr><td>MemoryAgentBench sh_6k / sh_32k</td><td>Top-1 accuracy</td><td>0.9900 / 0.9500</td><td>0 stale leaks; forget_save 1.0000</td></tr>
           <tr><td>LongMemEval-S (500 instances)</td><td>Recall@5 (min_score=0.0)</td><td>0.9104</td><td>0.8667 abstention rate at default 0.5</td></tr>
-          <tr><td>Tier 3 (1,000 docs)</td><td>Serve / stdio MCP p50</td><td>0.17 / 0.13 ms</td><td>14.98 MB peak RSS; 12/12 CI gates passed</td></tr>
+          <tr><td>Tier 3 (1,000 docs, Wave 5)</td><td>Serve / stdio MCP p50</td><td>0.215 / 0.125 ms</td><td>sync-index rebuild 26.379 ms; 14.352 MB peak RSS; 12/12 CI gates</td></tr>
+          <tr><td>Pure-Blood GGUF (Wave 5)</td><td>seq=10 / seq=70 p50</td><td>4.17 / 24.48 ms</td><td>77/77 exact tok; avg cosine 0.997907 vs ORT; 2.63x faster at seq=98</td></tr>
         </tbody>
       </table>
     </section>
@@ -337,7 +352,11 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331</code></pre>
       </details>
       <details>
         <summary>Does kura require Docker, Python, Node.js, or an external vector database?</summary>
-        <p>No. The runtime is a single native binary with embedded SQLite FTS5 indexing under .cache/. Optional dense vector fusion activates only if you configure KURA_EMBED_URL.</p>
+        <p>No. The runtime is a single native binary with WAL-backed SQLite metadata caches and in-memory CSR indexing under .cache/. Optional dense vector fusion runs either offline in pure Blood via --embed-gguf / KURA_EMBED_GGUF or against an HTTP server via KURA_EMBED_URL.</p>
+      </details>
+      <details>
+        <summary>Can kura run multilingual dense embeddings completely offline without Python?</summary>
+        <p>Yes. kura includes a pure-Blood GGUF v3 BERT and XLM-R inference engine with AVX2 kernels. Point kura embed local, kura embed sync, or kura serve --embed-gguf at a local quantized GGUF model to enable hybrid RRF vector search with zero network calls and zero Python runtime.</p>
       </details>
       <details>
         <summary>How does kura prevent concurrent AI agents from corrupting Markdown files?</summary>
@@ -349,7 +368,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331</code></pre>
       </details>
       <details>
         <summary>Can I edit kura files in Obsidian or VS Code and track them in Git?</summary>
-        <p>Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite FTS5 indexes from disk on the next query.</p>
+        <p>Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite metadata caches and in-memory CSR indexes from disk on the next query.</p>
       </details>
     </section>
 

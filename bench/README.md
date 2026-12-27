@@ -6,7 +6,23 @@ All downloaded datasets, embedding caches, and JSON reports live under `.cache/b
 
 ## Latest measured results
 
-Measured on 2026-12-26 on Linux (16 cores, AVX2) with `./kura` built via `blood build kura_cli.main --release --opt 3 --lto thin -o ./kura`. Hybrid runs use local cached `all-MiniLM-L6-v2` (`model_quint8_avx2.onnx`) quantized to `i8` inside `.cache/kura-vectors.sqlite`.
+Head-to-head, BEIR, MAB, LongMemEval, and `100K` tables below were measured on `2026-12-26` (pre-`67575f0`/Wave 5) on Linux (16 cores, AVX2) with `./kura` built via `blood build kura_cli.main --release --opt 3 --lto thin -o ./kura`. Tier 3 and pure-Blood GGUF tables were refreshed on `2026-12-27` (Wave 5, commit `594164b`). Hybrid engine runs use local cached `all-MiniLM-L6-v2` (`model_quint8_avx2.onnx`) quantized to `i8` inside `.cache/kura-vectors.sqlite`.
+
+### Pure-Blood GGUF BERT/XLM-R verification (`2026-12-27`, Wave 5)
+
+Measured on `paraphrase-multilingual-MiniLM-L12-v2` (`kura-pmm-l12-i8.gguf`, 384-dim) via `scripts/verify_embedded_gguf.py` (4 gates: tokenizer, cosine parity, latency vs ONNX Runtime, single-binary `kura serve --embed-gguf` E2E):
+
+| Gate | Metric | Wave 5 result | Reference / note |
+| --- | --- | --- | --- |
+| Gate 1 Tokenizer | Exact ID parity | `77/77` (`edge=8`, `wiki_md=69`) | `load_ms = 1.35 ms` |
+| Gate 2 Cosine | Min query / doc / avg | `0.997265` / `0.993449` / `0.997907` | `max_abs_diff = 0.021287` vs ORT |
+| Gate 3 Latency | `short (seq=10)` `p50` / min | `4.17` / `3.76 ms` | ORT `p50 = 2.06 ms` |
+| Gate 3 Latency | `med (seq=70)` `p50` / min | `24.48` / `23.11 ms` | ORT `p50 = 7.40 ms` |
+| Gate 4 E2E | `sync_ms` (33 mem + 24 doc) | `1,029.9 ms` | `vec_rrf_seen = True`, `math_ok = True`, `e2e_ok = True` |
+
+Five interleaved A/B rounds against `main` (`38687d1`, `kura embed local --bench 10 --json`):
+- `short_seq10` (`seq_len=10`): `10.39 ms` -> `6.57 ms` (`min 4.63 ms`, **`1.58x`** speedup).
+- `med_seq98` (`seq_len=98`): `105.04 ms` -> `39.99 ms` (`min 38.22 ms`, **`2.63x`** speedup).
 
 ### Head-to-head: kura vs Apache Lucene 10.1.0 vs LanceDB 0.42.1
 
@@ -45,13 +61,13 @@ Five interleaved rounds per workload (0 errors across all engines and rounds), g
 | LanceDB 0.42.1 | `2,591.2` | `582.9` | `9.55` | `1.580` `[1.198..1.756]` | `3,251` | `2.233` `[1.955..2.598]` | `2,252` | `0.2043` | `4.616` `[4.599..5.584]` |
 
 **Measured limiters:**
-- `kura` direct beats both Lucene 10.1.0 and LanceDB 0.42.1 on single-query `p50` across all 9 cells (lex, vec, and hybrid on NFCorpus, SciFact, and `scale_25k`), updates (`33x` vs Lucene, `12x` vs LanceDB on `scale_25k`), peak RSS (`6.1x` vs Lucene, `5.4x` vs LanceDB on `scale_25k`), and `scale_25k` vector `Recall@10` (`0.9700` vs `0.4190` Lucene, `0.2043` LanceDB).
+- `kura` direct beats both Lucene 10.1.0 and LanceDB 0.42.1 on single-query `p50` across all 9 cells (lex, vec, and hybrid on NFCorpus, SciFact, and `scale_25k`), updates (`33x` vs Lucene, `12x` vs LanceDB on `scale_25k`), RSS (`6.1x` vs Lucene, `5.4x` vs LanceDB on `scale_25k`; `7.0x` vs LanceDB on `VmHWM` peak: `108.7` vs `759.6 MB`), and `scale_25k` vector `Recall@10` (`0.9700` vs `0.4190` Lucene, `0.2043` LanceDB). Note: the `Peak RSS (MB)` column above shows `rss_mb` for Lucene, LanceDB, and `kura-http` from `.cache/bench/vs_engines_final.json`.
 - On the busy 5-round host (external compile load `> 25` on 16 cores), `scale_25k` `c8` concurrent lexical throughput favored Lucene (`40,535` vs `28,281 QPS`); on an idle 16-thread AMD Ryzen 7 8845HS host (see below), `kura` direct reached `56,365 QPS`. On small corpora (`NFCorpus` and `SciFact`), LanceDB builds pure Arrow tables faster (`246` / `359 ms` vs `1,403` / `1,060 ms`).
 - On `kura-http`, TCP loopback, HTTP/1.1 parsing, and JSON encoding add `~0.11 to 0.34 ms` per call; Python's `ThreadPoolExecutor` client also caps `kura-http` `c8` runs around `5,000 to 6,000 QPS`.
 
 #### Scaling on idle 16-thread host: 25K (BBQ) vs 100K (IVF-Flat)
 
-Three rounds per workload (`seed=42`, 300 queries, 384-dim clustered vectors, `top=10`, 0 errors) on an idle AMD Ryzen 7 8845HS Linux host (load average `0.37 to 0.51`).
+Three rounds per workload (`seed=42`, 300 queries, 384-dim clustered vectors, `top=10`, 0 errors) on an idle AMD Ryzen 7 8845HS Linux host (load average `0.37 to 0.51`; standalone run, no committed JSON artifact in `.cache/bench/`).
 
 | Workload (engine path) | Build (ms) | Peak RSS (MB) | Update p50 (ms) | Lex p50 [range] (ms) | Lex c8 QPS | Vec p50 [range] (ms) | Vec c8 QPS | Vec `Recall@10` | Hybrid p50 [range] (ms) |
 | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | --- |
@@ -63,6 +79,8 @@ Three rounds per workload (`seed=42`, 300 queries, 384-dim clustered vectors, `t
 - Update `p50` above reports steady-state writes #2 through #5 (`1.05 ms` at 25K, `4.26 ms` at 100K); the first cold write after process open takes `165.4 ms` / `663.8 ms`.
 
 ### Tier 2: BEIR
+
+Note: values below come from the `2026-12-26` release run (unarchived separate invocation; earlier `.cache/bench/tier2_report.json` and `beir_hybrid.json` differ slightly in server HTTP `p50` vs in-process query `p50`). Re-run `python3 -m bench.run_beir --hybrid` to refresh local JSON artifacts.
 
 | Dataset | Docs | Queries | Mode | `nDCG@10` | `Recall@10` | `MRR@10` | `p50` latency | Ref BM25 / Hybrid |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -88,14 +106,14 @@ Evaluated across all 500 instances (470 positive, 30 `_abs` abstention, 417,355 
 - `Recall@5 (min_score=0.0)`: `0.9104`
 - `Recall@5 (default=0.5)`: `0.2743` (`Abstention rate`: `0.8667`, 26 of 30 `_abs` abstained).
 
-### Tier 3: Scaling and 8-process CAS contention
+### Tier 3: Scaling and 8-process CAS contention (`2026-12-27`, Wave 5)
 
 | Scale | Serve `p50` / `p95` | stdio MCP `p50` / `p95` | Cold CLI `p50` | `sync-index` rebuild `p50` | `maintain` rebuild `p50` | Peak RSS |
 | --- | --- | --- | --- | --- | --- | --- |
-| `100` | `0.16` / `0.24 ms` | `0.16` / `0.26 ms` | `5.47 ms` | `16.10 ms` | `31.84 ms` | `13.18 MB` |
-| `1,000` | `0.16` / `0.26 ms` | `0.17` / `0.58 ms` | `10.81 ms` | `56.99 ms` | `272.66 ms` | `15.15 MB` |
+| `100` | `0.202` / `0.340 ms` | `0.152` / `0.269 ms` | `5.553 ms` | `10.973 ms` | `26.640 ms` | `12.551 MB` |
+| `1,000` | `0.215` / `0.569 ms` | `0.125` / `0.214 ms` | `13.612 ms` | `26.379 ms` | `600.824 ms` | `14.352 MB` |
 
-8-process CAS races (`wiki_race`, `mem_race`, `storm`) passed with zero corruption, and all 12 CI gates passed at the `1,000`-document scale.
+8-process CAS races (`wiki_race`, `mem_race`, `storm`) passed with zero corruption, and all 12 CI gates passed at the `1,000`-document scale (`sync-index` rebuild dropped from `56.99 ms` under legacy FTS5 to `26.379 ms` under CSR).
 
 ## Tier 2 external suites
 
@@ -106,7 +124,29 @@ Each script starts the compiled `kura` binary on `127.0.0.1:0` against an isolat
   - `NFCorpus`: Lucene BM25 `0.325`, BM25 plus cross-encoder `0.350`.
 - **LongMemEval-S (`bench/run_longmemeval.py`).** Evaluates all 500 instances of `longmemeval_s_cleaned.json` (470 positive, 30 `_abs` abstention). Chunks sessions into L1 episode memories of at most 750 bytes and queries `POST /api/memory/search` at `min_score=0.5` and `min_score=0.0`.
 - **MemoryAgentBench (`bench/run_memoryagentbench.py`).** Evaluates `ai-hyz/MemoryAgentBench` (`factconsolidation_sh_6k` and `factconsolidation_sh_32k`) with explicit state updates, reporting post-update Top-1 and Top-5 accuracy and stale-fact leak rate.
-- **Local ONNX embedding server (`bench/embed_server.py`).** Serves cached `all-MiniLM-L6-v2` (`model_quint8_avx2.onnx`) on `127.0.0.1:0` (`POST /embed`, `GET /health`) with persistent SHA-256 caching in `.cache/bench/embed_cache.sqlite`.
+- **Local ONNX embedding server (`bench/embed_server.py`).** Serves cached `all-MiniLM-L6-v2` (`model_quint8_avx2.onnx`) on `127.0.0.1:0` (`POST /embed`, `GET /health`) with persistent SHA-256 caching in `.cache/bench/embed_cache.sqlite`. Supports `--model-dir`, `--onnx-file`, `--model-name`, `KURA_EMBED_MODEL_DIR`, and `KURA_EMBED_PYTHON` (note: Tier 2 hybrid runners currently target ONNX/HTTP only, not `--embed-gguf`).
+
+### Run head-to-head vs Lucene and LanceDB
+
+Requires `.cache/bench/venv/` plus JDK 21 and Lucene 10.1.0 JARs cached under `.cache/bench/`:
+
+```sh
+.cache/bench/venv/bin/python -m bench.bench_vs_engines \
+  --workloads scifact,nfcorpus,scale_25k \
+  --rounds 5 --top 10 --kura-bin ./kura \
+  --engines kura,kura-http,lucene,lancedb \
+  --out .cache/bench/vs_engines_final.json
+```
+
+### Pure-Blood GGUF embedding verification
+
+```sh
+python3 scripts/export_bert_gguf.py --model-dir /path/to/hf-model --out ~/.cache/kura-models/model-i8.gguf
+kura embed local --gguf ~/.cache/kura-models/model-i8.gguf --bench 10 --threads 8 --json "sample query"
+python3 scripts/verify_embedded_gguf.py \
+  --kura-bin ./kura --model-dir /path/to/hf-model \
+  --gguf ~/.cache/kura-models/model-i8.gguf --wiki-dir /path/to/wiki
+```
 
 ### Run Tier 2
 
@@ -114,8 +154,9 @@ Each script starts the compiled `kura` binary on `127.0.0.1:0` against an isolat
 # Lexical-only suite (writes .cache/bench/tier2_report.json)
 python3 -m bench.run_tier2 --json
 
-# Lexical plus local vector hybrid comparison
+# Lexical plus local vector hybrid comparison (hybrid runs when triggered or with --skip-longmemeval)
 python3 -m bench.run_tier2 --hybrid
+python3 -m bench.run_tier2 --hybrid-only
 
 # Individual suites
 python3 -m bench.run_beir --hybrid

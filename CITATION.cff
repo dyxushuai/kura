@@ -12,9 +12,11 @@ abstract: >-
   memory store, and shared agent instruction manager (CLAUDE.md, AGENTS.md,
   GEMINI.md, Cursor rules) for AI coding agents. Compiled to a single native
   binary in Blood 0.0.23 with zero external runtime dependencies, it provides
-  incremental SQLite FTS5 search, optional i8 hybrid vector fusion, flock and
-  SHA-256 compare-and-swap write safety, secret scanning, 15 MCP tools over
-  stdio and Streamable HTTP, and a local REST API.
+  CSR in-memory search (Block-Max WAND) backed by WAL-mode SQLite metadata
+  caches, optional pure-Blood in-process GGUF BERT/XLM-R or HTTP i8 hybrid
+  vector fusion (BBQ and IVF-Flat), formal and property/fuzz verification,
+  flock and SHA-256 compare-and-swap write safety, secret scanning, 15 MCP
+  tools over stdio and Streamable HTTP, and a local REST API.
 authors:
   - alias: dyxushuai
 keywords:
@@ -25,7 +27,11 @@ keywords:
   - agent-memory
   - markdown
   - knowledge-base
-  - sqlite-fts5
+  - bm25
+  - csr-index
+  - full-text-search
+  - gguf
+  - embedded-inference
   - local-first
   - claude-code
   - codex

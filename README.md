@@ -7,16 +7,16 @@
 
 `kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. It compiles to one native binary written in Blood `0.0.23`, with zero external runtime dependencies and zero network capabilities in `kura_core`.
 
-All facts stay in plain UTF-8 Markdown files under a directory you choose. Disposable WAL-backed SQLite FTS5 indexes live under `.cache/`, and `kura` exposes a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API.
+All facts stay in plain UTF-8 Markdown files under a directory you choose. Disposable WAL-backed SQLite metadata caches under `.cache/` compile into unified CSR in-memory inverted indexes (Block-Max WAND for L2), and `kura` exposes a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API. Optional dense vector search runs either in-process with pure-Blood GGUF BERT/XLM-R inference (`--embed-gguf` / `KURA_EMBED_GGUF`, zero network) or over HTTP (`KURA_EMBED_URL`).
 
 ```mermaid
 flowchart LR
     A["Coding Agents (Claude, Codex, Cursor, +6)"] --> B["stdio MCP / Streamable HTTP /mcp / REST /api/* / CLI"]
     B --> C["kura native binary (Blood 0.0.23)"]
     C --> D["L0 Soul (soul.md, 4 KB)"]
-    C --> E["L1 Memories (memories/, 800 B)"]
+    C --> E["L1 Memories (memories/, 800 B / 240 B ptr)"]
     C --> F["L2 Wiki (Markdown, 16 KB)"]
-    C --> G["SQLite FTS5 + optional i8 vectors (.cache/)"]
+    C --> G["SQLite caches + CSR indexes + GGUF/i8 vectors (.cache/)"]
 ```
 
 ## Three layers of knowledge
@@ -60,7 +60,7 @@ install -m 0755 ./kura ~/.local/bin/kura
 kura init --root ~/my-wiki --title "Engineering Wiki"
 ```
 
-	`kura` creates `index.md`, `log.md`, `inbox/`, `sources/`, `memories/`, and domain directories.
+	`kura` creates `index.md`, `log.md`, `inbox/`, `sources/`, `.gitignore`, and domain directories (`memories/` is created on first `kura memory save`).
 
 3. Save an L1 memory and recall it:
 
@@ -135,17 +135,18 @@ Nine presets are built in. See [Integrations guide](docs/integrations.md) for Cl
 
 ## Verified benchmarks
 
-Measured on 2026-12-26 (`--release --opt 3 --lto thin`, 5 interleaved rounds, 0 errors) against tuned Apache Lucene 10.1.0 (JDK 21 Panama Vector SIMD + `MMapDirectory` + `forceMerge(1)` + HNSW) and LanceDB 0.42.1 (Rust/Arrow FTS + IVF-PQ + RRF). See [Benchmarks](bench/README.md) for full tables, ranges, and reproduction commands.
+Measured on `2026-12-26` (head-to-head, BEIR, MAB, and LongMemEval suites; pre-Wave 5 refactor) and `2026-12-27` (Tier 3 and pure-Blood GGUF Wave 5) on Linux (`--release --opt 3 --lto thin`, 0 errors) against tuned Apache Lucene 10.1.0 (JDK 21 Panama Vector SIMD + `MMapDirectory` + `forceMerge(1)` + HNSW) and LanceDB 0.42.1 (Rust/Arrow FTS + IVF-PQ + RRF). See [Benchmarks](bench/README.md) for full tables, busy-vs-idle `scale_25k` notes (`56,365 QPS` idle), `100K` IVF-Flat tradeoff (`Recall@10 = 0.2967`), and reproduction commands.
 
 | Suite | Metric | `kura` result | Notes |
 | --- | --- | --- | --- |
 | NFCorpus (3,633 docs) | Lex / Vec / Hybrid `p50` | `0.017` / `0.052` / `0.119 ms` | `0.3271` / `0.3502` `nDCG@10`; `66.1 MB` RSS |
 | SciFact (5,183 docs) | Lex / Vec / Hybrid `p50` | `0.116` / `0.067` / `0.305 ms` | `0.6804` / `0.7021` `nDCG@10`; `c8` vec `71,798 QPS` |
-| Scale 25K (25,000 docs) | Lex / Vec / Hybrid `p50` | `0.090` / `0.211` / `0.439 ms` | Update `0.80 ms`; vec `R@10` `0.9700` (vs `0.4190` Lucene, `0.2043` LanceDB); `108.1 MB` RSS |
+| Scale 25K (25,000 docs) | Lex / Vec / Hybrid `p50` | `0.090` / `0.211` / `0.439 ms` | Update `0.80 ms`; vec `R@10` `0.9700` (vs `0.4190` Lucene, `0.2043` LanceDB); idle `c8` lex `56,365 QPS`; `108.1 MB` RSS |
 | BEIR SciFact / NFCorpus | Hybrid `nDCG@10` (HTTP) | `0.7023` / `0.3502` | `2.1 ms` / `2.2 ms` HTTP `p50` (vs `0.688` / `0.350` ref) |
 | MemoryAgentBench `sh_6k` / `sh_32k` | Top-1 accuracy | `0.9900` / `0.9500` | `0` stale-fact leaks (`1.0000` with `forget_save`) |
 | LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0`) | `0.9104` | `0.8667` abstention rate at default `0.5` |
-| Tier 3 (1,000 docs) | Warm HTTP / stdio MCP `p50` | `0.17` / `0.13 ms` | Peak RSS `14.98 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
+| Tier 3 (1,000 docs, Wave 5) | Warm HTTP / stdio MCP `p50` | `0.215` / `0.125 ms` | `sync-index` rebuild `26.379 ms`; peak RSS `14.352 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
+| Pure-Blood GGUF (Wave 5, `pmm-l12-i8`) | `seq=10` / `seq=70` `p50` | `4.17` / `24.48 ms` | `77/77` exact tok; avg cosine `0.997907` vs ORT; `2.63x` faster than `38687d1` at `seq=98` (`39.99 ms`) |
 
 ## How kura compares
 
@@ -164,7 +165,7 @@ Read the full engineering breakdown and when not to use `kura` in [How kura comp
 - [Integrations guide](docs/integrations.md): MCP and `kura soul` setup for Claude Code, Codex CLI, Cursor, and all 9 presets.
 - [How kura compares](docs/comparison.md): Tradeoffs against static prompt files, local MCP servers, and cloud memory platforms.
 - [Frequently asked questions](docs/faq.md): Concise answers on setup, concurrency, abstention, privacy, and benchmarks.
-- [Architecture and design](docs/architecture.md): Three-layer model, incremental SQLite FTS5 indexing, BM25+ ranking, and vector space isolation.
+- [Architecture and design](docs/architecture.md): Three-layer model, CSR in-memory indexing (Block-Max WAND), BM25+ ranking, pure-Blood GGUF inference, and vector space isolation.
 - [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI flag, 15 MCP tools, `kura://` URIs, and REST routes.
 - [Operations guide](docs/operations.md): Running `kura serve`, bearer auth, embeddings, telemetry, timers, and tests.
 - [Benchmarks](bench/README.md): Public external suites and scaling and contention checks.

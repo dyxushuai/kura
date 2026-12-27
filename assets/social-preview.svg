@@ -40,7 +40,7 @@
   <rect x="850" y="264" width="350" height="198" rx="16" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
   <text x="882" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#34d399">L2 WIKI (16 KB / PAGE)</text>
   <text x="882" y="352" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="26" font-weight="700" fill="#f1f5f9">Linked Reference Docs</text>
-  <text x="882" y="392" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="17" fill="#cbd5e1">SQLite FTS5 + i8 vectors</text>
+  <text x="882" y="392" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="17" fill="#cbd5e1">CSR index + GGUF/i8 vec</text>
   <text x="882" y="424" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" fill="#94a3b8">Git-friendly plain UTF-8 Markdown</text>
 
   <rect x="80" y="510" width="1120" height="68" rx="14" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>

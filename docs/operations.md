@@ -18,8 +18,9 @@ kura serve \
 	--run-on-start
 ```
 
-- Check `GET http://127.0.0.1:7331/health` or `GET http://127.0.0.1:7331/api/scheduler` to verify `runs`, `last_ok`, `last_elapsed_ms`, and `last_soul_errors`.
-- Maintenance reports are written to `.cache/kura-maintenance-latest.{md,json}` and dated history is rotated under `.cache/maintenance/`.
+- On Linux, `kura serve` auto-binds `min(8, max(1, Tasks.width()))` `SO_REUSEPORT` reactor shards sharing immutable snapshots. Install prebuilt Linux `x86_64` releases via `scripts/install.sh` (`--version`, `--prefix`, `--dry-run`).
+- Check `GET http://127.0.0.1:7331/health` (`scheduler.*`) or `GET http://127.0.0.1:7331/api/scheduler` (top-level fields) to verify `runs`, `last_ok`, `last_elapsed_ms`, and `last_soul_errors`.
+- Maintenance reports are written to `.cache/kura-maintenance-latest.{md,json}` and dated history is rotated under `.cache/maintenance/` (retains 30 `.md` and 30 `.json` reports).
 - Sending `SIGTERM` or `SIGINT` stops the scheduler loop cleanly before exit.
 
 ## Expose `kura serve` beyond loopback
@@ -35,6 +36,20 @@ Clients must send `Authorization: Bearer $KURA_TOKEN` on every `/mcp` and `/api/
 
 ## Enable local hybrid vector search
 
+### Option A: Pure-Blood embedded GGUF (zero Python, zero network)
+
+Export a quantized BERT or XLM-R GGUF v3 model once, then run `kura` directly with `--embed-gguf` or `KURA_EMBED_GGUF`:
+
+```sh
+python3 scripts/export_bert_gguf.py --model-dir /path/to/hf-model --out ~/.cache/kura-models/model-i8.gguf
+kura embed local --gguf ~/.cache/kura-models/model-i8.gguf --bench 10 --json "hybrid search benchmark"
+export KURA_EMBED_GGUF="$HOME/.cache/kura-models/model-i8.gguf"
+kura embed sync --root ~/my-wiki --kind all --json
+kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331 --embed-gguf "$KURA_EMBED_GGUF"
+```
+
+### Option B: External HTTP embedding server
+
 Set `KURA_EMBED_URL` (and optionally `KURA_EMBED_MODEL`) on the process that runs `kura embed sync` or `kura serve`.
 
 ```sh
@@ -43,22 +58,22 @@ export KURA_EMBED_MODEL="all-MiniLM-L6-v2"
 kura embed sync --root ~/my-wiki --kind all --json
 ```
 
-When switching endpoints or models, run `kura embed sync` again. `kura` detects the changed `sha256:` space key, clears `.cache/kura-vectors.sqlite`, and re-embeds all active memories and wiki pages. Single-item writes refuse to mix incompatible spaces and leave the existing store untouched.
+When switching endpoints or models, run `kura embed sync` again. `kura` detects the changed space key (`local-gguf://<name>` for GGUF or `sha256:` for HTTP), clears `.cache/kura-vectors.sqlite`, and re-embeds all active and candidate memories and wiki pages. Single-item writes refuse to mix incompatible spaces and leave the existing store untouched.
 
 ## Inspect telemetry and disable logging
 
-By default, searches, recalls, and writes append JSONL events to `.cache/kura-telemetry.jsonl`. When the active file reaches `5 MB`, `kura` rotates it under lock to `.cache/kura-telemetry.jsonl.1`.
+By default, searches, recalls, and writes append JSONL events to `.cache/kura-telemetry.jsonl`. When the active file reaches `5 MB` (decimal `5,000,000` bytes), `kura` rotates it under lock to `.cache/kura-telemetry.jsonl.1`.
 
 ```sh
 kura stats --root ~/my-wiki --days 7
 kura stats --root ~/my-wiki --days 7 --json
 ```
 
-To skip telemetry during tests, scripts, or benchmarks, pass `--no-telemetry` or set `KURA_NO_TELEMETRY=1`. Read-only directories skip telemetry writes silently.
+To skip telemetry during tests, scripts, or benchmarks, pass `--no-telemetry` (before the subcommand or on supporting subcommands) or set `KURA_NO_TELEMETRY` to `1`, `true`, or `yes` (case-insensitive). Read-only directories skip telemetry writes silently.
 
 ## Install a standalone `systemd --user` timer
 
-If you prefer CLI-only scheduling instead of `kura serve --maintain-interval`, install a `systemd --user` timer with `scripts/install_timer.sh`:
+If you prefer CLI-only scheduling instead of `kura serve --maintain-interval`, install a `systemd --user` timer with `scripts/install_timer.sh` (also supports `--bin`, `--delay`, `--stale-days`, and `--inbox-warn-days`):
 
 ```sh
 ./scripts/install_timer.sh --root ~/my-wiki
@@ -68,12 +83,26 @@ If you prefer CLI-only scheduling instead of `kura serve --maintain-interval`, i
 
 You can inspect generated units without installing them by running `kura timer render --root ~/my-wiki`.
 
-## Run end-to-end tests
+## Run verification suites
 
-The default suite runs against isolated temporary directories and does not touch your wiki data:
+Run the Blood unit, formal-proof (`core/formal_verify_tests.blood`), property (`core/prop_bug_tests.blood`), and native fuzz suites:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test
+blood test --fuzz 3s -k fuzz_
+```
+
+Run the end-to-end suite against isolated temporary directories:
 
 ```sh
 python3 scripts/run_e2e.py --bin ./kura -v
+```
+
+To verify pure-Blood GGUF tokenizer, cosine parity, latency, and single-binary E2E against a reference Hugging Face model directory:
+
+```sh
+python3 scripts/verify_embedded_gguf.py --kura-bin ./kura --model-dir /path/to/hf-model --gguf /path/to/model-i8.gguf --wiki-dir /path/to/wiki
 ```
 
 To verify retrieval parity against a separate wiki repository that contains `tests/retrieval_eval.json`, pass `--parity-root`:
@@ -84,7 +113,7 @@ python3 scripts/run_e2e.py --bin ./kura --parity-root /path/to/wiki -v
 
 ## Migrate legacy Magpie memory files
 
-If you have existing `m_*.md` records under a Magpie memory directory, preview the migration plan with `--dry-run` before writing:
+If you have existing `m_*.md` records under a Magpie memory directory, preview the migration plan with `--dry-run` before passing `--apply` (also supports `--kura-bin` and `--include-inferred`):
 
 ```sh
 python3 scripts/migrate_magpie_memory.py --magpie-dir ~/.config/magpie/memory --wiki-root ~/my-wiki --dry-run

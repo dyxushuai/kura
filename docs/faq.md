@@ -4,7 +4,7 @@ These concise answers explain what `kura` does, how it runs locally, and how it 
 
 ## What is kura?
 
-`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood `0.0.23` with zero external runtime dependencies. Every fact stays in plain UTF-8 Markdown on disk across three layers (L0 soul, L1 memories, and L2 wiki), while disposable SQLite FTS5 indexes live under `.cache/`. It exposes a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API.
+`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood `0.0.23` with zero external runtime dependencies. Every fact stays in plain UTF-8 Markdown on disk across three layers (L0 soul, L1 memories, and L2 wiki), while disposable SQLite metadata caches (compiled into unified CSR in-memory indexes) live under `.cache/`. It exposes a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API.
 
 ## How do I share persistent memory across Claude Code, Codex, and Cursor?
 
@@ -16,7 +16,7 @@ Start one `kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331` process and
 
 ## Does kura require Docker, Python, Node.js, or an external vector database?
 
-No. The `kura` runtime is a single native binary with embedded SQLite FTS5 indexing and zero external runtime services. Docker, Python, Node.js, and external vector databases are not required for lexical search, memory storage, wiki validation, soul sync, or MCP serving. Python is used only for optional repository tests, benchmarks, and the legacy migration helper script. Optional dense vector fusion activates only if you set `KURA_EMBED_URL` to your own HTTP embedding server.
+No. The `kura` runtime is a single native binary with WAL-backed SQLite metadata storage, in-memory CSR indexing, and zero external runtime services. Docker, Python, Node.js, and external vector databases are not required for lexical search, memory storage, wiki validation, soul sync, MCP serving, or offline pure-Blood GGUF BERT/XLM-R vector search (`--embed-gguf` / `KURA_EMBED_GGUF` / `kura embed local`). Python is used only for optional repository tests, benchmarks, GGUF export/verification helpers (`scripts/export_bert_gguf.py`, `scripts/verify_embedded_gguf.py`), and the legacy migration helper script. Optional remote dense vector fusion activates if you set `KURA_EMBED_URL` to your own HTTP embedding server.
 
 ## How does kura prevent concurrent AI agents from corrupting Markdown files?
 
@@ -24,7 +24,7 @@ Every mutating write acquires an exclusive advisory `flock` on `.cache/kura-writ
 
 ## What is the difference between strict mode and recall mode?
 
-`strict` mode is the default for `kura search`, `kura memory search`, and `kura_recall`. It applies concept-coverage gates and drops weak partial matches so unrelated pages do not enter an agent prompt. `recall` mode disables the strict cutoff and returns low-confidence candidates for exploration or debugging. Both modes use the same incremental WAL-backed SQLite FTS5 index, Porter1 English stemming, CJK bigrams, and BM25+ scoring. See [Architecture and design](architecture.md) for ranking details.
+`strict` mode is the default for `kura search`, `kura memory search`, and `kura_recall`. It applies concept-coverage gates and drops weak partial matches so unrelated pages do not enter an agent prompt. `recall` mode disables the strict cutoff and returns low-confidence candidates for exploration or debugging. Both modes use the same WAL-backed SQLite metadata store, in-memory CSR index, table-driven Porter1 English stemming, CJK bigrams, and BM25+ scoring. See [Architecture and design](architecture.md) for ranking details.
 
 ## When should I use stdio MCP instead of Streamable HTTP MCP?
 
@@ -32,7 +32,7 @@ Use `kura mcp --root ~/my-wiki` over stdio when you run a single local client se
 
 ## Can I edit kura files in Obsidian or VS Code and track them in Git?
 
-Yes. Plain Markdown files are the sole source of truth. You can open `~/my-wiki` in Obsidian, VS Code, or any text editor, commit changes to Git, and review diffs directly. Standard Markdown links and wikilinks connect L2 pages. On the next query, `kura` checks file metadata (`mtime`, `ctime`, `inode`, `size`, and token count) and incrementally updates only changed entries under `.cache/`. Deleting `.cache/` is safe because `kura` rebuilds it from disk.
+Yes. Plain Markdown files are the sole source of truth. You can open `~/my-wiki` in Obsidian, VS Code, or any text editor, commit changes to Git, and review diffs directly. Standard Markdown links and wikilinks connect L2 pages. On the next query, `kura` checks file metadata (`mtime_ns`, `ctime_ns`, `inode`, and `size_bytes`) and incrementally updates only changed entries under `.cache/`. Deleting `.cache/` is safe because `kura` rebuilds it from disk.
 
 ## How does kura prevent secrets from leaking into memories or wiki pages?
 
@@ -40,4 +40,4 @@ Yes. Plain Markdown files are the sole source of truth. You can open `~/my-wiki`
 
 ## How can I reproduce kura benchmarks?
 
-Build `./kura` and run the scripts in `bench/`. Tier 2 runs public external suites: BEIR (`SciFact` and `NFCorpus`), LongMemEval-S (500 instances), and MemoryAgentBench (`factconsolidation_sh_6k` and `factconsolidation_sh_32k`). Tier 3 (`bench/perf.py`) measures warm HTTP `serve`, stdio MCP, cold CLI latency, incremental sync, cold rebuild, peak RSS, and 8-process compare-and-swap races across synthetic corpora. See [Benchmarks](../bench/README.md) for exact commands and latest measured results.
+Build `./kura` and run the scripts in `bench/`. Head-to-head comparison against Apache Lucene 10.1.0 and LanceDB 0.42.1 runs via `bench/bench_vs_engines.py`. Pure-Blood GGUF inference parity and latency run via `scripts/verify_embedded_gguf.py` and `kura embed local --bench N`. Tier 2 runs public external suites: BEIR (`SciFact` and `NFCorpus`), LongMemEval-S (500 instances), and MemoryAgentBench (`factconsolidation_sh_6k` and `factconsolidation_sh_32k`). Tier 3 (`bench/perf.py`) measures warm HTTP `serve`, stdio MCP, cold CLI latency, incremental sync, cold rebuild, peak RSS, and 8-process compare-and-swap races across synthetic corpora. See [Benchmarks](../bench/README.md) for exact commands and latest measured results.
