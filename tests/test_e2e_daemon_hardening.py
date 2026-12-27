@@ -181,6 +181,8 @@ class KuraDaemonHardeningE2ETests(unittest.TestCase):
             # Removed --warn-bytes flag exits 2; --warn-chars persists cleanly.
             r_old = run_cmd([str(self.bin), "soul", "add", "claude", "--warn-bytes", "500", "--config", str(cfg)], env=env)
             self.assertEqual(r_old.returncode, 2)
+            r_old_st = run_cmd([str(self.bin), "soul", "status", "--warn-bytes", "500", "--config", str(cfg)], env=env)
+            self.assertEqual(r_old_st.returncode, 2)
             r_sw = run_cmd([str(self.bin), "soul", "add", "claude", "--warn-chars", "50", "--config", str(cfg), "--json"], env=env)
             self.assertEqual(r_sw.returncode, 0, r_sw.stderr)
             ct = next(t for t in json.loads(r_sw.stdout)["targets"] if t["agent"] == "claude")

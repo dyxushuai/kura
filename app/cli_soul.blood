@@ -138,7 +138,7 @@ priv fn save_soul_config(cfg_path: str, cfg: kura_core.SoulConfig) -> Result<(),
 }
 
 priv fn soul_usage() needs { std.sys.Stdio } {
-    let _ = write_stdout("Usage: kura soul <subcommand> [options]\n\nSubcommands:\n  init [--root DIR] [--config PATH] [--warn-chars N] [--warn-bytes N] [--force] [--json]\n  add <agent> [path] [--mode fence|replace] [--frontmatter STR] [--warn-chars N] [--warn-bytes N] [--enabled|--disabled] [--config PATH] [--json]\n  rm <agent> [--clean] [--config PATH] [--json]\n  enable|disable <agent> [--config PATH]\n  set-budget <agent|default> <N|inherit> [--unit chars|bytes] [--config PATH] [--json]\n  status [--check] [--warn-chars N] [--warn-bytes N] [--json] [--config PATH]\n  diff [agent] [--warn-chars N] [--warn-bytes N] [--config PATH]\n  render [agent] [--root DIR] [--config PATH]\n  sync [agent] [--dry-run] [--check] [--warn-chars N] [--warn-bytes N] [--quiet] [--json] [--config PATH]\n  presets [--json]\n")
+    let _ = write_stdout("Usage: kura soul <subcommand> [options]\n\nSubcommands:\n  init [--root DIR] [--config PATH] [--warn-chars N] [--force] [--json]\n  add <agent> [path] [--mode fence|replace] [--frontmatter STR] [--warn-chars N] [--enabled|--disabled] [--config PATH] [--json]\n  rm <agent> [--clean] [--config PATH] [--json]\n  enable|disable <agent> [--config PATH]\n  set-budget <agent|default> <N|inherit> [--config PATH] [--json]\n  status [--check] [--warn-chars N] [--json] [--config PATH]\n  diff [agent] [--warn-chars N] [--config PATH]\n  render [agent] [--root DIR] [--config PATH]\n  sync [agent] [--dry-run] [--check] [--warn-chars N] [--quiet] [--json] [--config PATH]\n  presets [--json]\n")
 }
 
 priv fn cfg_path_from(f: CliFlags) -> str needs { std.sys.Env } {
@@ -375,7 +375,7 @@ priv fn cmd_soul_render(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, s
 }
 
 priv fn cmd_soul_report(args: Vec<str>, kind: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(f) = parse_cli_flags(args, 2, "soul ${kind}", FlagSpec { val_flags: ["--config", "--warn-bytes", "--warn-chars"], bool_flags: ["--dry-run", "--check", "--quiet", "--json"], max_pos: 1 }) else { return 2u8 }
+    let .Some(f) = parse_cli_flags(args, 2, "soul ${kind}", FlagSpec { val_flags: ["--config", "--warn-chars"], bool_flags: ["--dry-run", "--check", "--quiet", "--json"], max_pos: 1 }) else { return 2u8 }
     let cli_wc: Option<u64> = if f.get("--warn-chars") is .Some(_) { let .Some(v) = f.get_u64("--warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let cfg_path = cfg_path_from(f)
     let agent_filter = if f.pos.len() >= 1 { f.pos[0].clone() } else { "" }
