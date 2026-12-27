@@ -43,7 +43,7 @@ In five steps you will build `kura`, initialize a directory, save and recall a m
 curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
 ```
 
-	Pass `--version v0.3.0`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
+	Pass `--version v0.3.1`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
 
 	Or build from source with Blood `0.0.23`:
 
@@ -54,7 +54,7 @@ blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-	Verify the binary with `kura --version`. You should see `kura 0.3.0`.
+	Verify the binary with `kura --version`. You should see `kura 0.3.1`.
 
 2. Initialize a knowledge directory:
 

@@ -285,7 +285,7 @@ class TestKuraE2E(unittest.TestCase):
     def test_cli_lifecycle_search_and_readonly_fallback(self) -> None:
         v = run_cmd([str(self.kura_bin), "--version"])
         self.assertEqual(v.returncode, 0)
-        self.assertEqual(v.stdout.strip(), "kura 0.3.0")
+        self.assertEqual(v.stdout.strip(), "kura 0.3.1")
 
         with tempfile.TemporaryDirectory(prefix="kura-e2e-cli-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
