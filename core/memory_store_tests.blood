@@ -304,3 +304,34 @@ test "candidate hard TTL hides stale candidates unless include_archived" {
     assert mem_state_allowed_at("candidate", base - 31i64, arch_opts, base)
     assert mem_state_allowed_at("active", base - 365i64, MemorySearchOptions {}, base)
 }
+
+test "L1 strict abstention has no 50-doc cliff and still rejects wrong digits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-l1-60-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "L1 60 Test")
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "procedure", force: true,
+            text: "To merge a quepaxa PR use GitHub auto-merge gh pr merge --squash.",
+            tags: ["merge", "github", "ci"],
+        })
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", force: true,
+            text: "Local kura MCP daemon listens on service port 7331.",
+            tags: ["port"],
+        })
+        for i in 0..58 {
+            let _ = save_memory(root, SaveMemoryRequest {
+                scope: "global", kind: "fact", force: true,
+                text: "Filler memory record item${i} about unrelated topic${i} data${i}.",
+            })
+        }
+        let ok = search_memories(root, "how should we merge a quepaxa pull request with gh", MemorySearchOptions { top: 3, mode: "strict" }, IndexOptions {})
+        assert ok.index.total == 60 && ok.results.len() >= 1
+        let bad_digit = search_memories(root, "service port 9999", MemorySearchOptions { top: 3, mode: "strict" }, IndexOptions {})
+        assert bad_digit.results.len() == 0
+        let bad_q = search_memories(root, "banana smoothie recipe blender", MemorySearchOptions { top: 3, mode: "strict" }, IndexOptions {})
+        assert bad_q.results.len() == 0
+    }
+}

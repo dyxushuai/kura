@@ -310,7 +310,7 @@ pub fn L1MemIndex.search_ranked_ids(
             .None => 0,
         }
         idf_by_tok.insert(tok.clone(), lucene_idf(idf_n, df_v))
-        cov_idf_by_tok.insert(tok.clone(), lucene_idf(idf_n, if idx.n_docs < 50 && df_v == 0 { 1 } else { df_v }))
+        cov_idf_by_tok.insert(tok.clone(), lucene_idf(idf_n, if df_v == 0 { 1 } else { df_v }))
     }
     if cand_docs.len() == 0 { return ([], empty_s) }
 
@@ -386,10 +386,10 @@ pub fn L1MemIndex.search_ranked_ids(
         let cov_r = if n_c > 0 { 0.35 + 0.65 * idf_cov } else { 1.0 }
         let cov_s = if n_c > 0 { if xling_ok { 0.4 + 0.6 * asc_cov } else { 0.4 + 0.6 * idf_cov } } else { 1.0 }
         let pass_sg = if n_c > 0 {
-            let ok_d = !(idx.n_docs >= 50 && missed_digit > 0)
-            let mc = if idx.n_docs >= 50 { if n_c >= 3 { 0.72 } else { 0.65 } } else { 0.45 }
-            let sm_ok = idx.n_docs < 50 && n_c >= 3 && matched_c * 2 >= n_c && matched_rare_asc >= 2 && idf_cov >= 0.35
-            ok_d && (xling_ok || sm_ok || !((n_c >= 2 && idf_cov < mc) || (n_c >= 3 && matched_c < 2)))
+            let ok_d = missed_digit == 0 || (matched_c >= 3 && matched_rare_asc >= 2 && idf_cov >= 0.55)
+            let mc = if n_c >= 3 { 0.52 } else { 0.55 }
+            let rare_ok = n_c >= 3 && matched_c * 2 >= n_c && matched_rare_asc >= 2 && idf_cov >= 0.40
+            ok_d && (xling_ok || rare_ok || !((n_c >= 2 && idf_cov < mc) || (n_c >= 3 && matched_c < 2)))
         } else { true }
         if q_phrases.len() > 0 {
             let ph = count_adjacent_phrase_hits(q_phrases, "", norm_text(idx.text_bodies[di]))
