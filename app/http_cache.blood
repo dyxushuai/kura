@@ -134,17 +134,21 @@ priv fn replace_file_sig_in_place(mut sigs: Vec<kura_core.FileSig>, move sf: kur
     sigs.push(move sf)
 }
 
-/// Apply a single-document write directly to live `L2DeltaOverlay` (skipping SQLite rewrite when collision keys
-/// are unchanged), falling back to `sync_single_doc_to_db` for new docs, key changes, or overlay compaction.
-pub fn KuraHttpCache.patch_l2_after_write(c: KuraHttpCache, rel: str) needs { std.sys.Fs } {
-    let .Some((pd, sf)) = kura_core.parse_single_doc_from_disk(c.root, rel) else { c.invalidate_l2(); return }
-    let (cur_dir_paths, cur_dirs) = kura_core.scan_domain_dirs(c.root)
-    let now_ns = std.perf.now_ns()
-    let fast_ok = std.sync.Shared.with_mutex<L2SnapSlot, bool>(c.l2, { mut slot =>
+priv fn patch_l2_slot_delta(
+    c: KuraHttpCache,
+    pd: kura_core.ParsedDoc,
+    move sf: kura_core.FileSig,
+    dir_paths: Vec<str>,
+    dir_sigs: Vec<kura_core.DbStatSig>,
+    db_sigs: Option<(kura_core.DbStatSig, kura_core.DbStatSig)>,
+    now_ns: u64,
+    require_keys_unchanged: bool,
+) -> bool {
+    std.sync.Shared.with_mutex<L2SnapSlot, bool>(c.l2, { mut slot =>
         let .Some(snap) = slot.snap else { return false }
         let prev_delta = slot.delta.duplicate()
         let next_delta = std.sync.Shared.with<L2ReadSnap, Option<kura_core.L2DeltaOverlay>>(snap, { s =>
-            if !kura_core.l2_doc_keys_unchanged(s.mem_idx, pd) { return .None }
+            if require_keys_unchanged && !kura_core.l2_doc_keys_unchanged(s.mem_idx, pd) { return .None }
             kura_core.L2DeltaOverlay.with_patched(prev_delta, s.mem_idx, pd)
         })
         match move next_delta {
@@ -152,39 +156,33 @@ pub fn KuraHttpCache.patch_l2_after_write(c: KuraHttpCache, rel: str) needs { st
             .Some(nd) => {
                 slot.delta = move nd
                 replace_file_sig_in_place(mut slot.sigs, move sf)
-                slot.dir_paths = cur_dir_paths.clone(); slot.dir_sigs = cur_dirs.clone()
+                slot.dir_paths = dir_paths.clone()
+                slot.dir_sigs = dir_sigs.clone()
+                if db_sigs is .Some((cdb, cwal)) {
+                    slot.db_sig = cdb
+                    slot.wal_sig = cwal
+                }
                 if now_ns > slot.last_stat_ns { slot.last_stat_ns = now_ns }
                 true
             },
         }
     })
-    if fast_ok { return }
+}
+
+/// Apply a single-document write directly to live `L2DeltaOverlay` (skipping SQLite rewrite when collision keys
+/// are unchanged), falling back to `sync_single_doc_to_db` for new docs, key changes, or overlay compaction.
+pub fn KuraHttpCache.patch_l2_after_write(c: KuraHttpCache, rel: str) needs { std.sys.Fs } {
+    let .Some((pd, sf)) = kura_core.parse_single_doc_from_disk(c.root, rel) else { c.invalidate_l2(); return }
+    let (cur_dir_paths, cur_dirs) = kura_core.scan_domain_dirs(c.root)
+    if patch_l2_slot_delta(c, pd, move sf, cur_dir_paths, cur_dirs, .None, std.perf.now_ns(), true) { return }
     let upd_res = kura_core.sync_single_doc_to_db(c.root, rel)
     let .Ok(.Some((pd2, sf2))) = upd_res else { c.invalidate_l2(); return }
     let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
-    let cur_db = kura_core.stat_file_sig(db_path); let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
-    let now_ns2 = std.perf.now_ns()
-    let ok = std.sync.Shared.with_mutex<L2SnapSlot, bool>(c.l2, { mut slot =>
-        let prev_delta = slot.delta.duplicate()
-        let next_delta: Option<kura_core.L2DeltaOverlay> = match slot.snap {
-            .None => .None,
-            .Some(snap) => std.sync.Shared.with<L2ReadSnap, Option<kura_core.L2DeltaOverlay>>(snap, { s =>
-                kura_core.L2DeltaOverlay.with_patched(prev_delta, s.mem_idx, pd2)
-            }),
-        }
-        match move next_delta {
-            .None => false,
-            .Some(nd) => {
-                slot.delta = move nd
-                replace_file_sig_in_place(mut slot.sigs, move sf2)
-                slot.dir_paths = cur_dir_paths; slot.dir_sigs = cur_dirs
-                slot.db_sig = cur_db; slot.wal_sig = cur_wal
-                if now_ns2 > slot.last_stat_ns { slot.last_stat_ns = now_ns2 }
-                true
-            },
-        }
-    })
-    if !ok { c.invalidate_l2() }
+    let cur_db = kura_core.stat_file_sig(db_path)
+    let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
+    if !patch_l2_slot_delta(c, pd2, move sf2, cur_dir_paths, cur_dirs, .Some((cur_db, cur_wal)), std.perf.now_ns(), false) {
+        c.invalidate_l2()
+    }
 }
 
 priv fn l2_try_borrow_coalesced(c: KuraHttpCache, need_vecs: bool, now_ns: u64) -> Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)> {

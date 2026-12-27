@@ -40,7 +40,7 @@ pub fn stat_file_sig(path: str) -> DbStatSig needs { std.sys.Fs } {
     }
 }
 
-priv fn stat_md_sigs(root: str, rels: Vec<str>) -> Vec<FileSig> needs { std.sys.Fs } {
+priv fn stat_md_sigs(root: str, mut rels: Vec<str>) -> Vec<FileSig> needs { std.sys.Fs } {
     rels.sort()
     let out: Vec<FileSig> = Vec.with_capacity(rels.len())
     for rel in rels {
@@ -59,7 +59,7 @@ pub fn scan_domain_sigs(root: str) -> Vec<FileSig> needs { std.sys.Fs } {
         walk_files_rel(root, dom, mut all)
         for rel in all { if !path_leaf(rel).starts_with(".") && rel.ends_with(".md") { rels.push(rel.clone()) } }
     }
-    stat_md_sigs(root, rels)
+    stat_md_sigs(root, mut rels)
 }
 
 pub fn scan_memory_sigs(root: str) -> Vec<FileSig> needs { std.sys.Fs } {
@@ -69,7 +69,7 @@ pub fn scan_memory_sigs(root: str) -> Vec<FileSig> needs { std.sys.Fs } {
         walk_files_rel(root, "memories", mut all)
         for rel in all { if !path_leaf(rel).starts_with(".") && rel.ends_with(".md") { rels.push(rel.clone()) } }
     }
-    stat_md_sigs(root, rels)
+    stat_md_sigs(root, mut rels)
 }
 
 pub fn file_sigs_equal(a: Vec<FileSig>, b: Vec<FileSig>) -> bool {

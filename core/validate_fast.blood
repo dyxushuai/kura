@@ -73,8 +73,7 @@ pub fn try_populate_collision_maps_from_db(
     let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { return false }
     db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
     let run_res = try {
-        let vr = db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
-        let schema_ok = vr.len() > 0 && cell_str(vr.rows[0], 0) == index_schema_signature()
+        let schema_ok = db_schema_matches(mut db)
         let count_ok = if !schema_ok {
             false
         } else {
@@ -115,6 +114,22 @@ pub fn try_populate_collision_maps_from_db(
     match run_res { .Ok(ok) => ok, .Err(_) => false }
 }
 
+priv fn record_l2_id_collision(
+    base: L2MemIndex,
+    tombs: Set<u32>,
+    self_rel: str,
+    want_id: str,
+    mut id_to_rel: Map<str, str>,
+) {
+    if want_id.len() == 0 { return }
+    if base.doc_id_to_idx.lookup(ascii_lower(want_id)) is .Some(bi_u) {
+        let bi = bi_u.to_u64()
+        if !tombs.contains(bi_u) && base.paths[bi] != self_rel {
+            id_to_rel.insert(want_id.clone(), base.paths[bi].clone())
+        }
+    }
+}
+
 /// Populate collision maps from warm `L2MemIndex` + `L2DeltaOverlay` in O(1) RAM (no SQLite or disk walk).
 pub fn populate_collision_maps_from_l2(
     base: L2MemIndex,
@@ -130,23 +145,11 @@ pub fn populate_collision_maps_from_l2(
     let tombs: Set<u32> = Set.new()
     for bi in delta.tombstones { tombs.insert(bi) }
     let page_id = fm.get_str("id") ?? ""
-    if page_id.len() > 0 {
-        if base.doc_id_to_idx.lookup(ascii_lower(page_id)) is .Some(bi_u) {
-            let bi = bi_u.to_u64()
-            if !tombs.contains(bi_u) && base.paths[bi] != rel {
-                id_to_rel.insert(page_id.clone(), base.paths[bi].clone())
-            }
-        }
-    }
+    record_l2_id_collision(base, tombs, rel, page_id, mut id_to_rel)
     if fm.get_str("superseded_by") is .Some(sb) {
         let sbt = sb.trim()
-        if sbt.len() > 0 && sbt != page_id {
-            if base.doc_id_to_idx.lookup(ascii_lower(sbt)) is .Some(bi_u) {
-                let bi = bi_u.to_u64()
-                if !tombs.contains(bi_u) && base.paths[bi] != rel {
-                    id_to_rel.insert(sbt.clone(), base.paths[bi].clone())
-                }
-            }
+        if sbt != page_id {
+            record_l2_id_collision(base, tombs, rel, sbt, mut id_to_rel)
         }
     }
     if fm.get_list("aliases") is .Some(als) {
@@ -214,17 +217,30 @@ pub fn validate_single_page_candidate_with_l2(
     delta: L2DeltaOverlay,
 ) -> Vec<str> needs { std.sys.Fs } {
     let errs: Vec<str> = []
-    let warns: Vec<str> = []
+    let .Some((fm, is_index, max_days)) = parse_single_page_candidate_prelude(rel, content, as_of_date, mut errs) else {
+        return errs
+    }
+    let id_to_rel: Map<str, str> = Map.new()
+    let alias_owner: Map<str, str> = Map.new()
+    let active_wallets: Map<str, str> = Map.new()
+    populate_collision_maps_from_l2(base, delta, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets)
+    finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs)
+    errs
+}
+
+priv fn parse_single_page_candidate_prelude(rel: str, content: str, as_of_date: IsoDate, mut errs: Vec<str>) -> Option<(Frontmatter, bool, i64)> {
     for sk in scan_secrets_in_text(content) {
         errs.push("${rel}: potential secret detected (${sk})")
     }
     let max_days = as_of_date.to_epoch_days() + 1i64
     if rel == "log.md" {
         let _ = validate_log_text(content, max_days, mut errs)
-        return errs
+        return .None
     }
     let is_index = rel == "index.md"
-    if !is_index && !is_domain_name(first_path_segment(rel)) { return errs }
+    if !is_index && !is_domain_name(first_path_segment(rel)) {
+        return .None
+    }
     if !is_index {
         if count_lines(content) > 350 { errs.push("${rel}: exceeds atomic line limit (350)") }
         if content.len() > 16384 { errs.push("${rel}: exceeds atomic byte limit (16384)") }
@@ -232,13 +248,25 @@ pub fn validate_single_page_candidate_with_l2(
     let parsed = parse_frontmatter(content)
     let .Some(fm) = parsed.fm else {
         errs.push("${rel}: ${parsed.err}")
-        return errs
+        return .None
     }
-    let id_to_rel: Map<str, str> = Map.new()
-    let alias_owner: Map<str, str> = Map.new()
-    let active_wallets: Map<str, str> = Map.new()
-    populate_collision_maps_from_l2(base, delta, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets)
-    check_page_fm(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, 90i64, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
+    .Some((fm, is_index, max_days))
+}
+
+priv fn finalize_single_page_candidate(
+    root: str,
+    rel: str,
+    fm: Frontmatter,
+    is_index: bool,
+    as_of_days: i64,
+    max_days: i64,
+    mut id_to_rel: Map<str, str>,
+    mut alias_owner: Map<str, str>,
+    mut active_wallets: Map<str, str>,
+    mut errs: Vec<str>,
+) needs { std.sys.Fs } {
+    let warns: Vec<str> = []
+    check_page_fm(root, rel, fm, is_index, as_of_days, max_days, 90i64, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
     if !is_index {
         if fm.get_str("superseded_by") is .Some(sb) {
             let pid = fm.get_str("id") ?? ""
@@ -247,5 +275,43 @@ pub fn validate_single_page_candidate_with_l2(
             }
         }
     }
+}
+
+/// Validate a single candidate file before `wiki_write`, matching `validate_wiki` rules.
+pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_date: IsoDate) -> Vec<str> needs { std.sys.Fs } {
+    let errs: Vec<str> = []
+    let .Some((fm, is_index, max_days)) = parse_single_page_candidate_prelude(rel, content, as_of_date, mut errs) else {
+        return errs
+    }
+    let id_to_rel: Map<str, str> = Map.new()
+    let alias_owner: Map<str, str> = Map.new()
+    let active_wallets: Map<str, str> = Map.new()
+    if !try_populate_collision_maps_from_db(root, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets) {
+        for other_rel in list_domain_md_rel(root) {
+            if other_rel == rel { continue }
+            let otxt = try { std.sys.Fs.read_text(join_rel(root, other_rel))? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let .Some(ofm) = parse_frontmatter(otxt).fm else { continue }
+            let oid = ofm.get_str("id") ?? file_stem_md(other_rel)
+            if oid.len() > 0 && !id_to_rel.contains(oid) { id_to_rel.insert(oid.clone(), other_rel.clone()) }
+            if ofm.get_list("aliases") is .Some(oals) {
+                for oa in oals {
+                    let ak = ascii_lower(oa.trim())
+                    if ak.len() > 0 && !alias_owner.contains(ak) { alias_owner.insert(ak, oid.clone()) }
+                }
+            }
+            if (ofm.get_str("kind") ?? "") == "entity" && (ofm.get_str("status") ?? "") == "active" {
+                if ofm.get_list("wallets") is .Some(ows) {
+                    for ow in ows {
+                        let wk = ascii_lower(ow)
+                        if !active_wallets.contains(wk) { active_wallets.insert(wk, oid.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs)
     errs
 }

@@ -1,4 +1,4 @@
-/// Lightweight local JSONL telemetry emitter with locked 5MB rotation (zero external deps, network-free).
+/// Local JSONL telemetry emitter (locked 5MB rotation) and read-only rollup stats.
 namespace kura_core
 
 pub const TELEMETRY_REL: str = ".cache/kura-telemetry.jsonl"
@@ -7,102 +7,77 @@ pub const TELEMETRY_MAX_BYTES: u64 = 5_000_000
 
 @derive(std.Json)
 pub struct TelemetryEvent {
-    pub ts_ms: i64,
-    pub op: str,
-    pub transport: str,
-    pub scope: str = "",
-    pub status: str = "ok",
-    pub ok: bool = true,
-    pub error_code: str = "",
-    pub hits: u64 = 0,
-    pub top_ids: Vec<str> = [],
-    pub top_score: f64 = 0.0,
-    pub truncated: bool = false,
-    pub index_mode: str = "",
-    pub elapsed_ms: f64 = 0.0,
-    pub q_len: u64 = 0,
-    pub q_preview: str = "",
+    pub ts_ms: i64, pub op: str, pub transport: str, pub scope: str = "",
+    pub status: str = "ok", pub ok: bool = true, pub error_code: str = "",
+    pub hits: u64 = 0, pub top_ids: Vec<str> = [], pub top_score: f64 = 0.0,
+    pub truncated: bool = false, pub index_mode: str = "", pub elapsed_ms: f64 = 0.0,
+    pub q_len: u64 = 0, pub q_preview: str = "",
 }
 
-pub fn scrub_query_preview(raw_q: str) -> str {
-    let t = raw_q.trim()
-    if t.len() == 0 { return "" }
-    if scan_secrets_in_text(t).len() > 0 { return "[redacted]" }
-    let flat = t.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    let cleaned = flat.trim()
-    if cleaned.len() <= 64 { return cleaned.clone() }
-    let end = cleaned.floor_char_boundary(64)
-    cleaned[0..end].clone()
+@derive(std.Json)
+pub struct OpTelemetryStats { pub op: str, pub calls: u64, pub errors: u64, pub zero_hits: u64, pub p50_ms: f64, pub p95_ms: f64 }
+
+@derive(std.Json)
+pub struct HotItemStat { pub id: str, pub hits: u64, pub last_ts_ms: i64, pub promote_candidate: bool = false }
+
+@derive(std.Json)
+pub struct QueryCountStat { pub query: str, pub count: u64 }
+
+@derive(std.Json)
+pub struct TelemetryStats {
+    pub window_days: i64, pub total_events: u64, pub ops: Vec<OpTelemetryStats>,
+    pub search_calls: u64, pub zero_hit_calls: u64, pub zero_hit_rate: f64,
+    pub recall_truncated: u64, pub memory_fallbacks: u64,
+    pub write_similar: u64, pub write_conflicts: u64, pub write_invalid: u64,
+    pub top_zero_hit_queries: Vec<QueryCountStat>, pub hot_memories: Vec<HotItemStat>, pub cold_memories: Vec<str>,
 }
 
-pub fn scrub_scope_field(raw_scope: str) -> str {
-    let t = raw_scope.trim()
+pub struct MemSearchTelMeta { pub transport: str, pub query: str, pub scope: str = "", pub start_ns: u64 }
+
+priv fn scrub_field(raw: str, max_len: u64) -> str {
+    let t = raw.trim()
     if t.len() == 0 { return "" }
     if scan_secrets_in_text(t).len() > 0 { return "[redacted]" }
-    let flat = t.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    let cleaned = flat.trim()
-    if cleaned.len() <= 128 { return cleaned.clone() }
-    let end = cleaned.floor_char_boundary(128)
-    cleaned[0..end].clone()
+    let c = t.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+    if c.len() <= max_len { c.clone() } else { c[0..c.floor_char_boundary(max_len)].clone() }
 }
+
+pub fn scrub_query_preview(raw_q: str) -> str { scrub_field(raw_q, 64) }
+pub fn scrub_scope_field(raw_scope: str) -> str { scrub_field(raw_scope, 128) }
 
 priv fn elapsed_ms_since(start_ns: u64) -> f64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    if start_ns == 0u64 || now <= start_ns { return 0.0 }
-    round3((now - start_ns).to_f64() / 1_000_000.0)
+    if start_ns == 0u64 || now <= start_ns { 0.0 } else { round3((now - start_ns).to_f64() / 1_000_000.0) }
 }
 
-priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
-    std.sys.Clock.wall().ns / 1_000_000i64
+priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000i64 }
+
+priv fn classify_search_err(err_msg: str) -> str {
+    if err_msg.contains("not a repo key") || err_msg.contains("project key") || err_msg.contains("project path") { "invalid_project" }
+    else if err_msg.trim().len() > 0 { "search_error" } else { "" }
 }
 
-priv fn record_telemetry_with_limit(root: str, ev: TelemetryEvent, max_bytes: u64) needs { std.sys.Fs } {
-    if has_symlink_component(root, ".cache")
-        || has_symlink_component(root, TELEMETRY_REL)
-        || has_symlink_component(root, TELEMETRY_PREV_REL)
-    {
-        return
-    }
-    let lock_fd = match open_named_lock(root, "kura-telemetry.lock") {
-        .Ok(h) => h,
-        .Err(_) => return,
-    }
-    if has_symlink_component(root, ".cache")
-        || has_symlink_component(root, TELEMETRY_REL)
-        || has_symlink_component(root, TELEMETRY_PREV_REL)
-    {
-        let _ = close_lock_fd(move lock_fd)
-        return
-    }
-    let log_path = join_rel(root, TELEMETRY_REL)
-    let prev_path = join_rel(root, TELEMETRY_PREV_REL)
-    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(log_path)?) } catch { std.sys.IoError { .. } => .None }
-    if st_opt is .Some(st) {
-        if !(st.kind is .File) {
-            let _ = close_lock_fd(move lock_fd)
-            return
+pub fn record_telemetry_with_limit(root: str, ev: TelemetryEvent, max_bytes: u64) needs { std.sys.Fs } {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, TELEMETRY_REL) || has_symlink_component(root, TELEMETRY_PREV_REL) { return }
+    let .Ok(lock_fd) = open_named_lock(root, "kura-telemetry.lock") else { return }
+    if !has_symlink_component(root, ".cache") && !has_symlink_component(root, TELEMETRY_REL) && !has_symlink_component(root, TELEMETRY_PREV_REL) {
+        let lp = join_rel(root, TELEMETRY_REL); let pp = join_rel(root, TELEMETRY_PREV_REL)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(lp)?) } catch { std.sys.IoError { .. } => .None }
+        let file_ok = match st_opt {
+            .Some(st) => {
+                if !(st.kind is .File) { false } else {
+                    if st.len >= max_bytes { match (try std.sys.Fs.rename(lp, pp)) { .Ok(_) => {}, .Err(_) => {} } }
+                    true
+                }
+            },
+            .None => true,
         }
-        if st.len >= max_bytes {
-            match (try { std.sys.Fs.rename(log_path, prev_path)?; true }) {
-                .Ok(_) => (),
-                .Err(_) => (),
+        if file_ok {
+            if (try { std.sys.Fs.open(lp, std.sys.OpenHow.Append)? }) is .Ok(fd) {
+                match (try std.sys.Fs.write_all(fd, "${std.json.encode(ev)}\n")) { .Ok(_) => {}, .Err(_) => {} }
+                match (try std.sys.Fs.close(fd)) { .Ok(_) => {}, .Err(_) => {} }
             }
         }
-    }
-    let fd_res = try { std.sys.Fs.open(log_path, std.sys.OpenHow.Append)? }
-    match fd_res {
-        .Ok(fd) => {
-            let line = "${std.json.encode(ev)}\n"
-            match (try { std.sys.Fs.write_all(fd, line)?; true }) {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
-            match (try { std.sys.Fs.close(fd)?; true }) {
-                .Ok(_) => (),
-                .Err(_) => (),
-            }
-        },
-        .Err(_) => (),
     }
     let _ = close_lock_fd(move lock_fd)
 }
@@ -111,140 +86,151 @@ pub fn record_telemetry(root: str, ev: TelemetryEvent) needs { std.sys.Fs } {
     record_telemetry_with_limit(root, ev, TELEMETRY_MAX_BYTES)
 }
 
-priv fn top_search_ids(hits: Vec<SearchHit>) -> Vec<str> {
-    let lim = std.num.min(hits.len(), 5)
-    let out: Vec<str> = Vec.with_capacity(lim)
-    for i in 0..lim { out.push(hits[i].id.clone()) }
-    out
-}
-
-priv fn top_mem_ids(hits: Vec<MemorySearchHit>) -> Vec<str> {
-    let lim = std.num.min(hits.len(), 5)
-    let out: Vec<str> = Vec.with_capacity(lim)
-    for i in 0..lim { out.push(hits[i].id.clone()) }
-    out
-}
-
 pub fn record_wiki_search_telemetry(root: str, transport: str, query: str, resp: SearchResponse, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
-    let top_sc = if resp.results.len() > 0 { resp.results[0].score } else { 0.0 }
-    let is_ok = resp.index.mode != "error"
+    let ids: Vec<str> = []; for i in 0..std.num.min(resp.results.len(), 5) { ids.push(resp.results[i].id.clone()) }
+    let ok = resp.index.mode != "error"
     record_telemetry(root, TelemetryEvent {
-        ts_ms: now_epoch_ms(),
-        op: "wiki_search",
-        transport: transport.clone(),
-        status: if is_ok { "ok" } else { "error" },
-        ok: is_ok,
-        hits: resp.results.len(),
-        top_ids: top_search_ids(resp.results),
-        top_score: top_sc,
-        index_mode: resp.index.mode.clone(),
-        elapsed_ms: elapsed_ms_since(start_ns),
-        q_len: query.len(),
-        q_preview: scrub_query_preview(query),
+        ts_ms: now_epoch_ms(), op: "wiki_search", transport: transport.clone(), status: if ok { "ok" } else { "error" }, ok,
+        hits: resp.results.len(), top_ids: ids, top_score: if resp.results.len() > 0 { resp.results[0].score } else { 0.0 },
+        index_mode: resp.index.mode.clone(), elapsed_ms: elapsed_ms_since(start_ns), q_len: query.len(), q_preview: scrub_query_preview(query),
     })
 }
 
-pub struct MemSearchTelMeta {
-    pub transport: str,
-    pub query: str,
-    pub scope: str = "",
-    pub start_ns: u64,
-}
-
-priv fn classify_search_error_code(err_msg: str) -> str {
-    if err_msg.contains("not a repo key") || err_msg.contains("project key") || err_msg.contains("project path") {
-        return "invalid_project"
-    }
-    if err_msg.trim().len() > 0 { return "search_error" }
-    ""
-}
-
 pub fn record_memory_search_telemetry(root: str, meta: MemSearchTelMeta, resp: MemorySearchResponse) needs { std.sys.Fs, std.sys.Clock } {
-    let top_sc = if resp.results.len() > 0 { resp.results[0].score } else { 0.0 }
-    let is_ok = resp.index.mode != "error"
+    let ids: Vec<str> = []; for i in 0..std.num.min(resp.results.len(), 5) { ids.push(resp.results[i].id.clone()) }
+    let ok = resp.index.mode != "error"
     record_telemetry(root, TelemetryEvent {
-        ts_ms: now_epoch_ms(),
-        op: "memory_search",
-        transport: meta.transport.clone(),
-        scope: scrub_scope_field(meta.scope),
-        status: if is_ok { "ok" } else { "error" },
-        ok: is_ok,
-        error_code: if is_ok { "" } else { classify_search_error_code(resp.index.err) },
-        hits: resp.results.len(),
-        top_ids: top_mem_ids(resp.results),
-        top_score: top_sc,
-        index_mode: resp.index.mode.clone(),
-        elapsed_ms: elapsed_ms_since(meta.start_ns),
-        q_len: meta.query.len(),
-        q_preview: scrub_query_preview(meta.query),
+        ts_ms: now_epoch_ms(), op: "memory_search", transport: meta.transport.clone(), scope: scrub_scope_field(meta.scope),
+        status: if ok { "ok" } else { "error" }, ok, error_code: if ok { "" } else { classify_search_err(resp.index.err) },
+        hits: resp.results.len(), top_ids: ids, top_score: if resp.results.len() > 0 { resp.results[0].score } else { 0.0 },
+        index_mode: resp.index.mode.clone(), elapsed_ms: elapsed_ms_since(meta.start_ns), q_len: meta.query.len(), q_preview: scrub_query_preview(meta.query),
     })
 }
 
 pub fn record_recall_telemetry(root: str, meta: MemSearchTelMeta, resp: RecallResponse) needs { std.sys.Fs, std.sys.Clock } {
-    let ids = top_mem_ids(resp.memories)
-    for wid in top_search_ids(resp.wiki_hits) {
-        if ids.len() >= 8 { break }
-        ids.push(wid.clone())
-    }
-    let total_hits = resp.memories.len() + resp.wiki_hits.len()
+    let ids: Vec<str> = []
+    for i in 0..std.num.min(resp.memories.len(), 5) { ids.push(resp.memories[i].id.clone()) }
+    for i in 0..std.num.min(resp.wiki_hits.len(), 5) { if ids.len() >= 8 { break }; ids.push(resp.wiki_hits[i].id.clone()) }
     let top_sc = if resp.memories.len() > 0 { resp.memories[0].score } else if resp.wiki_hits.len() > 0 { resp.wiki_hits[0].score } else { 0.0 }
     record_telemetry(root, TelemetryEvent {
-        ts_ms: now_epoch_ms(),
-        op: "kura_recall",
-        transport: meta.transport.clone(),
-        scope: scrub_scope_field(meta.scope),
-        status: if resp.ok { "ok" } else { "error" },
-        ok: resp.ok,
-        error_code: if resp.ok { "" } else { classify_search_error_code(resp.err) },
-        hits: total_hits,
-        top_ids: ids,
-        top_score: top_sc,
-        truncated: resp.truncated,
-        elapsed_ms: elapsed_ms_since(meta.start_ns),
-        q_len: meta.query.len(),
-        q_preview: scrub_query_preview(meta.query),
+        ts_ms: now_epoch_ms(), op: "kura_recall", transport: meta.transport.clone(), scope: scrub_scope_field(meta.scope),
+        status: if resp.ok { "ok" } else { "error" }, ok: resp.ok, error_code: if resp.ok { "" } else { classify_search_err(resp.err) },
+        hits: resp.memories.len() + resp.wiki_hits.len(), top_ids: ids, top_score: top_sc, truncated: resp.truncated,
+        elapsed_ms: elapsed_ms_since(meta.start_ns), q_len: meta.query.len(), q_preview: scrub_query_preview(meta.query),
     })
 }
 
 pub fn record_write_telemetry(root: str, transport: str, out: WriteOutcome, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
-    let (status, is_ok) = match out {
-        .Ok { .. } => ("ok", true),
-        .Conflict { .. } => ("conflict", false),
-        .Invalid { .. } => ("invalid", false),
-        .NotFound { .. } => ("not_found", false),
-        .IoError { .. } => ("io_error", false),
-    }
-    record_telemetry(root, TelemetryEvent {
-        ts_ms: now_epoch_ms(), op: "wiki_write", transport: transport.clone(),
-        status, ok: is_ok, elapsed_ms: elapsed_ms_since(start_ns),
-    })
+    let (status, ok) = match out { .Ok { .. } => ("ok", true), .Conflict { .. } => ("conflict", false), .Invalid { .. } => ("invalid", false), .NotFound { .. } => ("not_found", false), .IoError { .. } => ("io_error", false) }
+    record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "wiki_write", transport: transport.clone(), status, ok, elapsed_ms: elapsed_ms_since(start_ns) })
 }
 
 pub fn record_mem_save_telemetry(root: str, transport: str, scope: str, out: SaveMemoryOutcome, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
     let ids: Vec<str> = []
-    let (status, is_ok) = match out {
-        .Saved { id, .. } => { ids.push(id.clone()); ("ok", true) },
-        .SimilarExists { .. } => ("similar_exists", false),
-        .Conflict { .. } => ("conflict", false),
-        .Invalid { .. } => ("invalid", false),
-        .IoError { .. } => ("io_error", false),
-    }
-    record_telemetry(root, TelemetryEvent {
-        ts_ms: now_epoch_ms(), op: "memory_save", transport: transport.clone(),
-        scope: scrub_scope_field(scope), status, ok: is_ok, top_ids: ids, elapsed_ms: elapsed_ms_since(start_ns),
-    })
+    let (status, ok) = match out { .Saved { id, .. } => { ids.push(id.clone()); ("ok", true) }, .SimilarExists { .. } => ("similar_exists", false), .Conflict { .. } => ("conflict", false), .Invalid { .. } => ("invalid", false), .IoError { .. } => ("io_error", false) }
+    record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "memory_save", transport: transport.clone(), scope: scrub_scope_field(scope), status, ok, top_ids: ids, elapsed_ms: elapsed_ms_since(start_ns) })
 }
 
 pub fn record_mem_forget_telemetry(root: str, transport: str, ok: bool, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
-    record_telemetry(root, TelemetryEvent {
-        ts_ms: now_epoch_ms(), op: "memory_forget", transport: transport.clone(),
-        status: if ok { "ok" } else { "error" }, ok, elapsed_ms: elapsed_ms_since(start_ns),
-    })
+    record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "memory_forget", transport: transport.clone(), status: if ok { "ok" } else { "error" }, ok, elapsed_ms: elapsed_ms_since(start_ns) })
 }
 
 pub fn record_mem_promote_telemetry(root: str, transport: str, ok: bool, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
-    record_telemetry(root, TelemetryEvent {
-        ts_ms: now_epoch_ms(), op: "memory_promote", transport: transport.clone(),
-        status: if ok { "ok" } else { "error" }, ok, elapsed_ms: elapsed_ms_since(start_ns),
-    })
+    record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "memory_promote", transport: transport.clone(), status: if ok { "ok" } else { "error" }, ok, elapsed_ms: elapsed_ms_since(start_ns) })
+}
+
+priv fn pct_sorted(sorted: Vec<f64>, p: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    round3(sorted[std.num.min((p * (sorted.len() - 1).to_f64()).round().to_u64(), sorted.len() - 1)])
+}
+
+pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> TelemetryStats needs { std.sys.Fs } {
+    let cutoff = if days > 0i64 { now_ms - days * 86_400_000i64 } else { 0i64 }
+    let total: u64 = 0; let s_calls: u64 = 0; let ok_s: u64 = 0; let z_calls: u64 = 0
+    let trunc: u64 = 0; let fallbacks: u64 = 0; let w_sim: u64 = 0; let w_conf: u64 = 0; let w_inv: u64 = 0
+    let op_c: Map<str, u64> = Map.new(); let op_e: Map<str, u64> = Map.new(); let op_z: Map<str, u64> = Map.new()
+    let op_t: Map<str, Vec<f64>> = Map.new(); let z_q: Map<str, u64> = Map.new()
+    let m_hits: Map<str, u64> = Map.new(); let m_last: Map<str, i64> = Map.new()
+    for rel in [TELEMETRY_PREV_REL, TELEMETRY_REL] {
+        if has_symlink_component(root, rel) { continue }
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(join_rel(root, rel))?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        let .Some(txt) = txt_opt else { continue }
+        for raw_ln in txt.lines() {
+            let ln = raw_ln.trim(); if ln.len() == 0 { continue }
+            let .Ok(ev) = (try { std.json.decode<TelemetryEvent>(ln)? }) else { continue }
+            if days > 0i64 && ev.ts_ms < cutoff { continue }
+            total += 1
+            op_c.insert(ev.op.clone(), (op_c.lookup(ev.op) ?? 0) + 1)
+            if !ev.ok { op_e.insert(ev.op.clone(), (op_e.lookup(ev.op) ?? 0) + 1) }
+            let ts = op_t.lookup(ev.op) ?? []; ts.push(ev.elapsed_ms); op_t.insert(ev.op.clone(), ts)
+            if ev.index_mode == "memory" { fallbacks += 1 }
+            if ev.truncated { trunc += 1 }
+            if ev.op == "wiki_write" || ev.op == "memory_save" {
+                if ev.status == "similar_exists" { w_sim += 1 } else if ev.status == "conflict" { w_conf += 1 } else if ev.status == "invalid" { w_inv += 1 }
+            }
+            if ev.op == "wiki_search" || ev.op == "memory_search" || ev.op == "kura_recall" {
+                s_calls += 1
+                if ev.ok {
+                    ok_s += 1
+                    if ev.hits == 0 {
+                        z_calls += 1; op_z.insert(ev.op.clone(), (op_z.lookup(ev.op) ?? 0) + 1)
+                        if ev.q_preview.len() > 0 { z_q.insert(ev.q_preview.clone(), (z_q.lookup(ev.q_preview) ?? 0) + 1) }
+                    }
+                }
+                for id in ev.top_ids {
+                    if id.starts_with("m_") {
+                        m_hits.insert(id.clone(), (m_hits.lookup(id) ?? 0) + 1)
+                        if ev.ts_ms > (m_last.lookup(id) ?? 0i64) { m_last.insert(id.clone(), ev.ts_ms) }
+                    }
+                }
+            }
+        }
+    }
+    let op_names: Vec<str> = []; for k in op_c.keys_view() { op_names.push(k.clone()) }; op_names.sort()
+    let ops: Vec<OpTelemetryStats> = []
+    for n in op_names {
+        let ts = op_t.lookup(n) ?? []; ts.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+        ops.push(OpTelemetryStats { op: n.clone(), calls: op_c.lookup(n) ?? 0, errors: op_e.lookup(n) ?? 0, zero_hits: op_z.lookup(n) ?? 0, p50_ms: pct_sorted(ts, 0.50), p95_ms: pct_sorted(ts, 0.95) })
+    }
+    let zl: Vec<QueryCountStat> = []; for q in z_q.keys_view() { zl.push(QueryCountStat { query: q.clone(), count: z_q.lookup(q) ?? 0 }) }
+    zl.sort_by { a, b => if a.count > b.count { Ordering.Less } else if a.count < b.count { Ordering.Greater } else { a.query.cmp(b.query) } }
+    let active_p: Map<str, bool> = Map.new()
+    for m in load_all_memories(root) { if m.state == "active" { active_p.insert(m.id.clone(), m.kind != "wiki_pointer" && m.text.len() > PROMOTE_WARN_BYTES) } }
+    let hl: Vec<HotItemStat> = []; for mid in m_hits.keys_view() { hl.push(HotItemStat { id: mid.clone(), hits: m_hits.lookup(mid) ?? 0, last_ts_ms: m_last.lookup(mid) ?? 0i64, promote_candidate: active_p.lookup(mid) ?? false }) }
+    hl.sort_by { a, b => if a.hits > b.hits { Ordering.Less } else if a.hits < b.hits { Ordering.Greater } else { a.id.cmp(b.id) } }
+    let cold: Vec<str> = []
+    if total > 0 { for mid in active_p.keys_view() { if (m_hits.lookup(mid) ?? 0) == 0 { cold.push(mid.clone()) } }; cold.sort() }
+    TelemetryStats {
+        window_days: days, total_events: total, ops, search_calls: s_calls, zero_hit_calls: z_calls,
+        zero_hit_rate: if ok_s > 0 { round3(z_calls.to_f64() / ok_s.to_f64()) } else { 0.0 },
+        recall_truncated: trunc, memory_fallbacks: fallbacks, write_similar: w_sim, write_conflicts: w_conf, write_invalid: w_inv,
+        top_zero_hit_queries: if zl.len() > 10 { zl.slice(0, 10) } else { zl },
+        hot_memories: if hl.len() > 10 { hl.slice(0, 10) } else { hl }, cold_memories: cold,
+    }
+}
+
+pub fn compute_telemetry_stats(root: str, days: i64) -> TelemetryStats needs { std.sys.Fs, std.sys.Clock } {
+    compute_telemetry_stats_at(root, days, now_epoch_ms())
+}
+
+pub fn render_telemetry_markdown(st: TelemetryStats) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# kura telemetry (${st.window_days}d)\n\n- Events: ${st.total_events} | Search calls: ${st.search_calls} | Zero-hit: ${st.zero_hit_calls} (${st.zero_hit_rate})\n- Recall truncated: ${st.recall_truncated} | `:memory:` fallbacks: ${st.memory_fallbacks}\n- Write friction: similar=${st.write_similar}, conflict=${st.write_conflicts}, invalid=${st.write_invalid}\n")
+    if st.ops.len() > 0 {
+        out.push_str("\n## Latency by operation\n\n")
+        for o in st.ops { out.push_str("- `${o.op}`: calls=${o.calls}, errors=${o.errors}, zero_hits=${o.zero_hits}, p50=${o.p50_ms}ms, p95=${o.p95_ms}ms\n") }
+    }
+    if st.top_zero_hit_queries.len() > 0 {
+        out.push_str("\n## Top zero-hit queries\n\n")
+        for q in st.top_zero_hit_queries { out.push_str("- `${q.query}` (${q.count})\n") }
+    }
+    if st.hot_memories.len() > 0 {
+        out.push_str("\n## Hot memories\n\n")
+        for h in st.hot_memories { out.push_str("- `${h.id}`: ${h.hits} hits${if h.promote_candidate { " [promote candidate]" } else { "" }}\n") }
+    }
+    if st.cold_memories.len() > 0 {
+        out.push_str("\n## Cold active memories (${st.cold_memories.len()})\n\n")
+        for cid in st.cold_memories { out.push_str("- `${cid}`\n") }
+    }
+    out.to_str() ?? ""
 }

@@ -241,3 +241,100 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
         .Err(e) => MemorySearchResponse { query: query.clone(), index: err_sync_stats("${std.text.show(e)}"), results: [] },
     }
 }
+
+pub fn mem_kind_boost(kind: str) -> f64 {
+    match kind {
+        "rule" => 1.15,
+        "preference" => 1.10,
+        "wiki_pointer" => 1.05,
+        "procedure" => 1.05,
+        _ => 1.0,
+    }
+}
+
+pub fn mem_scope_allowed(scope: str, opts: MemorySearchOptions, norm_proj: str) -> bool {
+    if opts.all_scopes || scope == "global" { return true }
+    if norm_proj.len() > 0 && scope == "project:${norm_proj}" { return true }
+    if opts.agent.trim().len() > 0 && scope == "agent:${opts.agent.trim()}" { return true }
+    false
+}
+
+pub fn mem_state_allowed(state: str, opts: MemorySearchOptions) -> bool {
+    if state == "active" { return true }
+    if state == "candidate" { return opts.include_candidates }
+    if state == "archived" || state == "superseded" { return opts.include_archived }
+    false
+}
+
+/// O(N) Pigeonhole inverted-index near-duplicate memory detector.
+pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, str)> {
+    let tok_sets: Vec<Set<str>> = Vec.with_capacity(mems.len())
+    let buckets: Map<str, Vec<u64>> = Map.new()
+    for i in 0..mems.len() {
+        let m = mems[i]
+        if m.state != "active" && m.state != "candidate" {
+            tok_sets.push(Set.new()); continue
+        }
+        let ts = mem_token_set(m.text)
+        let tlen = ts.len()
+        tok_sets.push(move ts)
+        if tlen < 3 { continue }
+        let bkey = "${m.scope}\n${m.kind}"
+        let list = buckets.get(bkey) ?? []
+        list.push(i)
+        buckets.insert(bkey, move list)
+    }
+
+    let out: Vec<(str, str, str)> = []
+    for bkey in buckets.keys_view() {
+        let idxs = buckets.get(bkey) ?? []
+        if idxs.len() < 2 { continue }
+        idxs.sort_by { a, b =>
+            let la = tok_sets[a].len(); let lb = tok_sets[b].len()
+            if la != lb { la.cmp(lb) } else { a.cmp(b) }
+        }
+        let inv: Map<str, Vec<u64>> = Map.new()
+        for pos in 0..idxs.len() {
+            for tok in tok_sets[idxs[pos]].items_view() {
+                let plist = inv.get(tok) ?? []
+                plist.push(pos)
+                inv.insert(tok.clone(), move plist)
+            }
+        }
+        for pos in 0..idxs.len() {
+            let mi = idxs[pos]; let sa = tok_sets[mi]; let m_len = sa.len()
+            let probe_cnt = m_len - ((m_len * 2 + 2) / 3) + 1
+            let ranked_toks: Vec<(u64, str)> = []
+            for tok in sa.items_view() {
+                let plen = match inv.get_view(tok) { .Some(pl) => pl.len(), .None => 0 }
+                ranked_toks.push((plen, tok.clone()))
+            }
+            ranked_toks.sort_by { a, b => a.0.cmp(b.0) }
+            let cands: Set<u64> = Set.new()
+            let lim = std.num.min(probe_cnt, ranked_toks.len())
+            for pi in 0..lim {
+                if inv.get_view(ranked_toks[pi].1) is .Some(plist) {
+                    for pos2 in plist.view_of() { if pos2 > pos { cands.insert(pos2) } }
+                }
+            }
+            let cand_list: Vec<u64> = []
+            for pos2 in cands.items_view() { cand_list.push(pos2) }
+            cand_list.sort()
+            for pos2 in cand_list {
+                let mj = idxs[pos2]; let sb = tok_sets[mj]
+                let inter: u64 = 0
+                for tok in sa.items_view() { if sb.contains(tok) { inter += 1 } }
+                let union = m_len + sb.len() - inter
+                let min_len = std.num.min(m_len, sb.len())
+                let jacc = if union > 0 { inter.to_f64() / union.to_f64() } else { 0.0 }
+                let cont = if min_len > 0 { inter.to_f64() / min_len.to_f64() } else { 0.0 }
+                if min_len >= 3 && (jacc >= 0.50 || cont >= 0.75) {
+                    let a_rec = mems[mi]; let b_rec = mems[mj]
+                    if mi < mj { out.push((a_rec.rel_path.clone(), b_rec.id.clone(), "${a_rec.scope}/${a_rec.kind}")) }
+                    else { out.push((b_rec.rel_path.clone(), a_rec.id.clone(), "${b_rec.scope}/${b_rec.kind}")) }
+                }
+            }
+        }
+    }
+    out
+}

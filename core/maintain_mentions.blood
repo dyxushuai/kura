@@ -1,11 +1,9 @@
-/// Inverted-index O(N) unlinked-mention scanner preserving exact `term_mentioned` semantics.
+/// Inverted-index O(N) unlinked-mention scanner and bounded semantic-lint bundle builder.
 namespace kura_core
 
 priv fn is_ascii_only_str(s: str) -> bool {
     let b: [u8] = s
-    for ch in b {
-        if ch >= 128u8 { return false }
-    }
+    for ch in b { if ch >= 128u8 { return false } }
     true
 }
 
@@ -13,39 +11,31 @@ pub fn term_mentioned(verified_low: str, term: str) -> bool {
     let t = term.trim()
     if t.len() == 0 { return false }
     let tl = ascii_lower(t)
-    if is_ascii_only_str(t) {
-        return tl.len() >= 4 && contains_word_ci(verified_low, tl)
-    }
-    tl.len() >= 6 && verified_low.contains(tl)
+    if is_ascii_only_str(t) { tl.len() >= 4 && contains_word_ci(verified_low, tl) }
+    else { tl.len() >= 6 && verified_low.contains(tl) }
 }
 
 priv fn longest_word_token(s: str) -> str {
-    let b: [u8] = s
-    let best = ""
-    let i: u64 = 0
+    let b: [u8] = s; let best = ""; let i: u64 = 0
     while i < b.len {
-        let c = b[i]
-        if is_ascii_lower_alnum(c) || c == 95u8 {
-            let start = i
-            i += 1
+        if is_ascii_lower_alnum(b[i]) || b[i] == 95u8 {
+            let start = i; i += 1
             while i < b.len && (is_ascii_lower_alnum(b[i]) || b[i] == 95u8) { i += 1 }
             if i - start > best.len() { best = s[start..i].clone() }
-        } else {
-            i += 1
-        }
+        } else { i += 1 }
     }
     best
 }
 
+priv fn is_utf8_3b(b: [u8], i: u64) -> bool {
+    i + 2 < b.len && b[i] >= 0xe0u8 && b[i] <= 0xefu8 && (b[i + 1] & 0xc0u8) == 0x80u8 && (b[i + 2] & 0xc0u8) == 0x80u8
+}
+
 priv fn first_utf8_3byte_key(s: str) -> str {
-    let b: [u8] = s
-    let i: u64 = 0
+    let b: [u8] = s; let i: u64 = 0
     while i + 2 < b.len {
-        if b[i] >= 0xe0u8 && b[i] <= 0xefu8 && (b[i + 1] & 0xc0u8) == 0x80u8 && (b[i + 2] & 0xc0u8) == 0x80u8 {
-            if i + 5 < b.len && b[i + 3] >= 0xe0u8 && b[i + 3] <= 0xefu8 && (b[i + 4] & 0xc0u8) == 0x80u8 && (b[i + 5] & 0xc0u8) == 0x80u8 {
-                return s[i..(i + 6)].clone()
-            }
-            return s[i..(i + 3)].clone()
+        if is_utf8_3b(b, i) {
+            return if is_utf8_3b(b, i + 3) { s[i..(i + 6)].clone() } else { s[i..(i + 3)].clone() }
         }
         i += 1
     }
@@ -53,132 +43,139 @@ priv fn first_utf8_3byte_key(s: str) -> str {
 }
 
 priv fn collect_text_keys(ver_low: str) -> Set<str> {
-    let keys: Set<str> = Set.new()
-    let b: [u8] = ver_low
-    let i: u64 = 0
+    let keys: Set<str> = Set.new(); let b: [u8] = ver_low; let i: u64 = 0
     while i < b.len {
-        let c = b[i]
-        if is_ascii_lower_alnum(c) || c == 95u8 {
-            let start = i
-            i += 1
+        if is_ascii_lower_alnum(b[i]) || b[i] == 95u8 {
+            let start = i; i += 1
             while i < b.len && (is_ascii_lower_alnum(b[i]) || b[i] == 95u8) { i += 1 }
             keys.insert(ver_low[start..i].clone())
-        } else if c >= 0xe0u8 && c <= 0xefu8 && i + 2 < b.len && (b[i + 1] & 0xc0u8) == 0x80u8 && (b[i + 2] & 0xc0u8) == 0x80u8 {
+        } else if is_utf8_3b(b, i) {
             keys.insert(ver_low[i..(i + 3)].clone())
-            if i + 5 < b.len && b[i + 3] >= 0xe0u8 && b[i + 3] <= 0xefu8 && (b[i + 4] & 0xc0u8) == 0x80u8 && (b[i + 5] & 0xc0u8) == 0x80u8 {
-                keys.insert(ver_low[i..(i + 6)].clone())
-            }
+            if is_utf8_3b(b, i + 3) { keys.insert(ver_low[i..(i + 6)].clone()) }
             i += 3
-        } else {
-            i += 1
-        }
+        } else { i += 1 }
     }
     keys
 }
 
+priv fn push_index_entry(mut term_index: Map<str, Vec<(u64, str)>>, key: str, move entry: (u64, str)) {
+    let list = term_index.get(key) ?? []
+    list.push(move entry)
+    term_index.insert(key.clone(), move list)
+}
+
+priv fn record_mention_hit(dom_pages: Vec<str>, src: str, out_s: Set<str>, ver_low: str, entry: (u64, str), mut hit_tgts: Set<u64>, mut per_tgt: Map<u64, Vec<str>>) {
+    let ti = entry.0; let tgt = dom_pages[ti]
+    if tgt == src || out_s.contains(tgt) || !term_mentioned(ver_low, entry.1) { return }
+    hit_tgts.insert(ti)
+    let prev = per_tgt.get(ti) ?? []
+    if !prev.contains(entry.1) { prev.push(entry.1.clone()) }
+    per_tgt.insert(ti, move prev)
+}
+
 pub fn scan_unlinked_mentions_fast(
-    dom_pages: Vec<str>,
-    status_by_rel: Map<str, str>,
-    aliases_by_rel: Map<str, Vec<str>>,
-    outbound_by_rel: Map<str, Set<str>>,
-    ver_text_by_rel: Map<str, str>,
-    mut actions: Vec<ActionItem>,
+    dom_pages: Vec<str>, status_by_rel: Map<str, str>, aliases_by_rel: Map<str, Vec<str>>,
+    outbound_by_rel: Map<str, Set<str>>, ver_text_by_rel: Map<str, str>, mut actions: Vec<ActionItem>,
 ) {
-    let term_index: Map<str, Vec<(u64, str)>> = Map.new()
-    let fallback: Vec<(u64, str)> = []
+    let term_index: Map<str, Vec<(u64, str)>> = Map.new(); let fallback: Vec<(u64, str)> = []
     for ti in 0..dom_pages.len() {
         let tgt = dom_pages[ti]
         if (status_by_rel.get(tgt) ?? "") == "superseded" { continue }
-        if aliases_by_rel.get_view(tgt) is .Some(terms) {
-            for term in terms.view_of() {
-                let t = term.trim()
-                if t.len() == 0 { continue }
-                let tl = ascii_lower(t)
-                if is_ascii_only_str(t) {
-                    if tl.len() < 4 { continue }
-                    let kw = longest_word_token(tl)
-                    if kw.len() > 0 {
-                        let list = term_index.get(kw) ?? []
-                        list.push((ti, term.clone()))
-                        term_index.insert(kw, move list)
-                    } else {
-                        fallback.push((ti, term.clone()))
-                    }
-                } else {
-                    if tl.len() < 6 { continue }
-                    let ckey = first_utf8_3byte_key(tl)
-                    if ckey.len() > 0 {
-                        let list = term_index.get(ckey) ?? []
-                        list.push((ti, term.clone()))
-                        term_index.insert(ckey, move list)
-                    } else {
-                        let kw = longest_word_token(tl)
-                        if kw.len() > 0 {
-                            let list = term_index.get(kw) ?? []
-                            list.push((ti, term.clone()))
-                            term_index.insert(kw, move list)
-                        } else {
-                            fallback.push((ti, term.clone()))
-                        }
-                    }
-                }
-            }
+        let .Some(terms) = aliases_by_rel.get_view(tgt) else { continue }
+        for term in terms.view_of() {
+            let t = term.trim(); if t.len() == 0 { continue }
+            let tl = ascii_lower(t); let ascii = is_ascii_only_str(t)
+            if (ascii && tl.len() < 4) || (!ascii && tl.len() < 6) { continue }
+            let key = if ascii { longest_word_token(tl) } else { let ck = first_utf8_3byte_key(tl); if ck.len() > 0 { ck } else { longest_word_token(tl) } }
+            if key.len() > 0 { push_index_entry(mut term_index, key, (ti, term.clone())) }
+            else { fallback.push((ti, term.clone())) }
         }
     }
-
     for src in dom_pages {
-        let st = status_by_rel.get(src) ?? ""
-        if st == "superseded" { continue }
+        if (status_by_rel.get(src) ?? "") == "superseded" { continue }
         let out_s = outbound_by_rel.get(src) ?? Set.new()
         let ver_low = ver_text_by_rel.get(src) ?? ""
         if ver_low.len() == 0 { continue }
-
-        let keys = collect_text_keys(ver_low)
-        let per_tgt: Map<u64, Vec<str>> = Map.new()
-        let hit_tgts: Set<u64> = Set.new()
-        for k in keys.items_view() {
+        let per_tgt: Map<u64, Vec<str>> = Map.new(); let hit_tgts: Set<u64> = Set.new()
+        for k in collect_text_keys(ver_low).items_view() {
             if term_index.get_view(k) is .Some(entries) {
-                for entry in entries.view_of() {
-                    let ti = entry.0
-                    let tgt = dom_pages[ti]
-                    if tgt == src || out_s.contains(tgt) { continue }
-                    let term = entry.1
-                    if term_mentioned(ver_low, term) {
-                        hit_tgts.insert(ti)
-                        let prev = per_tgt.get(ti) ?? []
-                        if !prev.contains(term) { prev.push(term.clone()) }
-                        per_tgt.insert(ti, move prev)
-                    }
-                }
+                for entry in entries.view_of() { record_mention_hit(dom_pages, src, out_s, ver_low, entry, mut hit_tgts, mut per_tgt) }
             }
         }
-        for entry in fallback {
-            let ti = entry.0
-            let tgt = dom_pages[ti]
-            if tgt == src || out_s.contains(tgt) { continue }
-            let term = entry.1
-            if term_mentioned(ver_low, term) {
-                hit_tgts.insert(ti)
-                let prev = per_tgt.get(ti) ?? []
-                if !prev.contains(term) { prev.push(term.clone()) }
-                per_tgt.insert(ti, move prev)
-            }
-        }
+        for entry in fallback { record_mention_hit(dom_pages, src, out_s, ver_low, entry, mut hit_tgts, mut per_tgt) }
         if hit_tgts.len() == 0 { continue }
         let sorted_ti: Vec<u64> = []
         for ti in hit_tgts.items_view() { sorted_ti.push(ti) }
         sorted_ti.sort()
         for ti in sorted_ti {
-            let tgt = dom_pages[ti]
-            let matched = per_tgt.get(ti) ?? []
+            let tgt = dom_pages[ti]; let matched = per_tgt.get(ti) ?? []
             if matched.len() > 0 {
-                actions.push(ActionItem {
-                    severity: "low",
-                    category: "unlinked_mention",
-                    path: src.clone(),
-                    message: "mentions '${file_stem_md(tgt)}' (${std.text.join(matched, ", ")}) without linking ${tgt}",
-                })
+                actions.push(ActionItem { severity: "low", category: "unlinked_mention", path: src.clone(), message: "mentions '${file_stem_md(tgt)}' (${std.text.join(matched, ", ")}) without linking ${tgt}" })
             }
         }
     }
+}
+
+priv fn bundle_truncate_utf8(s: str, max_b: u64) -> str {
+    if s.len() <= max_b { return s.clone() }
+    if max_b == 0 { return "" }
+    let b: [u8] = s; let cut = max_b
+    while cut > 0 && (b[cut] & 0xc0u8) == 0x80u8 { cut -= 1 }
+    s[0..cut].clone()
+}
+
+priv fn try_append_bundle_chunk(mut chunks: Vec<str>, cur_bytes: u64, max_bytes: u64, header: str, content: str, cap_bytes: u64) -> u64 {
+    let body = content.trim()
+    if body.len() == 0 { return cur_bytes }
+    if cap_bytes > 0 && body.len() > cap_bytes { body = "${bundle_truncate_utf8(body, cap_bytes)}\n...[truncated]" }
+    let block = "## ${header}\n\n${body}"
+    if cur_bytes + 7 + block.len() + 1 > max_bytes { return cur_bytes }
+    chunks.push(block.clone()); cur_bytes + 7 + block.len()
+}
+
+priv fn extract_last_log_entries(text: str, limit: u64) -> str {
+    let sections: Vec<str> = []; let cur = std.bytes.Bytes.new()
+    for line in text.lines() {
+        if line.starts_with("## [") && cur.len() > 0 {
+            let s = (cur.to_str() ?? "").trim()
+            if s.len() > 0 { sections.push(s) }
+            cur = std.bytes.Bytes.new()
+        }
+        cur.push_str(line); cur.push_byte(10u8)
+    }
+    if cur.len() > 0 { let s = (cur.to_str() ?? "").trim(); if s.len() > 0 { sections.push(s) } }
+    let start = if sections.len() > limit { sections.len() - limit } else { 0 }
+    let out = std.bytes.Bytes.new()
+    for i in start..sections.len() { if i > start { out.push_byte(10u8) }; out.push_str(sections[i]) }
+    out.to_str() ?? ""
+}
+
+priv fn read_bundle_text(root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) || !is_regular_file_nofollow(root, rel) { return .None }
+    let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => return .None }
+    match (try std.text.from_utf8_slice(raw.view_of())) { .Ok(txt) => .Some(txt), .Err(_) => .None }
+}
+
+pub fn build_semantic_lint_bundle(root: str, rep: MaintainReport, max_bytes: u64) -> str needs { std.sys.Fs } {
+    if max_bytes == 0 { return "" }
+    if max_bytes == 1 { return "\n" }
+    let summary = render_maintain_markdown(rep).trim()
+    let chunks: Vec<str> = [summary.clone()]; let cur_bytes: u64 = summary.len()
+    if read_bundle_text(root, "index.md") is .Some(t) { cur_bytes = try_append_bundle_chunk(mut chunks, cur_bytes, max_bytes, "FILE: index.md", t, 0) }
+    if read_bundle_text(root, "log.md") is .Some(t) { cur_bytes = try_append_bundle_chunk(mut chunks, cur_bytes, max_bytes, "LOG: last 5 entries", extract_last_log_entries(t, 5), 0) }
+    let inbox_files: Vec<str> = []; walk_files_rel(root, "inbox", mut inbox_files); inbox_files.sort()
+    for rel in inbox_files {
+        if path_leaf(rel).starts_with(".") { continue }
+        if read_bundle_text(root, rel) is .Some(t) { cur_bytes = try_append_bundle_chunk(mut chunks, cur_bytes, max_bytes, "INBOX: ${rel}", t, 4096) }
+    }
+    let flagged: Set<str> = Set.new()
+    for a in rep.action_items { if a.path.ends_with(".md") { flagged.insert(a.path.clone()) } }
+    let dom_pages = list_domain_md_rel(root)
+    for rel in dom_pages { if flagged.contains(rel) { if read_bundle_text(root, rel) is .Some(t) { cur_bytes = try_append_bundle_chunk(mut chunks, cur_bytes, max_bytes, "PAGE: ${rel}", t, 0) } } }
+    for rel in dom_pages { if !flagged.contains(rel) { if read_bundle_text(root, rel) is .Some(t) { cur_bytes = try_append_bundle_chunk(mut chunks, cur_bytes, max_bytes, "PAGE: ${rel}", t, 0) } } }
+    let joined = std.bytes.Bytes.with_capacity(cur_bytes + 1)
+    for i in 0..chunks.len() { if i > 0 { joined.push_str("\n\n---\n\n") }; joined.push_str(chunks[i]) }
+    joined.push_byte(10u8)
+    let out = joined.to_str() ?? "\n"
+    if out.len() > max_bytes { "${bundle_truncate_utf8(out, max_bytes - 1)}\n" } else { out }
 }

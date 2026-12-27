@@ -2,59 +2,31 @@
 namespace kura_core
 
 @derive(std.Json)
-pub struct InboxItem {
-    pub path: str,
-    pub size_bytes: u64,
-    pub age_days: i64,
-    pub urgent: bool,
-}
+pub struct InboxItem { pub path: str, pub size_bytes: u64, pub age_days: i64, pub urgent: bool }
 
 @derive(std.Json)
-pub struct ActionItem {
-    pub severity: str,
-    pub category: str,
-    pub path: str,
-    pub message: str,
-}
+pub struct ActionItem { pub severity: str, pub category: str, pub path: str, pub message: str }
 
 @derive(std.Json)
 pub struct MaintainReport {
-    pub ok: bool,
-    pub as_of: str,
-    pub fingerprint: str,
-    pub pages: u64,
-    pub domain_pages: u64,
-    pub links: u64,
-    pub manifests_ok: u64,
-    pub inbound_connected: u64,
-    pub index_chars: u64,
-    pub index_sync: IndexSyncStats,
-    pub hard_errors: Vec<str>,
-    pub action_items: Vec<ActionItem>,
+    pub ok: bool, pub as_of: str, pub fingerprint: str, pub pages: u64, pub domain_pages: u64,
+    pub links: u64, pub manifests_ok: u64, pub inbound_connected: u64, pub index_chars: u64,
+    pub index_sync: IndexSyncStats, pub hard_errors: Vec<str>, pub action_items: Vec<ActionItem>,
     pub telemetry_7d: TelemetryStats,
 }
 
 @derive(Copy)
 pub struct MaintainOptions {
-    pub stale_days: i64 = 90,
-    pub inbox_warn_days: i64 = 7,
-    pub optimize: bool = false,
-    pub rebuild: bool = false,
-    pub in_memory: bool = false,
-    pub max_lines: u64 = 350,
-    pub max_bytes: u64 = 16384,
+    pub stale_days: i64 = 90, pub inbox_warn_days: i64 = 7, pub optimize: bool = false,
+    pub rebuild: bool = false, pub in_memory: bool = false, pub max_lines: u64 = 350, pub max_bytes: u64 = 16384,
 }
 
 priv fn scan_inbox_items(root: str, as_of_days: i64, warn_days: i64) -> Vec<InboxItem> needs { std.sys.Fs } {
-    let items: Vec<InboxItem> = []
-    let all: Vec<str> = []
-    walk_files_rel(root, "inbox", mut all)
-    all.sort()
+    let items: Vec<InboxItem> = []; let all: Vec<str> = []
+    walk_files_rel(root, "inbox", mut all); all.sort()
     for rel in all {
-        let leaf = path_leaf(rel)
-        if leaf.starts_with(".") || has_symlink_component(root, rel) { continue }
-        let abs = join_rel(root, rel)
-        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        if path_leaf(rel).starts_with(".") || has_symlink_component(root, rel) { continue }
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(join_rel(root, rel))?) } catch { std.sys.IoError { .. } => .None }
         let (size_b, age_d): (u64, i64) = match st_opt {
             .Some(st) => {
                 let secs = st.modified.ns / 1_000_000_000i64
@@ -70,23 +42,13 @@ priv fn scan_inbox_items(root: str, as_of_days: i64, warn_days: i64) -> Vec<Inbo
 }
 
 priv fn strip_urls_and_link_targets(body: str) -> str {
-    let no_code = strip_fenced_code(body)
-    let no_com = strip_html_comments(no_code)
-    let b: [u8] = no_com
-    let out = std.bytes.Bytes.with_capacity(b.len)
-    let i: u64 = 0
+    let no_com = strip_html_comments(strip_fenced_code(body))
+    let b: [u8] = no_com; let out = std.bytes.Bytes.with_capacity(b.len); let i: u64 = 0
     while i < b.len {
-        // Skip markdown link target `(url)` after `]`.
         if b[i] == 93u8 && i + 1 < b.len && b[i + 1] == 40u8 {
-            let j = i + 2
-            while j < b.len && b[j] != 41u8 && b[j] != 10u8 { j += 1 }
-            if j < b.len && b[j] == 41u8 {
-                out.push_byte(93u8)
-                i = j + 1
-                continue
-            }
+            let j = i + 2; while j < b.len && b[j] != 41u8 && b[j] != 10u8 { j += 1 }
+            if j < b.len && b[j] == 41u8 { out.push_byte(93u8); i = j + 1; continue }
         }
-        // Skip http:// or https:// bare URLs.
         if i + 7 < b.len && b[i] == 104u8 && b[i + 1] == 116u8 && b[i + 2] == 116u8 && b[i + 3] == 112u8 {
             let rest = std.text.from_utf8_slice(b[i..std.num.min(i + 8, b.len)]) ?? ""
             if rest.starts_with("http://") || rest.starts_with("https://") {
@@ -94,65 +56,36 @@ priv fn strip_urls_and_link_targets(body: str) -> str {
                 continue
             }
         }
-        out.push_byte(b[i])
-        i += 1
+        out.push_byte(b[i]); i += 1
     }
     let (ver, _) = split_verified_body(out.to_str() ?? "")
     ver
 }
 
-priv fn scan_hygiene_actions(
-    root: str,
-    dom_pages: Vec<str>,
-    opts: MaintainOptions,
-    as_of_days: i64,
-    val_warnings: Vec<str>,
-    mut actions: Vec<ActionItem>,
-) needs { std.sys.Fs } {
+priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptions, as_of_days: i64, val_warnings: Vec<str>, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
     for w in val_warnings {
         if w.contains("stale active entity") {
-            let p = match (try w.find(":")) {
-                .Ok(idx) => w[0..idx].clone(),
-                .Err(_) => "",
-            }
+            let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
             actions.push(ActionItem { severity: "medium", category: "stale_entity", path: p, message: w.clone() })
         }
     }
     for item in scan_inbox_items(root, as_of_days, opts.inbox_warn_days) {
-        actions.push(ActionItem {
-            severity: if item.urgent { "high" } else { "medium" },
-            category: "inbox",
-            path: item.path.clone(),
-            message: "pending inbox item (${item.size_bytes}B, age=${item.age_days}d)",
-        })
+        actions.push(ActionItem { severity: if item.urgent { "high" } else { "medium" }, category: "inbox", path: item.path.clone(), message: "pending inbox item (${item.size_bytes}B, age=${item.age_days}d)" })
     }
-
-    let id_to_rel: Map<str, str> = Map.new()
-    let status_by_rel: Map<str, str> = Map.new()
-    let sup_by_rel: Map<str, str> = Map.new()
-    let aliases_by_rel: Map<str, Vec<str>> = Map.new()
-    let outbound_by_rel: Map<str, Set<str>> = Map.new()
-    let ver_text_by_rel: Map<str, str> = Map.new()
-    let cited_slugs: Set<str> = Set.new()
-    let line_warn = (opts.max_lines * 8) / 10
-    let byte_warn = (opts.max_bytes * 8) / 10
-
-    let dom_set: Set<str> = Set.new()
-    for rel in dom_pages { dom_set.insert(rel.clone()) }
+    let id_to_rel: Map<str, str> = Map.new(); let status_by_rel: Map<str, str> = Map.new()
+    let sup_by_rel: Map<str, str> = Map.new(); let aliases_by_rel: Map<str, Vec<str>> = Map.new()
+    let outbound_by_rel: Map<str, Set<str>> = Map.new(); let ver_text_by_rel: Map<str, str> = Map.new()
+    let cited_slugs: Set<str> = Set.new(); let dom_set: Set<str> = Set.new()
     let raw_links_by_rel: Map<str, (Vec<str>, Vec<str>)> = Map.new()
-
+    let line_warn = (opts.max_lines * 8) / 10; let byte_warn = (opts.max_bytes * 8) / 10
+    for rel in dom_pages { dom_set.insert(rel.clone()) }
     for rel in dom_pages {
         if has_symlink_component(root, rel) { continue }
         let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue }
         let txt = std.text.from_utf8_slice(raw.view_of()) ?? ""
         let lcount = count_lines(txt)
         if (lcount >= line_warn && lcount <= opts.max_lines) || (raw.len() >= byte_warn && raw.len() <= opts.max_bytes) {
-            actions.push(ActionItem {
-                severity: "low",
-                category: "approaching_oversize",
-                path: rel.clone(),
-                message: "approaching atomic limit (${lcount}/${opts.max_lines}L, ${raw.len()}/${opts.max_bytes}B)",
-            })
+            actions.push(ActionItem { severity: "low", category: "approaching_oversize", path: rel.clone(), message: "approaching atomic limit (${lcount}/${opts.max_lines}L, ${raw.len()}/${opts.max_bytes}B)" })
         }
         let .Some(fm) = parse_frontmatter(txt).fm else { continue }
         let pid = fm.get_str("id") ?? file_stem_md(rel)
@@ -160,61 +93,44 @@ priv fn scan_hygiene_actions(
         status_by_rel.insert(rel.clone(), fm.get_str("status") ?? "")
         if fm.get_str("superseded_by") is .Some(sb) { sup_by_rel.insert(rel.clone(), sb) }
         let terms: Vec<str> = [pid]
-        if fm.get_list("aliases") is .Some(als) {
-            for a in als { terms.push(a.clone()) }
-        }
+        if fm.get_list("aliases") is .Some(als) { for a in als { terms.push(a.clone()) } }
         aliases_by_rel.insert(rel.clone(), move terms)
         if fm.get_list("sources") is .Some(srcs) {
             for s in srcs {
                 if normalize_rel_inside("", s) is .Some(ns) {
                     if first_path_segment(ns) == "sources" {
-                        let rest = if ns.len() > 8 { ns[8..ns.len()].clone() } else { "" }
-                        let slug = first_path_segment(rest)
+                        let slug = first_path_segment(if ns.len() > 8 { ns[8..ns.len()].clone() } else { "" })
                         if slug.len() > 0 { cited_slugs.insert(slug) }
                     }
                 }
             }
         }
         ver_text_by_rel.insert(rel.clone(), ascii_lower(strip_urls_and_link_targets(fm.body)))
-        let cleaned = strip_code_and_comments(fm.body)
-        raw_links_by_rel.insert(rel.clone(), extract_internal_links(cleaned))
+        raw_links_by_rel.insert(rel.clone(), extract_internal_links(strip_code_and_comments(fm.body)))
     }
-
     for rel in dom_pages {
         let .Some(links_pair) = raw_links_by_rel.get_view(rel) else { continue }
-        let out_set: Set<str> = Set.new()
-        let base = path_parent_rel(rel)
+        let out_set: Set<str> = Set.new(); let base = path_parent_rel(rel)
         for t in links_pair.0.view_of() {
             if is_external_link(t) { continue }
-            let nf = strip_fragment(t)
-            if normalize_rel_inside(base, nf) is .Some(nr) {
+            if normalize_rel_inside(base, strip_fragment(t)) is .Some(nr) {
                 if dom_set.contains(nr) && nr != rel { out_set.insert(nr) }
             }
         }
         for wid in links_pair.1.view_of() {
-            if id_to_rel.lookup(wid) is .Some(tr) {
-                if tr != rel { out_set.insert(tr) }
-            }
+            if id_to_rel.lookup(wid) is .Some(tr) { if tr != rel { out_set.insert(tr) } }
         }
         outbound_by_rel.insert(rel.clone(), move out_set)
     }
-
     for src in dom_pages {
-        let st = status_by_rel.get(src) ?? ""
+        if (status_by_rel.get(src) ?? "") != "active" { continue }
         let out_s = outbound_by_rel.get(src) ?? Set.new()
-        if st == "active" {
-            for tgt in out_s.items_view() {
-                if (status_by_rel.get(tgt) ?? "") == "superseded" {
-                    if sup_by_rel.lookup(tgt) is .Some(repl_id) {
-                        if id_to_rel.lookup(repl_id) is .Some(repl_rel) {
-                            if repl_rel != src && !out_s.contains(repl_rel) {
-                                actions.push(ActionItem {
-                                    severity: "medium",
-                                    category: "superseded_link",
-                                    path: src.clone(),
-                                    message: "links to superseded '${file_stem_md(tgt)}' without linking '${repl_id}'",
-                                })
-                            }
+        for tgt in out_s.items_view() {
+            if (status_by_rel.get(tgt) ?? "") == "superseded" {
+                if sup_by_rel.lookup(tgt) is .Some(repl_id) {
+                    if id_to_rel.lookup(repl_id) is .Some(repl_rel) {
+                        if repl_rel != src && !out_s.contains(repl_rel) {
+                            actions.push(ActionItem { severity: "medium", category: "superseded_link", path: src.clone(), message: "links to superseded '${file_stem_md(tgt)}' without linking '${repl_id}'" })
                         }
                     }
                 }
@@ -222,24 +138,15 @@ priv fn scan_hygiene_actions(
         }
     }
     scan_unlinked_mentions_fast(dom_pages, status_by_rel, aliases_by_rel, outbound_by_rel, ver_text_by_rel, mut actions)
-
     let src_dir = join_rel(root, "sources")
     if fs_exists(src_dir) {
         let dirs = try { std.sys.Fs.list(src_dir)? } catch { std.sys.IoError { .. } => [] }
         for d in dirs {
             if !(d.kind is .Dir) { continue }
-            let sub_files: Vec<str> = []
-            walk_files_rel(root, join_rel("sources", d.name), mut sub_files)
-            let has_payload = for f in sub_files {
-                if path_leaf(f) != "MANIFEST.sha256" { break true }
-            } else { false }
+            let sub_files: Vec<str> = []; walk_files_rel(root, join_rel("sources", d.name), mut sub_files)
+            let has_payload = for f in sub_files { if path_leaf(f) != "MANIFEST.sha256" { break true } } else { false }
             if has_payload && !cited_slugs.contains(d.name) {
-                actions.push(ActionItem {
-                    severity: "medium",
-                    category: "unreferenced_source",
-                    path: join_rel("sources", d.name),
-                    message: "source snapshot directory not cited in any page frontmatter",
-                })
+                actions.push(ActionItem { severity: "medium", category: "unreferenced_source", path: join_rel("sources", d.name), message: "source snapshot directory not cited in any page frontmatter" })
             }
         }
     }
@@ -250,48 +157,32 @@ priv fn compute_wiki_fingerprint(root: str, dom_pages: Vec<str>) -> str needs { 
     if fs_exists(join_rel(root, "index.md")) { paths.push("index.md") }
     if fs_exists(join_rel(root, "log.md")) { paths.push("log.md") }
     for dp in dom_pages { paths.push(dp.clone()) }
-    let inbox_all: Vec<str> = []
-    walk_files_rel(root, "inbox", mut inbox_all)
-    for rel in inbox_all {
-        if !path_leaf(rel).starts_with(".") { paths.push(rel.clone()) }
-    }
-    let src_all: Vec<str> = []
-    walk_files_rel(root, "sources", mut src_all)
-    for rel in src_all {
-        if path_leaf(rel) == "MANIFEST.sha256" { paths.push(rel.clone()) }
-    }
+    let inbox_all: Vec<str> = []; walk_files_rel(root, "inbox", mut inbox_all)
+    for rel in inbox_all { if !path_leaf(rel).starts_with(".") { paths.push(rel.clone()) } }
+    let src_all: Vec<str> = []; walk_files_rel(root, "sources", mut src_all)
+    for rel in src_all { if path_leaf(rel) == "MANIFEST.sha256" { paths.push(rel.clone()) } }
     paths.sort()
     let buf = std.bytes.Bytes.new()
     for rel in paths {
         if has_symlink_component(root, rel) { continue }
-        let abs = join_rel(root, rel)
-        let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(abs)?) } catch { std.sys.IoError { .. } => .None }
-        let .Some(bytes) = bytes_opt else { continue }
+        let .Some(bytes) = (try { .Some(std.sys.Fs.read(join_rel(root, rel))?) } catch { std.sys.IoError { .. } => .None }) else { continue }
         buf.push_str("${rel}\t${sha256_hex(bytes.view_of())}\n")
     }
     let full = sha256_hex(buf.view_of())
     if full.len() >= 16 { full[0..16].clone() } else { full }
 }
 
-priv fn is_kura_hist_name(name: str, ext: str) -> bool {
-    let expected_len: u64 = 15 + ext.len()
-    if name.len() != expected_len || !name.starts_with("kura-") || !name.ends_with(ext) { return false }
-    let date_part = name[5..15].clone()
-    validate_iso_date(date_part) is .Some(_)
-}
-
 priv fn prune_hist_ext(hist_dir: str, ext: str) -> Result<(), str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(hist_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to list .cache/maintenance") }
-    let matched: Vec<str> = []
+    let matched: Vec<str> = []; let want_len: u64 = 15 + ext.len()
     for e in entries {
-        if e.kind is .File && is_kura_hist_name(e.name, ext) {
-            matched.push(e.name.clone())
+        if e.kind is .File && e.name.len() == want_len && e.name.starts_with("kura-") && e.name.ends_with(ext) {
+            if validate_iso_date(e.name[5..15].clone()) is .Some(_) { matched.push(e.name.clone()) }
         }
     }
     if matched.len() <= 30 { return .Ok(()) }
     matched.sort()
-    let drop_count = matched.len() - 30
-    for i in 0..drop_count {
+    for i in 0..(matched.len() - 30) {
         let rm_path = join_rel(hist_dir, matched[i])
         try { std.sys.Fs.remove(rm_path)? } catch { std.sys.IoError { .. } => return .Err("failed to prune old report ${rm_path}") }
     }
@@ -299,32 +190,27 @@ priv fn prune_hist_ext(hist_dir: str, ext: str) -> Result<(), str> needs { std.s
 }
 
 pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str> needs { std.sys.Fs } {
-    let cache_dir = join_rel(root, ".cache")
-    let hist_dir = join_rel(cache_dir, "maintenance")
+    let cache_dir = join_rel(root, ".cache"); let hist_dir = join_rel(cache_dir, "maintenance")
     try { std.sys.Fs.make_dir_all(hist_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to create .cache/maintenance") }
-    let md_text = render_maintain_markdown(rep)
-    let json_text = "${std.json.encode(rep)}\n"
+    let md_text = render_maintain_markdown(rep); let json_text = "${std.json.encode(rep)}\n"
     let latest_md = join_rel(cache_dir, "kura-maintenance-latest.md")
-    let latest_json = join_rel(cache_dir, "kura-maintenance-latest.json")
-    let hist_md = join_rel(hist_dir, "kura-${rep.as_of}.md")
-    let hist_json = join_rel(hist_dir, "kura-${rep.as_of}.json")
-    try { std.sys.Fs.write_atomic(latest_md, md_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write latest markdown report") }
-    try { std.sys.Fs.write_atomic(latest_json, json_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write latest json report") }
-    try { std.sys.Fs.write_atomic(hist_md, md_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write dated markdown report") }
-    try { std.sys.Fs.write_atomic(hist_json, json_text)? } catch { std.sys.IoError { .. } => return .Err("failed to write dated json report") }
+    let targets: Vec<(str, str)> = [
+        (latest_md.clone(), md_text.clone()),
+        (join_rel(cache_dir, "kura-maintenance-latest.json"), json_text.clone()),
+        (join_rel(hist_dir, "kura-${rep.as_of}.md"), md_text),
+        (join_rel(hist_dir, "kura-${rep.as_of}.json"), json_text),
+    ]
+    for t in targets {
+        try { std.sys.Fs.write_atomic(t.0, t.1)? } catch { std.sys.IoError { .. } => return .Err("failed to write ${t.0}") }
+    }
     if prune_hist_ext(hist_dir, ".md") is .Err(msg) { return .Err(msg) }
     if prune_hist_ext(hist_dir, ".json") is .Err(msg) { return .Err(msg) }
     .Ok(latest_md)
 }
 
 pub fn utf8_char_count(s: str) -> u64 {
-    let b: [u8] = s
-    let n: u64 = 0
-    let i: u64 = 0
-    while i < b.len {
-        if (b[i] & 0xc0u8) != 0x80u8 { n += 1 }
-        i += 1
-    }
+    let b: [u8] = s; let n: u64 = 0
+    for ch in b { if (ch & 0xc0u8) != 0x80u8 { n += 1 } }
     n
 }
 
@@ -332,52 +218,26 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
     let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, as_of: .Some(as_of_date) }, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let hard_errors = val.errors
-    if idx_stats.mode == "error" {
-        let msg = if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "fts5 index error" }
-        hard_errors.push("index: ${msg}")
-    }
-    let dom_pages = list_domain_md_rel(root)
-    let fp = compute_wiki_fingerprint(root, dom_pages)
-    let actions: Vec<ActionItem> = []
+    if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "fts5 index error" }}") }
+    let dom_pages = list_domain_md_rel(root); let fp = compute_wiki_fingerprint(root, dom_pages); let actions: Vec<ActionItem> = []
     scan_hygiene_actions(root, dom_pages, opts, as_of_date.to_epoch_days(), val.warnings, mut actions)
     if fs_exists(join_rel(root, "memories")) {
         let _ = sync_memory_index(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
         scan_memory_hygiene(root, as_of_date.to_epoch_days(), opts.stale_days, mut actions)
     }
-    if !opts.in_memory {
-        let _ = gc_vectors(root, "doc")
-        let _ = gc_vectors(root, "mem")
-    }
-
+    if !opts.in_memory { let _ = gc_vectors(root, "doc"); let _ = gc_vectors(root, "mem") }
     let idx_opt: Option<str> = if has_symlink_component(root, "index.md") { .None } else {
-        try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch {
-            std.sys.IoError { .. } => .None,
-            std.Malformed { .. } => .None,
-        }
+        try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
     }
     let idx_chars: u64 = match idx_opt { .Some(s) => utf8_char_count(s), .None => 0 }
-    if dom_pages.len() >= 80 {
-        actions.push(ActionItem { severity: "medium", category: "scaling", path: "index.md", message: "domain page count ${dom_pages.len()} approaching split threshold 100" })
-    }
-    if idx_chars >= 3200 {
-        actions.push(ActionItem { severity: "low", category: "scaling", path: "index.md", message: "index.md footprint ${idx_chars}/4000 chars" })
-    }
-    let tel_now_ms = as_of_date.to_epoch_days() * 86_400_000i64 + 86_399_999i64
-    let tel = compute_telemetry_stats_at(root, 7i64, tel_now_ms)
+    if dom_pages.len() >= 80 { actions.push(ActionItem { severity: "medium", category: "scaling", path: "index.md", message: "domain page count ${dom_pages.len()} approaching split threshold 100" }) }
+    if idx_chars >= 3200 { actions.push(ActionItem { severity: "low", category: "scaling", path: "index.md", message: "index.md footprint ${idx_chars}/4000 chars" }) }
+    let tel = compute_telemetry_stats_at(root, 7i64, as_of_date.to_epoch_days() * 86_400_000i64 + 86_399_999i64)
     MaintainReport {
-        ok: val.ok && idx_stats.mode != "error",
-        as_of: as_of_date.format(),
-        fingerprint: fp,
-        pages: val.pages,
-        domain_pages: val.domain_pages,
-        links: val.links,
-        manifests_ok: val.manifests_ok,
-        inbound_connected: val.inbound_connected,
-        index_chars: idx_chars,
-        index_sync: idx_stats,
-        hard_errors,
-        action_items: actions,
-        telemetry_7d: tel,
+        ok: val.ok && idx_stats.mode != "error", as_of: as_of_date.format(), fingerprint: fp,
+        pages: val.pages, domain_pages: val.domain_pages, links: val.links, manifests_ok: val.manifests_ok,
+        inbound_connected: val.inbound_connected, index_chars: idx_chars, index_sync: idx_stats,
+        hard_errors, action_items: actions, telemetry_7d: tel,
     }
 }
 
@@ -387,43 +247,22 @@ pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { 
 
 pub fn render_maintain_markdown(rep: MaintainReport) -> str {
     let out = std.bytes.Bytes.new()
-    let st = if rep.ok { "PASS" } else { "FAIL" }
-    out.push_str("# Wiki maintenance report (${rep.as_of})\n\n")
-    out.push_str("- Status: **${st}**\n")
-    out.push_str("- Fingerprint: `${rep.fingerprint}`\n")
+    out.push_str("# Wiki maintenance report (${rep.as_of})\n\n- Status: **${if rep.ok { "PASS" } else { "FAIL" }}**\n- Fingerprint: `${rep.fingerprint}`\n")
     out.push_str("- Pages: ${rep.pages} total (${rep.domain_pages} domain), ${rep.links} links, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked\n")
     let err_part = if rep.index_sync.err.len() > 0 { ", err=`${rep.index_sync.err}`" } else { "" }
     out.push_str("- FTS5 index (bsqlite): mode=`${rep.index_sync.mode}`, total=${rep.index_sync.total}, indexed=${rep.index_sync.indexed}, skipped=${rep.index_sync.skipped}, deleted=${rep.index_sync.deleted}, optimized=${rep.index_sync.optimized}, db_bytes=${rep.index_sync.db_bytes}${err_part}\n")
-    out.push_str("- Scaling: index.md ${rep.index_chars}/4000 chars, domain pages ${rep.domain_pages}/100\n\n")
-    out.push_str("## Hard errors (${rep.hard_errors.len()})\n\n")
-    if rep.hard_errors.len() == 0 {
-        out.push_str("- None.\n")
-    } else {
-        for e in rep.hard_errors { out.push_str("- ${e}\n") }
-    }
+    out.push_str("- Scaling: index.md ${rep.index_chars}/4000 chars, domain pages ${rep.domain_pages}/100\n\n## Hard errors (${rep.hard_errors.len()})\n\n")
+    if rep.hard_errors.len() == 0 { out.push_str("- None.\n") } else { for e in rep.hard_errors { out.push_str("- ${e}\n") } }
     out.push_str("\n## Action items (${rep.action_items.len()})\n\n")
-    if rep.action_items.len() == 0 {
-        out.push_str("- None. Wiki is clean.\n")
-    } else {
-        for a in rep.action_items {
-            out.push_str("- [${a.severity}] `${a.category}` (${a.path}): ${a.message}\n")
-        }
-    }
+    if rep.action_items.len() == 0 { out.push_str("- None. Wiki is clean.\n") } else { for a in rep.action_items { out.push_str("- [${a.severity}] `${a.category}` (${a.path}): ${a.message}\n") } }
     let t = rep.telemetry_7d
-    out.push_str("\n## Telemetry (last 7d)\n\n")
-    out.push_str("- Events: ${t.total_events}, searches: ${t.search_calls}, zero-hit: ${t.zero_hit_calls} (${t.zero_hit_rate}), recall truncated: ${t.recall_truncated}\n")
+    out.push_str("\n## Telemetry (last 7d)\n\n- Events: ${t.total_events}, searches: ${t.search_calls}, zero-hit: ${t.zero_hit_calls} (${t.zero_hit_rate}), recall truncated: ${t.recall_truncated}\n")
     out.push_str("- Write friction: similar=${t.write_similar}, conflict=${t.write_conflicts}, invalid=${t.write_invalid}, fallbacks=${t.memory_fallbacks}\n")
     if t.hot_memories.len() > 0 {
         out.push_str("- Hot memories: ")
-        let lim = std.num.min(t.hot_memories.len(), 5)
-        for i in 0..lim {
-            if i > 0 { out.push_str(", ") }
-            out.push_str("`${t.hot_memories[i].id}`(${t.hot_memories[i].hits})")
-        }
+        for i in 0..std.num.min(t.hot_memories.len(), 5) { if i > 0 { out.push_str(", ") }; out.push_str("`${t.hot_memories[i].id}`(${t.hot_memories[i].hits})") }
         out.push_str("\n")
     }
-    if t.cold_memories.len() > 0 {
-        out.push_str("- Cold active memories: ${t.cold_memories.len()}\n")
-    }
+    if t.cold_memories.len() > 0 { out.push_str("- Cold active memories: ${t.cold_memories.len()}\n") }
     out.to_str() ?? ""
 }

@@ -259,11 +259,6 @@ pub fn can_transition_memory_state(from: MemoryState, to: MemoryState) -> bool {
     }
 }
 
-priv fn yaml_quote(s: str) -> str {
-    let clean = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
-    "\"${clean}\""
-}
-
 pub fn render_memory_markdown(rec: MemoryRecord) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("---\n")

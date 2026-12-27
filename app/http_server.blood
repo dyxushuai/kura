@@ -324,7 +324,7 @@ priv fn dispatch_http_route(
         3u32 => http.Response.no_content(),
         4u32 => http.Response.wrong_method("POST, DELETE"),
         10u32 => {
-            let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+            let pairs = query_form(req)
             let res = kura_core.list_pages(root, kura_core.ListOptions {
                 domain: http.Form.get_cloned(pairs.view_of(), "domain") ?? "", kind: http.Form.get_cloned(pairs.view_of(), "kind") ?? "", status: http.Form.get_cloned(pairs.view_of(), "status") ?? "",
             })
@@ -333,7 +333,7 @@ priv fn dispatch_http_route(
         11u32 => handle_api_search(req, root, cache, tel_on),
         18u32 => handle_api_search_post(req, root, cache, tel_on),
         12u32 => {
-            let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+            let pairs = query_form(req)
             let target = http.Form.get_cloned(pairs.view_of(), "target") ?? ""
             if target.trim().len() == 0 { return json_err_resp(400u16, "missing required query parameter 'target'") }
             let r = kura_core.read_page(root, target)
@@ -350,7 +350,7 @@ priv fn dispatch_http_route(
         14u32 => handle_api_inbox(req, root),
         15u32 => handle_api_log(req, root),
         16u32 => {
-            let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+            let pairs = query_form(req)
             let strict_raw = http.Form.get_cloned(pairs.view_of(), "strict_graph") ?? "true"
             let strict = parse_query_bool(strict_raw)
             let sd_opt: Option<i64> = match http.Form.get_cloned(pairs.view_of(), "stale_days") {

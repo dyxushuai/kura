@@ -67,46 +67,37 @@ pub fn is_valid_wallet(wallet: str) -> bool {
     true
 }
 
-pub fn file_stem_md(rel: str) -> str {
-    let leaf = rel.clone()
+priv fn last_slash_pos(rel: str) -> Option<u64> {
     let b: [u8] = rel
     let i: u64 = b.len
     while i > 0 {
         i -= 1
-        if b[i] == 47u8 {
-            leaf = rel[(i + 1)..b.len].clone()
-            break
-        }
+        if b[i] == 47u8 { return .Some(i) }
     }
-    if leaf.ends_with(".md") && leaf.len() > 3 {
-        leaf[0..(leaf.len() - 3)].clone()
-    } else {
-        leaf.clone()
-    }
+    .None
 }
 
 pub fn path_leaf(rel: str) -> str {
-    let b: [u8] = rel
-    let i: u64 = b.len
-    while i > 0 {
-        i -= 1
-        if b[i] == 47u8 {
-            return rel[(i + 1)..b.len].clone()
-        }
+    match last_slash_pos(rel) {
+        .Some(i) => rel[(i + 1)..rel.len()].clone(),
+        .None => rel.clone(),
     }
-    rel.clone()
+}
+
+pub fn file_stem_md(rel: str) -> str {
+    let leaf = path_leaf(rel)
+    if leaf.ends_with(".md") && leaf.len() > 3 {
+        leaf[0..(leaf.len() - 3)].clone()
+    } else {
+        leaf
+    }
 }
 
 pub fn path_parent_rel(rel: str) -> str {
-    let b: [u8] = rel
-    let i: u64 = b.len
-    while i > 0 {
-        i -= 1
-        if b[i] == 47u8 {
-            return rel[0..i].clone()
-        }
+    match last_slash_pos(rel) {
+        .Some(i) => rel[0..i].clone(),
+        .None => "",
     }
-    ""
 }
 
 pub fn first_path_segment(rel: str) -> str {

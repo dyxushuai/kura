@@ -82,136 +82,57 @@ priv fn str_replace_suffix(s: str, suf: str, rep: str) -> str {
     "${stem}${rep}"
 }
 
-priv fn step2_rule(s: str) -> str {
+priv fn apply_suffix_table(s: str, min_m: u64, rules: [(str, str)]) -> str {
     let n = s.len()
-    if n < 3 { return s.clone() }
-    match s.byte(n - 2) {
-        97u8 => {
-            if s.ends_with("ational") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "ational", "ate") } else { s.clone() } }
-            if s.ends_with("tional") { return if porter_measure(s, n - 6) > 0 { str_replace_suffix(s, "tional", "tion") } else { s.clone() } }
-            s.clone()
-        },
-        99u8 => {
-            if s.ends_with("enci") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "enci", "ence") } else { s.clone() } }
-            if s.ends_with("anci") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "anci", "ance") } else { s.clone() } }
-            s.clone()
-        },
-        101u8 => {
-            if s.ends_with("izer") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "izer", "ize") } else { s.clone() } }
-            s.clone()
-        },
-        103u8 => {
-            if s.ends_with("logi") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "logi", "log") } else { s.clone() } }
-            s.clone()
-        },
-        108u8 => {
-            if s.ends_with("bli") { return if porter_measure(s, n - 3) > 0 { str_replace_suffix(s, "bli", "ble") } else { s.clone() } }
-            if s.ends_with("alli") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "alli", "al") } else { s.clone() } }
-            if s.ends_with("entli") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "entli", "ent") } else { s.clone() } }
-            if s.ends_with("eli") { return if porter_measure(s, n - 3) > 0 { str_replace_suffix(s, "eli", "e") } else { s.clone() } }
-            if s.ends_with("ousli") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "ousli", "ous") } else { s.clone() } }
-            s.clone()
-        },
-        111u8 => {
-            if s.ends_with("ization") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "ization", "ize") } else { s.clone() } }
-            if s.ends_with("ation") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "ation", "ate") } else { s.clone() } }
-            if s.ends_with("ator") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "ator", "ate") } else { s.clone() } }
-            s.clone()
-        },
-        115u8 => {
-            if s.ends_with("alism") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "alism", "al") } else { s.clone() } }
-            if s.ends_with("iveness") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "iveness", "ive") } else { s.clone() } }
-            if s.ends_with("fulness") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "fulness", "ful") } else { s.clone() } }
-            if s.ends_with("ousness") { return if porter_measure(s, n - 7) > 0 { str_replace_suffix(s, "ousness", "ous") } else { s.clone() } }
-            s.clone()
-        },
-        116u8 => {
-            if s.ends_with("aliti") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "aliti", "al") } else { s.clone() } }
-            if s.ends_with("iviti") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "iviti", "ive") } else { s.clone() } }
-            if s.ends_with("biliti") { return if porter_measure(s, n - 6) > 0 { str_replace_suffix(s, "biliti", "ble") } else { s.clone() } }
-            s.clone()
-        },
-        _ => s.clone(),
+    for r in rules {
+        let suf = r.0
+        if s.ends_with(suf) {
+            let cut = n - suf.len()
+            return if porter_measure(s, cut) > min_m { "${s[0..cut]}${r.1}" } else { s.clone() }
+        }
     }
+    s.clone()
+}
+
+priv fn step2_rule(s: str) -> str {
+    let rules: [(str, str); 21] = [
+        ("ational", "ate"), ("tional", "tion"),
+        ("enci", "ence"), ("anci", "ance"),
+        ("izer", "ize"), ("logi", "log"),
+        ("bli", "ble"), ("alli", "al"), ("entli", "ent"), ("eli", "e"), ("ousli", "ous"),
+        ("ization", "ize"), ("ation", "ate"), ("ator", "ate"),
+        ("alism", "al"), ("iveness", "ive"), ("fulness", "ful"), ("ousness", "ous"),
+        ("aliti", "al"), ("iviti", "ive"), ("biliti", "ble"),
+    ]
+    apply_suffix_table(s, 0, rules[0..21])
 }
 
 priv fn step3_rule(s: str) -> str {
-    let n = s.len()
-    if n < 3 { return s.clone() }
-    match s.byte(n - 1) {
-        101u8 => {
-            if s.ends_with("icate") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "icate", "ic") } else { s.clone() } }
-            if s.ends_with("ative") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "ative", "") } else { s.clone() } }
-            if s.ends_with("alize") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "alize", "al") } else { s.clone() } }
-            s.clone()
-        },
-        105u8 => {
-            if s.ends_with("iciti") { return if porter_measure(s, n - 5) > 0 { str_replace_suffix(s, "iciti", "ic") } else { s.clone() } }
-            s.clone()
-        },
-        108u8 => {
-            if s.ends_with("ical") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "ical", "ic") } else { s.clone() } }
-            if s.ends_with("ful") { return if porter_measure(s, n - 3) > 0 { str_replace_suffix(s, "ful", "") } else { s.clone() } }
-            s.clone()
-        },
-        115u8 => {
-            if s.ends_with("ness") { return if porter_measure(s, n - 4) > 0 { str_replace_suffix(s, "ness", "") } else { s.clone() } }
-            s.clone()
-        },
-        _ => s.clone(),
-    }
-}
-
-priv fn step4_cut(s: str, suf: str) -> str {
-    let cut = s.len() - suf.len()
-    if porter_measure(s, cut) > 1 { s[0..cut].clone() } else { s.clone() }
+    let rules: [(str, str); 7] = [
+        ("icate", "ic"), ("ative", ""), ("alize", "al"),
+        ("iciti", "ic"), ("ical", "ic"), ("ful", ""), ("ness", ""),
+    ]
+    apply_suffix_table(s, 0, rules[0..7])
 }
 
 priv fn step4_rule(s: str) -> str {
     let n = s.len()
     if n < 3 { return s.clone() }
-    match s.byte(n - 2) {
-        97u8 => if s.ends_with("al") { step4_cut(s, "al") } else { s.clone() },
-        99u8 => {
-            if s.ends_with("ance") { return step4_cut(s, "ance") }
-            if s.ends_with("ence") { return step4_cut(s, "ence") }
+    if s.ends_with("ion") && n > 3 {
+        let cut = n - 3
+        let b: [u8] = s
+        return if porter_measure(b, cut) > 1 && (b[cut - 1] == 115u8 || b[cut - 1] == 116u8) {
+            s[0..cut].clone()
+        } else {
             s.clone()
-        },
-        101u8 => if s.ends_with("er") { step4_cut(s, "er") } else { s.clone() },
-        105u8 => if s.ends_with("ic") { step4_cut(s, "ic") } else { s.clone() },
-        108u8 => {
-            if s.ends_with("able") { return step4_cut(s, "able") }
-            if s.ends_with("ible") { return step4_cut(s, "ible") }
-            s.clone()
-        },
-        110u8 => {
-            if s.ends_with("ant") { return step4_cut(s, "ant") }
-            if s.ends_with("ement") { return step4_cut(s, "ement") }
-            if s.ends_with("ment") { return step4_cut(s, "ment") }
-            if s.ends_with("ent") { return step4_cut(s, "ent") }
-            s.clone()
-        },
-        111u8 => {
-            if s.ends_with("ion") && n > 3 {
-                let cut = n - 3
-                let b: [u8] = s
-                if porter_measure(b, cut) > 1 && (b[cut - 1] == 115u8 || b[cut - 1] == 116u8) {
-                    return s[0..cut].clone()
-                }
-            }
-            s.clone()
-        },
-        115u8 => if s.ends_with("ism") { step4_cut(s, "ism") } else { s.clone() },
-        116u8 => {
-            if s.ends_with("ate") { return step4_cut(s, "ate") }
-            if s.ends_with("iti") { return step4_cut(s, "iti") }
-            s.clone()
-        },
-        117u8 => if s.ends_with("ous") { step4_cut(s, "ous") } else { s.clone() },
-        118u8 => if s.ends_with("ive") { step4_cut(s, "ive") } else { s.clone() },
-        122u8 => if s.ends_with("ize") { step4_cut(s, "ize") } else { s.clone() },
-        _ => s.clone(),
+        }
     }
+    let rules: [(str, str); 17] = [
+        ("al", ""), ("ance", ""), ("ence", ""), ("er", ""), ("ic", ""),
+        ("able", ""), ("ible", ""), ("ant", ""), ("ement", ""), ("ment", ""), ("ent", ""),
+        ("ism", ""), ("ate", ""), ("iti", ""), ("ous", ""), ("ive", ""), ("ize", ""),
+    ]
+    apply_suffix_table(s, 1, rules[0..17])
 }
 
 /// Lightweight Porter1 stemmer safe on short (<4 char) tokens, @handles, 0x hex, and digit/punct tokens.

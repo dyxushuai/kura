@@ -1,4 +1,4 @@
-/// CLI entrypoint for kura.
+/// CLI entrypoint and unified flag parser for kura.
 namespace kura_cli
 
 priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
@@ -22,9 +22,7 @@ priv fn default_root() -> str needs { std.sys.Env } {
 pub fn telemetry_enabled_env() -> bool needs { std.sys.Env } {
     if std.sys.Env.var("KURA_NO_TELEMETRY") is .Some(v) {
         let low = kura_core.ascii_lower(v.trim())
-        if low == "1" || low == "true" || low == "yes" {
-            return false
-        }
+        if low == "1" || low == "true" || low == "yes" { return false }
     }
     true
 }
@@ -33,22 +31,15 @@ priv fn strip_leading_global_flags(args: Vec<str>) -> (Vec<str>, bool) {
     let out: Vec<str> = []
     let no_tel = false
     let i: u64 = 0
-    while i < args.len() && args[i] == "--no-telemetry" {
-        no_tel = true
-        i += 1
-    }
-    while i < args.len() {
-        out.push(args[i].clone())
-        i += 1
-    }
+    while i < args.len() && args[i] == "--no-telemetry" { no_tel = true; i += 1 }
+    while i < args.len() { out.push(args[i].clone()); i += 1 }
     (out, no_tel)
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.new()
     out.push_str("kura ${kura_core.version()} - pure-Blood Markdown wiki engine & stdio MCP server\n\n")
-    out.push_str("Usage: kura [--no-telemetry] <command> [options]\n\n")
-    out.push_str("Commands:\n")
+    out.push_str("Usage: kura [--no-telemetry] <command> [options]\n\nCommands:\n")
     out.push_str("  init [--root DIR] [--title TITLE] [--json]\n")
     out.push_str("  list [--root DIR] [--domain D] [--kind K] [--status S] [--json]\n")
     out.push_str("  log --verb <ingest|query|lint> --summary TEXT [--detail LINE] [--root DIR] [--json]\n")
@@ -79,66 +70,122 @@ priv fn opt_val(args: Vec<str>, idx: u64, flag: str) -> Option<str> needs { std.
 priv fn parse_u64_opt(args: Vec<str>, idx: u64, flag: str) -> Option<u64> needs { std.sys.Stdio } {
     let .Some(s) = opt_val(args, idx, flag) else { return .None }
     let parsed: Option<u64> = try { std.num.parse_u64(s)? }
-    match parsed {
-        .Some(v) => .Some(v),
-        .None => { write_stderr("ERROR: invalid integer for ${flag}: ${s}"); .None },
+    match parsed { .Some(v) => .Some(v), .None => { write_stderr("ERROR: invalid integer for ${flag}: ${s}"); .None } }
+}
+
+priv struct FlagSpec {
+    val_flags: Vec<str>,
+    bool_flags: Vec<str>,
+    max_pos: u64 = 0,
+    allow_many_pos: bool = false,
+}
+
+pub struct CliFlags {
+    vals: Map<str, Vec<str>>,
+    seen_order: Map<str, u64>,
+    pos: Vec<str>,
+}
+
+priv fn list_contains_str(list: Vec<str>, needle: str) -> bool {
+    for item in list { if item == needle { return true } }
+    false
+}
+
+priv fn parse_cli_flags(args: Vec<str>, start: u64, cmd_label: str, spec: FlagSpec) -> Option<CliFlags> needs { std.sys.Stdio } {
+    let vals: Map<str, Vec<str>> = Map.new()
+    let seen_order: Map<str, u64> = Map.new()
+    let pos: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if list_contains_str(spec.val_flags, a) {
+            i += 1
+            let .Some(v) = opt_val(args, i, a) else { return .None }
+            let list = vals.get(a) ?? []
+            list.push(v)
+            vals.insert(a.clone(), move list)
+            seen_order.insert(a.clone(), i)
+        } else if list_contains_str(spec.bool_flags, a) {
+            seen_order.insert(a.clone(), i)
+        } else if a.starts_with("-") {
+            write_stderr("ERROR: unknown ${cmd_label} option: ${a}")
+            return .None
+        } else if spec.allow_many_pos || pos.len() < spec.max_pos {
+            pos.push(a.clone())
+        } else if spec.max_pos == 0 {
+            write_stderr("ERROR: unknown ${cmd_label} option: ${a}")
+            return .None
+        } else {
+            write_stderr("ERROR: unexpected argument: ${a}")
+            return .None
+        }
+        i += 1
+    }
+    .Some(CliFlags { vals, seen_order, pos })
+}
+
+pub fn CliFlags.has(f: CliFlags, name: str) -> bool { f.seen_order.contains(name) }
+
+pub fn CliFlags.flag_wins(f: CliFlags, yes_flag: str, no_flag: str, default_val: bool) -> bool {
+    let y = f.seen_order.lookup(yes_flag)
+    let n = f.seen_order.lookup(no_flag)
+    match (y, n) {
+        (.Some(yi), .Some(ni)) => yi > ni,
+        (.Some(_), .None) => true,
+        (.None, .Some(_)) => false,
+        (.None, .None) => default_val,
     }
 }
 
-priv fn parse_i64_opt(args: Vec<str>, idx: u64, flag: str) -> Option<i64> needs { std.sys.Stdio } {
-    let .Some(s) = opt_val(args, idx, flag) else { return .None }
+pub fn CliFlags.get(f: CliFlags, name: str) -> Option<str> {
+    let .Some(list) = f.vals.get_view(name) else { return .None }
+    if list.len() == 0 { .None } else { .Some(list[list.len() - 1].clone()) }
+}
+
+pub fn CliFlags.get_or(f: CliFlags, name: str, def: str) -> str {
+    f.get(name) ?? def.clone()
+}
+
+pub fn CliFlags.all(f: CliFlags, name: str) -> Vec<str> {
+    f.vals.get(name) ?? []
+}
+
+pub fn CliFlags.get_u64(f: CliFlags, name: str, def: u64) -> Option<u64> needs { std.sys.Stdio } {
+    let .Some(s) = f.get(name) else { return .Some(def) }
+    let parsed: Option<u64> = try { std.num.parse_u64(s)? }
+    match parsed { .Some(v) => .Some(v), .None => { write_stderr("ERROR: invalid integer for ${name}: ${s}"); .None } }
+}
+
+pub fn CliFlags.get_i64(f: CliFlags, name: str, def: i64) -> Option<i64> needs { std.sys.Stdio } {
+    let .Some(s) = f.get(name) else { return .Some(def) }
     let parsed: Option<i64> = try { std.num.parse_i64(s)? }
-    match parsed {
-        .Some(v) => .Some(v),
-        .None => { write_stderr("ERROR: invalid integer for ${flag}: ${s}"); .None },
-    }
+    match parsed { .Some(v) => .Some(v), .None => { write_stderr("ERROR: invalid integer for ${name}: ${s}"); .None } }
 }
 
-priv fn parse_f64_opt(args: Vec<str>, idx: u64, flag: str) -> Option<f64> needs { std.sys.Stdio } {
-    let .Some(s) = opt_val(args, idx, flag) else { return .None }
+pub fn CliFlags.get_f64(f: CliFlags, name: str, def: f64) -> Option<f64> needs { std.sys.Stdio } {
+    let .Some(s) = f.get(name) else { return .Some(def) }
     match (try { std.num.parse_f64(s)? }) {
         .Ok(v) => .Some(v),
-        .Err(_) => { write_stderr("ERROR: invalid number for ${flag}: ${s}"); .None },
+        .Err(_) => { write_stderr("ERROR: invalid number for ${name}: ${s}"); .None },
     }
 }
 
 priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
-    let root = root0.clone()
-    let tel_on = tel0
-    let domain = ""
-    let embed_url = ""
-    let mode_raw = ""
-    let top: u64 = 5
-    let min_score: f64 = 1.2
-    let has_min_score = false
-    let active_only = false
-    let rebuild = false
-    let no_cache = false
-    let as_json = false
-    let query = ""
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--domain" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; domain = v },
-            "--embed-url" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; embed_url = v },
-            "--mode" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; mode_raw = v },
-            "--top" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; top = v },
-            "--min-score" => { i += 1; let .Some(v) = parse_f64_opt(args, i, a) else { return 2u8 }; min_score = v; has_min_score = true },
-            "--active-only" => active_only = true,
-            "--rebuild" => rebuild = true,
-            "--no-cache" => no_cache = true,
-            "--no-telemetry" => tel_on = false,
-            "--json" => as_json = true,
-            _ => {
-                if a.starts_with("-") { write_stderr("ERROR: unknown search option: ${a}"); return 2u8 }
-                if query.len() > 0 { query.push(" ") }
-                query.push(a)
-            },
-        }
-        i += 1
+    let spec = FlagSpec {
+        val_flags: ["--root", "--domain", "--embed-url", "--mode", "--top", "--min-score"],
+        bool_flags: ["--active-only", "--rebuild", "--no-cache", "--no-telemetry", "--json"],
+        allow_many_pos: true,
     }
+    let .Some(f) = parse_cli_flags(args, 1, "search", spec) else { return 2u8 }
+    let root = f.get_or("--root", root0)
+    let tel_on = tel0 && !f.has("--no-telemetry")
+    let domain = f.get_or("--domain", "")
+    let embed_url = f.get_or("--embed-url", "")
+    let mode_raw = f.get_or("--mode", "")
+    let .Some(top) = f.get_u64("--top", 5) else { return 2u8 }
+    let has_min_score = f.has("--min-score")
+    let .Some(min_score) = f.get_f64("--min-score", 1.2) else { return 2u8 }
+    let query = std.text.join(f.pos, " ")
     if query.trim().len() == 0 { write_stderr("search requires <query>"); return 2u8 }
     let mode_val = match kura_core.parse_search_mode(mode_raw) {
         .Ok(m) => m,
@@ -147,16 +194,13 @@ priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys
     if !has_min_score && mode_val == .Recall { min_score = 0.0 }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: query.clone(), url_override: embed_url })
-    let resp = kura_core.search_wiki_hybrid(root, query, kura_core.SearchOptions { domain, top, min_score, active_only, mode: mode_raw }, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize: false }, qvec.view_of())
+    let resp = kura_core.search_wiki_hybrid(root, query, kura_core.SearchOptions { domain, top, min_score, active_only: f.has("--active-only"), mode: mode_raw }, kura_core.IndexOptions { rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), optimize: false }, qvec.view_of())
     if tel_on { kura_core.record_wiki_search_telemetry(root, "cli", query, resp, t0) }
-    if as_json {
+    if f.has("--json") {
         let _ = write_stdout("${std.json.encode(resp)}\n")
         return if resp.index.mode == "error" { 1u8 } else { 0u8 }
     }
-    if resp.index.mode == "error" {
-        write_stderr("ERROR: ${resp.index.err}")
-        return 1u8
-    }
+    if resp.index.mode == "error" { write_stderr("ERROR: ${resp.index.err}"); return 1u8 }
     if resp.results.len() == 0 {
         let _ = write_stdout("No matches for '${query}' across ${resp.index.total} pages.\n")
         return 0u8
@@ -170,25 +214,11 @@ priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys
 }
 
 priv fn cmd_read(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let root = root0.clone()
-    let target = ""
-    let as_json = false
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--json" => as_json = true,
-            _ => {
-                if a.starts_with("-") { write_stderr("ERROR: unknown read option: ${a}"); return 2u8 }
-                target = a.clone()
-            },
-        }
-        i += 1
-    }
+    let .Some(f) = parse_cli_flags(args, 1, "read", FlagSpec { val_flags: ["--root"], bool_flags: ["--json"], allow_many_pos: true }) else { return 2u8 }
+    let target = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
     if target.len() == 0 { write_stderr("read requires <id-or-path>"); return 2u8 }
-    let r = kura_core.read_page(root, target)
-    if as_json {
+    let r = kura_core.read_page(f.get_or("--root", root0), target)
+    if f.has("--json") {
         let _ = write_stdout("${std.json.encode(r)}\n")
         return if r.ok { 0u8 } else { 1u8 }
     }
@@ -198,37 +228,27 @@ priv fn cmd_read(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.S
 }
 
 priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
-    let root = root0.clone()
-    let tel_on = tel0
-    let path = ""
-    let file_in = ""
-    let expected = ""
-    let dry_run = false
-    let sync_idx = true
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--file" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; file_in = v },
-            "--expected-sha256" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; expected = v },
-            "--dry-run" => dry_run = true,
-            "--no-sync-index" => sync_idx = false,
-            "--no-telemetry" => tel_on = false,
-            _ => {
-                if a.starts_with("-") { write_stderr("ERROR: unknown write option: ${a}"); return 2u8 }
-                path = a.clone()
-            },
-        }
-        i += 1
+    let spec = FlagSpec {
+        val_flags: ["--root", "--file", "--expected-sha256"],
+        bool_flags: ["--dry-run", "--no-sync-index", "--no-telemetry"],
+        allow_many_pos: true,
     }
+    let .Some(f) = parse_cli_flags(args, 1, "write", spec) else { return 2u8 }
+    let root = f.get_or("--root", root0)
+    let tel_on = tel0 && !f.has("--no-telemetry")
+    let path = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
+    let file_in = f.get_or("--file", "")
     if path.len() == 0 || file_in.len() == 0 { write_stderr("write requires <rel-path> --file PATH"); return 2u8 }
     let content = try { std.sys.Fs.read_text(file_in)? } catch {
         std.sys.IoError { .. } => { write_stderr("failed to read input file"); return 1u8 },
         std.Malformed { .. } => { write_stderr("input file is not valid UTF-8"); return 1u8 },
     }
+    let dry_run = f.has("--dry-run")
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let w_out = kura_core.write_page_cas(root, kura_core.WriteRequest { path, content, expected_sha256: expected, dry_run, sync_index: sync_idx })
+    let w_out = kura_core.write_page_cas(root, kura_core.WriteRequest {
+        path, content, expected_sha256: f.get_or("--expected-sha256", ""),
+        dry_run, sync_index: !f.has("--no-sync-index"),
+    })
     if tel_on { kura_core.record_write_telemetry(root, "cli", w_out, t0) }
     match w_out {
         .Ok { path: p, new_sha256, bytes_written, index_synced, .. } => {
@@ -251,55 +271,26 @@ priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.
 }
 
 priv fn cmd_inbox(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let root = root0.clone()
-    let slug = ""
-    let file_in = ""
-    let agent = "cli"
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--file" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; file_in = v },
-            "--agent" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; agent = v },
-            _ => {
-                if a.starts_with("-") { write_stderr("ERROR: unknown inbox option: ${a}"); return 2u8 }
-                slug = a.clone()
-            },
-        }
-        i += 1
-    }
+    let .Some(f) = parse_cli_flags(args, 1, "inbox", FlagSpec { val_flags: ["--root", "--file", "--agent"], bool_flags: [], allow_many_pos: true }) else { return 2u8 }
+    let slug = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
+    let file_in = f.get_or("--file", "")
     if slug.len() == 0 || file_in.len() == 0 { write_stderr("inbox requires <slug> --file PATH"); return 2u8 }
     let content = try { std.sys.Fs.read_text(file_in)? } catch {
         std.sys.IoError { .. } => { write_stderr("failed to read input file"); return 1u8 },
         std.Malformed { .. } => { write_stderr("input file is not valid UTF-8"); return 1u8 },
     }
-    let res = kura_core.inbox_drop(root, kura_core.InboxDropRequest { slug, content, agent })
+    let res = kura_core.inbox_drop(f.get_or("--root", root0), kura_core.InboxDropRequest { slug, content, agent: f.get_or("--agent", "cli") })
     if !res.ok { write_stderr("ERROR: ${res.err}"); return 1u8 }
     let _ = write_stdout("OK: ${res.path} sha256=${res.sha256} bytes=${res.bytes_written}\n")
     0u8
 }
 
 priv fn cmd_validate(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let root = root0.clone()
-    let strict = true
-    let stale_days: i64 = 90
-    let as_json = false
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--strict-graph" => strict = true,
-            "--no-strict-graph" => strict = false,
-            "--stale-days" => { i += 1; let .Some(v) = parse_i64_opt(args, i, a) else { return 2u8 }; stale_days = v },
-            "--json" => as_json = true,
-            _ => { write_stderr("ERROR: unknown validate option: ${a}"); return 2u8 },
-        }
-        i += 1
-    }
-    let rep = kura_core.validate_wiki(root, kura_core.ValidateOptions { strict_graph: strict, stale_days })
-    if as_json {
+    let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
+    let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
+    let strict = f.flag_wins("--strict-graph", "--no-strict-graph", true)
+    let rep = kura_core.validate_wiki(f.get_or("--root", root0), kura_core.ValidateOptions { strict_graph: strict, stale_days })
+    if f.has("--json") {
         let _ = write_stdout("${std.json.encode(rep)}\n")
     } else {
         for w in rep.warnings { write_stderr("WARN: ${w}") }
@@ -314,34 +305,17 @@ priv fn cmd_validate(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
 }
 
 @derive(std.Json)
-priv struct SyncIndexCliJson {
-    fts5: kura_core.IndexSyncStats,
-    index_md: kura_core.SyncIndexResult,
-}
+priv struct SyncIndexCliJson { fts5: kura_core.IndexSyncStats, index_md: kura_core.SyncIndexResult }
 
 priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let root = root0.clone()
-    let rebuild = false
-    let no_cache = false
-    let optimize = false
-    let write_idx = false
-    let check_idx = false
-    let as_json = false
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--rebuild" => rebuild = true,
-            "--no-cache" => no_cache = true,
-            "--optimize" => optimize = true,
-            "--sync-index" => write_idx = true,
-            "--check-index" => check_idx = true,
-            "--json" => as_json = true,
-            _ => { write_stderr("ERROR: unknown sync-index option: ${a}"); return 2u8 },
-        }
-        i += 1
-    }
+    let spec = FlagSpec { val_flags: ["--root"], bool_flags: ["--rebuild", "--no-cache", "--optimize", "--sync-index", "--check-index", "--json"] }
+    let .Some(f) = parse_cli_flags(args, 1, "sync-index", spec) else { return 2u8 }
+    let root = f.get_or("--root", root0)
+    let rebuild = f.has("--rebuild")
+    let no_cache = f.has("--no-cache")
+    let optimize = f.has("--optimize")
+    let write_idx = f.has("--sync-index")
+    let check_idx = f.has("--check-index")
     let (st, idx) = if rebuild {
         let cur_sigs = kura_core.scan_domain_sigs(root)
         if cur_sigs.len() >= 128 {
@@ -353,7 +327,7 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
         (kura_core.sync_index_only(root, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize }), kura_core.sync_index(root, !write_idx))
     }
     let failed = !idx.ok || st.mode == "error" || (check_idx && !idx.in_sync)
-    if as_json {
+    if f.has("--json") {
         let _ = write_stdout("${std.json.encode(SyncIndexCliJson { fts5: st, index_md: idx })}\n")
     } else {
         let _ = write_stdout("OK: fts5 mode=${st.mode} total=${st.total} indexed=${st.indexed} skipped=${st.skipped} deleted=${st.deleted} optimized=${st.optimized} db_bytes=${st.db_bytes} index_md_in_sync=${idx.in_sync}\n")
@@ -365,56 +339,32 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
 }
 
 priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let root = root0.clone()
-    let stale_days: i64 = 90
-    let inbox_days: i64 = 7
-    let optimize = false
-    let rebuild = false
-    let no_cache = false
-    let as_json = false
-    let write_report = false
-    let lint_bundle = false
-    let max_bundle_bytes: u64 = 48000
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        match a {
-            "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
-            "--stale-days" => { i += 1; let .Some(v) = parse_i64_opt(args, i, a) else { return 2u8 }; stale_days = v },
-            "--inbox-warn-days" => { i += 1; let .Some(v) = parse_i64_opt(args, i, a) else { return 2u8 }; inbox_days = v },
-            "--optimize" => optimize = true,
-            "--rebuild" => rebuild = true,
-            "--no-cache" => no_cache = true,
-            "--write-report" => write_report = true,
-            "--lint-bundle" => lint_bundle = true,
-            "--max-bundle-bytes" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; max_bundle_bytes = v },
-            "--json" => as_json = true,
-            _ => { write_stderr("ERROR: unknown maintain option: ${a}"); return 2u8 },
-        }
-        i += 1
+    let spec = FlagSpec {
+        val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--max-bundle-bytes"],
+        bool_flags: ["--optimize", "--rebuild", "--no-cache", "--write-report", "--lint-bundle", "--json"],
     }
-    let rep = kura_core.run_maintain(root, kura_core.MaintainOptions { stale_days, inbox_warn_days: inbox_days, optimize, rebuild, in_memory: no_cache })
-    if write_report {
-        if kura_core.write_maintain_reports(root, rep) is .Err(msg) {
-            write_stderr("ERROR: ${msg}")
-            return 1u8
-        }
+    let .Some(f) = parse_cli_flags(args, 1, "maintain", spec) else { return 2u8 }
+    let root = f.get_or("--root", root0)
+    let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
+    let .Some(inbox_days) = f.get_i64("--inbox-warn-days", 7) else { return 2u8 }
+    let .Some(max_bundle_bytes) = f.get_u64("--max-bundle-bytes", 48000) else { return 2u8 }
+    let rep = kura_core.run_maintain(root, kura_core.MaintainOptions {
+        stale_days, inbox_warn_days: inbox_days, optimize: f.has("--optimize"),
+        rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"),
+    })
+    if f.has("--write-report") {
+        if kura_core.write_maintain_reports(root, rep) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
     }
-    if lint_bundle {
-        let _ = write_stdout(kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes))
-    } else if as_json {
-        let _ = write_stdout("${std.json.encode(rep)}\n")
-    } else {
-        let _ = write_stdout(kura_core.render_maintain_markdown(rep))
-    }
+    if f.has("--lint-bundle") { let _ = write_stdout(kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes)) }
+    else if f.has("--json") { let _ = write_stdout("${std.json.encode(rep)}\n") }
+    else { let _ = write_stdout(kura_core.render_maintain_markdown(rep)) }
     if rep.ok { 0u8 } else { 1u8 }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { LiveEmbedder } {
-            let raw_args = std.os.args()
-            let (args, flag_no_tel) = strip_leading_global_flags(raw_args)
+            let (args, flag_no_tel) = strip_leading_global_flags(std.os.args())
             let tel_on = !flag_no_tel && telemetry_enabled_env()
             let root = default_root()
             if args.len() == 0 { print_usage(); return 0u8 }
@@ -441,11 +391,7 @@ pub fn main() -> u8 {
                 "serve" => cmd_serve(args, root, tel_on),
                 "mcp" => cmd_mcp(args, root, tel_on),
                 "bench-engine" => cmd_bench_engine(args, root),
-                _ => {
-                    write_stderr("unknown command: ${args[0]}")
-                    print_usage()
-                    2u8
-                },
+                _ => { write_stderr("unknown command: ${args[0]}"); print_usage(); 2u8 },
             }
         }
     }

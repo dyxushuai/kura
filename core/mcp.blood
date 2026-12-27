@@ -194,39 +194,28 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
     match name {
         "wiki_read" => {
             let .Ok(args) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
-            let r = read_page(root, args.target)
-            .Ok((tool_json(std.json.encode(r), !r.ok), false, false))
+            let r = read_page(root, args.target); .Ok((tool_json(std.json.encode(r), !r.ok), false, false))
         },
         "wiki_write" => {
             let .Ok(args) = (try { std.json.decode<WriteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_write arguments")) }
-            let out = write_page_cas(root, WriteRequest {
-                path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "",
-                dry_run: args.dry_run ?? false, sync_index: args.sync_index ?? true,
-            })
+            let out = write_page_cas(root, WriteRequest { path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "", dry_run: args.dry_run ?? false, sync_index: args.sync_index ?? true })
             if tel_on { record_write_telemetry(root, "mcp", out, t0) }
             let payload = match out {
-                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } =>
-                    tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }), false),
-                .Conflict { path, expected_sha256, current_sha256, unified_diff, message } =>
-                    tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
-                .Invalid { path, errors } =>
-                    tool_json(std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true),
-                .NotFound { path, message } =>
-                    tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true),
-                .IoError { path, message } =>
-                    tool_json(std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true),
+                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } => tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }), false),
+                .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
+                .Invalid { path, errors } => tool_json(std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true),
+                .NotFound { path, message } => tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true),
+                .IoError { path, message } => tool_json(std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true),
             }
             .Ok((payload, true, false))
         },
         "wiki_inbox_drop" => {
             let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
-            let res = inbox_drop(root, InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "agent" })
-            .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
+            let res = inbox_drop(root, InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "agent" }); .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
         "wiki_validate" => {
             let .Ok(args) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
-            let rep = validate_wiki(root, ValidateOptions { strict_graph: args.strict_graph ?? true, stale_days: args.stale_days ?? 90 })
-            .Ok((tool_json(std.json.encode(rep), !rep.ok), false, false))
+            let rep = validate_wiki(root, ValidateOptions { strict_graph: args.strict_graph ?? true, stale_days: args.stale_days ?? 90 }); .Ok((tool_json(std.json.encode(rep), !rep.ok), false, false))
         },
         "wiki_sync_index" => {
             let .Ok(args) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
@@ -237,21 +226,16 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
         },
         "wiki_maintain" => {
             let .Ok(args) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
-            let rep = run_maintain(root, MaintainOptions {
-                stale_days: args.stale_days ?? 90, inbox_warn_days: args.inbox_warn_days ?? 7,
-                optimize: args.optimize ?? false, rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false,
-            })
+            let rep = run_maintain(root, MaintainOptions { stale_days: args.stale_days ?? 90, inbox_warn_days: args.inbox_warn_days ?? 7, optimize: args.optimize ?? false, rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false })
             .Ok((tool_json(std.json.encode(rep), !rep.ok), true, true))
         },
         "wiki_list" => {
             let .Ok(args) = (try { std.json.decode<ListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
-            let res = list_pages(root, ListOptions { domain: args.domain ?? "", kind: args.kind ?? "", status: args.status ?? "" })
-            .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
+            let res = list_pages(root, ListOptions { domain: args.domain ?? "", kind: args.kind ?? "", status: args.status ?? "" }); .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
         "wiki_log_append" => {
             let .Ok(args) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
-            let res = append_log_entry(root, LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] })
-            .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
+            let res = append_log_entry(root, LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] }); .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
         _ => exec_memory_tool_stateless(root, tel_on, name, args_json, t0),
     }

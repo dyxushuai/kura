@@ -2,18 +2,8 @@
 namespace kura_core
 
 priv fn walk_sources_dir(root: str, rel_dir: str, mut files: Vec<str>, mut symlinks: Vec<str>) needs { std.sys.Fs } {
-    let abs = join_rel(root, rel_dir)
-    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => [] }
-    for entry in entries {
-        let next_rel = join_rel(rel_dir, entry.name)
-        if entry.kind is .Symlink {
-            symlinks.push(next_rel)
-        } else if entry.kind is .Dir {
-            walk_sources_dir(root, next_rel, mut files, mut symlinks)
-        } else if entry.kind is .File {
-            files.push(next_rel)
-        }
-    }
+    let hidden: Vec<str> = []
+    walk_tree_filtered(root, rel_dir, WalkFilter {}, mut files, mut symlinks, mut hidden)
 }
 
 pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.Fs } {

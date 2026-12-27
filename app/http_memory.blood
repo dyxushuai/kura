@@ -84,7 +84,7 @@ priv fn attach_localhost_cors(orig_opt: Option<str>, move resp: http.Response) -
 }
 
 priv fn handle_api_memory_list(req: http.Request, root: str) -> http.Response needs { std.sys.Fs } {
-    let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+    let pairs = query_form(req)
     let res = kura_core.list_memories(root, kura_core.MemoryListOptions {
         scope: http.Form.get_cloned(pairs.view_of(), "scope") ?? "",
         project: http.Form.get_cloned(pairs.view_of(), "project") ?? "",
@@ -103,21 +103,12 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         return json_err_resp(400u16, "invalid memory search JSON body")
     }
     let mode_raw = args.mode ?? ""
-    let mode_val = match kura_core.parse_search_mode(mode_raw) {
-        .Ok(m) => m,
+    let min_score = match resolve_search_min_score(mode_raw, args.min_score, 0.5) {
+        .Ok(v) => v,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
-    let min_score = match args.min_score {
-        .Some(v) => v,
-        .None => if mode_val == .Recall { 0.0 } else { 0.5 },
-    }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let caller_vec = args.query_vec ?? []
-    let qvec: Vec<f64> = if caller_vec.len() > 0 {
-        caller_vec
-    } else if KuraEmbedder.resolve_url("").len() > 0 {
-        embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: args.query.clone(), url_override: "" })
-    } else { [] }
+    let qvec = resolve_search_query_vec(root, "mem", args.query, args.query_vec ?? [], false)
     let proj_str = args.project ?? ""
     let resp = cache.search_memory(args.query, kura_core.MemorySearchOptions {
         project: proj_str.clone(),
@@ -251,12 +242,7 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, te
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let proj_str = args.project ?? ""
     let q_log = args.query.clone()
-    let caller_vec = args.query_vec ?? []
-    let qvec: Vec<f64> = if caller_vec.len() > 0 {
-        caller_vec
-    } else if KuraEmbedder.resolve_url("").len() > 0 {
-        embed_query_for_recall(root, args.query, "")
-    } else { [] }
+    let qvec = resolve_search_query_vec(root, "mem", args.query, args.query_vec ?? [], true)
     let res = cache.recall(kura_core.RecallRequest {
         query: args.query,
         project: proj_str.clone(),
@@ -305,7 +291,7 @@ priv fn handle_api_embed_sync(req: http.Request, root: str, cache: KuraHttpCache
 }
 
 priv fn handle_api_stats(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let pairs = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+    let pairs = query_form(req)
     let d_opt: Option<i64> = match http.Form.get_cloned(pairs.view_of(), "days") {
         .Some(s) => try { std.num.parse_i64(s)? },
         .None => .Some(7i64),

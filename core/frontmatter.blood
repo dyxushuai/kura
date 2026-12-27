@@ -59,24 +59,14 @@ pub fn Frontmatter.has(fm: Frontmatter, key: str) -> bool {
     fm.values.contains(key)
 }
 
-pub fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
-}
+pub fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+pub fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+pub fn is_ascii_lower_alnum(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) }
+pub fn is_ascii_hex(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) }
+pub fn ascii_lower_byte(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
 
-pub fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
-pub fn is_ascii_lower_alnum(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
-}
-
-pub fn is_ascii_hex(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
-}
-
-pub fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+pub fn yaml_quote(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")}\""
 }
 
 pub fn ascii_lower(s: str) -> str {

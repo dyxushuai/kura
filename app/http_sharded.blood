@@ -30,6 +30,28 @@ priv fn release_shard_embedder(move e: ShardEmbedder) {
     }
 }
 
+priv fn serve_secondary_loop(
+    listener: std.os.Fd,
+    serve_opts: http.ServeOptions,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.App } {
+    try {
+        http.serve_on(listener, serve_opts, { _ =>
+            let halted = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) })
+            if halted { http.TickAction.Stop } else { http.TickAction.Continue }
+        })?
+        ()
+    } catch {
+        std.sys.IoError { .. } => write_stderr("WARN: secondary HTTP shard stopped on I/O error"),
+        http.RouteConflict.Duplicate { .. } => write_stderr("WARN: secondary HTTP shard duplicate route"),
+        http.RouteConflict.AmbiguousParam { .. } => write_stderr("WARN: secondary HTTP shard ambiguous param"),
+        http.RouteConflict.AmbiguousAffix { .. } => write_stderr("WARN: secondary HTTP shard ambiguous affix"),
+        http.RouteConflict.DuplicateRouteId { .. } => write_stderr("WARN: secondary HTTP shard duplicate route id"),
+        http.RouteConflict.InvalidPattern { .. } => write_stderr("WARN: secondary HTTP shard invalid pattern"),
+        http.RouteConflict.BacktrackLimitExceeded { .. } => write_stderr("WARN: secondary HTTP shard backtrack limit"),
+    }
+}
+
 priv fn run_secondary_shard(
     listener: std.os.Fd,
     serve_opts: http.ServeOptions,
@@ -41,45 +63,17 @@ priv fn run_secondary_shard(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     match move emb {
         .Http { url, model } => {
-            let _ = provide { StaticEmbedder(url, model) } {
+            provide { StaticEmbedder(url, model) } {
                 provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
-                    try {
-                        http.serve_on(listener, serve_opts, { _ =>
-                            let halted = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) })
-                            if halted { http.TickAction.Stop } else { http.TickAction.Continue }
-                        })?
-                        ()
-                    } catch {
-                        std.sys.IoError { .. } => write_stderr("WARN: secondary HTTP shard stopped on I/O error"),
-                        http.RouteConflict.Duplicate { .. } => write_stderr("WARN: secondary HTTP shard duplicate route"),
-                        http.RouteConflict.AmbiguousParam { .. } => write_stderr("WARN: secondary HTTP shard ambiguous param"),
-                        http.RouteConflict.AmbiguousAffix { .. } => write_stderr("WARN: secondary HTTP shard ambiguous affix"),
-                        http.RouteConflict.DuplicateRouteId { .. } => write_stderr("WARN: secondary HTTP shard duplicate route id"),
-                        http.RouteConflict.InvalidPattern { .. } => write_stderr("WARN: secondary HTTP shard invalid pattern"),
-                        http.RouteConflict.BacktrackLimitExceeded { .. } => write_stderr("WARN: secondary HTTP shard backtrack limit"),
-                    }
+                    serve_secondary_loop(listener, serve_opts, stop)
                 }
             }
         },
         .Local { handle } => {
             defer release_local_gguf(move handle)
-            let _ = provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
+            provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
                 provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
-                    try {
-                        http.serve_on(listener, serve_opts, { _ =>
-                            let halted = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) })
-                            if halted { http.TickAction.Stop } else { http.TickAction.Continue }
-                        })?
-                        ()
-                    } catch {
-                        std.sys.IoError { .. } => write_stderr("WARN: secondary HTTP shard stopped on I/O error"),
-                        http.RouteConflict.Duplicate { .. } => write_stderr("WARN: secondary HTTP shard duplicate route"),
-                        http.RouteConflict.AmbiguousParam { .. } => write_stderr("WARN: secondary HTTP shard ambiguous param"),
-                        http.RouteConflict.AmbiguousAffix { .. } => write_stderr("WARN: secondary HTTP shard ambiguous affix"),
-                        http.RouteConflict.DuplicateRouteId { .. } => write_stderr("WARN: secondary HTTP shard duplicate route id"),
-                        http.RouteConflict.InvalidPattern { .. } => write_stderr("WARN: secondary HTTP shard invalid pattern"),
-                        http.RouteConflict.BacktrackLimitExceeded { .. } => write_stderr("WARN: secondary HTTP shard backtrack limit"),
-                    }
+                    serve_secondary_loop(listener, serve_opts, stop)
                 }
             }
         },

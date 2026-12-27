@@ -1,31 +1,6 @@
 /// L1 memories/ schema, canonical bucket path, byte limit, temporal, and target validator.
 namespace kura_core
 
-priv fn walk_memories_tree(
-    root: str,
-    rel_dir: str,
-    mut files: Vec<str>,
-    mut symlinks: Vec<str>,
-    mut hidden_dirs: Vec<str>,
-) needs { std.sys.Fs } {
-    let abs = join_rel(root, rel_dir)
-    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => [] }
-    for entry in entries {
-        let next_rel = join_rel(rel_dir, entry.name)
-        if entry.kind is .Symlink {
-            symlinks.push(next_rel)
-        } else if entry.kind is .Dir {
-            if entry.name.starts_with(".") {
-                hidden_dirs.push(next_rel)
-                continue
-            }
-            walk_memories_tree(root, next_rel, mut files, mut symlinks, mut hidden_dirs)
-        } else if entry.kind is .File {
-            files.push(next_rel)
-        }
-    }
-}
-
 pub fn validate_memories_at(
     root: str,
     max_days: i64,
@@ -42,7 +17,7 @@ pub fn validate_memories_at(
     let files: Vec<str> = []
     let symlinks: Vec<str> = []
     let hidden_dirs: Vec<str> = []
-    walk_memories_tree(root, "memories", mut files, mut symlinks, mut hidden_dirs)
+    walk_tree_filtered(root, "memories", WalkFilter { skip_hidden: true }, mut files, mut symlinks, mut hidden_dirs)
     symlinks.sort()
     hidden_dirs.sort()
     files.sort()

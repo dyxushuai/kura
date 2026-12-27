@@ -38,12 +38,20 @@ priv fn should_skip_dir(name: str) -> bool {
     }
 }
 
-pub fn walk_files_rel(root: str, rel_dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let symlinks: Vec<str> = []
-    walk_tree_rel(root, rel_dir, mut out, mut symlinks)
+@derive(Copy)
+pub struct WalkFilter {
+    pub skip_cache: bool = false,
+    pub skip_hidden: bool = false,
 }
 
-pub fn walk_tree_rel(root: str, rel_dir: str, mut files: Vec<str>, mut symlinks: Vec<str>) needs { std.sys.Fs } {
+pub fn walk_tree_filtered(
+    root: str,
+    rel_dir: str,
+    filter: WalkFilter,
+    mut files: Vec<str>,
+    mut symlinks: Vec<str>,
+    mut hidden_dirs: Vec<str>,
+) needs { std.sys.Fs } {
     let abs = if rel_dir.len() == 0 { root.clone() } else { join_rel(root, rel_dir) }
     let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => [] }
     for entry in entries {
@@ -51,12 +59,27 @@ pub fn walk_tree_rel(root: str, rel_dir: str, mut files: Vec<str>, mut symlinks:
         if entry.kind is .Symlink {
             symlinks.push(next_rel)
         } else if entry.kind is .Dir {
-            if should_skip_dir(entry.name) { continue }
-            walk_tree_rel(root, next_rel, mut files, mut symlinks)
+            if filter.skip_cache && should_skip_dir(entry.name) { continue }
+            if filter.skip_hidden && entry.name.starts_with(".") {
+                hidden_dirs.push(next_rel)
+                continue
+            }
+            walk_tree_filtered(root, next_rel, filter, mut files, mut symlinks, mut hidden_dirs)
         } else if entry.kind is .File {
             files.push(next_rel)
         }
     }
+}
+
+pub fn walk_files_rel(root: str, rel_dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let symlinks: Vec<str> = []
+    let hidden: Vec<str> = []
+    walk_tree_filtered(root, rel_dir, WalkFilter { skip_cache: true }, mut out, mut symlinks, mut hidden)
+}
+
+pub fn walk_tree_rel(root: str, rel_dir: str, mut files: Vec<str>, mut symlinks: Vec<str>) needs { std.sys.Fs } {
+    let hidden: Vec<str> = []
+    walk_tree_filtered(root, rel_dir, WalkFilter { skip_cache: true }, mut files, mut symlinks, mut hidden)
 }
 
 pub fn list_domain_md_rel(root: str) -> Vec<str> needs { std.sys.Fs } {
@@ -427,70 +450,4 @@ pub fn validate_wiki(root: str, opts: ValidateOptions) -> ValidateReport needs {
         .None => today_utc_date(),
     }
     validate_wiki_at(root, opts, as_of_date)
-}
-
-/// Validate a single candidate file before `wiki_write`, matching `validate_wiki` rules.
-pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_date: IsoDate) -> Vec<str> needs { std.sys.Fs } {
-    let errs: Vec<str> = []
-    let warns: Vec<str> = []
-    for sk in scan_secrets_in_text(content) {
-        errs.push("${rel}: potential secret detected (${sk})")
-    }
-    let max_days = as_of_date.to_epoch_days() + 1i64
-    if rel == "log.md" {
-        let _ = validate_log_text(content, max_days, mut errs)
-        return errs
-    }
-    let is_index = rel == "index.md"
-    if !is_index && !is_domain_name(first_path_segment(rel)) {
-        return errs
-    }
-    if !is_index {
-        if count_lines(content) > 350 { errs.push("${rel}: exceeds atomic line limit (350)") }
-        if content.len() > 16384 { errs.push("${rel}: exceeds atomic byte limit (16384)") }
-    }
-    let parsed = parse_frontmatter(content)
-    let .Some(fm) = parsed.fm else {
-        errs.push("${rel}: ${parsed.err}")
-        return errs
-    }
-    let id_to_rel: Map<str, str> = Map.new()
-    let alias_owner: Map<str, str> = Map.new()
-    let active_wallets: Map<str, str> = Map.new()
-    if !try_populate_collision_maps_from_db(root, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets) {
-        for other_rel in list_domain_md_rel(root) {
-            if other_rel == rel { continue }
-            let otxt = try { std.sys.Fs.read_text(join_rel(root, other_rel))? } catch {
-                std.sys.IoError { .. } => continue,
-                std.Malformed { .. } => continue,
-            }
-            let .Some(ofm) = parse_frontmatter(otxt).fm else { continue }
-            let oid = ofm.get_str("id") ?? file_stem_md(other_rel)
-            if oid.len() > 0 && !id_to_rel.contains(oid) { id_to_rel.insert(oid.clone(), other_rel.clone()) }
-            if ofm.get_list("aliases") is .Some(oals) {
-                for oa in oals {
-                    let ak = ascii_lower(oa.trim())
-                    if ak.len() > 0 && !alias_owner.contains(ak) { alias_owner.insert(ak, oid.clone()) }
-                }
-            }
-            if (ofm.get_str("kind") ?? "") == "entity" && (ofm.get_str("status") ?? "") == "active" {
-                if ofm.get_list("wallets") is .Some(ows) {
-                    for ow in ows {
-                        let wk = ascii_lower(ow)
-                        if !active_wallets.contains(wk) { active_wallets.insert(wk, oid.clone()) }
-                    }
-                }
-            }
-        }
-    }
-    check_page_fm(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, 90i64, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
-    if !is_index {
-        if fm.get_str("superseded_by") is .Some(sb) {
-            let pid = fm.get_str("id") ?? ""
-            if sb.trim().len() > 0 && sb != pid && !id_to_rel.contains(sb) {
-                errs.push("${rel}: superseded_by target '${sb}' does not exist")
-            }
-        }
-    }
-    errs
 }
