@@ -169,3 +169,32 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         assert !fs_exists(join_rel(root2, TELEMETRY_REL))
     }
 }
+
+test "MCP 2025-06-18 annotations, structuredContent, wiki_search guards, and error_code" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-mcp-ann-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "MCP Spec Test")
+        let .Some(r_list) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else { assert false }
+        assert r_list.contains("\"annotations\":{\"readOnlyHint\":true")
+        assert r_list.contains("\"destructiveHint\":true")
+        let .Ok(ws_pos) = (try { r_list.find("\"name\":\"wiki_search\"")? }) else { assert false }
+        let .Ok(wr_pos) = (try { r_list.find("\"name\":\"wiki_read\"")? }) else { assert false }
+        let ws_schema = r_list[ws_pos..wr_pos]
+        assert !ws_schema.contains("\"rebuild\"") && !ws_schema.contains("\"no_cache\"")
+
+        let .Some(r_bad) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"x\",\"rebuild\":true}}}") else { assert false }
+        assert r_bad.contains("-32602")
+
+        let .Some(r_wl) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_list\",\"arguments\":{}}}") else { assert false }
+        assert r_wl.contains("\"content\":[") && r_wl.contains("\"structuredContent\":{")
+
+        let (ms_raw, ms_err) = encode_save_memory_outcome(SaveMemoryOutcome.Invalid { errors: ["potential secret detected"] })
+        assert ms_err && ms_raw.contains("\"error_code\":\"secret_detected\"")
+        let (sc_raw, sc_err) = encode_save_memory_outcome(SaveMemoryOutcome.Invalid { errors: ["invalid scope 'bad'"] })
+        assert sc_err && sc_raw.contains("\"error_code\":\"invalid_scope\"")
+        let (wc_raw, wc_err) = encode_write_outcome_mcp(WriteOutcome.Conflict { path: "notes/a.md", expected_sha256: "a", current_sha256: "b", unified_diff: "", message: "cas" })
+        assert wc_err && wc_raw.contains("\"error_code\":\"cas_conflict\"")
+    }
+}

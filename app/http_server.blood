@@ -19,7 +19,7 @@ priv struct HealthPayload {
 }
 
 @derive(std.Json)
-priv struct HttpErrorPayload { ok: bool, error: str }
+priv struct HttpErrorPayload { ok: bool, error_code: str, error: str }
 
 @derive(std.Json)
 priv struct WriteApiArgs {
@@ -112,8 +112,21 @@ priv fn json_raw_resp(status: u16, move body: str) -> http.Response {
         .with_header("Cache-Control", "no-store")
 }
 
+priv fn classify_http_err_code(status: u16) -> str {
+    match status {
+        400u16 => "invalid_request",
+        401u16 => "unauthorized",
+        403u16 => "forbidden",
+        404u16 => "not_found",
+        406u16 => "not_acceptable",
+        409u16 => "conflict",
+        413u16 => "payload_too_large",
+        _ => "internal_error",
+    }
+}
+
 priv fn json_err_resp(status: u16, msg: str) -> http.Response {
-    json_raw_resp(status, std.json.encode(HttpErrorPayload { ok: false, error: msg.clone() }))
+    json_raw_resp(status, std.json.encode(HttpErrorPayload { ok: false, error_code: classify_http_err_code(status), error: msg.clone() }))
 }
 
 priv fn check_http_guard(req: http.Request, token: str) -> Option<http.Response> {

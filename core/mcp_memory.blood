@@ -89,6 +89,7 @@ priv struct MemSavedPayload {
 @derive(std.Json)
 priv struct MemSimilarPayload {
     status: str,
+    error_code: str = "similar_exists",
     message: str,
     candidates: Vec<SimilarCandidate>,
 }
@@ -96,6 +97,7 @@ priv struct MemSimilarPayload {
 @derive(std.Json)
 priv struct MemConflictPayload {
     status: str,
+    error_code: str = "cas_conflict",
     id: str,
     expected_sha256: str,
     current_sha256: str,
@@ -106,29 +108,31 @@ priv struct MemConflictPayload {
 @derive(std.Json)
 priv struct MemErrPayload {
     status: str,
+    error_code: str = "",
     errors: Vec<str>,
 }
 
 pub fn encode_save_memory_outcome(move out: SaveMemoryOutcome) -> (str, bool) {
+    let ec = classify_mem_save_err(out)
     match out {
         .Saved { id, path, old_sha256, new_sha256, created, diff, warnings } => (
             std.json.encode(MemSavedPayload { status: "ok", id: move id, path: move path, old_sha256: move old_sha256, new_sha256: move new_sha256, created, diff: move diff, warnings: move warnings }),
             false,
         ),
         .SimilarExists { candidates, message } => (
-            std.json.encode(MemSimilarPayload { status: "similar_exists", message: move message, candidates: move candidates }),
+            std.json.encode(MemSimilarPayload { status: "similar_exists", error_code: ec, message: move message, candidates: move candidates }),
             true,
         ),
         .Conflict { id, expected_sha256, current_sha256, diff, message } => (
-            std.json.encode(MemConflictPayload { status: "conflict", id: move id, expected_sha256: move expected_sha256, current_sha256: move current_sha256, message: move message, diff: move diff }),
+            std.json.encode(MemConflictPayload { status: "conflict", error_code: ec, id: move id, expected_sha256: move expected_sha256, current_sha256: move current_sha256, message: move message, diff: move diff }),
             true,
         ),
         .Invalid { errors } => (
-            std.json.encode(MemErrPayload { status: "invalid", errors: move errors }),
+            std.json.encode(MemErrPayload { status: "invalid", error_code: ec, errors: move errors }),
             true,
         ),
         .IoError { message } => (
-            std.json.encode(MemErrPayload { status: "io_error", errors: [move message] }),
+            std.json.encode(MemErrPayload { status: "io_error", error_code: ec, errors: [move message] }),
             true,
         ),
     }
@@ -140,13 +144,16 @@ pub fn memory_tools_schema_entries() -> str {
     let p_prop = "\"project\":{\"type\":\"string\",\"description\":\"${proj_desc}\"}"
     let s_prop = "\"scope\":{\"type\":\"string\",\"description\":\"${scope_desc}\"}"
     let mode_prop = "\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"]}"
+    let ro = "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
+    let wr = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}"
+    let del = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}"
     let out = std.bytes.Bytes.new()
-    out.push_str(",{\"name\":\"memory_search\",\"description\":\"Scoped search over L1 memories with active-state filtering and abstention.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"include_candidates\":{\"type\":\"boolean\"},\"include_archived\":{\"type\":\"boolean\"},\"all_scopes\":{\"type\":\"boolean\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},${mode_prop}},\"required\":[\"query\"]}}")
-    out.push_str(",{\"name\":\"memory_save\",\"description\":\"Create or update a typed L1 memory under memories/ with secret scanning, configurable soft char warnings and hard byte caps (kura.json), scope normalization, similarity guard, and CAS.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},${s_prop},\"kind\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"wiki_target\":{\"type\":\"string\"},\"origin\":{\"type\":\"string\"},\"candidate\":{\"type\":\"boolean\"},\"source_agent\":{\"type\":\"string\"},\"source_session\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}}")
-    out.push_str(",{\"name\":\"memory_forget\",\"description\":\"Soft-archive an L1 memory by id with optional CAS check.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}},\"required\":[\"id\"]}}")
-    out.push_str(",{\"name\":\"memory_list\",\"description\":\"List L1 memories with optional scope, project, agent, kind, and state filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${s_prop},${p_prop},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"include_inactive\":{\"type\":\"boolean\"}}}}")
-    out.push_str(",{\"name\":\"memory_promote\",\"description\":\"Compile an L1 memory into an L2 wiki page and shrink the original memory into a typed wiki_pointer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"memory_id\":{\"type\":\"string\"},\"wiki_path\":{\"type\":\"string\"},\"wiki_content\":{\"type\":\"string\"},\"pointer_summary\":{\"type\":\"string\"},\"wiki_expected_sha256\":{\"type\":\"string\"},\"memory_expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"memory_id\",\"wiki_path\",\"wiki_content\"]}}")
-    out.push_str(",{\"name\":\"kura_recall\",\"description\":\"Budgeted unified recall returning matching L1 memories first, then L2 wiki hits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},\"budget_bytes\":{\"type\":\"integer\"},\"top_memories\":{\"type\":\"integer\"},\"top_wiki\":{\"type\":\"integer\"},\"include_candidates\":{\"type\":\"boolean\"},\"active_only_wiki\":{\"type\":\"boolean\"},${mode_prop}},\"required\":[\"query\"]}}")
+    out.push_str(",{\"name\":\"memory_search\",\"description\":\"Scoped search over L1 memories with active-state filtering and abstention.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"include_candidates\":{\"type\":\"boolean\"},\"include_archived\":{\"type\":\"boolean\"},\"all_scopes\":{\"type\":\"boolean\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},${mode_prop}},\"required\":[\"query\"]},${ro}}")
+    out.push_str(",{\"name\":\"memory_save\",\"description\":\"Create or update a typed L1 memory under memories/ with secret scanning, configurable soft char warnings and hard byte caps (kura.json), scope normalization, similarity guard, and CAS.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},${s_prop},\"kind\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"wiki_target\":{\"type\":\"string\"},\"origin\":{\"type\":\"string\"},\"candidate\":{\"type\":\"boolean\"},\"source_agent\":{\"type\":\"string\"},\"source_session\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"text\"]},${wr}}")
+    out.push_str(",{\"name\":\"memory_forget\",\"description\":\"Soft-archive an L1 memory by id with optional CAS check.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}},\"required\":[\"id\"]},${del}}")
+    out.push_str(",{\"name\":\"memory_list\",\"description\":\"List L1 memories with optional scope, project, agent, kind, and state filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${s_prop},${p_prop},\"agent\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"include_inactive\":{\"type\":\"boolean\"}}},${ro}}")
+    out.push_str(",{\"name\":\"memory_promote\",\"description\":\"Compile an L1 memory into an L2 wiki page and shrink the original memory into a typed wiki_pointer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"memory_id\":{\"type\":\"string\"},\"wiki_path\":{\"type\":\"string\"},\"wiki_content\":{\"type\":\"string\"},\"pointer_summary\":{\"type\":\"string\"},\"wiki_expected_sha256\":{\"type\":\"string\"},\"memory_expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"memory_id\",\"wiki_path\",\"wiki_content\"]},${wr}}")
+    out.push_str(",{\"name\":\"kura_recall\",\"description\":\"Budgeted unified recall returning matching L1 memories first, then L2 wiki hits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},\"budget_bytes\":{\"type\":\"integer\"},\"top_memories\":{\"type\":\"integer\"},\"top_wiki\":{\"type\":\"integer\"},\"include_candidates\":{\"type\":\"boolean\"},\"active_only_wiki\":{\"type\":\"boolean\"},${mode_prop}},\"required\":[\"query\"]},${ro}}")
     out.to_str() ?? ""
 }
 

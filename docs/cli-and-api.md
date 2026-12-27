@@ -68,7 +68,7 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 
 | Layer | Tool | Purpose |
 | --- | --- | --- |
-| L2 wiki | `wiki_search` | Search L2 pages with `strict` or `recall` mode, domain filter, and `active_only`. |
+| L2 wiki | `wiki_search` | Search L2 pages with `strict` or `recall` mode, domain filter, and `active_only` (read-only; use `wiki_sync_index`/`wiki_maintain` for `rebuild`/`no_cache`). |
 | L2 wiki | `wiki_read` | Read a page by `id` or relative path and return its content and `sha256`. |
 | L2 wiki | `wiki_write` | Atomically create or update a page using `expected_sha256` CAS locking. |
 | L2 wiki | `wiki_inbox_drop` | Write a collision-free draft into `inbox/`. |
