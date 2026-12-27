@@ -1,6 +1,6 @@
 # CLI, MCP, and HTTP reference
 
-This reference lists environment variables, CLI commands, MCP tools, resource URIs, and HTTP routes implemented in `kura 0.2.0`.
+This reference lists environment variables, CLI commands, MCP tools, resource URIs, and HTTP routes implemented in `kura 0.3.0`.
 
 ## Root resolution
 
@@ -33,7 +33,7 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 
 | Command | Summary and main flags |
 | --- | --- |
-| `kura --version` | Print `kura 0.2.0`. |
+| `kura --version` | Print `kura 0.3.0`. |
 | `kura init` | Create a new wiki layout. Flags: `--root DIR`, `--title TITLE`, `--json`. |
 | `kura list` | List L2 pages. Flags: `--root DIR`, `--domain D`, `--kind K`, `--status S`, `--json`. |
 | `kura log` | Append to `log.md`. Flags: `--verb ingest\|query\|lint`, `--summary TEXT`, `--detail LINE`, `--root DIR`, `--json`. |

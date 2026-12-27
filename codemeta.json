@@ -3,7 +3,7 @@
   "@type": "SoftwareSourceCode",
   "name": "kura",
   "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF or HTTP i8 hybrid vectors, Streamable HTTP MCP (/mcp), local REST API, and daemon-first CLI.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "dateModified": "2026-12-27",
   "license": "https://spdx.org/licenses/MIT.html",
   "codeRepository": "https://github.com/dyxushuai/kura",
