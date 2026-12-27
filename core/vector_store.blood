@@ -131,8 +131,12 @@ pub fn compute_doc_vec_sha(title: str, bv: str, bu: str) -> str {
 
 /// Lists active/candidate memories or indexed wiki docs whose `(kind, item_id, content_sha)` is missing or stale.
 pub fn list_missing_vector_items(root: str, kind: str) -> Vec<MissingVectorItem> needs { std.sys.Fs } {
+    list_vector_items(root, kind, false)
+}
+
+pub fn list_vector_items(root: str, kind: str, include_existing: bool) -> Vec<MissingVectorItem> needs { std.sys.Fs } {
     let out: Vec<MissingVectorItem> = []
-    let existing = read_existing_vec_shas(root, kind)
+    let existing: Map<str, str> = if include_existing { Map.new() } else { read_existing_vec_shas(root, kind) }
     if kind == "mem" {
         for m in load_all_memories(root) {
             if m.state != "active" && m.state != "candidate" { continue }

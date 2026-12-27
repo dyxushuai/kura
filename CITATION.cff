@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use kura in research or engineering workflows, please cite it using this metadata."
 title: "kura: Local-first Markdown knowledge base, scoped memory, and agent instruction manager"
 type: software
-version: 0.5.2
+version: 0.5.3
 date-released: 2026-12-27
 license: MIT
 repository-code: "https://github.com/dyxushuai/kura"

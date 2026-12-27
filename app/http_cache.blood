@@ -91,6 +91,16 @@ priv fn qvec_lru_key(space_hash: str, query: str) -> str {
     "${space_hash}\n${nq}"
 }
 
+priv fn move_lru_to_back(mut entries: Vec<QVecLruEntry>, idx: u64, key: str, vec: Vec<f64>) {
+    let n = entries.len()
+    let out: Vec<QVecLruEntry> = Vec.with_capacity(n)
+    for j in 0..n {
+        if j != idx { out.push(QVecLruEntry { key: entries[j].key.clone(), vec: entries[j].vec.clone() }) }
+    }
+    out.push(QVecLruEntry { key: key.clone(), vec: vec.clone() })
+    entries = move out
+}
+
 pub fn KuraHttpCache.lookup_qvec(c: KuraHttpCache, space_hash: str, query: str) -> Option<Vec<f64>> {
     let key = qvec_lru_key(space_hash, query)
     if key.len() == 0 { return .None }
@@ -100,9 +110,7 @@ pub fn KuraHttpCache.lookup_qvec(c: KuraHttpCache, space_hash: str, query: str) 
             if entries[i].key == key {
                 let v = entries[i].vec.clone()
                 if i + 1 < n {
-                    let ent = QVecLruEntry { key: entries[i].key.clone(), vec: v.clone() }
-                    let _ = try entries.remove(i)
-                    entries.push(move ent)
+                    move_lru_to_back(mut entries, i, key, v)
                 }
                 return .Some(v)
             }
@@ -118,13 +126,15 @@ pub fn KuraHttpCache.put_qvec(c: KuraHttpCache, space_hash: str, query: str, vec
         let n = entries.len()
         for i in 0..n {
             if entries[i].key == key {
-                let _ = try entries.remove(i)
-                entries.push(QVecLruEntry { key, vec: vec.clone() })
+                move_lru_to_back(mut entries, i, key, vec.clone())
                 return
             }
         }
-        entries.push(QVecLruEntry { key, vec: vec.clone() })
-        if entries.len() > QVEC_LRU_MAX { let _ = try entries.remove(0) }
+        if n >= QVEC_LRU_MAX {
+            move_lru_to_back(mut entries, 0, key, vec.clone())
+        } else {
+            entries.push(QVecLruEntry { key, vec: vec.clone() })
+        }
     })
 }
 
@@ -324,6 +334,8 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
                 let use_qv = if mismatch { [] } else { query_vec }
                 let hits = s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, use_qv)
                 let ws = kura_core.merge_unique_warnings(extra_warns, s.mem_idx.scope_warnings(eff_opts))
+                let zh = kura_core.l1_zero_hit_scope_hint(s.mem_idx, query, eff_opts, hits.len())
+                if zh.len() > 0 { ws = kura_core.merge_unique_warnings(ws, zh) }
                 if mismatch { ws = kura_core.merge_unique_warnings(ws, ["vector space mismatch between embedder and cached vectors; fallback to lexical"]) }
                 .Some(kura_core.MemorySearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: ws })
             }
@@ -336,9 +348,12 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
         let (hits, warns, fb_stats) = std.sync.Shared.with<L1ReadSnap, (Vec<kura_core.MemorySearchHit>, Vec<str>, kura_core.IndexSyncStats)>(snap, { s =>
             let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
             let use_qv = if mismatch { [] } else { query_vec }
+            let hits = s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, use_qv)
             let ws = s.mem_idx.scope_warnings(eff_opts)
+            let zh = kura_core.l1_zero_hit_scope_hint(s.mem_idx, query, eff_opts, hits.len())
+            if zh.len() > 0 { ws = kura_core.merge_unique_warnings(ws, zh) }
             if mismatch { ws = kura_core.merge_unique_warnings(ws, ["vector space mismatch between embedder and cached vectors; fallback to lexical"]) }
-            (s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, use_qv), ws, s.stats.clone())
+            (hits, ws, s.stats.clone())
         })
         std.sync.Shared.release(move snap)
         let st = match move miss_stats { .Some(ms) => move ms, .None => fb_stats }

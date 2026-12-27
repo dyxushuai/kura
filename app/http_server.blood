@@ -197,18 +197,14 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
         },
         .MemSearch { id, query, opts, scope_log } => {
             let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", query, [], false) } else { ([], "", .None) }
-            let resp = svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of(), exp_sp)
-            if emb_warn is .Some(ew) {
-                resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
-            }
+            let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+            let resp = svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of(), exp_sp, ew_list)
             kura_core.mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
         },
         .Recall { id, req: rreq } => {
             let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", rreq.query, [], true) } else { ([], "", .None) }
-            let res = svc_recall(root, cache, backrun, "mcp", rreq, qvec.view_of(), exp_sp)
-            if emb_warn is .Some(ew) {
-                res = kura_core.with_recall_warnings(res, [ew])
-            }
+            let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+            let res = svc_recall(root, cache, backrun, "mcp", rreq, qvec.view_of(), exp_sp, ew_list)
             kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
         },
         .WikiWrite { id, req: wreq } => {

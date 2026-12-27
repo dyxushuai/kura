@@ -78,7 +78,7 @@ priv fn resolve_cached_query_vec_warn(
     }
     if qvec.len() > 0 {
         cache.reset_embed_circuit()
-        cache.put_qvec(space_hash, query, qvec.clone())
+        cache.put_qvec(space_hash, query, qvec)
         return (qvec, space_hash, .None)
     }
     ([], "", .None)

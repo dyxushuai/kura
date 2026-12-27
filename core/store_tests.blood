@@ -210,3 +210,20 @@ test "read_vector_space_key returns empty for unkeyed and hash for keyed db" {
         assert key.starts_with("sha256:") && key == hash_vector_space_key("http://127.0.0.1:9/emb#m1")
     }
 }
+
+test "replace_vector_space_atomic swaps space_key and mem/doc rows atomically" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = upsert_vector_batch_in_space("vs-swap", "doc", "http://127.0.0.1:9/emb#old", [VectorUpsertEntry { item_id: "d0", content_sha: "s0", vec: [1.0, 0.0] }])
+        let swapped = replace_vector_space_atomic(
+            "vs-swap",
+            "http://127.0.0.1:9/emb#new",
+            [VectorUpsertEntry { item_id: "m1", content_sha: "ms1", vec: [0.0, 1.0, 0.0] }],
+            [VectorUpsertEntry { item_id: "d1", content_sha: "ds1", vec: [1.0, 0.0, 0.0] }],
+        )
+        assert swapped is .Ok((1, 1))
+        assert read_vector_space_key("vs-swap") == hash_vector_space_key("http://127.0.0.1:9/emb#new")
+        assert has_vectors_for_space("vs-swap", "mem", "http://127.0.0.1:9/emb#new")
+        assert has_vectors_for_space("vs-swap", "doc", "http://127.0.0.1:9/emb#new")
+        assert !has_vectors_for_space("vs-swap", "doc", "http://127.0.0.1:9/emb#old")
+    }
+}

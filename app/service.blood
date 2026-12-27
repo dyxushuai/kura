@@ -10,10 +10,14 @@ pub fn svc_mem_search(
     opts: kura_core.MemorySearchOptions,
     query_vec: [f64],
     expected_space: str = "",
+    extra_warns: Vec<str> = [],
 ) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
     let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let q_log = query.clone()
     let resp = cache.search_memory(query, opts, query_vec, expected_space)
+    if extra_warns.len() > 0 {
+        resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, extra_warns) }
+    }
     if cache.telemetry_enabled {
         kura_core.record_memory_search_telemetry(
             root,
@@ -103,11 +107,15 @@ pub fn svc_recall(
     req: kura_core.RecallRequest,
     query_vec: [f64],
     expected_space: str = "",
+    extra_warns: Vec<str> = [],
 ) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
     let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let q_log = req.query.clone()
     let p_log = req.project.clone()
     let res = cache.recall(req, query_vec, expected_space)
+    if extra_warns.len() > 0 {
+        res = kura_core.with_recall_warnings(res, extra_warns)
+    }
     if res.ok {
         if backrun.try_claim_prompt_hint() is .Some(hint) {
             res = kura_core.with_recall_warnings(res, [hint])

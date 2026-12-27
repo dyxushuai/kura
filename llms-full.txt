@@ -63,7 +63,7 @@ In five steps you will build `kura`, initialize a directory, save and recall a m
 curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
 ```
 
-	Pass `--version v0.5.2`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
+	Pass `--version v0.5.3`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
 
 	Or build from source with Blood `0.0.25`:
 
@@ -74,7 +74,7 @@ blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-	Verify the binary with `kura --version`. You should see `kura 0.5.2`.
+	Verify the binary with `kura --version`. You should see `kura 0.5.3`.
 
 2. Initialize a knowledge directory:
 
@@ -498,7 +498,7 @@ Pass `project` to `kura_recall` and `memory_search` as `host/owner/repo` from `g
 
 # CLI, MCP, and HTTP reference
 
-This reference lists environment variables, CLI commands, MCP tools, resource URIs, and HTTP routes implemented in `kura 0.5.2`.
+This reference lists environment variables, CLI commands, MCP tools, resource URIs, and HTTP routes implemented in `kura 0.5.3`.
 
 ## Root resolution
 
@@ -530,7 +530,7 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 
 | Command | Summary and main flags |
 | --- | --- |
-| `kura --version` | Print `kura 0.5.2`. |
+| `kura --version` | Print `kura 0.5.3`. |
 | `kura init` | Create a new wiki layout. Flags: `--root DIR`, `--title TITLE`, `--json`. |
 | `kura list` | List L2 pages. Flags: `--root DIR`, `--domain D`, `--kind K`, `--status S`, `--json`. |
 | `kura log` | Append to `log.md`. Flags: `--verb ingest\|query\|lint`, `--summary TEXT`, `--detail LINE`, `--root DIR`, `--json`. |
@@ -1064,7 +1064,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 
 ## Supported versions
 
-Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.5.2`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
+Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.5.3`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
 
 ## Reporting a vulnerability
 

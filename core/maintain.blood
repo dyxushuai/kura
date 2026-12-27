@@ -291,7 +291,7 @@ pub fn render_maintain_markdown(rep: MaintainReport) -> str {
     if rep.action_items.len() == 0 { out.push_str("- None. Wiki is clean.\n") } else { for a in rep.action_items { out.push_str("- [${a.severity}] `${a.category}` (${a.path}): ${a.message}\n") } }
     let t = rep.telemetry_7d
     out.push_str("\n## Telemetry (last 7d)\n\n- Events: ${t.total_events}, searches: ${t.search_calls}, zero-hit: ${t.zero_hit_calls} (${t.zero_hit_rate}), recall truncated: ${t.recall_truncated}\n")
-    out.push_str("- Write friction: similar=${t.write_similar}, conflict=${t.write_conflicts}, invalid=${t.write_invalid}, fallbacks=${t.memory_fallbacks}\n")
+    out.push_str("- Write friction: similar=${t.write_similar}, conflict=${t.write_conflicts}, invalid=${t.write_invalid}, fallbacks=${t.memory_fallbacks}, embed_fallbacks=${t.embed_fallbacks}\n")
     if t.hot_memories.len() > 0 {
         out.push_str("- Hot memories: ")
         for i in 0..std.num.min(t.hot_memories.len(), 5) { if i > 0 { out.push_str(", ") }; out.push_str("`${t.hot_memories[i].id}`(${t.hot_memories[i].hits})") }

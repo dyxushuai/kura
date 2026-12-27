@@ -258,7 +258,9 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
             let run_res = try {
                 let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
                 let mi = build_l1_mem_index(mut db)?
-                (st, mi.search(query, eff_opts, as_of_days), mi.scope_warnings(eff_opts))
+                let hits = mi.search(query, eff_opts, as_of_days)
+                let ws = merge_unique_warnings(mi.scope_warnings(eff_opts), l1_zero_hit_scope_hint(mi, query, eff_opts, hits.len()))
+                (st, hits, ws)
             }
             bsqlite.Database.close(move db)
             if run_res is .Ok((stats, hits, warns)) {
@@ -271,7 +273,9 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
             let run_res = try {
                 let st = sync_mem_db(mut mdb, root, "memory", ":memory:", idx_opts)?
                 let mi = build_l1_mem_index(mut mdb)?
-                (st, mi.search(query, eff_opts, as_of_days), mi.scope_warnings(eff_opts))
+                let hits = mi.search(query, eff_opts, as_of_days)
+                let ws = merge_unique_warnings(mi.scope_warnings(eff_opts), l1_zero_hit_scope_hint(mi, query, eff_opts, hits.len()))
+                (st, hits, ws)
             }
             bsqlite.Database.close(move mdb)
             match run_res {

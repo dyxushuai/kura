@@ -184,3 +184,58 @@ pub fn upsert_vector_batch_in_space(
     if reject_msg.len() > 0 { return .Err(reject_msg) }
     match wr { .Ok(_) => .Ok(count), .Err(e) => .Err("vector upsert failed: ${std.text.show(e)}") }
 }
+
+priv fn insert_vec_entries(mut db: bsqlite.Database, kind: str, first_dim: u64, entries: Vec<VectorUpsertEntry>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let count: u64 = 0
+    for ent in entries {
+        if ent.vec.len() == 0 || (first_dim > 0 && ent.vec.len() != first_dim) { continue }
+        let q = quantize_l2_i8(ent.vec.view_of())
+        let dim = ent.vec.len().to_i64()
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(kind),
+            bsqlite.OwnedVal.text(ent.item_id),
+            bsqlite.OwnedVal.text(ent.content_sha),
+            bsqlite.OwnedVal.Int(dim),
+            bsqlite.OwnedVal.blob(q.view_of()),
+        ]
+        let _ = db.exec_params("INSERT OR REPLACE INTO vec_items(kind, item_id, content_sha, dim, qvec) VALUES (?, ?, ?, ?, ?)", params.view_of())?
+        count += 1
+    }
+    count
+}
+
+/// Atomically replaces all vectors and metadata in `.cache/kura-vectors.sqlite` inside one write transaction.
+/// Used by `embed sync` after fetching the full target vector set so failed syncs leave existing vectors intact.
+pub fn replace_vector_space_atomic(
+    root: str,
+    space_key: str,
+    mem_entries: Vec<VectorUpsertEntry>,
+    doc_entries: Vec<VectorUpsertEntry>,
+) -> Result<(u64, u64), str> needs { std.sys.Fs } {
+    let sk = hash_vector_space_key(space_key)
+    let first_dim: u64 = 0
+    for ent in mem_entries { if ent.vec.len() > 0 { first_dim = ent.vec.len(); break } }
+    if first_dim == 0 {
+        for ent in doc_entries { if ent.vec.len() > 0 { first_dim = ent.vec.len(); break } }
+    }
+    match ensure_real_dir(root, ".cache") { .Ok(_) => (), .Err(m) => return .Err(m) }
+    let db = open_vec_rw(root)?
+    let mem_count: u64 = 0
+    let doc_count: u64 = 0
+    let wr = try {
+        init_vec_schema(mut db)?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            let _ = db.exec("DELETE FROM vec_items")?
+            if sk.len() > 0 { write_vec_meta_key(mut db, "space_key", sk)? }
+            if first_dim > 0 { write_vec_meta_key(mut db, "dim", "${first_dim}")? }
+            else { let _ = db.exec("DELETE FROM vec_meta WHERE key = 'dim'")? }
+            mem_count = insert_vec_entries(mut db, "mem", first_dim, mem_entries)?
+            doc_count = insert_vec_entries(mut db, "doc", first_dim, doc_entries)?
+            let _ = db.exec("COMMIT")?
+        }
+        if tx is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
+    }
+    bsqlite.Database.close(move db)
+    match wr { .Ok(_) => .Ok((mem_count, doc_count)), .Err(e) => .Err("vector space swap failed: ${std.text.show(e)}") }
+}

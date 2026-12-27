@@ -209,13 +209,10 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
         for id in all_keys {
             let lr = l_rank.get(id) ?? 0; let vr = v_rank.get(id) ?? 0; let cos = v_cos.get(id) ?? 0.0
             if enforce_strict && !strict_ids.contains(id) && cos < eff_cos { continue }
-            let l_s = if lr > 0 { 1.0 / (60.0 + lr.to_f64()) } else { 0.0 }
-            let v_s = if vr > 0 { 1.0 / (60.0 + vr.to_f64()) } else { 0.0 }
-            let bonus = if lr > 0 && vr > 0 { 0.002 } else { 0.0 }
             let ec = match l_src.lookup(id) { .Some(t) => t.2.exact_code, .None => 0u8 }
             let exact_boost = if (ec & 63u8) != 0u8 { 0.025 } else if (ec & 64u8) != 0u8 && lr == 1 { 0.020 } else { 0.0 }
             let dom_boost = if exact_boost == 0.0 && lr == 1 && dom_key.len() > 0 && id == dom_key { 0.020 } else { 0.0 }
-            fused.push((id.clone(), round3((l_s + v_s + bonus + exact_boost + dom_boost) * 100.0), vr))
+            fused.push((id.clone(), rrf_fused_score(lr, vr, exact_boost + dom_boost), vr))
         }
         fused.sort_by { a, b =>
             if a.1 > b.1 { Ordering.Less } else if a.1 < b.1 { Ordering.Greater } else { a.0.cmp(b.0) }

@@ -477,11 +477,7 @@ pub fn L1MemIndex.search_hybrid(
         let vr = v_rank.get(d) ?? 0
         let cos = v_cos.get(d) ?? 0.0
         if enforce_strict && !strict_ids.contains(d) && cos < eff_cos { continue }
-        let s = (if lr > 0 { 1.0 / (60.0 + lr.to_f64()) } else { 0.0 })
-            + (if vr > 0 { 1.0 / (60.0 + vr.to_f64()) } else { 0.0 })
-            + (if lr > 0 && vr > 0 { 0.002 } else { 0.0 })
-            + (if lr == 1 && (dom_id == .Some(d)) { 0.020 } else { 0.0 })
-        fused.push((d, round3(s * 100.0)))
+        fused.push((d, rrf_fused_score(lr, vr, if lr == 1 && (dom_id == .Some(d)) { 0.020 } else { 0.0 })))
     }
     fused.sort_by { a, b =>
         if a.1 > b.1 { Ordering.Less }

@@ -20,11 +20,46 @@ pub fn effective_vec_cos_threshold(cos_values: [f64], base_threshold: f64) -> f6
     base_threshold
 }
 
-pub fn rrf_score(lex_rank: u64, vec_rank: u64) -> f64 {
+pub fn rrf_fused_score(lex_rank: u64, vec_rank: u64, extra_boost: f64) -> f64 {
     let l = if lex_rank > 0 { 1.0 / (60.0 + lex_rank.to_f64()) } else { 0.0 }
     let v = if vec_rank > 0 { 1.0 / (60.0 + vec_rank.to_f64()) } else { 0.0 }
     let bonus = if lex_rank > 0 && vec_rank > 0 { 0.002 } else { 0.0 }
-    round3((l + v + bonus) * 100.0)
+    round3((l + v + bonus + extra_boost) * 100.0)
+}
+
+pub fn rrf_score(lex_rank: u64, vec_rank: u64) -> f64 {
+    rrf_fused_score(lex_rank, vec_rank, 0.0)
+}
+
+pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOptions, hits_len: u64) -> Vec<str> {
+    if hits_len > 0 || opts.all_scopes || opts.project.trim().len() > 0 || query.trim().len() == 0 { return [] }
+    let q_low = ascii_lower(query.trim())
+    let q_toks: Set<str> = Set.new()
+    for t in tokenize(query) { q_toks.insert(t.clone()) }
+    let matched: Vec<str> = []
+    for sc in idx.scope_counts_active.keys_view() {
+        if !sc.starts_with("project:") { continue }
+        let repo = sc
+        let qb: [u8] = sc
+        let last_slash: u64 = 0
+        for i in 0..qb.len { if qb[i] == 47u8 { last_slash = i + 1 } }
+        let seg_start = if last_slash > 0 { last_slash } else { 8 }
+        if seg_start >= sc.len() { continue }
+        let seg = ascii_lower(sc[seg_start..sc.len()].clone())
+        if seg.len() < 3 { continue }
+        if q_toks.contains(seg) || (seg.contains("-") && q_low.contains(seg)) || contains_word_ci_fast(q_low, seg) {
+            matched.push(repo.clone())
+        }
+    }
+    if matched.len() == 0 { return [] }
+    matched.sort()
+    let lim = std.num.min(matched.len(), 3)
+    let out = std.bytes.Bytes.new()
+    for i in 0..lim {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(matched[i])
+    }
+    ["no global match; query matches known scope(s): ${out.to_str() ?? ""} (pass project=\"...\" or all_scopes=true)"]
 }
 
 pub fn fuse_rrf_rank_mode(
@@ -101,7 +136,10 @@ pub fn search_memories_hybrid(
             if run_res is .Ok((stats, mi)) {
                 let vidx = mi.build_vec_index(load_vectors_for_kind(root, "mem"))
                 let hits = mi.search_hybrid(vidx, query, eff_opts, as_of_days, query_vec)
-                return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: merge_unique_warnings(extra_warns, mi.scope_warnings(eff_opts)) }
+                let ws = merge_unique_warnings(extra_warns, mi.scope_warnings(eff_opts))
+                let zh = l1_zero_hit_scope_hint(mi, query, eff_opts, hits.len())
+                if zh.len() > 0 { ws = merge_unique_warnings(ws, zh) }
+                return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: ws }
             }
         }
     }

@@ -261,3 +261,20 @@ test "record_mem_save_telemetry classifies structured error_code" {
         assert raw.contains("\"error_code\":\"cas_conflict\"")
     }
 }
+
+test "telemetry stats rolls up embed_fallbacks and top_error_codes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-tel-fb-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "Embed Fallback Tel")
+        let t0 = std.sys.Clock.now()
+        let idx_ok = IndexSyncStats { mode: "disk", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0 }
+        record_memory_search_telemetry(root, MemSearchTelMeta { transport: "mcp", query: "q1", scope: "", start_ns: t0 }, MemorySearchResponse { query: "q1", index: idx_ok, results: [], warnings: ["embedding circuit open; fallback to lexical"] })
+        record_mem_save_telemetry(root, "mcp", "global", SaveMemoryOutcome.Invalid { errors: ["potential secret detected"] }, t0)
+        record_mem_save_telemetry(root, "mcp", "global", SaveMemoryOutcome.Invalid { errors: ["potential secret detected"] }, t0)
+        let st = compute_telemetry_stats(root, 7i64)
+        assert st.embed_fallbacks == 1
+        assert st.top_error_codes.len() >= 1 && st.top_error_codes[0].query == "secret_detected" && st.top_error_codes[0].count == 2
+    }
+}

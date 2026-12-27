@@ -326,3 +326,18 @@ test "effective_strict_cos uses corpus background sample rather than top-K hits"
     assert t_iso == DEFAULT_VEC_COS_THRESHOLD
     assert t_aniso > 0.85
 }
+
+test "l1_zero_hit_scope_hint suggests matching project scope on unscoped zero-hit" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = init_wiki("zh-hint", "Zero Hit Hint")
+        let _ = save_memory("zh-hint", SaveMemoryRequest {
+            scope: "project:github.com/dyxushuai/yobi", kind: "fact",
+            text: "Yobi ticket workflow uses strict state checks", why: "test",
+        })
+        let resp = search_memories("zh-hint", "Yobi ticket", MemorySearchOptions { top: 5 }, IndexOptions {})
+        assert resp.results.len() == 0
+        assert resp.warnings.len() > 0 && resp.warnings[0].contains("project:github.com/dyxushuai/yobi")
+        let scoped = search_memories("zh-hint", "Yobi ticket", MemorySearchOptions { project: "github.com/dyxushuai/yobi", top: 5 }, IndexOptions {})
+        assert scoped.results.len() == 1
+    }
+}
