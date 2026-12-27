@@ -1,0 +1,294 @@
+/// Zero-copy GGUF v3 loader for quantized BERT/XLM-R embedding models (`pkg/gguf` + `std.ReadMap`).
+namespace kura_core
+
+pub const GGML_TYPE_F32: u32 = 0u32
+pub const GGML_TYPE_I8: u32 = 24u32
+pub const GGML_TYPE_I32: u32 = 26u32
+
+pub struct BertConfig {
+    pub vocab_size: u64,
+    pub max_pos: u64,
+    pub max_seq_len: u64,
+    pub hidden: u64,
+    pub n_layers: u64,
+    pub n_heads: u64,
+    pub head_dim: u64,
+    pub ffn_dim: u64,
+    pub ln_eps: f32,
+    pub word_scale: f32,
+    pub word_zp: i32,
+}
+
+pub struct TokSpans {
+    pub charsmap_off: u64,
+    pub charsmap_len: u64,
+    pub trie_bytes: u64,
+    pub strings_off: u64,
+    pub strings_len: u64,
+    pub offsets_off: u64,
+    pub scores_off: u64,
+    pub ht_off: u64,
+    pub ht_mask: u64,
+    pub vocab_len: u64,
+    pub max_piece_bytes: u64,
+    pub bos_id: u32,
+    pub pad_id: u32,
+    pub eos_id: u32,
+    pub unk_id: u32,
+}
+
+@derive(Copy)
+pub struct EmbSpans {
+    pub word_q_off: u64,
+    pub pos_f32_off: u64,
+    pub ln_w_off: u64,
+    pub ln_b_off: u64,
+}
+
+@derive(Copy)
+pub struct ProjSpans {
+    pub q_off: u64,
+    pub s_off: u64,
+    pub b_off: u64,
+    pub in_dim: u64,
+    pub out_dim: u64,
+}
+
+pub struct LayerSpans {
+    pub q: ProjSpans,
+    pub k: ProjSpans,
+    pub v: ProjSpans,
+    pub o: ProjSpans,
+    pub ff1: ProjSpans,
+    pub ff2: ProjSpans,
+    pub attn_ln_w_off: u64,
+    pub attn_ln_b_off: u64,
+    pub ffn_ln_w_off: u64,
+    pub ffn_ln_b_off: u64,
+}
+
+pub linear struct BertGgufModel {
+    pub map: std.ReadMap,
+    pub cfg: BertConfig,
+    pub tok: TokSpans,
+    pub emb: EmbSpans,
+    pub layers: Vec<LayerSpans>,
+    pub name: str,
+}
+
+priv fn checked_tensor_span(
+    buf: [u8],
+    info: gguf.Info,
+    tname: str,
+    want_type: u32,
+    want_bytes: u64,
+) -> Result<gguf.Span, str> {
+    let .Some(t) = gguf.find_tensor(buf, info, tname) else {
+        return .Err("missing GGUF tensor: ${tname}")
+    }
+    if t.elem_type != want_type {
+        return .Err("tensor ${tname} type mismatch: got ${t.elem_type}, expected ${want_type}")
+    }
+    let .Some(sp) = gguf.tensor_data_span(info, t) else {
+        return .Err("invalid GGUF tensor span: ${tname}")
+    }
+    if want_bytes > 0 && sp.len != want_bytes {
+        return .Err("tensor ${tname} size mismatch: got ${sp.len}, expected ${want_bytes}")
+    }
+    if sp.offset > buf.len || sp.len > buf.len - sp.offset {
+        return .Err("tensor ${tname} out of bounds")
+    }
+    .Ok(sp)
+}
+
+priv fn require_u32_kv(buf: [u8], key: str) -> Result<u32, str> {
+    match gguf.get_u32(buf, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing u32 GGUF metadata: ${key}"),
+    }
+}
+
+priv fn require_proj(
+    buf: [u8],
+    info: gguf.Info,
+    prefix: str,
+    in_dim: u64,
+    out_dim: u64,
+) -> Result<ProjSpans, str> {
+    let q_bytes = in_dim * out_dim
+    let f_bytes = out_dim * 4
+    let q_sp = checked_tensor_span(buf, info, "${prefix}.q", GGML_TYPE_I8, q_bytes)?
+    let s_sp = checked_tensor_span(buf, info, "${prefix}.s", GGML_TYPE_F32, f_bytes)?
+    let b_sp = checked_tensor_span(buf, info, "${prefix}.b", GGML_TYPE_F32, f_bytes)?
+    .Ok(ProjSpans {
+        q_off: q_sp.offset,
+        s_off: s_sp.offset,
+        b_off: b_sp.offset,
+        in_dim,
+        out_dim,
+    })
+}
+
+priv fn parse_tok_spans(buf: [u8], info: gguf.Info) -> Result<TokSpans, str> {
+    let kind = gguf.get_str(buf, "kura.tok.kind") ?? ""
+    if kind != "unigram" {
+        return .Err("unsupported kura.tok.kind: ${kind}")
+    }
+    let bos_id = require_u32_kv(buf, "kura.tok.bos_id")?
+    let pad_id = require_u32_kv(buf, "kura.tok.pad_id")?
+    let eos_id = require_u32_kv(buf, "kura.tok.eos_id")?
+    let unk_id = require_u32_kv(buf, "kura.tok.unk_id")?
+    let vocab_len = require_u32_kv(buf, "kura.tok.vocab_len")?.to_u64()
+    let max_piece_bytes = require_u32_kv(buf, "kura.tok.max_piece_bytes")?.to_u64()
+    let ht_mask = require_u32_kv(buf, "kura.tok.ht_mask")?.to_u64()
+    let trie_bytes = require_u32_kv(buf, "kura.tok.charsmap_trie_bytes")?.to_u64()
+    if vocab_len == 0 || max_piece_bytes == 0 {
+        return .Err("invalid tokenizer dimensions in GGUF metadata")
+    }
+    let ht_size = ht_mask + 1
+    if (ht_size & ht_mask) != 0 || ht_size < vocab_len {
+        return .Err("invalid tokenizer hash table mask in GGUF metadata")
+    }
+    let cm_sp = checked_tensor_span(buf, info, "tok.charsmap", GGML_TYPE_I8, 0)?
+    if cm_sp.len < 4 + trie_bytes || (trie_bytes % 4) != 0 {
+        return .Err("invalid tok.charsmap layout")
+    }
+    let str_sp = checked_tensor_span(buf, info, "tok.strings", GGML_TYPE_I8, 0)?
+    let off_sp = checked_tensor_span(buf, info, "tok.offsets", GGML_TYPE_I32, (vocab_len + 1) * 4)?
+    let sc_sp = checked_tensor_span(buf, info, "tok.scores", GGML_TYPE_F32, vocab_len * 4)?
+    let ht_sp = checked_tensor_span(buf, info, "tok.ht", GGML_TYPE_I32, ht_size * 4)?
+    .Ok(TokSpans {
+        charsmap_off: cm_sp.offset,
+        charsmap_len: cm_sp.len,
+        trie_bytes,
+        strings_off: str_sp.offset,
+        strings_len: str_sp.len,
+        offsets_off: off_sp.offset,
+        scores_off: sc_sp.offset,
+        ht_off: ht_sp.offset,
+        ht_mask,
+        vocab_len,
+        max_piece_bytes,
+        bos_id,
+        pad_id,
+        eos_id,
+        unk_id,
+    })
+}
+
+priv fn parse_bert_gguf_view(buf: [u8]) -> Result<(BertConfig, TokSpans, EmbSpans, Vec<LayerSpans>, str), str> {
+    let info = gguf.inspect_strict(buf, buf.len)
+    if !info.is_ok() {
+        return .Err("invalid GGUF file (status=${std.text.show(info.status)})")
+    }
+    let arch = gguf.get_str(buf, "general.architecture") ?? ""
+    if arch != "bert" {
+        return .Err("unsupported GGUF architecture: ${arch}")
+    }
+    let name = gguf.get_str(buf, "general.name") ?? "bert-gguf"
+    let vocab_size = require_u32_kv(buf, "bert.vocab_size")?.to_u64()
+    let max_pos = require_u32_kv(buf, "bert.context_length")?.to_u64()
+    let max_seq_len = require_u32_kv(buf, "bert.max_seq_len")?.to_u64()
+    let hidden = require_u32_kv(buf, "bert.embedding_length")?.to_u64()
+    let n_layers = require_u32_kv(buf, "bert.block_count")?.to_u64()
+    let n_heads = require_u32_kv(buf, "bert.attention.head_count")?.to_u64()
+    let ffn_dim = require_u32_kv(buf, "bert.feed_forward_length")?.to_u64()
+    let .Some(ln_eps) = gguf.get_f32(buf, "bert.attention.layer_norm_epsilon") else {
+        return .Err("missing f32 GGUF metadata: bert.attention.layer_norm_epsilon")
+    }
+    let .Some(word_scale) = gguf.get_f32(buf, "kura.embed.word_scale") else {
+        return .Err("missing f32 GGUF metadata: kura.embed.word_scale")
+    }
+    let word_zp = require_u32_kv(buf, "kura.embed.word_zp")?.to_i32()
+    if hidden == 0 || n_layers == 0 || n_heads == 0 || (hidden % n_heads) != 0 {
+        return .Err("invalid BERT dimensions in GGUF metadata")
+    }
+    if (hidden % 32) != 0 || (ffn_dim % 32) != 0 {
+        return .Err("hidden and ffn_dim must be multiples of 32 for AVX2 kernels")
+    }
+    if max_seq_len == 0 || max_seq_len > max_pos {
+        return .Err("bert.max_seq_len exceeds bert.context_length")
+    }
+    let cfg = BertConfig {
+        vocab_size,
+        max_pos,
+        max_seq_len,
+        hidden,
+        n_layers,
+        n_heads,
+        head_dim: hidden / n_heads,
+        ffn_dim,
+        ln_eps,
+        word_scale,
+        word_zp,
+    }
+    let tok = parse_tok_spans(buf, info)?
+    let wq_sp = checked_tensor_span(buf, info, "emb.word.q", GGML_TYPE_I8, vocab_size * hidden)?
+    let pf_sp = checked_tensor_span(buf, info, "emb.pos.f32", GGML_TYPE_F32, max_pos * hidden * 4)?
+    let elw_sp = checked_tensor_span(buf, info, "emb.ln.w", GGML_TYPE_F32, hidden * 4)?
+    let elb_sp = checked_tensor_span(buf, info, "emb.ln.b", GGML_TYPE_F32, hidden * 4)?
+    let emb = EmbSpans {
+        word_q_off: wq_sp.offset,
+        pos_f32_off: pf_sp.offset,
+        ln_w_off: elw_sp.offset,
+        ln_b_off: elb_sp.offset,
+    }
+    let layers: Vec<LayerSpans> = Vec.with_capacity(n_layers)
+    for l in 0..n_layers {
+        let pfx = "blk.${l}"
+        let q = require_proj(buf, info, "${pfx}.q", hidden, hidden)?
+        let k = require_proj(buf, info, "${pfx}.k", hidden, hidden)?
+        let v = require_proj(buf, info, "${pfx}.v", hidden, hidden)?
+        let o = require_proj(buf, info, "${pfx}.o", hidden, hidden)?
+        let ff1 = require_proj(buf, info, "${pfx}.ff1", hidden, ffn_dim)?
+        let ff2 = require_proj(buf, info, "${pfx}.ff2", ffn_dim, hidden)?
+        let alw = checked_tensor_span(buf, info, "${pfx}.attn_ln.w", GGML_TYPE_F32, hidden * 4)?
+        let alb = checked_tensor_span(buf, info, "${pfx}.attn_ln.b", GGML_TYPE_F32, hidden * 4)?
+        let flw = checked_tensor_span(buf, info, "${pfx}.ffn_ln.w", GGML_TYPE_F32, hidden * 4)?
+        let flb = checked_tensor_span(buf, info, "${pfx}.ffn_ln.b", GGML_TYPE_F32, hidden * 4)?
+        layers.push(LayerSpans {
+            q, k, v, o, ff1, ff2,
+            attn_ln_w_off: alw.offset,
+            attn_ln_b_off: alb.offset,
+            ffn_ln_w_off: flw.offset,
+            ffn_ln_b_off: flb.offset,
+        })
+    }
+    .Ok((cfg, tok, emb, layers, name))
+}
+
+priv fn close_read_map_ok(move map: std.ReadMap) -> bool {
+    match (try { std.ReadMap.close(move map)? }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn build_model_from_map(move map: std.ReadMap) -> Result<BertGgufModel, str> {
+    let parsed = parse_bert_gguf_view(map.view_of())
+    match parsed {
+        .Ok((cfg, tok, emb, layers, name)) => .Ok(BertGgufModel { map: move map, cfg, tok, emb, layers, name }),
+        .Err(msg) => {
+            let closed = close_read_map_ok(move map)
+            if !closed { return .Err("${msg} (munmap failed)") }
+            .Err(msg)
+        },
+    }
+}
+
+pub fn load_bert_gguf_bytes(move bytes: std.bytes.Bytes) -> Result<BertGgufModel, str> {
+    build_model_from_map(std.ReadMap.from_bytes(move bytes))
+}
+
+pub fn open_bert_gguf(path: str) -> Result<BertGgufModel, str> needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+    match move res {
+        .Ok(map) => build_model_from_map(move map),
+        .Err(e) => .Err("failed to mmap GGUF ${path}: ${std.text.show(e)}"),
+    }
+}
+
+pub fn close_bert_gguf(move m: BertGgufModel) {
+    let BertGgufModel { map, cfg: _, tok: _, emb: _, layers: _, name: _ } = move m
+    let _ = close_read_map_ok(move map)
+}

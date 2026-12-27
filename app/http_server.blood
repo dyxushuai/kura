@@ -8,6 +8,7 @@ pub struct HttpServerConfig {
     pub root: str, pub host: str = "127.0.0.1", pub port: u16 = DEFAULT_HTTP_PORT,
     pub token: str = "", pub allow_unauthenticated: bool = false,
     pub telemetry_enabled: bool = true, pub max_body_bytes: u64 = DEFAULT_HTTP_MAX_BODY,
+    pub embed_gguf: str = "",
     pub scheduler: SchedulerConfig = SchedulerConfig {},
 }
 

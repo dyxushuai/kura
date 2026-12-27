@@ -11,6 +11,25 @@ layer StaticEmbedder(url: str, model: str): KuraEmbedder needs { std.sys.Net, st
     }
 }
 
+linear enum ShardEmbedder {
+    Http { url: str, model: str },
+    Local { handle: LocalGgufHandle },
+}
+
+priv fn share_shard_embedder(e: ShardEmbedder) -> ShardEmbedder {
+    match e {
+        .Http { url, model } => .Http { url: url.clone(), model: model.clone() },
+        .Local { handle } => .Local { handle: share_local_gguf(handle) },
+    }
+}
+
+priv fn release_shard_embedder(move e: ShardEmbedder) {
+    match move e {
+        .Http { url: _, model: _ } => (),
+        .Local { handle } => release_local_gguf(move handle),
+    }
+}
+
 priv fn run_secondary_shard(
     listener: std.os.Fd,
     serve_opts: http.ServeOptions,
@@ -18,27 +37,71 @@ priv fn run_secondary_shard(
     cache: KuraHttpCache,
     sched: SchedulerHandle,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-    embed_url: str,
-    embed_model: str,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
-    let _ = provide { StaticEmbedder(embed_url, embed_model) } {
-        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
-            try {
-                http.serve_on(listener, serve_opts, { _ =>
-                    let halted = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) })
-                    if halted { http.TickAction.Stop } else { http.TickAction.Continue }
-                })?
-                ()
-            } catch {
-                std.sys.IoError { .. } => write_stderr("WARN: secondary HTTP shard stopped on I/O error"),
-                http.RouteConflict.Duplicate { .. } => write_stderr("WARN: secondary HTTP shard duplicate route"),
-                http.RouteConflict.AmbiguousParam { .. } => write_stderr("WARN: secondary HTTP shard ambiguous param"),
-                http.RouteConflict.AmbiguousAffix { .. } => write_stderr("WARN: secondary HTTP shard ambiguous affix"),
-                http.RouteConflict.DuplicateRouteId { .. } => write_stderr("WARN: secondary HTTP shard duplicate route id"),
-                http.RouteConflict.InvalidPattern { .. } => write_stderr("WARN: secondary HTTP shard invalid pattern"),
-                http.RouteConflict.BacktrackLimitExceeded { .. } => write_stderr("WARN: secondary HTTP shard backtrack limit"),
+    move emb: ShardEmbedder,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    match move emb {
+        .Http { url, model } => {
+            let _ = provide { StaticEmbedder(url, model) } {
+                provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
+                    try {
+                        http.serve_on(listener, serve_opts, { _ =>
+                            let halted = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) })
+                            if halted { http.TickAction.Stop } else { http.TickAction.Continue }
+                        })?
+                        ()
+                    } catch {
+                        std.sys.IoError { .. } => write_stderr("WARN: secondary HTTP shard stopped on I/O error"),
+                        http.RouteConflict.Duplicate { .. } => write_stderr("WARN: secondary HTTP shard duplicate route"),
+                        http.RouteConflict.AmbiguousParam { .. } => write_stderr("WARN: secondary HTTP shard ambiguous param"),
+                        http.RouteConflict.AmbiguousAffix { .. } => write_stderr("WARN: secondary HTTP shard ambiguous affix"),
+                        http.RouteConflict.DuplicateRouteId { .. } => write_stderr("WARN: secondary HTTP shard duplicate route id"),
+                        http.RouteConflict.InvalidPattern { .. } => write_stderr("WARN: secondary HTTP shard invalid pattern"),
+                        http.RouteConflict.BacktrackLimitExceeded { .. } => write_stderr("WARN: secondary HTTP shard backtrack limit"),
+                    }
+                }
             }
-        }
+        },
+        .Local { handle } => {
+            defer release_local_gguf(move handle)
+            let _ = provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
+                provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
+                    try {
+                        http.serve_on(listener, serve_opts, { _ =>
+                            let halted = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) })
+                            if halted { http.TickAction.Stop } else { http.TickAction.Continue }
+                        })?
+                        ()
+                    } catch {
+                        std.sys.IoError { .. } => write_stderr("WARN: secondary HTTP shard stopped on I/O error"),
+                        http.RouteConflict.Duplicate { .. } => write_stderr("WARN: secondary HTTP shard duplicate route"),
+                        http.RouteConflict.AmbiguousParam { .. } => write_stderr("WARN: secondary HTTP shard ambiguous param"),
+                        http.RouteConflict.AmbiguousAffix { .. } => write_stderr("WARN: secondary HTTP shard ambiguous affix"),
+                        http.RouteConflict.DuplicateRouteId { .. } => write_stderr("WARN: secondary HTTP shard duplicate route id"),
+                        http.RouteConflict.InvalidPattern { .. } => write_stderr("WARN: secondary HTTP shard invalid pattern"),
+                        http.RouteConflict.BacktrackLimitExceeded { .. } => write_stderr("WARN: secondary HTTP shard backtrack limit"),
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn serve_primary_with_embedder(
+    primary: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    serve_opts: http.ServeOptions,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    sched: SchedulerHandle,
+    emb: ShardEmbedder,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    match emb {
+        .Http { url, model } => provide { StaticEmbedder(url, model) } {
+            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+        },
+        .Local { handle } => provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
+            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
+        },
     }
 }
 
@@ -51,26 +114,28 @@ priv fn spawn_extra_shards(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     primary: std.os.Fd,
     signals: std.sys.SignalWatcher,
-    embed_url: str,
-    embed_model: str,
+    emb: ShardEmbedder,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     if extras.len_linear() == 0 {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
-        return provide { StaticEmbedder(embed_url, embed_model) } {
-            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
-        }
+        return serve_primary_with_embedder(primary, signals, serve_opts, cfg, cache, sched, emb)
     }
     let .Ok(l_fd) = (try extras.pop_linear()) else {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
-        return provide { StaticEmbedder(embed_url, embed_model) } {
-            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched)
-        }
+        return serve_primary_with_embedder(primary, signals, serve_opts, cfg, cache, sched, emb)
     }
     let fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1)
     match fd_ch.send(move l_fd) {
         .Ok(_) => (),
         .Err(std.sync.SendError.Full { item: ret_fd }) => std.sys.Net.close_quiet(move ret_fd),
         .Err(std.sync.SendError.Closed { item: ret_fd }) => std.sys.Net.close_quiet(move ret_fd),
+    }
+    let emb_ch: std.sync.Channel<ShardEmbedder> = std.sync.Channel.new<ShardEmbedder>(1)
+    let s_emb = share_shard_embedder(emb)
+    match emb_ch.send(move s_emb) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item: ret_e }) => release_shard_embedder(move ret_e),
+        .Err(std.sync.SendError.Closed { item: ret_e }) => release_shard_embedder(move ret_e),
     }
     scope {
         let s_opts = http.ServeOptions { addr: serve_opts.addr, config: serve_opts.config, drain_ms: serve_opts.drain_ms, tick_ms: .Some(50u64) }
@@ -83,19 +148,23 @@ priv fn spawn_extra_shards(
                 s_sched.release()
                 std.sync.Shared.release(move s_stop)
             }
-            match fd_ch.try_recv() {
-                .Ok(w_fd) => {
-                    run_secondary_shard(w_fd, s_opts, cfg, s_cache, s_sched, s_stop, embed_url, embed_model)
+            match (fd_ch.try_recv(), emb_ch.try_recv()) {
+                (.Ok(w_fd), .Ok(w_emb)) => {
+                    run_secondary_shard(w_fd, s_opts, cfg, s_cache, s_sched, s_stop, move w_emb)
                     std.sys.Net.close_quiet(move w_fd)
                 },
-                .Err(_) => (),
+                (.Ok(w_fd), .Err(_)) => std.sys.Net.close_quiet(move w_fd),
+                (.Err(_), .Ok(w_emb)) => release_shard_embedder(move w_emb),
+                (.Err(_), .Err(_)) => (),
             }
         }
-        let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, stop, primary, signals, embed_url, embed_model)
+        let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, stop, primary, signals, emb)
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
         std.tasks.Task.join_ok<()>(move job)
         let rem_fds = std.sync.Channel.into_vec<std.os.Fd>(move fd_ch)
         for rfd in move rem_fds { std.sys.Net.close_quiet(move rfd) }
+        let rem_embs = std.sync.Channel.into_vec<ShardEmbedder>(move emb_ch)
+        for re in move rem_embs { release_shard_embedder(move re) }
         rc
     }
 }
@@ -135,11 +204,26 @@ pub fn serve_http_sharded(
         }
     }
     let shard_count = 1 + extras.len_linear()
-    let embed_url = KuraEmbedder.resolve_url("")
-    let embed_model = KuraEmbedder.resolve_model()
+    let emb: ShardEmbedder = if cfg.embed_gguf.len() > 0 {
+        let res = open_local_gguf(cfg.embed_gguf)
+        match move res {
+            .Ok(h) => {
+                write_stderr("kura HTTP/MCP embed=local-gguf(${h.model_name}, path=${cfg.embed_gguf})")
+                .Local { handle: move h }
+            },
+            .Err(msg) => {
+                Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
+                write_stderr("ERROR: ${msg}")
+                return (1u8, bound_port, 0)
+            },
+        }
+    } else {
+        .Http { url: KuraEmbedder.resolve_url(""), model: KuraEmbedder.resolve_model() }
+    }
+    defer release_shard_embedder(move emb)
     write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, shards=${shard_count}, maintain_interval=${cfg.scheduler.interval_secs}s)")
     let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
     defer std.sync.Shared.release(move stop)
-    let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, stop, primary, signals, embed_url, embed_model)
+    let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, stop, primary, signals, emb)
     (rc, bound_port, shard_count)
 }

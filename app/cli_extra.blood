@@ -154,6 +154,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
     let optimize = true
     let soul_sync = false
     let soul_config = ""
+    let embed_gguf = ""
     let run_on_start = false
     let i: u64 = 1
     while i < args.len() {
@@ -184,6 +185,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
             "--no-maintain-optimize" => { saw_http_only = true; optimize = false },
             "--soul-sync" => { saw_http_only = true; soul_sync = true },
             "--soul-config" => { saw_http_only = true; i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; soul_config = expand_home(v) },
+            "--embed-gguf" => { saw_http_only = true; i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; embed_gguf = expand_home(v) },
             "--run-on-start" => { saw_http_only = true; run_on_start = true },
             "--no-telemetry" => tel_on = false,
             _ => {
@@ -210,13 +212,14 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
             token = ev.trim()
         }
     }
+    let resolved_gguf = if embed_gguf.len() > 0 { embed_gguf } else { resolve_embed_gguf_env() }
     let resolved_soul_cfg = if soul_config.len() > 0 { soul_config } else { default_soul_config_path() }
     let scheduler = SchedulerConfig {
         root: root.clone(), interval_secs: maintain_interval, stale_days,
         inbox_warn_days: inbox_days, optimize, soul_sync,
         soul_config_path: resolved_soul_cfg, run_on_start,
     }
-    run_http_server(HttpServerConfig { root, host, port, token, allow_unauthenticated: allow_unauth, telemetry_enabled: tel_on, scheduler })
+    run_http_server(HttpServerConfig { root, host, port, token, allow_unauthenticated: allow_unauth, telemetry_enabled: tel_on, embed_gguf: resolved_gguf, scheduler })
 }
 
 priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
@@ -227,14 +230,18 @@ priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.En
     parse_and_run_http(args, root0, true, tel0)
 }
 
-priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+    if args.len() >= 2 && args[1] == "local" {
+        return cmd_embed_local(args, root0)
+    }
     if args.len() < 2 || args[1] != "sync" {
-        write_stderr("usage: kura embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--json]")
+        write_stderr("usage: kura embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--embed-gguf PATH] [--json] | kura embed local --gguf PATH [--tokenize] [--bench N] [--stdin-json] [--json] TEXT...")
         return 2u8
     }
     let root = root0.clone()
     let kind = "all"
     let embed_url = ""
+    let embed_gguf = resolve_embed_gguf_env()
     let as_json = false
     let i: u64 = 2
     while i < args.len() {
@@ -243,12 +250,24 @@ priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
             "--root" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; root = v },
             "--kind" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; kind = v },
             "--embed-url" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; embed_url = v },
+            "--embed-gguf" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; embed_gguf = expand_home(v) },
             "--json" => as_json = true,
             _ => { write_stderr("ERROR: unknown embed sync option: ${a}"); return 2u8 },
         }
         i += 1
     }
-    let res = sync_embeddings(root, kind, embed_url)
+    let res = if embed_gguf.len() > 0 && embed_url.len() == 0 {
+        match open_local_gguf(embed_gguf) {
+            .Ok(h) => {
+                let r = provide { LocalGgufEmbedder(h.inner, h.model_name, h.model_url, h.gguf_path) } { sync_embeddings(root, kind, "") }
+                release_local_gguf(move h)
+                r
+            },
+            .Err(msg) => EmbedSyncResult { ok: false, kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: 0.0, err: msg },
+        }
+    } else {
+        sync_embeddings(root, kind, embed_url)
+    }
     if as_json {
         let _ = write_stdout("${std.json.encode(res)}\n")
     } else if res.ok {

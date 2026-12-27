@@ -1,0 +1,277 @@
+/// Zero-copy SentencePiece Unigram tokenizer (Darts precompiled_charsmap + Viterbi DP) over GGUF spans.
+namespace kura_core
+
+priv const FNV_OFFSET_64: u64 = 14695981039346656037u64
+priv const FNV_PRIME_64: u64 = 1099511628211u64
+
+@inline(always)
+pub fn read_u32_le_bytes(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+pub fn read_i32_le_bytes(buf: [u8], off: u64) -> i32 {
+    read_u32_le_bytes(buf, off).to_i32()
+}
+
+@inline(always)
+pub fn read_f32_le_bytes(buf: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le_bytes(buf, off))
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_slice(bytes: [u8], start: u64, end: u64) -> u64 {
+    let h = FNV_OFFSET_64
+    let i = start
+    while i < end {
+        h = (h ^ bytes[i].to_u64()) * FNV_PRIME_64
+        i += 1
+    }
+    h
+}
+
+priv fn utf8_char_len(b0: u8) -> u64 {
+    if b0 < 0x80u8 { 1 }
+    else if b0 < 0xE0u8 { 2 }
+    else if b0 < 0xF0u8 { 3 }
+    else { 4 }
+}
+
+priv fn darts_longest_match(buf: [u8], tok: TokSpans, input: [u8], start: u64) -> (u64, u64) {
+    let trie_off = tok.charsmap_off + 4
+    let n_units = tok.trie_bytes / 4
+    if n_units == 0 { return (0, 0) }
+    let unit = read_u32_le_bytes(buf, trie_off)
+    let node_pos: u64 = (((unit >> 10) << ((unit & 512u32) >> 6))).to_u64()
+    let best_val: u64 = 0
+    let best_len: u64 = 0
+    let i = start
+    while i < input.len {
+        let c = input[i].to_u64()
+        node_pos = node_pos ^ c
+        if node_pos >= n_units { break }
+        unit = read_u32_le_bytes(buf, trie_off + node_pos * 4)
+        if (unit & 0x8000_00FFu32) != input[i].to_u32() { break }
+        node_pos = node_pos ^ (((unit >> 10) << ((unit & 512u32) >> 6))).to_u64()
+        if (unit & 256u32) != 0u32 {
+            if node_pos >= n_units { break }
+            let leaf = read_u32_le_bytes(buf, trie_off + node_pos * 4)
+            best_val = (leaf & 0x7FFF_FFFFu32).to_u64()
+            best_len = i + 1 - start
+        }
+        i += 1
+    }
+    (best_val, best_len)
+}
+
+pub fn precompiled_normalize_bytes(buf: [u8], tok: TokSpans, input: [u8]) -> std.bytes.Bytes {
+    let pool_off = tok.charsmap_off + 4 + tok.trie_bytes
+    let pool_len = tok.charsmap_len - (4 + tok.trie_bytes)
+    let out = std.bytes.Bytes.with_capacity(input.len + 16)
+    let i: u64 = 0
+    while i < input.len {
+        let (val, mlen) = darts_longest_match(buf, tok, input, i)
+        if mlen > 0 && val < pool_len {
+            let p = val
+            while p < pool_len {
+                let ch = buf[pool_off + p]
+                if ch == 0u8 { break }
+                out.push_byte(ch)
+                p += 1
+            }
+            i += mlen
+        } else {
+            let clen = std.num.min(utf8_char_len(input[i]), input.len - i)
+            let k: u64 = 0
+            while k < clen {
+                out.push_byte(input[i + k])
+                k += 1
+            }
+            i += clen
+        }
+    }
+    out
+}
+
+priv fn ws_len_at(b: [u8], i: u64) -> u64 {
+    let c0 = b[i]
+    if c0 <= 0x20u8 {
+        if c0 == 0x20u8 || c0 == 0x09u8 || c0 == 0x0Au8 || c0 == 0x0Du8 || c0 == 0x0Bu8 || c0 == 0x0Cu8 {
+            return 1
+        }
+        if c0 == 0x1Cu8 || c0 == 0x1Du8 || c0 == 0x1Eu8 || c0 == 0x1Fu8 {
+            return 1
+        }
+        return 0
+    }
+    if c0 == 0xC2u8 && i + 1 < b.len && (b[i + 1] == 0xA0u8 || b[i + 1] == 0x85u8) {
+        return 2
+    }
+    if c0 == 0xE1u8 && i + 2 < b.len && b[i + 1] == 0x9Au8 && b[i + 2] == 0x80u8 {
+        return 3
+    }
+    if c0 == 0xE2u8 && i + 2 < b.len {
+        let c1 = b[i + 1]
+        let c2 = b[i + 2]
+        if c1 == 0x80u8 && (c2 <= 0x8Au8 || c2 == 0xA8u8 || c2 == 0xA9u8 || c2 == 0xAFu8) {
+            return 3
+        }
+        if c1 == 0x81u8 && c2 == 0x9Fu8 {
+            return 3
+        }
+    }
+    if c0 == 0xE3u8 && i + 2 < b.len && b[i + 1] == 0x80u8 && b[i + 2] == 0x80u8 {
+        return 3
+    }
+    0
+}
+
+priv fn bytes_eq_slice(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+    let k: u64 = 0
+    while k < len {
+        if a[a_off + k] != b[b_off + k] { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn unigram_lookup(buf: [u8], tok: TokSpans, piece: [u8], start: u64, end: u64) -> Option<(u32, f32)> {
+    let plen = end - start
+    let slot = fnv1a_64_slice(piece, start, end) & tok.ht_mask
+    let probes: u64 = 0
+    let max_probes = tok.ht_mask + 1
+    while probes < max_probes {
+        let raw = read_i32_le_bytes(buf, tok.ht_off + slot * 4)
+        if raw == 0i32 { return .None }
+        let idx = (raw - 1i32).to_u64()
+        if idx < tok.vocab_len {
+            let s_off = read_i32_le_bytes(buf, tok.offsets_off + idx * 4).to_u64()
+            let e_off = read_i32_le_bytes(buf, tok.offsets_off + (idx + 1) * 4).to_u64()
+            if e_off >= s_off && e_off - s_off == plen {
+                if bytes_eq_slice(buf, tok.strings_off + s_off, piece, start, plen) {
+                    let score = read_f32_le_bytes(buf, tok.scores_off + idx * 4)
+                    return .Some((idx.to_u32(), score))
+                }
+            }
+        }
+        slot = (slot + 1) & tok.ht_mask
+        probes += 1
+    }
+    .None
+}
+
+priv fn unigram_encode_piece(buf: [u8], tok: TokSpans, piece: [u8], mut out_ids: Vec<u32>, max_ids: u64) {
+    let n = piece.len
+    if n == 0 || out_ids.len() >= max_ids { return }
+    let starts: Vec<u64> = Vec.with_capacity(n + 1)
+    let i: u64 = 0
+    while i < n {
+        starts.push(i)
+        let clen = std.num.min(utf8_char_len(piece[i]), n - i)
+        i += clen
+    }
+    starts.push(n)
+    let n_chars = starts.len() - 1
+    if n_chars == 0 { return }
+    let neg_inf: f64 = -1.0e30
+    let best: Vec<f64> = Vec.filled(n_chars + 1, neg_inf)
+    let prev: Vec<u64> = Vec.filled(n_chars + 1, 0u64)
+    let tids: Vec<u32> = Vec.filled(n_chars + 1, tok.unk_id)
+    best[0] = 0.0
+    for si in 0..n_chars {
+        let s_score = best[si]
+        if s_score <= -0.5e30 { continue }
+        let s_off = starts[si]
+        let found = false
+        let ei = si + 1
+        while ei <= n_chars {
+            let e_off = starts[ei]
+            if e_off - s_off > tok.max_piece_bytes { break }
+            if unigram_lookup(buf, tok, piece, s_off, e_off) is .Some((tid, sc)) {
+                found = true
+                let cand = s_score + sc.to_f64()
+                if cand > best[ei] {
+                    best[ei] = cand
+                    prev[ei] = si
+                    tids[ei] = tid
+                }
+            }
+            ei += 1
+        }
+        if !found {
+            let ei1 = si + 1
+            let cand = s_score - 10.0
+            if cand > best[ei1] {
+                best[ei1] = cand
+                prev[ei1] = si
+                tids[ei1] = tok.unk_id
+            }
+        }
+    }
+    let rev: Vec<u32> = Vec.with_capacity(n_chars)
+    let cur = n_chars
+    while cur > 0 {
+        rev.push(tids[cur])
+        cur = prev[cur]
+    }
+    let prev_unk = false
+    let k = rev.len()
+    while k > 0 && out_ids.len() < max_ids {
+        k -= 1
+        let tid = rev[k]
+        if tid == tok.unk_id {
+            if prev_unk { continue }
+            prev_unk = true
+        } else {
+            prev_unk = false
+        }
+        out_ids.push(tid)
+    }
+}
+
+pub fn bert_tokenize_view(buf: [u8], cfg: BertConfig, tok: TokSpans, text: str) -> Vec<u32> {
+    let max_len = cfg.max_seq_len
+    let ids: Vec<u32> = Vec.with_capacity(std.num.min(max_len, 64))
+    ids.push(tok.bos_id)
+    if max_len <= 2 {
+        if max_len == 2 { ids.push(tok.eos_id) }
+        return ids
+    }
+    let max_body = max_len - 1
+    let norm = precompiled_normalize_bytes(buf, tok, text)
+    let nb = norm.view_of()
+    let piece = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < nb.len && ids.len() < max_body {
+        let wl = ws_len_at(nb, i)
+        if wl > 0 {
+            i += wl
+            continue
+        }
+        let w_start = i
+        while i < nb.len {
+            if ws_len_at(nb, i) > 0 { break }
+            i += 1
+        }
+        piece.clear()
+        // SentencePiece Metaspace prefix: U+2581 (0xE2 0x96 0x81)
+        piece.push_byte(0xE2u8)
+        piece.push_byte(0x96u8)
+        piece.push_byte(0x81u8)
+        let p = w_start
+        while p < i {
+            piece.push_byte(nb[p])
+            p += 1
+        }
+        unigram_encode_piece(buf, tok, piece.view_of(), mut ids, max_body)
+    }
+    ids.push(tok.eos_id)
+    ids
+}
+
+pub fn bert_tokenize(m: BertGgufModel, text: str) -> Vec<u32> {
+    bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, text)
+}

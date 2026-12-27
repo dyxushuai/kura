@@ -1,0 +1,243 @@
+/// Offline unit tests for pure-Blood GGUF v3 BERT loader, Unigram tokenizer, and AVX2 kernels.
+namespace kura_core
+
+priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    b.push_u64_le(sb.len)
+    for ch in sb { b.push_byte(ch) }
+}
+
+priv fn push_gguf_kv_str(mut b: std.bytes.Bytes, key: str, val: str) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(8u32)
+    push_gguf_str(mut b, val)
+}
+
+priv fn push_gguf_kv_u32(mut b: std.bytes.Bytes, key: str, val: u32) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(4u32)
+    b.push_u32_le(val)
+}
+
+priv fn push_gguf_kv_f32(mut b: std.bytes.Bytes, key: str, val: f32) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(6u32)
+    b.push_u32_le(std.f32.to_bits(val))
+}
+
+priv fn pad32_bytes(mut b: std.bytes.Bytes) {
+    let rem = b.len() % 32
+    if rem > 0 {
+        for _ in 0..(32 - rem) { b.push_byte(0u8) }
+    }
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+@overflow(wrap)
+priv fn test_fnv1a(bytes: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for ch in bytes {
+        h = (h ^ ch.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv struct TestTensor {
+    name: str,
+    elem_type: u32,
+    dims: Vec<u64>,
+    data: std.bytes.Bytes,
+}
+
+priv fn build_ones_f32(n: u64, v: f32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * 4)
+    for _ in 0..n { push_f32_le(mut b, v) }
+    b
+}
+
+priv fn build_i8_pattern(n: u64, seed: i32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let v = (((i.to_i32() * 17 + seed * 31) % 21) - 10).to_i8()
+        b.push_byte(v.to_u8())
+    }
+    b
+}
+
+priv fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
+    let hidden: u64 = 32
+    let ffn: u64 = 64
+    let vocab_size: u64 = 8
+    let max_pos: u64 = 16
+    let max_seq: u64 = 10
+
+    let pieces: Vec<str> = ["<s>", "<pad>", "</s>", "<unk>", "▁hi", "▁a", "b", "c"]
+    let pscores: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, -2.0f32, -2.5f32, -3.0f32]
+    let str_buf = std.bytes.Bytes.with_capacity(64)
+    let off_buf = std.bytes.Bytes.with_capacity((vocab_size + 1) * 4)
+    let sc_buf = std.bytes.Bytes.with_capacity(vocab_size * 4)
+    let ht_size: u64 = 16
+    let ht_vals: Vec<i32> = Vec.filled(ht_size, 0i32)
+    for i in 0..vocab_size {
+        off_buf.push_u32_le(str_buf.len().to_u32())
+        let pb: [u8] = pieces[i]
+        for ch in pb { str_buf.push_byte(ch) }
+        push_f32_le(mut sc_buf, pscores[i])
+        let slot = test_fnv1a(pb) & (ht_size - 1)
+        while ht_vals[slot] != 0i32 { slot = (slot + 1) & (ht_size - 1) }
+        ht_vals[slot] = (i + 1).to_i32()
+    }
+    off_buf.push_u32_le(str_buf.len().to_u32())
+    let ht_buf = std.bytes.Bytes.with_capacity(ht_size * 4)
+    for hv in ht_vals { ht_buf.push_u32_le(hv.to_u32()) }
+    // Minimal charsmap: 4-byte trie_size=4 (single root unit 0) + 1 zero pool byte.
+    let cm_buf = std.bytes.Bytes.with_capacity(12)
+    cm_buf.push_u32_le(4u32)
+    cm_buf.push_u32_le(0u32)
+    cm_buf.push_byte(0u8)
+
+    let tensors: Vec<TestTensor> = []
+    tensors.push(TestTensor { name: "emb.word.q", elem_type: GGML_TYPE_I8, dims: [hidden, vocab_size], data: build_i8_pattern(hidden * vocab_size, 1) })
+    tensors.push(TestTensor { name: "emb.pos.f32", elem_type: GGML_TYPE_F32, dims: [hidden, max_pos], data: build_ones_f32(hidden * max_pos, 0.05f32) })
+    tensors.push(TestTensor { name: "emb.ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
+    tensors.push(TestTensor { name: "emb.ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
+    let proj_names: Vec<str> = ["q", "k", "v", "o", "ff1", "ff2"]
+    for pi in 0..proj_names.len() {
+        let pn = proj_names[pi]
+        let in_d = if pn == "ff2" { ffn } else { hidden }
+        let out_d = if pn == "ff1" { ffn } else { hidden }
+        tensors.push(TestTensor { name: "blk.0.${pn}.q", elem_type: GGML_TYPE_I8, dims: [in_d, out_d], data: build_i8_pattern(in_d * out_d, pi.to_i32() + 2) })
+        tensors.push(TestTensor { name: "blk.0.${pn}.s", elem_type: GGML_TYPE_F32, dims: [out_d], data: build_ones_f32(out_d, 0.02f32) })
+        tensors.push(TestTensor { name: "blk.0.${pn}.b", elem_type: GGML_TYPE_F32, dims: [out_d], data: build_ones_f32(out_d, 0.01f32) })
+    }
+    tensors.push(TestTensor { name: "blk.0.attn_ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
+    tensors.push(TestTensor { name: "blk.0.attn_ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
+    tensors.push(TestTensor { name: "blk.0.ffn_ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
+    tensors.push(TestTensor { name: "blk.0.ffn_ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
+    tensors.push(TestTensor { name: "tok.charsmap", elem_type: GGML_TYPE_I8, dims: [cm_buf.len()], data: move cm_buf })
+    tensors.push(TestTensor { name: "tok.strings", elem_type: GGML_TYPE_I8, dims: [str_buf.len()], data: move str_buf })
+    tensors.push(TestTensor { name: "tok.offsets", elem_type: GGML_TYPE_I32, dims: [vocab_size + 1], data: move off_buf })
+    tensors.push(TestTensor { name: "tok.scores", elem_type: GGML_TYPE_F32, dims: [vocab_size], data: move sc_buf })
+    tensors.push(TestTensor { name: "tok.ht", elem_type: GGML_TYPE_I32, dims: [ht_size], data: move ht_buf })
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_u32_le(0x4655_4747u32)
+    out.push_u32_le(3u32)
+    out.push_u64_le(tensors.len())
+    out.push_u64_le(21u64)
+    push_gguf_kv_str(mut out, "general.architecture", "bert")
+    push_gguf_kv_str(mut out, "general.name", "synthetic-bert")
+    push_gguf_kv_u32(mut out, "bert.vocab_size", vocab_size.to_u32())
+    push_gguf_kv_u32(mut out, "bert.context_length", max_pos.to_u32())
+    push_gguf_kv_u32(mut out, "bert.max_seq_len", max_seq.to_u32())
+    push_gguf_kv_u32(mut out, "bert.embedding_length", hidden.to_u32())
+    push_gguf_kv_u32(mut out, "bert.block_count", 1u32)
+    push_gguf_kv_u32(mut out, "bert.attention.head_count", 2u32)
+    push_gguf_kv_u32(mut out, "bert.feed_forward_length", ffn.to_u32())
+    push_gguf_kv_f32(mut out, "bert.attention.layer_norm_epsilon", 1.0e-12f32)
+    push_gguf_kv_f32(mut out, "kura.embed.word_scale", 0.01f32)
+    push_gguf_kv_u32(mut out, "kura.embed.word_zp", 0u32)
+    push_gguf_kv_str(mut out, "kura.tok.kind", "unigram")
+    push_gguf_kv_u32(mut out, "kura.tok.bos_id", 0u32)
+    push_gguf_kv_u32(mut out, "kura.tok.pad_id", 1u32)
+    push_gguf_kv_u32(mut out, "kura.tok.eos_id", 2u32)
+    push_gguf_kv_u32(mut out, "kura.tok.unk_id", 3u32)
+    push_gguf_kv_u32(mut out, "kura.tok.vocab_len", vocab_size.to_u32())
+    push_gguf_kv_u32(mut out, "kura.tok.max_piece_bytes", 16u32)
+    push_gguf_kv_u32(mut out, "kura.tok.ht_mask", (ht_size - 1).to_u32())
+    push_gguf_kv_u32(mut out, "kura.tok.charsmap_trie_bytes", 4u32)
+
+    let data_off: u64 = 0
+    for t in tensors {
+        push_gguf_str(mut out, t.name)
+        out.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims { out.push_u64_le(d) }
+        out.push_u32_le(t.elem_type)
+        out.push_u64_le(data_off)
+        let sz = t.data.len()
+        let rem = sz % 32
+        data_off += sz + (if rem > 0 { 32 - rem } else { 0 })
+    }
+    pad32_bytes(mut out)
+    for t in tensors {
+        let tb = t.data.view_of()
+        for ch in tb { out.push_byte(ch) }
+        pad32_bytes(mut out)
+    }
+    out
+}
+
+test "synthetic GGUF BERT loads, rejects corrupt bytes, tokenizes, and embeds unit-norm vectors" {
+    let bad = std.bytes.Bytes.from_vec(std.bytes.of_str("not-a-gguf"))
+    match load_bert_gguf_bytes(move bad) {
+        .Ok(bm) => { close_bert_gguf(move bm); assert false },
+        .Err(_) => (),
+    }
+
+    let bytes = build_synthetic_bert_gguf()
+    let .Ok(m) = load_bert_gguf_bytes(move bytes) else { assert false }
+    defer close_bert_gguf(move m)
+
+    let ids = bert_tokenize(m, "hi abc zzz")
+    // <s>, ▁hi(4), ▁a(5), b(6), c(7), <unk>(3 fused), </s>
+    assert ids == [0u32, 4u32, 5u32, 6u32, 7u32, 3u32, 2u32]
+
+    let truncated = bert_tokenize(m, "hi hi hi hi hi hi hi hi hi hi hi")
+    assert truncated.len() == 10
+    assert truncated[0] == 0u32
+    assert truncated[9] == 2u32
+
+    let v1 = bert_embed_text(m, "hi abc")
+    let v2 = bert_embed_text(m, "hi abc")
+    assert v1.len() == 32
+    let nsq: f64 = 0.0
+    for i in 0..32u64 {
+        assert v1[i] == v2[i]
+        nsq += v1[i] * v1[i]
+    }
+    let norm = std.f64.sqrt(nsq)
+    assert norm > 0.9999 && norm < 1.0001
+}
+
+test "linear_i8_simd matches scalar reference across odd seq_len and out_dim" {
+    let k_dim: u64 = 32
+    let n_dims: Vec<u64> = [32, 64]
+    let seq_lens: Vec<u64> = [1, 2, 3, 5]
+    for n_dim in n_dims {
+        let q_bytes = build_i8_pattern(k_dim * n_dim, 7)
+        let s_bytes = build_ones_f32(n_dim, 0.05f32)
+        let b_bytes = build_ones_f32(n_dim, 0.25f32)
+        let pack = std.bytes.Bytes.with_capacity(q_bytes.len() + s_bytes.len() + b_bytes.len())
+        let q_off: u64 = 0
+        for ch in q_bytes.view_of() { pack.push_byte(ch) }
+        let s_off = pack.len()
+        for ch in s_bytes.view_of() { pack.push_byte(ch) }
+        let b_off = pack.len()
+        for ch in b_bytes.view_of() { pack.push_byte(ch) }
+        let proj = ProjSpans { q_off, s_off, b_off, in_dim: k_dim, out_dim: n_dim }
+        let buf = pack.view_of()
+        for seq_len in seq_lens {
+            let qx: Vec<i16> = Vec.with_capacity(seq_len * k_dim)
+            for i in 0..(seq_len * k_dim) {
+                qx.push((((i.to_i32() * 13) % 15) - 7).to_i16())
+            }
+            let out: Vec<f32> = Vec.filled(seq_len * n_dim, 0.0f32)
+            linear_i8_simd(qx.view_of(), 0.1f32, seq_len, buf, proj, mut out)
+            for t in 0..seq_len {
+                for n in 0..n_dim {
+                    let acc: i32 = 0i32
+                    for k in 0..k_dim {
+                        let wv = buf[q_off + n * k_dim + k].to_i8().to_i32()
+                        acc += qx[t * k_dim + k].to_i32() * wv
+                    }
+                    let expected = acc.to_f32() * (0.1f32 * 0.05f32) + 0.25f32
+                    let diff = out[t * n_dim + n] - expected
+                    assert diff > -1.0e-5f32 && diff < 1.0e-5f32
+                }
+            }
+        }
+    }
+}

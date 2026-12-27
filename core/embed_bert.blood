@@ -1,0 +1,151 @@
+/// Pure-Blood quantized BERT/XLM-R forward pass with reusable scratch buffers and L2-normalized mean pooling.
+namespace kura_core
+
+pub struct BertScratch {
+    pub x: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub ctx: Vec<f32>,
+    pub ff: Vec<f32>,
+    pub scores: Vec<f32>,
+    pub q_x: Vec<i16>,
+}
+
+pub fn new_bert_scratch() -> BertScratch {
+    BertScratch {
+        x: [],
+        q: [],
+        k: [],
+        v: [],
+        ctx: [],
+        ff: [],
+        scores: [],
+        q_x: [],
+    }
+}
+
+priv fn ensure_f32_len(mut buf: Vec<f32>, n: u64) {
+    if buf.len() < n {
+        buf.reserve(n - buf.len())
+        while buf.len() < n { buf.push(0.0f32) }
+    }
+}
+
+priv fn ensure_i16_len(mut buf: Vec<i16>, n: u64) {
+    if buf.len() < n {
+        buf.reserve(n - buf.len())
+        while buf.len() < n { buf.push(0i16) }
+    }
+}
+
+pub fn bert_embed_ids_into(
+    buf: [u8],
+    cfg: BertConfig,
+    emb: EmbSpans,
+    layers: [LayerSpans],
+    ids: [u32],
+    mut sc: BertScratch,
+) -> Vec<f64> {
+    let seq_len = ids.len
+    let hidden = cfg.hidden
+    if seq_len == 0 || hidden == 0 {
+        return Vec.filled(hidden, 0.0)
+    }
+    let sh = seq_len * hidden
+    let sf = seq_len * cfg.ffn_dim
+    let q_need = std.num.max(sh, sf)
+    ensure_f32_len(mut sc.x, sh)
+    ensure_f32_len(mut sc.q, sh)
+    ensure_f32_len(mut sc.k, sh)
+    ensure_f32_len(mut sc.v, sh)
+    ensure_f32_len(mut sc.ctx, sh)
+    ensure_f32_len(mut sc.ff, sf)
+    ensure_f32_len(mut sc.scores, seq_len)
+    ensure_i16_len(mut sc.q_x, q_need)
+
+    let w_zp = cfg.word_zp
+    let w_scale = cfg.word_scale
+    for t in 0..seq_len {
+        let tid = ids[t].to_u64()
+        let safe_tid = if tid < cfg.vocab_size { tid } else { 0 }
+        let safe_pos = if t < cfg.max_pos { t } else { cfg.max_pos - 1 }
+        let w_row = emb.word_q_off + safe_tid * hidden
+        let p_row = emb.pos_f32_off + safe_pos * hidden * 4
+        let out_row = t * hidden
+        for d in 0..hidden {
+            let wq = (buf[w_row + d].to_i32() - w_zp).to_f32() * w_scale
+            let pe = read_f32_le_bytes(buf, p_row + d * 4)
+            sc.x[out_row + d] = wq + pe
+        }
+    }
+    layer_norm_inplace(mut sc.x, seq_len, hidden, buf, emb.ln_w_off, emb.ln_b_off, cfg.ln_eps)
+
+    for l in 0..cfg.n_layers {
+        let ly = layers[l]
+        let sx = dyn_quantize_tensor_i16(sc.x.view_of()[0..sh], sh, mut sc.q_x)
+        linear_i8_simd(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.q, mut sc.q)
+        linear_i8_simd(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.k, mut sc.k)
+        linear_i8_simd(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.v, mut sc.v)
+        mha_forward(
+            sc.q.view_of()[0..sh], sc.k.view_of()[0..sh], sc.v.view_of()[0..sh],
+            seq_len, hidden, cfg.n_heads,
+            mut sc.scores,
+            mut sc.ctx,
+        )
+        let sc_ctx = dyn_quantize_tensor_i16(sc.ctx.view_of()[0..sh], sh, mut sc.q_x)
+        linear_i8_simd(sc.q_x.view_of()[0..sh], sc_ctx, seq_len, buf, ly.o, mut sc.q)
+        add_inplace_f32(mut sc.x, sc.q.view_of()[0..sh], sh)
+        layer_norm_inplace(mut sc.x, seq_len, hidden, buf, ly.attn_ln_w_off, ly.attn_ln_b_off, cfg.ln_eps)
+
+        let sx2 = dyn_quantize_tensor_i16(sc.x.view_of()[0..sh], sh, mut sc.q_x)
+        linear_i8_simd(sc.q_x.view_of()[0..sh], sx2, seq_len, buf, ly.ff1, mut sc.ff)
+        gelu_inplace(mut sc.ff, sf)
+        let sff = dyn_quantize_tensor_i16(sc.ff.view_of()[0..sf], sf, mut sc.q_x)
+        linear_i8_simd(sc.q_x.view_of()[0..sf], sff, seq_len, buf, ly.ff2, mut sc.q)
+        add_inplace_f32(mut sc.x, sc.q.view_of()[0..sh], sh)
+        layer_norm_inplace(mut sc.x, seq_len, hidden, buf, ly.ffn_ln_w_off, ly.ffn_ln_b_off, cfg.ln_eps)
+    }
+
+    let pooled: Vec<f64> = Vec.with_capacity(hidden)
+    let inv_s = 1.0 / seq_len.to_f64()
+    let norm_sq: f64 = 0.0
+    for d in 0..hidden {
+        let sum: f64 = 0.0
+        for t in 0..seq_len {
+            sum += sc.x[t * hidden + d].to_f64()
+        }
+        let val = sum * inv_s
+        pooled.push(val)
+        norm_sq += val * val
+    }
+    if norm_sq > 0.0 {
+        let inv_n = 1.0 / std.f64.sqrt(norm_sq)
+        for d in 0..hidden {
+            pooled[d] = pooled[d] * inv_n
+        }
+    }
+    pooled
+}
+
+pub fn bert_embed_ids(m: BertGgufModel, ids: [u32], mut sc: BertScratch) -> Vec<f64> {
+    bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids, mut sc)
+}
+
+pub fn bert_embed_text(m: BertGgufModel, text: str) -> Vec<f64> {
+    let sc = new_bert_scratch()
+    let ids = bert_tokenize(m, text)
+    bert_embed_ids(m, ids.view_of(), mut sc)
+}
+
+pub fn bert_embed_batch(m: BertGgufModel, texts: [str]) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = Vec.with_capacity(texts.len)
+    let sc = new_bert_scratch()
+    let buf = m.map.view_of()
+    let layers = m.layers.view_of()
+    for t in texts {
+        let ids = bert_tokenize_view(buf, m.cfg, m.tok, t)
+        out.push(bert_embed_ids_into(buf, m.cfg, m.emb, layers, ids.view_of(), mut sc))
+    }
+    out
+}
