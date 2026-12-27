@@ -67,7 +67,7 @@ priv fn build_i8_pattern(n: u64, seed: i32) -> std.bytes.Bytes {
     b
 }
 
-priv fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
+pub fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
     let hidden: u64 = 32
     let ffn: u64 = 64
     let vocab_size: u64 = 8

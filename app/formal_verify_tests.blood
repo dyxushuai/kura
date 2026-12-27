@@ -1,0 +1,458 @@
+/// Exhaustive pkg/verify state-machine and liveness models for app-layer concurrency invariants.
+namespace kura_cli
+
+// --- Model 5: KuraHttpCache gen-counter + qvec_lru space coherency ---
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct CacheState {
+    db_ver: u8,             // 0..2
+    gen: u8,                // 0..2 (saturating generation bump on invalidate)
+    snap_present: bool,
+    snap_ver: u8,           // 0..2
+    snap_gen: u8,           // 0..2
+    refresh_active: bool,
+    refresh_gen0: u8,       // 0..2
+    refresh_ver: u8,        // 0..2
+    active_space: u8,       // 0 = none, 1 = s1, 2 = s2
+    qvec_space: u8,         // 0 = empty, 1 = s1, 2 = s2
+    stale_installed: bool,
+    wrong_space_hit: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum CacheAct {
+    WriteInvalidate,
+    RefreshStart,
+    RefreshFinish,
+    SpaceSwitch { sp: u8 },
+    QVecPut,
+    QVecLookup,
+}
+
+@derive(Copy)
+priv struct CacheModel {
+    no_gen_cas_mutant: bool,
+    unkeyed_qvec_mutant: bool,
+}
+
+impl verify.Named<CacheAct> for CacheModel {
+    fn action_name(_m: Self, a: CacheAct) -> str {
+        match a {
+            .WriteInvalidate => "write_invalidate",
+            .RefreshStart => "refresh_start",
+            .RefreshFinish => "refresh_finish",
+            .SpaceSwitch { .. } => "space_switch",
+            .QVecPut => "qvec_put",
+            .QVecLookup => "qvec_lookup",
+        }
+    }
+}
+
+impl verify.Model<CacheState, CacheAct> for CacheModel {
+    fn init(_m: Self, mut out: Vec<CacheState>) {
+        out.push(CacheState {
+            db_ver: 0u8, gen: 0u8, snap_present: false, snap_ver: 0u8, snap_gen: 0u8,
+            refresh_active: false, refresh_gen0: 0u8, refresh_ver: 0u8,
+            active_space: 1u8, qvec_space: 0u8, stale_installed: false, wrong_space_hit: false,
+        })
+    }
+    fn actions(_m: Self, s: CacheState, mut out: Vec<CacheAct>) {
+        if s.db_ver < 2u8 { out.push(CacheAct.WriteInvalidate) }
+        if !s.refresh_active { out.push(CacheAct.RefreshStart) }
+        else { out.push(CacheAct.RefreshFinish) }
+        if s.active_space == 1u8 { out.push(CacheAct.SpaceSwitch { sp: 2u8 }) }
+        else { out.push(CacheAct.SpaceSwitch { sp: 1u8 }) }
+        out.push(CacheAct.QVecPut)
+        out.push(CacheAct.QVecLookup)
+    }
+    fn step(m: Self, s: CacheState, a: CacheAct) -> Option<CacheState> {
+        match a {
+            .WriteInvalidate => {
+                let ng = if s.gen < 2u8 { s.gen + 1u8 } else { 2u8 }
+                .Some(CacheState {
+                    db_ver: s.db_ver + 1u8, gen: ng, snap_present: false, snap_ver: s.snap_ver, snap_gen: s.snap_gen,
+                    refresh_active: s.refresh_active, refresh_gen0: s.refresh_gen0, refresh_ver: s.refresh_ver,
+                    active_space: s.active_space, qvec_space: s.qvec_space,
+                    stale_installed: s.stale_installed, wrong_space_hit: s.wrong_space_hit,
+                })
+            },
+            .RefreshStart => .Some(CacheState {
+                db_ver: s.db_ver, gen: s.gen, snap_present: s.snap_present, snap_ver: s.snap_ver, snap_gen: s.snap_gen,
+                refresh_active: true, refresh_gen0: s.gen, refresh_ver: s.db_ver,
+                active_space: s.active_space, qvec_space: s.qvec_space,
+                stale_installed: s.stale_installed, wrong_space_hit: s.wrong_space_hit,
+            }),
+            .RefreshFinish => {
+                let gen_ok = m.no_gen_cas_mutant || (s.gen == s.refresh_gen0)
+                if !gen_ok {
+                    return .Some(CacheState {
+                        db_ver: s.db_ver, gen: s.gen, snap_present: s.snap_present, snap_ver: s.snap_ver, snap_gen: s.snap_gen,
+                        refresh_active: false, refresh_gen0: 0u8, refresh_ver: 0u8,
+                        active_space: s.active_space, qvec_space: s.qvec_space,
+                        stale_installed: s.stale_installed, wrong_space_hit: s.wrong_space_hit,
+                    })
+                }
+                let stale = s.refresh_ver < s.db_ver
+                .Some(CacheState {
+                    db_ver: s.db_ver, gen: s.gen, snap_present: true, snap_ver: s.refresh_ver, snap_gen: s.gen,
+                    refresh_active: false, refresh_gen0: 0u8, refresh_ver: 0u8,
+                    active_space: s.active_space, qvec_space: s.qvec_space,
+                    stale_installed: s.stale_installed || stale, wrong_space_hit: s.wrong_space_hit,
+                })
+            },
+            .SpaceSwitch { sp } => .Some(CacheState {
+                db_ver: s.db_ver, gen: s.gen, snap_present: s.snap_present, snap_ver: s.snap_ver, snap_gen: s.snap_gen,
+                refresh_active: s.refresh_active, refresh_gen0: s.refresh_gen0, refresh_ver: s.refresh_ver,
+                active_space: sp, qvec_space: s.qvec_space,
+                stale_installed: s.stale_installed, wrong_space_hit: s.wrong_space_hit,
+            }),
+            .QVecPut => .Some(CacheState {
+                db_ver: s.db_ver, gen: s.gen, snap_present: s.snap_present, snap_ver: s.snap_ver, snap_gen: s.snap_gen,
+                refresh_active: s.refresh_active, refresh_gen0: s.refresh_gen0, refresh_ver: s.refresh_ver,
+                active_space: s.active_space, qvec_space: s.active_space,
+                stale_installed: s.stale_installed, wrong_space_hit: s.wrong_space_hit,
+            }),
+            .QVecLookup => {
+                let wrong = s.qvec_space != 0u8 && s.qvec_space != s.active_space && m.unkeyed_qvec_mutant
+                .Some(CacheState {
+                    db_ver: s.db_ver, gen: s.gen, snap_present: s.snap_present, snap_ver: s.snap_ver, snap_gen: s.snap_gen,
+                    refresh_active: s.refresh_active, refresh_gen0: s.refresh_gen0, refresh_ver: s.refresh_ver,
+                    active_space: s.active_space, qvec_space: s.qvec_space,
+                    stale_installed: s.stale_installed, wrong_space_hit: s.wrong_space_hit || wrong,
+                })
+            },
+        }
+    }
+    fn check(_m: Self, s: CacheState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_installed {
+            broken.push(verify.FailureId.invariant("no_stale_snap_installed", .Custom("stale_snap")))
+        }
+        if s.wrong_space_hit {
+            broken.push(verify.FailureId.invariant("qvec_space_isolated", .Custom("wrong_space")))
+        }
+    }
+}
+
+test "formal_http_cache_gen_and_qvec_space_coherency" {
+    let ok_exp = verify.spec<CacheModel, CacheState, CacheAct>(CacheModel {
+        no_gen_cas_mutant: false, unkeyed_qvec_mutant: false,
+    }).try_explore(verify.ExploreOptions { name: "http_cache_coherency", max_states: .Some(2048u64) })
+    ok_exp.verdict.assert_proved()
+
+    let bad_gen = verify.spec<CacheModel, CacheState, CacheAct>(CacheModel {
+        no_gen_cas_mutant: true, unkeyed_qvec_mutant: false,
+    }).try_explore(verify.ExploreOptions { name: "http_cache_no_gen_cas", max_states: .Some(2048u64) })
+    bad_gen.verdict.assert_violated()
+
+    let bad_qvec = verify.spec<CacheModel, CacheState, CacheAct>(CacheModel {
+        no_gen_cas_mutant: false, unkeyed_qvec_mutant: true,
+    }).try_explore(verify.ExploreOptions { name: "http_cache_unkeyed_qvec", max_states: .Some(2048u64) })
+    bad_qvec.verdict.assert_violated()
+}
+
+// --- Model 6: SoulBackrunHandle singleflight lease + CAS proposal + liveness ---
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct BrState {
+    soul_fp: u8,            // 1..2
+    overflow: bool,
+    clock: u8,              // 0..2
+    next_allowed: u8,       // 0..2
+    in_flight: u8,          // 0..1
+    claimed_fp: u8,         // 0 = none, 1..2 = claimed soul fingerprint
+    prop_ready: bool,
+    prop_fp: u8,            // 0..2
+    concurrent_leases: bool,
+    stale_prop_accepted: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum BrAct {
+    ClaimHint,
+    ReleaseHint,
+    SubmitMatch,
+    SubmitStale,
+    UserEditSoul,
+    ClockAdvance,
+}
+
+@derive(Copy)
+priv struct BrModel {
+    skip_fp_cas_mutant: bool,
+    block_claim_mutant: bool,
+}
+
+impl verify.Named<BrAct> for BrModel {
+    fn action_name(_m: Self, a: BrAct) -> str {
+        match a {
+            .ClaimHint => "claim_hint",
+            .ReleaseHint => "release_hint",
+            .SubmitMatch => "submit_match",
+            .SubmitStale => "submit_stale",
+            .UserEditSoul => "user_edit_soul",
+            .ClockAdvance => "clock_advance",
+        }
+    }
+}
+
+impl verify.Model<BrState, BrAct> for BrModel {
+    fn init(_m: Self, mut out: Vec<BrState>) {
+        out.push(BrState {
+            soul_fp: 1u8, overflow: true, clock: 0u8, next_allowed: 0u8, in_flight: 0u8, claimed_fp: 0u8,
+            prop_ready: false, prop_fp: 0u8, concurrent_leases: false, stale_prop_accepted: false,
+        })
+    }
+    fn actions(m: Self, s: BrState, mut out: Vec<BrAct>) {
+        if !m.block_claim_mutant && s.in_flight == 0u8 && s.clock >= s.next_allowed && s.overflow && (!s.prop_ready || s.prop_fp != s.soul_fp) {
+            out.push(BrAct.ClaimHint)
+        }
+        if s.in_flight == 1u8 { out.push(BrAct.ReleaseHint) }
+        if s.in_flight == 1u8 && s.claimed_fp == s.soul_fp { out.push(BrAct.SubmitMatch) }
+        if s.in_flight == 1u8 && s.claimed_fp != 0u8 && s.claimed_fp != s.soul_fp { out.push(BrAct.SubmitStale) }
+        if s.soul_fp < 2u8 { out.push(BrAct.UserEditSoul) }
+        if s.clock < 2u8 { out.push(BrAct.ClockAdvance) }
+    }
+    fn step(m: Self, s: BrState, a: BrAct) -> Option<BrState> {
+        match a {
+            .ClaimHint => {
+                let nc = if s.clock < 2u8 { s.clock + 1u8 } else { 2u8 }
+                .Some(BrState {
+                    soul_fp: s.soul_fp, overflow: s.overflow, clock: s.clock, next_allowed: nc, in_flight: 1u8, claimed_fp: s.soul_fp,
+                    prop_ready: s.prop_ready, prop_fp: s.prop_fp,
+                    concurrent_leases: s.concurrent_leases || (s.in_flight > 0u8),
+                    stale_prop_accepted: s.stale_prop_accepted,
+                })
+            },
+            .ReleaseHint => .Some(BrState {
+                soul_fp: s.soul_fp, overflow: s.overflow, clock: s.clock, next_allowed: s.next_allowed, in_flight: 0u8, claimed_fp: 0u8,
+                prop_ready: s.prop_ready, prop_fp: s.prop_fp,
+                concurrent_leases: s.concurrent_leases, stale_prop_accepted: s.stale_prop_accepted,
+            }),
+            .SubmitMatch => .Some(BrState {
+                soul_fp: s.soul_fp, overflow: s.overflow, clock: s.clock, next_allowed: s.next_allowed, in_flight: 0u8, claimed_fp: 0u8,
+                prop_ready: true, prop_fp: s.claimed_fp,
+                concurrent_leases: s.concurrent_leases,
+                stale_prop_accepted: s.stale_prop_accepted,
+            }),
+            .SubmitStale => {
+                let fp = s.claimed_fp
+                if !m.skip_fp_cas_mutant && fp != s.soul_fp {
+                    return .Some(BrState {
+                        soul_fp: s.soul_fp, overflow: s.overflow, clock: s.clock, next_allowed: s.next_allowed, in_flight: 0u8, claimed_fp: 0u8,
+                        prop_ready: s.prop_ready, prop_fp: s.prop_fp,
+                        concurrent_leases: s.concurrent_leases, stale_prop_accepted: s.stale_prop_accepted,
+                    })
+                }
+                let stale = fp != s.soul_fp
+                .Some(BrState {
+                    soul_fp: s.soul_fp, overflow: s.overflow, clock: s.clock, next_allowed: s.next_allowed, in_flight: 0u8, claimed_fp: 0u8,
+                    prop_ready: true, prop_fp: fp,
+                    concurrent_leases: s.concurrent_leases,
+                    stale_prop_accepted: s.stale_prop_accepted || stale,
+                })
+            },
+            .UserEditSoul => .Some(BrState {
+                soul_fp: s.soul_fp + 1u8, overflow: true, clock: s.clock, next_allowed: s.next_allowed, in_flight: s.in_flight, claimed_fp: s.claimed_fp,
+                prop_ready: false, prop_fp: s.prop_fp,
+                concurrent_leases: s.concurrent_leases, stale_prop_accepted: s.stale_prop_accepted,
+            }),
+            .ClockAdvance => .Some(BrState {
+                soul_fp: s.soul_fp, overflow: s.overflow, clock: s.clock + 1u8, next_allowed: s.next_allowed, in_flight: s.in_flight, claimed_fp: s.claimed_fp,
+                prop_ready: s.prop_ready, prop_fp: s.prop_fp,
+                concurrent_leases: s.concurrent_leases, stale_prop_accepted: s.stale_prop_accepted,
+            }),
+        }
+    }
+    fn check(_m: Self, s: BrState, mut broken: Vec<verify.FailureId>) {
+        if s.concurrent_leases {
+            broken.push(verify.FailureId.invariant("singleflight_lease_exclusive", .Custom("double_lease")))
+        }
+        if s.stale_prop_accepted {
+            broken.push(verify.FailureId.invariant("proposal_cas_matches_soul_fp", .Custom("stale_prop")))
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum BrPred { OverflowNoProp, PropReadyMatch }
+@derive(Copy, std.Eq)
+priv enum BrLaw { SubmitLaw, ClearStaleLaw, ClockLaw, ClaimLaw }
+
+impl verify.Temporal<BrState, BrAct, BrPred, BrLaw> for BrModel {
+    fn holds(_m: Self, p: BrPred, s: BrState) -> bool {
+        match p {
+            .OverflowNoProp => s.overflow && (!s.prop_ready || s.prop_fp != s.soul_fp),
+            .PropReadyMatch => s.prop_ready && s.prop_fp == s.soul_fp,
+        }
+    }
+    fn law(_m: Self, a: BrAct) -> Option<BrLaw> {
+        match a {
+            .SubmitMatch => .Some(.SubmitLaw),
+            .SubmitStale => .Some(.ClearStaleLaw),
+            .ClockAdvance => .Some(.ClockLaw),
+            .ClaimHint => .Some(.ClaimLaw),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, l: BrLaw) -> u8 {
+        match l { .SubmitLaw => 0u8, .ClearStaleLaw => 1u8, .ClockLaw => 2u8, .ClaimLaw => 3u8 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<BrPred>>, mut fair: Vec<verify.Fairness<BrLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: .OverflowNoProp, response: .PropReadyMatch })
+        fair.push(verify.Fairness.Strong { law: .SubmitLaw })
+        fair.push(verify.Fairness.Weak { law: .ClearStaleLaw })
+        fair.push(verify.Fairness.Weak { law: .ClockLaw })
+        fair.push(verify.Fairness.Weak { law: .ClaimLaw })
+    }
+}
+
+test "formal_soul_backrun_lease_cas_and_liveness" {
+    let sp = verify.spec<BrModel, BrState, BrAct>(BrModel { skip_fp_cas_mutant: false, block_claim_mutant: false })
+    let ok_exp = sp.try_explore(verify.ExploreOptions { name: "soul_backrun_cas", max_states: .Some(1024u64) })
+    ok_exp.verdict.assert_proved()
+    let live_res = sp.try_liveness(ok_exp.space, verify.LivenessOptions { name: "soul_backrun_liveness" })
+    live_res.assert_proved()
+
+    let bad_cas = verify.spec<BrModel, BrState, BrAct>(BrModel { skip_fp_cas_mutant: true, block_claim_mutant: false })
+        .try_explore(verify.ExploreOptions { name: "soul_backrun_skip_cas", max_states: .Some(1024u64) })
+    bad_cas.verdict.assert_violated()
+
+    let stall_sp = verify.spec<BrModel, BrState, BrAct>(BrModel { skip_fp_cas_mutant: false, block_claim_mutant: true })
+    let stall_exp = stall_sp.try_explore(verify.ExploreOptions { name: "soul_backrun_no_claim", max_states: .Some(1024u64) })
+    stall_exp.verdict.assert_proved()
+    let stall_live = stall_sp.try_liveness(stall_exp.space, verify.LivenessOptions { name: "soul_backrun_no_claim_live" })
+    stall_live.assert_violated()
+}
+
+// Differential parity check: multi-core bert_embed_ids_parallel matches single-threaded bert_embed_ids_into.
+test "par_bert_matches_single_thread_exact" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let gguf_path = match std.sys.Env.var("KURA_EMBED_GGUF") {
+            .Some(v) => v,
+            .None => match std.sys.Env.var("HOME") {
+                .Some(h) => "${h}/.cache/kura-models/paraphrase-multilingual-MiniLM-L12-v2/kura-pmm-l12-i8.gguf",
+                .None => "",
+            },
+        }
+        if gguf_path.len() == 0 || !kura_core.fs_exists(gguf_path) { return }
+        let .Ok(m) = kura_core.open_bert_gguf(gguf_path) else { assert false; return }
+        defer kura_core.close_bert_gguf(move m)
+        let sm = std.sync.Shared.new<BertMeta>(bert_meta_from_model(gguf_path, m, true))
+        defer std.sync.Shared.release(move sm)
+        let samples: Vec<str> = [
+            "How does Kura isolate vector spaces safely?",
+            "Kura is a local-first Markdown wiki, scoped agent memory store, and rule sync tool written in Blood. It uses an in-memory CSR inverted index with Block-Max WAND pruning, pure-Blood quantized GGUF embedding inference with AVX2 SIMD kernels, atomic vector space swaps, and compare-and-swap concurrency guards across coding agents.",
+        ]
+        let sc = kura_core.new_bert_scratch()
+        for txt in samples {
+            let ids = kura_core.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, txt)
+            let ref_v = kura_core.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids.view_of(), mut sc)
+            let par_v = bert_embed_ids_parallel(sm, m.map.view_of(), ids.view_of(), 6)
+            assert ref_v.len() == par_v.len() && ref_v.len() > 0
+            let dot: f64 = 0.0; let na: f64 = 0.0; let nb: f64 = 0.0; let max_d: f64 = 0.0
+            for i in 0..ref_v.len() {
+                let d = std.f64.abs(ref_v[i] - par_v[i])
+                if d > max_d { max_d = d }
+                dot += ref_v[i] * par_v[i]
+                na += ref_v[i] * ref_v[i]
+                nb += par_v[i] * par_v[i]
+            }
+            let cos = dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+            assert max_d < 1e-5 && cos > 0.999999
+        }
+    }
+}
+
+priv fn fv_vec_close(a: [f64], b: [f64]) -> bool {
+    if a.len != b.len || a.len == 0 { return false }
+    let dot: f64 = 0.0; let na: f64 = 0.0; let nb: f64 = 0.0; let max_d: f64 = 0.0
+    for i in 0..a.len {
+        let d = std.f64.abs(a[i] - b[i])
+        if d > max_d { max_d = d }
+        dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]
+    }
+    let cos = dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+    max_d < 1e-5 && cos > 0.999999
+}
+
+// Regression test for Codex P1 #1: concurrent nested parallel BERT must never deadlock even on BLOOD_THREADS=2.
+test "par_bert_concurrent_no_deadlock" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bytes = kura_core.build_synthetic_bert_gguf()
+        let .Ok(m) = kura_core.load_bert_gguf_bytes(move bytes) else { assert false; return }
+        defer kura_core.close_bert_gguf(move m)
+        let sm = std.sync.Shared.new<BertMeta>(bert_meta_from_model("mem://synthetic", m, true))
+        defer std.sync.Shared.release(move sm)
+
+        let t0 = "hi abc hi abc"
+        let t1 = "abc hi abc hi"
+        let ids0 = kura_core.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, t0)
+        let ids1 = kura_core.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, t1)
+        assert ids0.len() >= 6 && ids1.len() >= 6
+        let sc = kura_core.new_bert_scratch()
+        let ref0 = kura_core.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids0.view_of(), mut sc)
+        let ref1 = kura_core.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids1.view_of(), mut sc)
+        let x0_a: Vec<f32> = Vec.filled(ids0.len() * m.cfg.hidden, 0.0f32)
+        kura_core.embed_tokens_norm_into(m.map.view_of(), m.cfg, m.emb, ids0.view_of(), mut x0_a)
+        let x0_b: Vec<f32> = Vec.filled(ids1.len() * m.cfg.hidden, 0.0f32)
+        kura_core.embed_tokens_norm_into(m.map.view_of(), m.cfg, m.emb, ids1.view_of(), mut x0_b)
+
+        let s_in = std.sync.Shared.new((ids0.len(), x0_a, ref0, ids1.len(), x0_b, ref1))
+        defer std.sync.Shared.release(move s_in)
+        let flags = std.tasks.run_workers<bool>(4, { wi =>
+            let mr = std.sync.Shared.share(sm)
+            let ir = std.sync.Shared.share(s_in)
+            defer {
+                std.sync.Shared.release(move mr)
+                std.sync.Shared.release(move ir)
+            }
+            let (sl, xv, rv) = std.sync.Shared.with<(u64, Vec<f32>, Vec<f64>, u64, Vec<f32>, Vec<f64>), (u64, Vec<f32>, Vec<f64>)>(ir, { tup =>
+                if (wi & 1) == 0 { (tup.0, tup.1.clone(), tup.2.clone()) }
+                else { (tup.3, tup.4.clone(), tup.5.clone()) }
+            })
+            let got = bert_forward_x0_parallel(mr, move xv, sl, 4)
+            fv_vec_close(got.view_of(), rv.view_of())
+        })
+        assert flags.len() == 4
+        for ok in flags { assert ok }
+    }
+}
+
+// Regression test for Codex P1 #2: LocalGgufHandle stays bound to its fingerprinted ReadMap after disk overwrite.
+test "local_gguf_survives_file_unlink_and_replace" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-gguf-bind-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/model.gguf"
+        let raw_vec = kura_core.build_synthetic_bert_gguf().into_vec()
+        let .Ok(_) = (try std.sys.Fs.write(path, raw_vec)) else { assert false; return }
+
+        let ref_bytes = kura_core.build_synthetic_bert_gguf()
+        let .Ok(rm) = kura_core.load_bert_gguf_bytes(move ref_bytes) else { assert false; return }
+        defer kura_core.close_bert_gguf(move rm)
+        let texts: Vec<str> = ["hi abc", "abc hi", "hi hi", "abc abc", "hi abc hi"]
+        let sc = kura_core.new_bert_scratch()
+        let refs: Vec<Vec<f64>> = []
+        for txt in texts {
+            let ids = kura_core.bert_tokenize_view(rm.map.view_of(), rm.cfg, rm.tok, txt)
+            refs.push(kura_core.bert_embed_ids_into(rm.map.view_of(), rm.cfg, rm.emb, rm.layers.view_of(), ids.view_of(), mut sc))
+        }
+
+        let .Ok(h) = open_local_gguf(path) else { assert false; return }
+        defer release_local_gguf(move h)
+
+        // Overwrite the on-disk GGUF with corrupt bytes after open_local_gguf returns.
+        let .Ok(_) = (try std.sys.Fs.write(path, std.bytes.of_str("OVERWRITTEN-GARBAGE"))) else { assert false; return }
+
+        let r1 = local_gguf_embed_batch_inner(h.model, h.mmap, h.cache, [texts[0].clone()])
+        let .Ok(v1) = r1 else { assert false; return }
+        assert v1.len() == 1 && fv_vec_close(v1[0].view_of(), refs[0].view_of())
+
+        let r4 = local_gguf_embed_batch_inner(h.model, h.mmap, h.cache, [texts[1].clone(), texts[2].clone(), texts[3].clone(), texts[4].clone()])
+        let .Ok(v4) = r4 else { assert false; return }
+        assert v4.len() == 4
+        for j in 0..4u64 {
+            assert fv_vec_close(v4[j].view_of(), refs[j + 1].view_of())
+        }
+    }
+}

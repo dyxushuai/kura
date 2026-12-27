@@ -1,0 +1,493 @@
+/// Additional pkg/verify formal models and differential oracles for kura_core.
+namespace kura_core
+
+// --- Model 4: AtomicVectorSpaceSwap (mirrors core/vector_space.blood replace_vector_space_atomic) ---
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct SwapState {
+    committed_space: u8,    // 0 = empty/none, 1 = s1, 2 = s2
+    committed_count: u8,    // 0 = empty, 1 = populated
+    tx_phase: u8,           // 0 = idle, 1 = staged
+    staged_space: u8,
+    reader_saw_mixed: bool,
+    lost_prior_on_fail: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum SwapAct {
+    BeginStage { sp: u8 },
+    StageFail,
+    CommitSwap,
+    CrashBeforeCommit,
+    ConcurrentRead,
+}
+
+@derive(Copy)
+priv struct SwapModel {
+    non_atomic_mutant: bool,
+}
+
+impl verify.Named<SwapAct> for SwapModel {
+    fn action_name(_m: Self, a: SwapAct) -> str {
+        match a {
+            .BeginStage { .. } => "begin_stage",
+            .StageFail => "stage_fail",
+            .CommitSwap => "commit_swap",
+            .CrashBeforeCommit => "crash_before_commit",
+            .ConcurrentRead => "concurrent_read",
+        }
+    }
+}
+
+impl verify.Model<SwapState, SwapAct> for SwapModel {
+    fn init(_m: Self, mut out: Vec<SwapState>) {
+        out.push(SwapState {
+            committed_space: 1u8, committed_count: 1u8, tx_phase: 0u8, staged_space: 0u8,
+            reader_saw_mixed: false, lost_prior_on_fail: false,
+        })
+    }
+    fn actions(_m: Self, s: SwapState, mut out: Vec<SwapAct>) {
+        if s.tx_phase == 0u8 {
+            out.push(SwapAct.BeginStage { sp: 0u8 })
+            out.push(SwapAct.BeginStage { sp: 2u8 })
+        } else {
+            out.push(SwapAct.StageFail)
+            out.push(SwapAct.CommitSwap)
+            out.push(SwapAct.CrashBeforeCommit)
+        }
+        out.push(SwapAct.ConcurrentRead)
+    }
+    fn step(m: Self, s: SwapState, a: SwapAct) -> Option<SwapState> {
+        match a {
+            .BeginStage { sp } => {
+                if m.non_atomic_mutant {
+                    // Mutant clears committed rows before full target set is staged.
+                    return .Some(SwapState {
+                        committed_space: s.committed_space, committed_count: 0u8, tx_phase: 1u8, staged_space: sp,
+                        reader_saw_mixed: s.reader_saw_mixed || (s.committed_space != 0u8),
+                        lost_prior_on_fail: s.lost_prior_on_fail,
+                    })
+                }
+                .Some(SwapState {
+                    committed_space: s.committed_space, committed_count: s.committed_count, tx_phase: 1u8, staged_space: sp,
+                    reader_saw_mixed: s.reader_saw_mixed, lost_prior_on_fail: s.lost_prior_on_fail,
+                })
+            },
+            .StageFail => .Some(SwapState {
+                committed_space: s.committed_space, committed_count: s.committed_count, tx_phase: 0u8, staged_space: 0u8,
+                reader_saw_mixed: s.reader_saw_mixed,
+                lost_prior_on_fail: s.lost_prior_on_fail || (m.non_atomic_mutant && s.committed_count == 0u8),
+            }),
+            .CommitSwap => .Some(SwapState {
+                committed_space: s.staged_space, committed_count: if s.staged_space == 0u8 { 0u8 } else { 1u8 },
+                tx_phase: 0u8, staged_space: 0u8,
+                reader_saw_mixed: s.reader_saw_mixed, lost_prior_on_fail: s.lost_prior_on_fail,
+            }),
+            .CrashBeforeCommit => .Some(SwapState {
+                committed_space: s.committed_space, committed_count: s.committed_count, tx_phase: 0u8, staged_space: 0u8,
+                reader_saw_mixed: s.reader_saw_mixed,
+                lost_prior_on_fail: s.lost_prior_on_fail || (m.non_atomic_mutant && s.committed_count == 0u8),
+            }),
+            .ConcurrentRead => .Some(SwapState {
+                committed_space: s.committed_space, committed_count: s.committed_count, tx_phase: s.tx_phase, staged_space: s.staged_space,
+                reader_saw_mixed: s.reader_saw_mixed || (s.committed_space == 0u8 && s.committed_count > 0u8),
+                lost_prior_on_fail: s.lost_prior_on_fail,
+            }),
+        }
+    }
+    fn check(_m: Self, s: SwapState, mut broken: Vec<verify.FailureId>) {
+        if s.reader_saw_mixed {
+            broken.push(verify.FailureId.invariant("no_mixed_space_read", .Custom("mixed_read")))
+        }
+        if s.lost_prior_on_fail {
+            broken.push(verify.FailureId.invariant("preserve_prior_on_fail", .Custom("lost_prior")))
+        }
+    }
+}
+
+test "formal_atomic_vector_space_swap_and_mutant_caught" {
+    let ok_exp = verify.spec<SwapModel, SwapState, SwapAct>(SwapModel { non_atomic_mutant: false })
+        .try_explore(verify.ExploreOptions { name: "atomic_vec_swap", max_states: .Some(512u64) })
+    ok_exp.verdict.assert_proved()
+    let bad_exp = verify.spec<SwapModel, SwapState, SwapAct>(SwapModel { non_atomic_mutant: true })
+        .try_explore(verify.ExploreOptions { name: "atomic_vec_swap_mutant", max_states: .Some(512u64) })
+    bad_exp.verdict.assert_violated()
+}
+
+// Also verify the real replace_vector_space_atomic rejects mismatched dim and clears space_key when empty.
+test "formal_real_replace_vector_space_atomic_fail_closed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-fv-swap-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let .Saved { id: m1, new_sha256: s1, .. } = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Atomic swap baseline memory.",
+        }) else { assert false; return }
+        let ok1 = replace_vector_space_atomic(root, "http://emb-a", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+        ], [])
+        assert ok1 is .Ok((1, 0))
+        assert read_vector_space_key(root).starts_with("sha256:")
+
+        // Mismatched dimension must fail closed without touching prior vectors or space_key.
+        let bad = replace_vector_space_atomic(root, "http://emb-b", [
+            VectorUpsertEntry { item_id: m1.clone(), content_sha: s1.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
+            VectorUpsertEntry { item_id: "m2", content_sha: "abc", vec: [1.0, 0.0] },
+        ], [])
+        assert bad is .Err(_)
+        assert has_vectors_for_space(root, "mem", "http://emb-a")
+        assert load_vectors_for_kind(root, "mem").len() == 1
+
+        // Empty space_key swap must clear stale space_key instead of retaining emb-a.
+        let cleared = replace_vector_space_atomic(root, "", [], [])
+        assert cleared is .Ok((0, 0))
+        assert read_vector_space_key(root) == ""
+    }
+}
+
+// --- Oracle 3: Differential check of L2DeltaOverlay + BMW pruning vs rebuilt oracle ---
+priv struct Fv2DocSpec { id: str, dom: str, st: str, body: str }
+
+priv fn fv2_make_doc(s: Fv2DocSpec) -> DocRecord {
+    DocRecord {
+        doc_id: s.id.clone(), path: "${s.dom}/${s.id}.md", title: "Title ${s.id}", kind: "note",
+        domain: s.dom.clone(), status: s.st.clone(), confidence: "high", event_date: "", observed_at: "2026-12-25",
+        tags: [], aliases: [], wallets: [],
+        title_toks: tokenize("Title ${s.id}"), meta_toks: [],
+        body_toks: tokenize(s.body), unverified_toks: [],
+        body_verified: s.body.clone(), body_unverified: "",
+    }
+}
+
+test "formal_diff_l2_delta_overlay_matches_rebuilt_oracle" {
+    let vocab: Vec<str> = ["alpha", "beta", "gamma", "delta", "common", "router", "cache", "shard"]
+    let doms: Vec<str> = ["systems", "notes"]
+    let base_docs: Vec<DocRecord> = []
+    for i in 0..16u64 {
+        let id = if i < 10 { "d0${i}" } else { "d${i}" }
+        let dom = doms[i % 2].clone()
+        let st = if (i % 5) == 0 { "superseded" } else { "active" }
+        let w1 = vocab[i % vocab.len()]
+        let w2 = vocab[(i * 3 + 1) % vocab.len()]
+        // Make "common" appear in almost every base doc so tombstones can flip Okapi IDF.
+        let w3 = if i < 13 { "common" } else { vocab[(i * 5 + 2) % vocab.len()] }
+        base_docs.push(fv2_make_doc(Fv2DocSpec { id, dom, st, body: "${w1} ${w2} ${w3} item" }))
+    }
+    let base_idx = build_l2_from_docs(base_docs)
+    let empty_vec = empty_flat_vec_index(base_idx.n_docs)
+    let empty_q: Vec<f64> = []
+
+    verify.property(verify.TrialOptions { seed: 261u64, trials: 60u64, name: "l2_delta_vs_rebuilt" }, { mut t =>
+        let cur_docs: Vec<DocRecord> = Vec.with_capacity(base_docs.len() + 4)
+        for r in base_docs { cur_docs.push(clone_doc_record(r)) }
+        let delta = L2DeltaOverlay.empty()
+        let n_edits = t.uint_span(1, 4)
+        for e in 0..n_edits {
+            let is_new = t.pick(3) == 0
+            let w1 = vocab[t.pick(vocab.len())]
+            let w2 = vocab[t.pick(vocab.len())]
+            let w3 = vocab[t.pick(vocab.len())]
+            let body = "${w1} ${w2} ${w3} item"
+            let (id, dom, st) = if is_new {
+                ("new${e}", doms[t.pick(2)].clone(), if t.pick(4) == 0 { "superseded" } else { "active" })
+            } else {
+                let target = t.pick(16)
+                (if target < 10 { "d0${target}" } else { "d${target}" }, doms[target % 2].clone(), if t.pick(4) == 0 { "superseded" } else { "active" })
+            }
+            let pd = ParsedDoc {
+                rel: "${dom}/${id}.md", doc_id: id.clone(), title: "Title ${id}", kind: "note",
+                domain: dom.clone(), status: st.clone(), confidence: "high",
+                event_date: "", observed_at: "2026-12-25",
+                tags: [], aliases: [], wallets: [],
+                t_toks: tokenize("Title ${id}"), m_toks: [],
+                b_toks: tokenize(body), u_toks: [],
+                body_ver: body.clone(), body_unver: "",
+                mtime_ns: 0, ctime_ns: 0, inode: 0, size_bytes: 0, updated: "2026-12-25",
+            }
+            let .Some(next_d) = L2DeltaOverlay.with_patched(delta, base_idx, pd) else { return false }
+            delta = next_d
+            let spec = Fv2DocSpec { id: id.clone(), dom, st, body }
+            let replaced = false
+            for ci in 0..cur_docs.len() {
+                if cur_docs[ci].doc_id == id {
+                    cur_docs[ci] = fv2_make_doc(spec)
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { cur_docs.push(fv2_make_doc(spec)) }
+        }
+        let oracle = build_l2_from_docs(cur_docs)
+        let nq = t.uint_span(1, 3)
+        let qp: Vec<str> = []
+        for _ in 0..nq { qp.push(vocab[t.pick(vocab.len())].clone()) }
+        let q = std.text.join(qp, " ")
+        let dom_f = if t.pick(3) == 0 { "systems" } else { "" }
+        let act_f = t.bool()
+        let mode = if t.bool() { "strict" } else { "recall" }
+        let top = t.uint_span(1, 5)
+        let opts = SearchOptions { domain: dom_f, top, min_score: 0.0, active_only: act_f, mode }
+        let got = base_idx.search_hybrid_with_delta(delta, empty_vec, q, opts, empty_q.view_of())
+        let want = oracle.search_hybrid(empty_flat_vec_index(oracle.n_docs), q, opts, empty_q.view_of())
+        if got.len() != want.len() { return false }
+        for i in 0..got.len() {
+            if got[i].id != want[i].id { return false }
+            if std.f64.abs(got[i].score - want[i].score) > 0.002 { return false }
+        }
+        true
+    })
+}
+
+// --- Oracle 4: Differential check of BBQ filtered/unfiltered across dims {32, 128, 384, 768} ---
+test "formal_diff_bbq_filtered_and_wide_dim" {
+    let dims: Vec<u64> = [32, 128, 384, 768]
+    for dim in dims {
+        let n: u64 = 32
+        let ids: Vec<str> = []; let doms: Vec<u16> = []; let act: Vec<u8> = []
+        let vec_map: Map<str, Vec<u8>> = Map.new()
+        let q_f: Vec<f64> = Vec.with_capacity(dim)
+        let noise_f: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            q_f.push(if (j & 1) == 0 { 1.0 } else { -1.0 })
+            noise_f.push(if (j & 1) == 0 { -1.0 } else { 1.0 })
+        }
+        let qp = quantize_l2_i8(q_f.view_of())
+        let qn = quantize_l2_i8(noise_f.view_of())
+        for i in 0..n {
+            let id = "q${i}"
+            ids.push(id.clone())
+            doms.push(if (i % 2) == 0 { 0u16 } else { 1u16 })
+            act.push(if (i % 3) == 0 { 1u8 } else { 0u8 })
+            vec_map.insert(id, if i == 6 || i == 9 { qp.clone() } else { qn.clone() })
+        }
+        let vidx = build_bbq_index_min(build_flat_vec_index_from_map(n, ids, doms, act, vec_map), 0)
+        let (q_i16, q_inv) = quantize_query_i16_padded(q_f.view_of(), vidx.dim_padded)
+        // Unfiltered
+        let hu = search_topk_bbq(vidx, q_i16.view_of(), q_inv, 4u64, .None, .None)
+        assert hu.len() == 4 && (hu[0].0 == 6u32 || hu[0].0 == 9u32)
+        for i in 1..hu.len() { assert hu[i - 1].1 >= hu[i].1 }
+        // Domain=0 & active=1 -> doc 6 must be top-1, doc 9 (domain=1) must be excluded.
+        let hf = search_topk_bbq(vidx, q_i16.view_of(), q_inv, 4u64, .Some(0u16), .Some(1u8))
+        assert hf.len() >= 1 && hf[0].0 == 6u32
+        for pair in hf {
+            let r = pair.0.to_u64()
+            assert (r % 2) == 0 && (r % 3) == 0
+        }
+    }
+}
+
+test "formal_diff_bbq_two_stage_pruning_and_remainder" {
+    let dim: u64 = 384
+    let n: u64 = 8203 // > 8192 (two-stage Hamming), % 4 == 3 (4-row tail), % 2 == 1 (2-row tail)
+    let seed: u64 = 9001u64
+    let q_f: Vec<f64> = Vec.with_capacity(dim)
+    for _j in 0..dim { q_f.push(fv2_lcg_next(mut seed)) }
+    let bg_bank: Vec<Vec<u8>> = Vec.with_capacity(64)
+    for _b in 0..64u64 {
+        let bv: Vec<f64> = Vec.with_capacity(dim)
+        let dot: f64 = 0.0; let qn: f64 = 0.0
+        for j in 0..dim { let v = fv2_lcg_next(mut seed); bv.push(v); dot += v * q_f[j]; qn += q_f[j] * q_f[j] }
+        let proj = dot / qn
+        for j in 0..dim { bv[j] = bv[j] - proj * q_f[j] }
+        bg_bank.push(quantize_l2_i8(bv.view_of()))
+    }
+    let mix_scales: Vec<f64> = [0.0, 0.25, 0.45, 0.65, 0.85]
+    let planted_idx: Vec<u64> = [8202, 8201, 8200, 8196, 17]
+    let planted_q: Vec<Vec<u8>> = []
+    for p in 0..5u64 {
+        let alpha = mix_scales[p]
+        let pv: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim { pv.push(q_f[j] + alpha * fv2_lcg_next(mut seed)) }
+        planted_q.push(quantize_l2_i8(pv.view_of()))
+    }
+    let ids: Vec<str> = Vec.with_capacity(n); let doms: Vec<u16> = Vec.with_capacity(n); let act: Vec<u8> = Vec.with_capacity(n)
+    let vec_map: Map<str, Vec<u8>> = Map.new()
+    for i in 0..n {
+        let id = "b${i}"
+        ids.push(id.clone())
+        doms.push((i % 2).to_u16())
+        act.push(if (i % 3) == 0 { 1u8 } else { 0u8 })
+        let placed = false
+        for p in 0..5u64 {
+            if i == planted_idx[p] { vec_map.insert(id.clone(), planted_q[p].clone()); placed = true; break }
+        }
+        if !placed { vec_map.insert(id, bg_bank[i % 64].clone()) }
+    }
+    let bbq = build_bbq_index_min(build_flat_vec_index_from_map(n, ids, doms, act, vec_map), 0)
+    assert bbq.bbq_words == 6 && bbq.n_vecs == 8203
+    let (q_i16, q_inv) = quantize_query_i16_padded(q_f.view_of(), bbq.dim_padded)
+
+    // Unfiltered: compare BBQ two-stage + 4-row tail against independent exhaustive scan oracle.
+    let oracle_u = bbq.search_topk_range(q_i16.view_of(), q_inv, 0, n, 5u64, .None, .None)
+    let got_u = search_topk_bbq(bbq, q_i16.view_of(), q_inv, 5u64, .None, .None)
+    assert oracle_u.len() == 5 && got_u.len() == 5
+    for i in 0..5u64 {
+        assert got_u[i].0 == oracle_u[i].0
+        assert std.f32.abs(got_u[i].1 - oracle_u[i].1) < 1e-5f32
+    }
+
+    // Filtered: compare BBQ pruning (>3072 floor) + odd 2-row tail against independent exhaustive scan oracle.
+    let oracle_f = bbq.search_topk_range(q_i16.view_of(), q_inv, 0, n, 5u64, .Some(0u16), .Some(1u8))
+    let got_f = search_topk_bbq(bbq, q_i16.view_of(), q_inv, 5u64, .Some(0u16), .Some(1u8))
+    assert oracle_f.len() == 5 && got_f.len() == 5
+    for pair in got_f {
+        let r = pair.0.to_u64()
+        assert (r % 2) == 0 && (r % 3) == 0
+    }
+    assert got_f[0].0 == 8202u32 && got_f[1].0 == 8196u32
+    assert std.f32.abs(got_f[0].1 - oracle_f[0].1) < 1e-5f32
+    assert std.f32.abs(got_f[1].1 - oracle_f[1].1) < 1e-5f32
+}
+
+// Regression test for Codex P1: zero-norm first row must not collapse IVF centroids or hide matches.
+test "formal_ivf_zero_norm_first_row_and_skewed_query" {
+    let dim: u64 = 16
+    let n: u64 = 512
+    let ids: Vec<str> = Vec.with_capacity(n)
+    let doms: Vec<u16> = Vec.with_capacity(n)
+    let act: Vec<u8> = Vec.with_capacity(n)
+    let vec_map: Map<str, Vec<u8>> = Map.new()
+    let z_f: Vec<f64> = Vec.filled(dim, 0.0)
+    let e0_f: Vec<f64> = Vec.filled(dim, 0.0); e0_f[0] = 1.0
+    let e1_f: Vec<f64> = Vec.filled(dim, 0.0); e1_f[1] = 1.0
+    let z_q = quantize_l2_i8(z_f.view_of())
+    let e0_q = quantize_l2_i8(e0_f.view_of())
+    let e1_q = quantize_l2_i8(e1_f.view_of())
+    for i in 0..n {
+        let id = "z${i}"
+        ids.push(id.clone()); doms.push(0u16); act.push(1u8)
+        let qv = if i == 0 { z_q.clone() } else if i < 448 { e0_q.clone() } else { e1_q.clone() }
+        vec_map.insert(id, qv)
+    }
+    let ivf = build_ivf_flat_index_min(build_flat_vec_index_from_map(n, ids, doms, act, vec_map), 128)
+    assert ivf.ivf_nlist == IVF_NLIST
+    let q_f: Vec<f64> = Vec.filled(dim, 0.0); q_f[0] = -1.0; q_f[1] = 2.0
+    let (q_i16, q_inv) = quantize_query_i16_padded(q_f.view_of(), ivf.dim_padded)
+    let oracle = ivf.search_topk_range(q_i16.view_of(), q_inv, 0, n, 5u64, .None, .None)
+    let got = ivf.search_topk(q_f.view_of(), 5u64, .None, .None)
+    assert oracle.len() == 5 && got.len() == 5
+    assert got[0].1 > 0.85f32
+    assert std.f32.abs(got[0].1 - oracle[0].1) < 1e-5f32
+
+    // Also confirm IVF_MIN_VECS threshold and low-information sign-pattern recall.
+    assert IVF_MIN_VECS == 65536
+    let sn: u64 = 256
+    let sids: Vec<str> = Vec.with_capacity(sn)
+    let sdoms: Vec<u16> = Vec.with_capacity(sn)
+    let sact: Vec<u8> = Vec.with_capacity(sn)
+    let smap: Map<str, Vec<u8>> = Map.new()
+    let r0_f: Vec<f64> = Vec.filled(dim, 0.0); r0_f[0] = 127.0; r0_f[1] = -1.0
+    let bg_f: Vec<f64> = Vec.filled(dim, 0.0); bg_f[0] = 1.0; bg_f[1] = 127.0
+    let r0_q = quantize_l2_i8(r0_f.view_of())
+    let bg_q = quantize_l2_i8(bg_f.view_of())
+    for i in 0..sn {
+        let id = "s${i}"
+        sids.push(id.clone()); sdoms.push(0u16); sact.push(1u8)
+        smap.insert(id, if i == 0 { r0_q.clone() } else { bg_q.clone() })
+    }
+    let sivf = build_ivf_flat_index_min(build_flat_vec_index_from_map(sn, sids, sdoms, sact, smap), 128)
+    let sq_f: Vec<f64> = Vec.filled(dim, 0.0); sq_f[0] = 127.0; sq_f[1] = 1.0
+    let (sq_i16, sq_inv) = quantize_query_i16_padded(sq_f.view_of(), sivf.dim_padded)
+    let soracle = sivf.search_topk_range(sq_i16.view_of(), sq_inv, 0, sn, 1u64, .None, .None)
+    let sgot = sivf.search_topk(sq_f.view_of(), 1u64, .None, .None)
+    assert soracle.len() == 1 && sgot.len() == 1
+    assert sgot[0].0 == 0u32 && sgot[0].1 > 0.99f32
+    assert std.f32.abs(sgot[0].1 - soracle[0].1) < 1e-5f32
+}
+
+// Regression test for Codex P2: periodic corpora must not alias IVF seed/Lloyd sampling into one cluster.
+test "formal_ivf_periodic_corpus_no_aliasing_collapse" {
+    let dim: u64 = 16
+    let n: u64 = 4096
+    let ids: Vec<str> = Vec.with_capacity(n)
+    let doms: Vec<u16> = Vec.with_capacity(n)
+    let act: Vec<u8> = Vec.with_capacity(n)
+    let vec_map: Map<str, Vec<u8>> = Map.new()
+    let e0_f: Vec<f64> = Vec.filled(dim, 0.0); e0_f[0] = 1.0
+    let e1_f: Vec<f64> = Vec.filled(dim, 0.0); e1_f[1] = 1.0
+    let e2_f: Vec<f64> = Vec.filled(dim, 0.0); e2_f[2] = 1.0
+    let e3_f: Vec<f64> = Vec.filled(dim, 0.0); e3_f[3] = 1.0
+    let e0_q = quantize_l2_i8(e0_f.view_of())
+    let e1_q = quantize_l2_i8(e1_f.view_of())
+    let e2_q = quantize_l2_i8(e2_f.view_of())
+    let e3_q = quantize_l2_i8(e3_f.view_of())
+    for i in 0..n {
+        let id = "p${i}"
+        ids.push(id.clone()); doms.push(0u16); act.push(1u8)
+        let qv = match (i % 4) { 0 => e0_q.clone(), 1 => e1_q.clone(), 2 => e2_q.clone(), _ => e3_q.clone() }
+        vec_map.insert(id, qv)
+    }
+    let ivf = build_ivf_flat_index_min(build_flat_vec_index_from_map(n, ids, doms, act, vec_map), 128)
+    let non_empty: u64 = 0
+    for c in 0..ivf.ivf_nlist {
+        if ivf.ivf_offsets[c] < ivf.ivf_offsets[c + 1] { non_empty += 1 }
+    }
+    assert non_empty >= 4
+    let got = ivf.search_topk(e3_f.view_of(), 5u64, .None, .None)
+    assert got.len() == 5
+    for pair in got { assert pair.1 > 0.99f32 }
+
+    // Non-divisible corpus (2051 % 1024 == 3) with a distinct cluster strictly in trailing rows 2048..2051.
+    let tn: u64 = 2051
+    let tids: Vec<str> = Vec.with_capacity(tn)
+    let tdoms: Vec<u16> = Vec.with_capacity(tn)
+    let tact: Vec<u8> = Vec.with_capacity(tn)
+    let tmap: Map<str, Vec<u8>> = Map.new()
+    for i in 0..tn {
+        let id = "t${i}"
+        tids.push(id.clone()); tdoms.push(0u16); tact.push(1u8)
+        tmap.insert(id, if i >= 2048 { e3_q.clone() } else { e0_q.clone() })
+    }
+    let tivf = build_ivf_flat_index_min(build_flat_vec_index_from_map(tn, tids, tdoms, tact, tmap), 128)
+    let tgot = tivf.search_topk(e3_f.view_of(), 3u64, .None, .None)
+    assert tgot.len() == 3
+    for pair in tgot { assert pair.1 > 0.99f32 }
+}
+
+// --- Oracle 5: Clustered recall check for deterministic farthest-first k-means++ IVF ---
+@overflow(wrap)
+priv fn fv2_lcg_next(mut s: u64) -> f64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    ((s >> 33) % 2001u64).to_f64() / 1000.0 - 1.0
+}
+
+test "formal_ivf_kmeanspp_high_recall_clustered" {
+    let dim: u64 = 64
+    let n_clusters: u64 = 32
+    let per_cluster: u64 = 128
+    let n = n_clusters * per_cluster
+    let ids: Vec<str> = []; let doms: Vec<u16> = []; let act: Vec<u8> = []
+    let vec_map: Map<str, Vec<u8>> = Map.new()
+    let centers: Vec<Vec<f64>> = []
+    let seed: u64 = 1337u64
+    for _c in 0..n_clusters {
+        let ctr: Vec<f64> = Vec.with_capacity(dim)
+        for _j in 0..dim { ctr.push(fv2_lcg_next(mut seed)) }
+        centers.push(ctr)
+    }
+    for i in 0..n {
+        let cid = i % n_clusters
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            v.push(centers[cid][j] + fv2_lcg_next(mut seed) * 0.12)
+        }
+        let id = "i${i}"
+        ids.push(id.clone()); doms.push(0u16); act.push(1u8)
+        vec_map.insert(id, quantize_l2_i8(v.view_of()))
+    }
+    let flat = build_flat_vec_index_from_map(n, ids, doms, act, vec_map)
+    let ivf = build_ivf_flat_index_min(build_flat_vec_index_from_map(n, ids, doms, act, vec_map), 1024)
+    assert ivf.ivf_nlist == IVF_NLIST
+    let hits_total: u64 = 0
+    for qi in 0..20u64 {
+        let q = centers[qi].view_of()
+        let gt = flat.search_topk(q, 10u64, .None, .None)
+        let got = ivf.search_topk(q, 10u64, .None, .None)
+        assert gt.len() == 10 && got.len() == 10
+        let gt_set: Set<u32> = Set.new()
+        for pair in gt { gt_set.insert(pair.0) }
+        for pair in got { if gt_set.contains(pair.0) { hits_total += 1 } }
+    }
+    let recall10 = hits_total.to_f64() / 200.0
+    assert recall10 >= 0.90
+}

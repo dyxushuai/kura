@@ -1,0 +1,273 @@
+/// Property tests covering remaining fix(...) commits from 5980bad through c5a1b41.
+namespace kura_core
+
+priv fn p2_ascii_word(mut t: std.Tape, min_l: u64, max_l: u64) -> str {
+    let n = t.uint_span(min_l, max_l)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { out.push_byte((97u64 + t.pick(26)).to_u8()) }
+    out.to_str() ?? "a"
+}
+
+priv struct P2DocSpec { id: str, title: str, domain: str, status: str, aliases: Vec<str>, body: str }
+
+priv fn p2_make_doc(s: P2DocSpec) -> DocRecord {
+    DocRecord {
+        doc_id: s.id.clone(), path: "${s.domain}/${s.id}.md", title: s.title.clone(), kind: "note",
+        domain: s.domain.clone(), status: s.status.clone(), confidence: "high", event_date: "", observed_at: "2026-12-25",
+        tags: [], aliases: s.aliases.clone(), wallets: [],
+        title_toks: tokenize(s.title), meta_toks: [],
+        body_toks: tokenize(s.body), unverified_toks: [],
+        body_verified: s.body.clone(), body_unverified: "",
+    }
+}
+
+// 5980bad + 27b6130: Soul budget monotonicity and fence round-trip preserve surrounding user prose.
+test "prop_5980bad_soul_budget_and_fence_roundtrip" {
+    verify.property(verify.TrialOptions { seed: 251u64, trials: 120u64, name: "soul_budget_fence" }, { mut t =>
+        let base_c = t.uint_span(0, 4000)
+        let ov_c = t.uint_span(0, 4000)
+        let r_base = rendered_soul_char_len(base_c, 0)
+        let r_ov = rendered_soul_char_len(base_c, ov_c)
+        let r_more = rendered_soul_char_len(base_c + 10, ov_c)
+        let want_base = if base_c == 0 { 0u64 } else { base_c + 1 }
+        if r_base != want_base || r_more < r_ov { return false }
+        let cap = t.uint_span(100, 3000)
+        let pol = SoulBudgetPolicy { default_chars: cap, force_all: false, target_char_overrides: [("codex", cap + 500)] }
+        let e_def = evaluate_soul_budget(clone_soul_budget_policy(pol), "soul.md", "", r_ov, r_ov, r_ov / 4)
+        let e_codex = evaluate_soul_budget(pol, "codex", "codex", r_ov, r_ov, r_ov / 4)
+        let over_def = e_def.warn.len() > 0
+        let over_codex = e_codex.warn.len() > 0
+        if over_def != (r_ov > cap) { return false }
+        if over_codex != (r_ov > cap + 500) { return false }
+
+        let pre = "HEAD-${p2_ascii_word(mut t, 2, 12)}\n"
+        let post = "TAIL-${p2_ascii_word(mut t, 2, 12)}\n"
+        let body = "rule-${p2_ascii_word(mut t, 2, 16)}"
+        let fenced = apply_soul_fence("${pre}${post}", body)
+        let .Ok(txt) = fenced else { return false }
+        let again = apply_soul_fence(txt, body)
+        let .Ok(txt2) = again else { return false }
+        if txt != txt2 { return false }
+        let stripped = strip_soul_fence(txt)
+        let .Ok(rest) = stripped else { return false }
+        rest.contains(pre.trim()) && rest.contains(post.trim()) && !rest.contains(body)
+    })
+}
+
+// 1751ce0 + 8642cd1: RRF fusion score is strictly decreasing in rank, symmetric, and exact boost dominates.
+test "prop_1751ce0_rrf_monotonic_and_exact_boost" {
+    verify.property(verify.TrialOptions { seed: 252u64, trials: 200u64, name: "rrf_monotonic" }, { mut t =>
+        let r1 = t.uint_span(1, 200)
+        let r2 = t.uint_span(1, 200)
+        let s_sym_a = rrf_fused_score(r1, r2, 0.0)
+        let s_sym_b = rrf_fused_score(r2, r1, 0.0)
+        if std.f64.abs(s_sym_a - s_sym_b) > 1e-12 { return false }
+        let s_worse_l = rrf_fused_score(r1 + 1, r2, 0.0)
+        let s_worse_v = rrf_fused_score(r1, r2 + 1, 0.0)
+        if !(s_worse_l < s_sym_a && s_worse_v < s_sym_a) { return false }
+        let s_boost = rrf_fused_score(r1, r2, 0.025)
+        let s_lex_only = rrf_fused_score(r1, 0, 0.0)
+        let s_vec_only = rrf_fused_score(0, r2, 0.0)
+        s_boost > s_sym_a && s_sym_a > s_lex_only && s_sym_a > s_vec_only
+    })
+}
+
+// d4678bd + 4cb893f + e6f2eba + 4fdb461: Search mode/top bounds, scope isolation, and CAS conflict safety.
+test "prop_d4678bd_4cb893f_e6f2eba_top_scope_and_cas" {
+    verify.property(verify.TrialOptions { seed: 253u64, trials: 120u64, name: "mode_scope" }, { mut t =>
+        let ms = t.uint_span(0, 20).to_f64() / 10.0
+        let s_mode = resolve_search_mode("strict", ms)
+        let r_mode = resolve_search_mode("recall", ms)
+        let d_mode = resolve_search_mode("", ms)
+        if s_mode != .Strict || r_mode != .Recall { return false }
+        if d_mode != (if ms > 0.0 { SearchMode.Strict } else { SearchMode.Recall }) { return false }
+        let org = p2_ascii_word(mut t, 2, 6)
+        let repo = p2_ascii_word(mut t, 2, 6)
+        let other = p2_ascii_word(mut t, 2, 6)
+        let key = "github.com/${org}/${repo}"
+        let opts = MemorySearchOptions { project: key.clone(), all_scopes: false }
+        let same_ok = mem_scope_allowed("project:${key}", opts, key)
+        let glob_ok = mem_scope_allowed("global", opts, key)
+        let oth_ok = mem_scope_allowed("project:github.com/${org}/${other}", opts, key)
+        same_ok && glob_ok && (if repo == other { oth_ok } else { !oth_ok })
+    })
+    assert MAX_SEARCH_TOP >= 100 && MAX_SEARCH_TOP <= 10000
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-p2-cas-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let saved = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "rule", text: "Always preserve CAS safety invariant.",
+        })
+        let .Saved { id, new_sha256, .. } = saved else { assert false; return }
+        let bad = save_memory(root, SaveMemoryRequest {
+            id: id.clone(), text: "Should be rejected on stale sha.",
+            expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        })
+        assert bad is .Conflict { .. }
+        let rd = read_memory(root, id)
+        let .Some(rec) = rd.memory else { assert false; return }
+        assert rec.sha256 == new_sha256 && rec.text.contains("CAS safety invariant")
+    }
+}
+
+// d987965: BBQ stays overflow-free up to dim=1024 and low-signal BMW matches unpruned oracle.
+test "prop_d987965_bbq_wide_dim_and_low_signal_bmw" {
+    verify.property(verify.TrialOptions { seed: 254u64, trials: 20u64, name: "bbq_wide_dim" }, { mut t =>
+        let dim = (t.pick(4) + 1) * 256
+        let n: u64 = 24
+        let target = t.pick(n)
+        let ids: Vec<str> = []; let doms: Vec<u16> = []; let act: Vec<u8> = []
+        let vec_map: Map<str, Vec<u8>> = Map.new()
+        let q_f: Vec<f64> = Vec.with_capacity(dim)
+        let opp_f: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            let sgn = if ((j + target) & 1) == 0 { 1.0 } else { -1.0 }
+            q_f.push(sgn)
+            opp_f.push(-sgn)
+        }
+        let q_p = quantize_l2_i8(q_f.view_of())
+        let q_n = quantize_l2_i8(opp_f.view_of())
+        for i in 0..n {
+            let id = "b${i}"
+            ids.push(id.clone()); doms.push(0u16); act.push(1u8)
+            vec_map.insert(id, if i == target { q_p.clone() } else { q_n.clone() })
+        }
+        let vidx = build_bbq_index_min(build_flat_vec_index_from_map(n, ids, doms, act, vec_map), 0)
+        let (q_i16, q_inv) = quantize_query_i16_padded(q_f.view_of(), vidx.dim_padded)
+        let hits = search_topk_bbq(vidx, q_i16.view_of(), q_inv, 3u64, .None, .None)
+        hits.len() == 3 && hits[0].0 == target.to_u32() && std.f32.is_finite(hits[0].1)
+    })
+    let docs: Vec<DocRecord> = []
+    for i in 0..40u64 {
+        let id = if i < 10 { "l0${i}" } else { "l${i}" }
+        let body = if i == 33 { "x x x x y y y z note" } else { "x common filler ${i}" }
+        docs.push(p2_make_doc(P2DocSpec { id, title: "Item ${i}", domain: "notes", status: "active", aliases: [], body }))
+    }
+    let idx = build_l2_from_docs(docs)
+    let empty_e: Map<str, u64> = Map.new()
+    let (bmw, _, _) = idx.search_ranked_ids_ext("x y", SearchOptions { top: 4, min_score: 0.0, mode: "recall" }, false, 0, empty_e)
+    let (exh, _, _) = idx.search_ranked_ids_ext("x y", SearchOptions { top: 40, min_score: 0.0, mode: "recall" }, true, 0, empty_e)
+    assert bmw.len() == 4 && exh.len() >= 4
+    assert bmw[0].rec.doc_idx == 33u32
+    for i in 0..4u64 { assert bmw[i].rec.doc_idx == exh[i].rec.doc_idx }
+}
+
+// dc5cc9d + 8b8b10b: L1 strict gate has no N=50 cliff; forgotten memories are masked from L1 vec index.
+test "prop_dc5cc9d_8b8b10b_l1_scale_invariant_and_masked_vecs" {
+    provide { std.sys.MemFs } {
+        let sizes: Vec<u64> = [2, 12, 49, 50, 51, 70]
+        for sz in sizes {
+            let r = "p2_l1_${sz}"
+            std.sys.Fs.make_dir_all("${r}/memories/global")?
+            std.sys.write_text("${r}/memories/global/m_hit.md", "---\nid: m_hit\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\n---\n\nzephyrqx alphaqx unique recall check\n")?
+            for i in 1..sz {
+                std.sys.write_text("${r}/memories/global/m_${i}.md", "---\nid: m_${i}\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\n---\n\ngeneric filler entry ${i}\n")?
+            }
+            let mdb = bsqlite.Database.open_memory_rw()?
+            let ok = try {
+                let _ = sync_mem_db(mut mdb, r, "memory", ":memory:", IndexOptions { rebuild: true, in_memory: true })?
+                let l1 = build_l1_mem_index(mut mdb)?
+                let hs = l1.search("zephyrqx alphaqx", MemorySearchOptions { top: 5, min_score: 0.5, mode: "strict" }, 20400i64)
+                hs.len() == 1 && hs[0].id == "m_hit"
+            }
+            bsqlite.Database.close(move mdb)
+            assert ok?
+        }
+        // Forgotten memory must be masked out of hybrid vec search.
+        let r2 = "p2_l1_mask"
+        std.sys.Fs.make_dir_all("${r2}/memories/global")?
+        std.sys.write_text("${r2}/memories/global/m_alive.md", "---\nid: m_alive\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\n---\n\nalive vector item\n")?
+        std.sys.write_text("${r2}/memories/global/m_dead.md", "---\nid: m_dead\nscope: global\nkind: fact\nstate: forgotten\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\n---\n\nforgotten vector item\n")?
+        let mdb2 = bsqlite.Database.open_memory_rw()?
+        let mask_ok = try {
+            let _ = sync_mem_db(mut mdb2, r2, "memory", ":memory:", IndexOptions { rebuild: true, in_memory: true })?
+            let l1 = build_l1_mem_index(mut mdb2)?
+            let qv: Vec<f64> = [1.0, 0.0, 0.0, 0.0]
+            let q8 = quantize_l2_i8(qv.view_of())
+            let vm: Map<str, Vec<u8>> = Map.new()
+            vm.insert("m_alive", q8.clone())
+            vm.insert("m_dead", q8)
+            let vi = l1.build_vec_index(vm)
+            let hs = l1.search_hybrid(vi, "unrelated", MemorySearchOptions { top: 5, min_score: 0.0, mode: "recall" }, 20400i64, qv.view_of())
+            let saw_dead = false
+            for h in hs { if h.id == "m_dead" { saw_dead = true } }
+            !saw_dead && hs.len() == 1 && hs[0].id == "m_alive"
+        }
+        bsqlite.Database.close(move mdb2)
+        assert mask_ok?
+    }
+}
+
+// c5a1b41: Fenced catalog markers inside code blocks are ignored; UTF-8 headers preserved verbatim.
+test "prop_c5a1b41_fenced_catalog_markers_and_utf8_headers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-p2-fence-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(join_rel(root, "notes"))?
+        std.sys.write_text(
+            join_rel(root, "notes/page.md"),
+            "---\nid: page\ntitle: Page\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t]\n---\n\nBody.\n",
+        )?
+        verify.property(verify.TrialOptions { seed: 255u64, trials: 25u64, name: "fenced_catalog" }, { mut t =>
+            let tag = p2_ascii_word(mut t, 2, 10)
+            let fence_ex = "```md\n${CATALOG_START_MARKER}\nfake-${tag}\n${CATALOG_END_MARKER}\n```\n"
+            let hdr = "# 中文标题 ${tag}\n\n${fence_ex}\n"
+            let ftr = "\n## 底部 ${tag}\n"
+            let doc = "${hdr}${CATALOG_START_MARKER}\nstale\n${CATALOG_END_MARKER}${ftr}"
+            let wr = try std.sys.write_text(join_rel(root, "index.md"), doc)
+            if wr is .Err(_) { return false }
+            let sr = sync_index_unlocked(root, false)
+            if !sr.ok { return false }
+            let after: Option<str> = try { std.sys.Fs.read_text(join_rel(root, "index.md"))? }
+            match after {
+                .Some(txt) => txt.starts_with(hdr) && txt.ends_with(ftr) && txt.contains("fake-${tag}") && txt.contains("notes/page.md") && !txt.contains("\nstale\n"),
+                .None => false,
+            }
+        })
+    }
+}
+
+// c5a1b41: Stopword exact alias match, anisotropic corpus-sampled strict cos, and title phrase without bodies_in_ram.
+test "prop_c5a1b41_stopword_alias_bg_cos_and_title_phrases" {
+    let docs: Vec<DocRecord> = [
+        p2_make_doc(P2DocSpec { id: "d-stop", title: "The In Of", domain: "notes", status: "active", aliases: ["the in"], body: "general reference page." }),
+        p2_make_doc(P2DocSpec { id: "d-title", title: "Alpha Beta Guide", domain: "notes", status: "active", aliases: [], body: "body without target pair." }),
+        p2_make_doc(P2DocSpec { id: "d-pad", title: "Gamma Delta", domain: "notes", status: "active", aliases: [], body: "filler text entry." }),
+    ]
+    let idx = build_l2_from_docs(docs)
+    let (hits_al, _, _) = idx.search_ranked_ids("the in", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, false)
+    assert hits_al.len() >= 1 && hits_al[0].rec.doc_idx == 0u32
+
+    let (hits_ph, _, _) = idx.search_ranked_ids("alpha beta", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, false)
+    assert hits_ph.len() >= 1 && hits_ph[0].rec.doc_idx == 1u32
+
+    verify.property(verify.TrialOptions { seed: 256u64, trials: 40u64, name: "bg_strict_cos" }, { mut t =>
+        let dim: u64 = 32
+        let n: u64 = 20
+        let ids: Vec<str> = []; let doms: Vec<u16> = []; let act: Vec<u8> = []
+        let vm_iso: Map<str, Vec<u8>> = Map.new()
+        let vm_aniso: Map<str, Vec<u8>> = Map.new()
+        let q_f: Vec<f64> = Vec.filled(dim, 1.0)
+        for i in 0..n {
+            let id = "v${i}"
+            ids.push(id.clone()); doms.push(0u16); act.push(1u8)
+            let v_iso: Vec<f64> = Vec.with_capacity(dim)
+            let v_aniso: Vec<f64> = Vec.with_capacity(dim)
+            for j in 0..dim {
+                let sgn = if ((i + j) & 1) == 0 { 1.0 } else { -1.0 }
+                v_iso.push(sgn)
+                v_aniso.push(if j < 24 { 1.0 } else { sgn * 0.2 })
+            }
+            vm_iso.insert(id.clone(), quantize_l2_i8(v_iso.view_of()))
+            vm_aniso.insert(id, quantize_l2_i8(v_aniso.view_of()))
+        }
+        let vi_iso = build_flat_vec_index_from_map(n, ids, doms, act, vm_iso)
+        let vi_aniso = build_flat_vec_index_from_map(n, ids, doms, act, vm_aniso)
+        let base = t.uint_span(30, 80).to_f64() / 100.0
+        let c_iso = vi_iso.effective_strict_cos(q_f.view_of(), base)
+        let c_aniso = vi_aniso.effective_strict_cos(q_f.view_of(), base)
+        c_iso >= base && c_iso <= 1.2 && c_aniso >= base && c_aniso <= 1.2 && c_aniso >= c_iso - 1e-12
+    })
+}
