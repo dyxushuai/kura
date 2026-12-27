@@ -30,7 +30,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 
 ## Supported versions
 
-Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.4.0`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
+Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.4.1`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
 
 ## Reporting a vulnerability
 
