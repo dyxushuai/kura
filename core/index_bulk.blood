@@ -86,7 +86,6 @@ priv fn flush_triple_batch(mut db: bsqlite.Database, prefix: str, rows: Vec<(str
 pub fn bulk_insert_parsed_docs(
     mut db: bsqlite.Database,
     parsed: [Option<ParsedDoc>],
-    mut df_deltas: Map<str, i64>,
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let indexed: u64 = 0
     let seen_ids: Set<str> = Set.new()
@@ -102,7 +101,7 @@ pub fn bulk_insert_parsed_docs(
             flush_docs_batch(mut db, doc_batch_cnt, doc_params)?
             doc_params.clear()
             doc_batch_cnt = 0
-            insert_parsed_doc_delta(mut db, pd, mut df_deltas, true)?
+            insert_parsed_doc(mut db, pd, true)?
             indexed += 1
             continue
         }
@@ -116,18 +115,11 @@ pub fn bulk_insert_parsed_docs(
         for w in pd.wallets { wallets.push((w.clone(), pd.doc_id.clone())) }
         for a in pd.aliases { aliases.push((norm_text(a), a.clone(), pd.doc_id.clone())) }
         for tg in pd.tags { tags.push((ascii_lower(tg), pd.doc_id.clone())) }
-        add_df_delta(mut df_deltas, collect_unique_tokens_4(pd.t_toks, pd.m_toks, pd.b_toks, pd.u_toks), 1i64)
         indexed += 1
     }
     flush_docs_batch(mut db, doc_batch_cnt, doc_params)?
-    if wallets.len() > 0 {
-        flush_pair_batch(mut db, "INSERT OR IGNORE INTO doc_wallets(wallet, doc_id) VALUES ", wallets)?
-    }
-    if aliases.len() > 0 {
-        flush_triple_batch(mut db, "INSERT OR IGNORE INTO doc_aliases(alias_norm, alias_raw, doc_id) VALUES ", aliases)?
-    }
-    if tags.len() > 0 {
-        flush_pair_batch(mut db, "INSERT OR IGNORE INTO doc_tags(tag, doc_id) VALUES ", tags)?
-    }
+    if wallets.len() > 0 { flush_pair_batch(mut db, "INSERT OR IGNORE INTO doc_wallets(wallet, doc_id) VALUES ", wallets)? }
+    if aliases.len() > 0 { flush_triple_batch(mut db, "INSERT OR IGNORE INTO doc_aliases(alias_norm, alias_raw, doc_id) VALUES ", aliases)? }
+    if tags.len() > 0 { flush_pair_batch(mut db, "INSERT OR IGNORE INTO doc_tags(tag, doc_id) VALUES ", tags)? }
     indexed
 }

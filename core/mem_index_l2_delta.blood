@@ -99,25 +99,6 @@ pub fn L2DeltaOverlay.with_patched(prev: L2DeltaOverlay, base: L2MemIndex, pd: P
     .Some(L2DeltaOverlay { tombstones: tombs, docs: next_docs })
 }
 
-priv fn build_delta_df_map(base: L2MemIndex, query: str) -> Map<str, u64> {
-    let out: Map<str, u64> = Map.new()
-    for t in tokenize(query) {
-        if base.term_to_id.lookup(t) is .Some(tid) {
-            out.insert(t.clone(), base.term_df[tid.to_u64()].to_u64())
-        }
-    }
-    for c in extract_concepts(query) {
-        for alt in c.alts {
-            if !out.contains(alt) {
-                if base.term_to_id.lookup(alt) is .Some(tid) {
-                    out.insert(alt.clone(), base.term_df[tid.to_u64()].to_u64())
-                }
-            }
-        }
-    }
-    out
-}
-
 priv fn merge_delta_base_hits(
     idx: L2MemIndex,
     delta: L2DeltaOverlay,
@@ -137,12 +118,8 @@ priv fn merge_delta_base_hits(
         merged.push(h.clone())
     }
     if delta.docs.len() > 0 && query.trim().len() > 0 {
-        let df_map = build_delta_df_map(idx, query)
-        let n_tot = idx.n_docs + delta.docs.len()
-        let delta_hits = rank_candidates_with_avgdl(query, n_tot, idx.avgdl.to_f64(), delta.docs, df_map, opts)
-        for dh in delta_hits {
-            merged.push(dh.clone())
-        }
+        let delta_hits = build_l2_from_docs(delta.docs).search(query, opts)
+        for dh in delta_hits { merged.push(dh.clone()) }
     }
     merged.sort_by { a, b =>
         if a.score > b.score { Ordering.Less }

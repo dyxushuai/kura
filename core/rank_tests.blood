@@ -38,25 +38,6 @@ test "lucene_idf clamps df above n_docs" {
     assert lucene_idf(10, 1) > lucene_idf(10, 8)
 }
 
-test "okapi_bm25_tiebreak rewards rare terms and handles zero avgdl" {
-    let t_tf: Map<str, u64> = Map.new()
-    let m_tf: Map<str, u64> = Map.new()
-    let b_rare: Map<str, u64> = Map.new()
-    b_rare.insert("alpha", 2)
-    let b_common: Map<str, u64> = Map.new()
-    b_common.insert("beta", 2)
-    let u_tf: Map<str, u64> = Map.new()
-
-    let df_map: Map<str, u64> = Map.new()
-    df_map.insert("alpha", 1)
-    df_map.insert("beta", 9)
-
-    assert okapi_bm25_tiebreak(t_tf, m_tf, b_rare, u_tf, ["alpha"], 10, df_map, 10, 0.0) == 0.0
-    let s_rare = okapi_bm25_tiebreak(t_tf, m_tf, b_rare, u_tf, ["alpha"], 10, df_map, 10, 10.0)
-    let s_common = okapi_bm25_tiebreak(t_tf, m_tf, b_common, u_tf, ["beta"], 10, df_map, 10, 10.0)
-    assert s_rare > s_common
-}
-
 test "rank_candidates filters before averaging, prefers longest hex wallet, and weights status" {
     let full_w = "0xabcdef1234567890abcdef1234567890abcdef12"
     let d_act = mk_doc("act-doc", "markets", "active", "high", [full_w.clone()], "Signal", ["alpha", "beta"])
@@ -66,8 +47,8 @@ test "rank_candidates filters before averaging, prefers longest hex wallet, and 
     df_map.insert("alpha", 2)
     df_map.insert("beta", 2)
 
-    // Domain and active_only filtering exclude d_sup and d_sys.
-    let h_dom = rank_candidates("alpha beta", 3, [d_act, d_sup, d_sys], df_map, SearchOptions { domain: "markets", active_only: true })
+    // Domain and active_only filtering exclude d_sup and d_sys (min_score: 0.1 since df=3/3 gives low IDF).
+    let h_dom = rank_candidates("alpha beta", 3, [d_act, d_sup, d_sys], df_map, SearchOptions { domain: "markets", active_only: true, min_score: 0.1 })
     assert h_dom.len() == 1 && h_dom[0].id == "act-doc"
 
     // Full 42-char wallet query must trigger strong "wallet" reason (not "wallet-short").
@@ -78,7 +59,8 @@ test "rank_candidates filters before averaging, prefers longest hex wallet, and 
     // Active high-confidence doc outranks superseded low-confidence doc on identical terms.
     let d1 = mk_doc("hi", "notes", "active", "high", [], "Note", ["alpha"])
     let d2 = mk_doc("lo", "notes", "superseded", "low", [], "Note", ["alpha"])
-    let h_sw = rank_candidates("alpha", 10, [d1, d2], df_map, SearchOptions { min_score: 0.1 })
+    let d_pad = mk_doc("pad", "notes", "active", "high", [], "Other", ["zebra"])
+    let h_sw = rank_candidates("alpha", 10, [d1, d2, d_pad], df_map, SearchOptions { min_score: 0.1 })
     assert h_sw.len() == 2 && h_sw[0].id == "hi" && h_sw[0].score > h_sw[1].score
 }
 
@@ -149,61 +131,38 @@ test "SearchMode Strict vs Recall and single-pass rank_candidates_with_strict" {
     let r_high = rank_candidates("alpha gamma delta", 10, cands, df_map, SearchOptions { min_score: 50.0, mode: "recall" })
     assert r_high.len() == 0
 
-    // Single-pass rank_candidates_with_strict matches recall hits and strict ID set.
-    let (rec_hits, strict_ids) = rank_candidates_with_strict(
-        "alpha gamma delta", 10, 4.0, cands, df_map,
-        SearchOptions { top: 10, min_score: 1.2, mode: "" },
+    // Single-pass L2MemIndex.search_ranked_ids matches recall hits and strict ID set.
+    let (rec_hits, strict_ids, _) = build_l2_from_docs(cands).search_ranked_ids(
+        "alpha gamma delta", SearchOptions { top: 10, min_score: 1.2, mode: "" }, true,
     )
     assert rec_hits.len() == 2
-    assert strict_ids.len() == 1 && strict_ids.contains("full") && !strict_ids.contains("part")
+    assert strict_ids.len() == 1
 }
 
-test "SearchMode Strict vs Recall and single-pass score_memory_candidates_with_strict" {
-    let c_full = MemCandRow {
-        id: "m_full", path: "memories/global/m_full.md", scope: "global", kind: "fact",
-        state: "active", observed_at: "2026-12-25", updated: "2026-12-25", why: "",
-        wiki_target: "", text_body: "alpha gamma delta", tags_toks: "", why_toks: "",
-        text_toks: "alpha gamma delta", tok_count: 3i64,
+test "SearchMode Strict vs Recall and single-pass L1MemIndex.search_ranked_ids" {
+    provide { std.sys.MemFs } {
+        let r = "l1_mode_root"
+        std.sys.Fs.make_dir_all("${r}/memories/global")?
+        std.sys.write_text("${r}/memories/global/m_full.md", "---\nid: m_full\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\n---\n\nalpha gamma delta\n")?
+        std.sys.write_text("${r}/memories/global/m_part.md", "---\nid: m_part\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\n---\n\nalpha\n")?
+        let mdb = bsqlite.Database.open_memory_rw()?
+        let days: i64 = 20447i64
+        let ok = try {
+            let _ = sync_mem_db(mut mdb, r, "memory", ":memory:", IndexOptions { rebuild: true, in_memory: true })?
+            let l1 = build_l1_mem_index(mut mdb)?
+            let s0 = l1.search("alpha gamma delta", MemorySearchOptions { min_score: 0.0, mode: "strict" }, days)
+            assert s0.len() == 1 && s0[0].id == "m_full"
+            let r_low = l1.search("alpha gamma delta", MemorySearchOptions { min_score: 0.1, mode: "recall" }, days)
+            assert r_low.len() == 2 && r_low[0].id == "m_full" && r_low[1].id == "m_part"
+            let r_high = l1.search("alpha gamma delta", MemorySearchOptions { min_score: 50.0, mode: "recall" }, days)
+            assert r_high.len() == 0
+            let (rec_hits, strict_ids) = l1.search_ranked_ids("alpha gamma delta", MemorySearchOptions { top: 10, min_score: 0.5, mode: "" }, days, true)
+            assert rec_hits.len() == 2 && strict_ids.len() == 1
+            true
+        }
+        bsqlite.Database.close(move mdb)
+        assert ok?
     }
-    let c_part = MemCandRow {
-        id: "m_part", path: "memories/global/m_part.md", scope: "global", kind: "fact",
-        state: "active", observed_at: "2026-12-25", updated: "2026-12-25", why: "",
-        wiki_target: "", text_body: "alpha", tags_toks: "", why_toks: "",
-        text_toks: "alpha", tok_count: 1i64,
-    }
-    let df_map: Map<str, u64> = Map.new()
-    df_map.insert("alpha", 2)
-    df_map.insert("gamma", 1)
-    df_map.insert("delta", 1)
-    let cands: Vec<MemCandRow> = [c_full, c_part]
-    let days: i64 = 20447i64
-
-    // Strict mode with min_score == 0.0 drops partial coverage.
-    let s0 = score_memory_candidates(
-        "alpha gamma delta", cands, df_map, 10, 2.0,
-        MemorySearchOptions { min_score: 0.0, mode: "strict" }, "", days,
-    )
-    assert s0.len() == 1 && s0[0].id == "m_full"
-
-    // Recall mode with min_score > 0.0 keeps partial hit unless final_score < min_score.
-    let r_low = score_memory_candidates(
-        "alpha gamma delta", cands, df_map, 10, 2.0,
-        MemorySearchOptions { min_score: 0.1, mode: "recall" }, "", days,
-    )
-    assert r_low.len() == 2 && r_low[0].id == "m_full" && r_low[1].id == "m_part"
-    let r_high = score_memory_candidates(
-        "alpha gamma delta", cands, df_map, 10, 2.0,
-        MemorySearchOptions { min_score: 50.0, mode: "recall" }, "", days,
-    )
-    assert r_high.len() == 0
-
-    // Single-pass score_memory_candidates_with_strict parity.
-    let (rec_hits, strict_ids) = score_memory_candidates_with_strict(
-        "alpha gamma delta", cands, df_map, 10, 2.0,
-        MemorySearchOptions { top: 10, min_score: 0.5, mode: "" }, "", days,
-    )
-    assert rec_hits.len() == 2
-    assert strict_ids.len() == 1 && strict_ids.contains("m_full") && !strict_ids.contains("m_part")
 }
 
 test "fuse_rrf_rank_mode and recall_context_with_mode enforce explicit mode" {

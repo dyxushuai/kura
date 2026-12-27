@@ -149,21 +149,23 @@ test "prop_b6f4c3b_normalize_project_key_idempotent" {
 
 // b6f4c3b + e0e5a98: cross-lingual 2-rare-ASCII & small-corpus strict rare-pair non-abstention.
 test "prop_e0e5a98_b6f4c3b_memory_strict_gates" {
-    verify.property(verify.TrialOptions { seed: 107u64, trials: 80u64, name: "mem_strict_gates" }, { mut t =>
-        let n_docs = t.uint_span(2, 25)
-        let cands: Vec<MemCandRow> = [MemCandRow {
-            id: "m_rare", path: "memories/global/m_rare.md", scope: "global",
-            kind: "fact", state: "active", observed_at: "2026-12-25", updated: "2026-12-25",
-            why: "benchmark note", wiki_target: "", text_body: "alphaqzx betaqzx latency",
-            tags_toks: "", why_toks: "benchmark note", text_toks: "alphaqzx betaqzx latency", tok_count: 5i64,
-        }]
-        let df_map: Map<str, u64> = Map.new()
-        df_map.insert("alphaqzx", 1)
-        df_map.insert("betaqzx", 1)
-        let opts = MemorySearchOptions { top: 5, min_score: 0.5, mode: "strict" }
-        let hs = score_memory_candidates("alphaqzx betaqzx 中文查询词", cands, df_map, n_docs, 6.0, opts, "", 20400i64)
-        hs.len() == 1 && hs[0].id == "m_rare"
-    })
+    provide { std.sys.MemFs } {
+        let r = "prop_l1_strict"
+        std.sys.Fs.make_dir_all("${r}/memories/global")?
+        std.sys.write_text("${r}/memories/global/m_rare.md", "---\nid: m_rare\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\nwhy: benchmark note\n---\n\nalphaqzx betaqzx latency\n")?
+        for i in 0..8u64 {
+            std.sys.write_text("${r}/memories/global/m_pad_${i}.md", "---\nid: m_pad_${i}\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\n---\n\nunrelated filler note ${i}\n")?
+        }
+        let mdb = bsqlite.Database.open_memory_rw()?
+        let ok = try {
+            let _ = sync_mem_db(mut mdb, r, "memory", ":memory:", IndexOptions { rebuild: true, in_memory: true })?
+            let l1 = build_l1_mem_index(mut mdb)?
+            let hs = l1.search("alphaqzx betaqzx 中文查询词", MemorySearchOptions { top: 5, min_score: 0.5, mode: "strict" }, 20400i64)
+            hs.len() == 1 && hs[0].id == "m_rare"
+        }
+        bsqlite.Database.close(move mdb)
+        assert ok?
+    }
 }
 
 // 01be55a + 4dc5ed6: MemoryUpdateMask partial preserves untouched fields; scope rejects cross-project leaks.

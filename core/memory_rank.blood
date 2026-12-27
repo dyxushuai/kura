@@ -1,22 +1,5 @@
-/// Concept-level L1 memory BM25+ ranking, cross-lingual handling, abstention, and O(N) duplicate detection.
+/// L1 memory policy helpers and O(N) pigeonhole near-duplicate detector.
 namespace kura_core
-
-pub struct MemCandRow {
-    pub id: str,
-    pub path: str,
-    pub scope: str,
-    pub kind: str,
-    pub state: str,
-    pub observed_at: str,
-    pub updated: str,
-    pub why: str,
-    pub wiki_target: str,
-    pub text_body: str,
-    pub tags_toks: str,
-    pub why_toks: str,
-    pub text_toks: str,
-    pub tok_count: i64,
-}
 
 pub fn mem_kind_boost(kind: str) -> f64 {
     match kind {
@@ -29,8 +12,7 @@ pub fn mem_kind_boost(kind: str) -> f64 {
 }
 
 pub fn mem_scope_allowed(scope: str, opts: MemorySearchOptions, norm_proj: str) -> bool {
-    if opts.all_scopes { return true }
-    if scope == "global" { return true }
+    if opts.all_scopes || scope == "global" { return true }
     if norm_proj.len() > 0 && scope == "project:${norm_proj}" { return true }
     if opts.agent.trim().len() > 0 && scope == "agent:${opts.agent.trim()}" { return true }
     false
@@ -43,269 +25,6 @@ pub fn mem_state_allowed(state: str, opts: MemorySearchOptions) -> bool {
     false
 }
 
-priv fn str_has_cjk(s: str) -> bool {
-    let b: [u8] = s
-    let i: u64 = 0
-    while i + 2 < b.len {
-        let b0 = b[i]
-        if b0 >= 0xe4u8 && b0 <= 0xe9u8 && (b[i + 1] & 0xc0u8) == 0x80u8 && (b[i + 2] & 0xc0u8) == 0x80u8 {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn is_ascii_concept_label(label: str) -> bool {
-    let b: [u8] = label
-    b.len > 0 && b[0] < 128u8
-}
-
-priv fn is_ascii_digits_only(s: str) -> bool {
-    let b: [u8] = s
-    if b.len < 2 { return false }
-    for c in b {
-        if c < 48u8 || c > 57u8 { return false }
-    }
-    true
-}
-
-priv fn score_memory_core(
-    query: str,
-    cands: Vec<MemCandRow>,
-    df_map: Map<str, u64>,
-    n_docs: u64,
-    avgdl: f64,
-    opts: MemorySearchOptions,
-    norm_proj: str,
-    as_of_days: i64,
-    collect_strict_set: bool,
-) -> (Vec<MemorySearchHit>, Set<str>) {
-    let empty_strict: Set<str> = Set.new()
-    if query.trim().len() == 0 || n_docs == 0 || cands.len() == 0 { return ([], empty_strict) }
-    let q_norm = norm_text(query.trim())
-    let raw_toks = tokenize(query)
-    if raw_toks.len() == 0 { return ([], empty_strict) }
-    let seen_q: Set<str> = Set.new()
-    let uniq_q: Vec<str> = []
-    for t in raw_toks {
-        if seen_q.insert(t.clone()) { uniq_q.push(t.clone()) }
-    }
-    let concepts = extract_concepts(query)
-    let q_phrases = extract_raw_query_bigrams_contiguous(q_norm)
-
-    let idf_map: Map<str, f64> = Map.new()
-    let cov_idf_map: Map<str, f64> = Map.new()
-    let idf_n = if n_docs < 5 { 5u64 } else { n_docs }
-    for t in uniq_q {
-        let df_v = df_map.get(t) ?? 0
-        let iv = lucene_idf(idf_n, df_v)
-        idf_map.insert(t.clone(), iv)
-        let cov_df = if n_docs < 50 && df_v == 0 { 1 } else { df_v }
-        cov_idf_map.insert(t.clone(), lucene_idf(idf_n, cov_df))
-    }
-    for c in concepts {
-        for alt in c.alts {
-            if !idf_map.contains(alt) {
-                let df_v = df_map.get(alt) ?? 0
-                let iv = lucene_idf(idf_n, df_v)
-                idf_map.insert(alt.clone(), iv)
-                let cov_df = if n_docs < 50 && df_v == 0 { 1 } else { df_v }
-                cov_idf_map.insert(alt.clone(), lucene_idf(idf_n, cov_df))
-            }
-        }
-    }
-
-    let has_cjk_concept = false
-    let has_ascii_concept = false
-    for c in concepts {
-        if is_ascii_concept_label(c.label) { has_ascii_concept = true } else { has_cjk_concept = true }
-    }
-
-    let kind_filter = ascii_lower(opts.kind.trim())
-    let eff_mode = resolve_search_mode(opts.mode, opts.min_score)
-    let hits: Vec<MemorySearchHit> = []
-    let strict_cands: Vec<(f64, str)> = []
-    for r in cands {
-        if !mem_scope_allowed(r.scope, opts, norm_proj) { continue }
-        if !mem_state_allowed(r.state, opts) { continue }
-        if kind_filter.len() > 0 && r.kind != kind_filter { continue }
-
-        let tag_tf = count_tf(split_spaces(r.tags_toks))
-        let why_tf = count_tf(split_spaces(r.why_toks))
-        let txt_tf = count_tf(split_spaces(r.text_toks))
-        let dl = r.tok_count.to_f64()
-        let norm_dl = 1.0 - 0.75 + 0.75 * (if avgdl > 0.0 { dl / avgdl } else { 1.0 })
-
-        let raw_score: f64 = 0.0
-        let matched_c: u64 = 0
-        let total_idf: f64 = 0.0
-        let matched_idf: f64 = 0.0
-        let matched_ascii_c: u64 = 0
-        let total_ascii_idf: f64 = 0.0
-        let matched_ascii_idf: f64 = 0.0
-        let matched_rare_ascii: u64 = 0
-        let missed_digit_c: u64 = 0
-
-        if concepts.len() > 0 {
-            for c in concepts {
-                let is_asc = is_ascii_concept_label(c.label)
-                let c_max_cov: f64 = 0.0
-                let best_bm: f64 = 0.0
-                let hit_c = false
-                let hit_rare = false
-                for alt in c.alts {
-                    let idf = idf_map.get(alt) ?? 0.0
-                    let c_idf = cov_idf_map.get(alt) ?? idf
-                    if c_idf > c_max_cov { c_max_cov = c_idf }
-                    let tf_w = (tag_tf.lookup(alt) ?? 0).to_f64() * 3.0
-                        + (why_tf.lookup(alt) ?? 0).to_f64() * 1.2
-                        + (txt_tf.lookup(alt) ?? 0).to_f64() * 1.5
-                    if tf_w > 0.0 {
-                        hit_c = true
-                        let bm = idf * (((tf_w * 2.2) / (tf_w + 1.2 * norm_dl)) + 0.25)
-                        if bm > best_bm { best_bm = bm }
-                        if is_asc && (df_map.get(alt) ?? 0) * 4 <= n_docs { hit_rare = true }
-                    }
-                }
-                total_idf += c_max_cov
-                if is_asc { total_ascii_idf += c_max_cov }
-                if hit_c {
-                    matched_c += 1
-                    matched_idf += c_max_cov
-                    raw_score += best_bm
-                    if is_asc {
-                        matched_ascii_c += 1
-                        matched_ascii_idf += c_max_cov
-                        if hit_rare { matched_rare_ascii += 1 }
-                    }
-                } else if is_ascii_digits_only(c.label) {
-                    missed_digit_c += 1
-                }
-            }
-        } else {
-            for t in uniq_q {
-                let tf_w = (tag_tf.lookup(t) ?? 0).to_f64() * 3.0
-                    + (why_tf.lookup(t) ?? 0).to_f64() * 1.2
-                    + (txt_tf.lookup(t) ?? 0).to_f64() * 1.5
-                if tf_w <= 0.0 { continue }
-                matched_c += 1
-                let idf = idf_map.get(t) ?? 0.0
-                raw_score += idf * (((tf_w * 2.2) / (tf_w + 1.2 * norm_dl)) + 0.25)
-            }
-        }
-
-        let idf_cov = if total_idf > 0.0 { matched_idf / total_idf } else { 0.0 }
-        let ascii_idf_cov = if total_ascii_idf > 0.0 { matched_ascii_idf / total_ascii_idf } else { 0.0 }
-        let doc_has_cjk = str_has_cjk(r.text_body) || str_has_cjk(r.why)
-        let cross_lingual_ok = has_cjk_concept && has_ascii_concept && !doc_has_cjk
-            && matched_ascii_c >= 2
-            && ((ascii_idf_cov >= 0.70 && matched_rare_ascii >= 1) || (ascii_idf_cov >= 0.60 && matched_rare_ascii >= 2))
-
-        if matched_c == 0 { continue }
-        let cov_recall: f64 = 1.0
-        let cov_strict: f64 = 1.0
-        let pass_strict_gates = true
-        if concepts.len() > 0 {
-            cov_recall = 0.35 + 0.65 * idf_cov
-            let ok_digit = !(n_docs >= 50 && missed_digit_c > 0)
-            let min_cov = if n_docs >= 50 {
-                if concepts.len() >= 3 { 0.72 } else { 0.65 }
-            } else { 0.45 }
-            let small_corpus_rare_ok = n_docs < 50 && concepts.len() >= 3 && matched_c * 2 >= concepts.len() && matched_rare_ascii >= 2 && idf_cov >= 0.35
-            let ok_cov = cross_lingual_ok || small_corpus_rare_ok || !((concepts.len() >= 2 && idf_cov < min_cov) || (concepts.len() >= 3 && matched_c < 2))
-            pass_strict_gates = ok_digit && ok_cov
-            cov_strict = if cross_lingual_ok { 0.4 + 0.6 * ascii_idf_cov } else { 0.4 + 0.6 * idf_cov }
-        }
-
-        if q_phrases.len() > 0 {
-            let ph = count_adjacent_phrase_hits(q_phrases, "", norm_text(r.text_body))
-            if ph > 0 { raw_score += 2.5 * std.num.min(ph, 3).to_f64() }
-        }
-
-        let st_w = if r.state == "active" { 1.0 } else if r.state == "candidate" { 0.75 } else { 0.4 }
-        let decay: f64 = 1.0
-        if r.kind == "fact" || r.kind == "episode" {
-            if validate_iso_date(r.observed_at) is .Some(od) {
-                if as_of_days - od.to_epoch_days() > 90i64 { decay = 0.85 }
-            }
-        }
-        let mult = st_w * mem_kind_boost(r.kind) * decay
-        let recall_score = raw_score * cov_recall * mult
-        let strict_score = raw_score * cov_strict * mult
-        let pass_strict = pass_strict_gates && strict_score >= opts.min_score
-
-        if collect_strict_set && pass_strict {
-            strict_cands.push((strict_score, r.id.clone()))
-        }
-
-        let emit_hit = if collect_strict_set {
-            true
-        } else if eff_mode == .Strict {
-            pass_strict
-        } else {
-            opts.min_score <= 0.0 || recall_score >= opts.min_score
-        }
-        if !emit_hit { continue }
-
-        let final_score = if !collect_strict_set && eff_mode == .Strict { strict_score } else { recall_score }
-        hits.push(MemorySearchHit {
-            id: r.id.clone(), path: r.path.clone(), scope: r.scope.clone(), kind: r.kind.clone(),
-            state: r.state.clone(), observed_at: r.observed_at.clone(), updated: r.updated.clone(),
-            wiki_target: r.wiki_target.clone(), score: final_score, text: r.text_body.clone(), why: r.why.clone(),
-        })
-    }
-
-    hits.sort_by { a, b =>
-        if a.score > b.score { Ordering.Less }
-        else if a.score < b.score { Ordering.Greater }
-        else { a.id.cmp(b.id) }
-    }
-    let out = if opts.top > 0 && hits.len() > opts.top {
-        hits.slice(0, opts.top)
-    } else {
-        move hits
-    }
-    let strict_ids: Set<str> = Set.new()
-    if collect_strict_set && strict_cands.len() > 0 {
-        strict_cands.sort_by { a, b =>
-            if a.0 > b.0 { Ordering.Less }
-            else if a.0 < b.0 { Ordering.Greater }
-            else { a.1.cmp(b.1) }
-        }
-        let slim = if opts.top > 0 && strict_cands.len() > opts.top { opts.top } else { strict_cands.len() }
-        for i in 0..slim { strict_ids.insert(strict_cands[i].1.clone()) }
-    }
-    (out, strict_ids)
-}
-
-pub fn score_memory_candidates_with_strict(
-    query: str,
-    cands: Vec<MemCandRow>,
-    df_map: Map<str, u64>,
-    n_docs: u64,
-    avgdl: f64,
-    opts: MemorySearchOptions,
-    norm_proj: str,
-    as_of_days: i64,
-) -> (Vec<MemorySearchHit>, Set<str>) {
-    score_memory_core(query, cands, df_map, n_docs, avgdl, opts, norm_proj, as_of_days, true)
-}
-
-pub fn score_memory_candidates(
-    query: str,
-    cands: Vec<MemCandRow>,
-    df_map: Map<str, u64>,
-    n_docs: u64,
-    avgdl: f64,
-    opts: MemorySearchOptions,
-    norm_proj: str,
-    as_of_days: i64,
-) -> Vec<MemorySearchHit> {
-    let (hits, _) = score_memory_core(query, cands, df_map, n_docs, avgdl, opts, norm_proj, as_of_days, false)
-    hits
-}
-
 /// O(N) Pigeonhole inverted-index near-duplicate memory detector.
 pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, str)> {
     let tok_sets: Vec<Set<str>> = Vec.with_capacity(mems.len())
@@ -313,8 +32,7 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
     for i in 0..mems.len() {
         let m = mems[i]
         if m.state != "active" && m.state != "candidate" {
-            tok_sets.push(Set.new())
-            continue
+            tok_sets.push(Set.new()); continue
         }
         let ts = mem_token_set(m.text)
         let tlen = ts.len()
@@ -331,25 +49,20 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
         let idxs = buckets.get(bkey) ?? []
         if idxs.len() < 2 { continue }
         idxs.sort_by { a, b =>
-            let la = tok_sets[a].len()
-            let lb = tok_sets[b].len()
+            let la = tok_sets[a].len(); let lb = tok_sets[b].len()
             if la != lb { la.cmp(lb) } else { a.cmp(b) }
         }
         let inv: Map<str, Vec<u64>> = Map.new()
         for pos in 0..idxs.len() {
-            let mi = idxs[pos]
-            for tok in tok_sets[mi].items_view() {
+            for tok in tok_sets[idxs[pos]].items_view() {
                 let plist = inv.get(tok) ?? []
                 plist.push(pos)
                 inv.insert(tok.clone(), move plist)
             }
         }
         for pos in 0..idxs.len() {
-            let mi = idxs[pos]
-            let sa = tok_sets[mi]
-            let m_len = sa.len()
-            let k_req = (m_len * 2 + 2) / 3
-            let probe_cnt = m_len - k_req + 1
+            let mi = idxs[pos]; let sa = tok_sets[mi]; let m_len = sa.len()
+            let probe_cnt = m_len - ((m_len * 2 + 2) / 3) + 1
             let ranked_toks: Vec<(u64, str)> = []
             for tok in sa.items_view() {
                 let plen = match inv.get_view(tok) { .Some(pl) => pl.len(), .None => 0 }
@@ -359,35 +72,25 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
             let cands: Set<u64> = Set.new()
             let lim = std.num.min(probe_cnt, ranked_toks.len())
             for pi in 0..lim {
-                let tok = ranked_toks[pi].1
-                if inv.get_view(tok) is .Some(plist) {
-                    for pos2 in plist.view_of() {
-                        if pos2 > pos { cands.insert(pos2) }
-                    }
+                if inv.get_view(ranked_toks[pi].1) is .Some(plist) {
+                    for pos2 in plist.view_of() { if pos2 > pos { cands.insert(pos2) } }
                 }
             }
             let cand_list: Vec<u64> = []
             for pos2 in cands.items_view() { cand_list.push(pos2) }
             cand_list.sort()
             for pos2 in cand_list {
-                let mj = idxs[pos2]
-                let sb = tok_sets[mj]
+                let mj = idxs[pos2]; let sb = tok_sets[mj]
                 let inter: u64 = 0
-                for tok in sa.items_view() {
-                    if sb.contains(tok) { inter += 1 }
-                }
+                for tok in sa.items_view() { if sb.contains(tok) { inter += 1 } }
                 let union = m_len + sb.len() - inter
                 let min_len = std.num.min(m_len, sb.len())
                 let jacc = if union > 0 { inter.to_f64() / union.to_f64() } else { 0.0 }
                 let cont = if min_len > 0 { inter.to_f64() / min_len.to_f64() } else { 0.0 }
                 if min_len >= 3 && (jacc >= 0.50 || cont >= 0.75) {
-                    let a_rec = mems[mi]
-                    let b_rec = mems[mj]
-                    if mi < mj {
-                        out.push((a_rec.rel_path.clone(), b_rec.id.clone(), "${a_rec.scope}/${a_rec.kind}"))
-                    } else {
-                        out.push((b_rec.rel_path.clone(), a_rec.id.clone(), "${b_rec.scope}/${b_rec.kind}"))
-                    }
+                    let a_rec = mems[mi]; let b_rec = mems[mj]
+                    if mi < mj { out.push((a_rec.rel_path.clone(), b_rec.id.clone(), "${a_rec.scope}/${a_rec.kind}")) }
+                    else { out.push((b_rec.rel_path.clone(), a_rec.id.clone(), "${b_rec.scope}/${b_rec.kind}")) }
                 }
             }
         }

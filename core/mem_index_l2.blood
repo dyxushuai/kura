@@ -136,10 +136,8 @@ pub fn pack_tf_score_upper(
     s
 }
 
-pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT doc_id, path, title, kind, domain, status, confidence, event_date, observed_at, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified FROM docs ORDER BY id")?
-    let n_docs = rows.len()
-
+pub fn build_l2_from_docs(docs: Vec<DocRecord>) -> L2MemIndex {
+    let n_docs = docs.len()
     let doc_ids: Vec<str> = Vec.with_capacity(n_docs)
     let doc_ids_low: Vec<str> = Vec.with_capacity(n_docs)
     let paths: Vec<str> = Vec.with_capacity(n_docs)
@@ -165,7 +163,6 @@ pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sy
     let tags_by_doc: Vec<Vec<u32>> = Vec.with_capacity(n_docs)
     let aliases_by_doc: Vec<Vec<str>> = Vec.with_capacity(n_docs)
     let wallets_by_doc: Vec<Vec<str>> = Vec.with_capacity(n_docs)
-
     let dom_map: Map<str, u16> = Map.new()
     let doc_id_to_idx: Map<str, u32> = Map.new()
     let event_date_to_docs: Map<str, Vec<u32>> = Map.new()
@@ -173,93 +170,53 @@ pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sy
     let alias_list: Vec<(str, u32)> = []
     let wallet_list: Vec<(str, u32)> = []
     let tag_to_id: Map<str, u32> = Map.new()
-
     let term_to_id: Map<str, u32> = Map.new()
     let term_docs: Vec<Vec<u32>> = []
     let term_tfs: Vec<Vec<u32>> = []
-
-    let sum_t: u64 = 0
-    let sum_m: u64 = 0
-    let sum_b: u64 = 0
-    let sum_u: u64 = 0
+    let sum_t: u64 = 0; let sum_m: u64 = 0; let sum_b: u64 = 0; let sum_u: u64 = 0
     let total_body_bytes: u64 = 0
     let bodies_in_ram = true
     let has_entities = false
     let max_doc_mult: f32 = 0.0f32
     let doc_tfs: Map<u32, u32> = Map.new()
     let doc_terms: Vec<u32> = []
-
     for di in 0..n_docs {
-        let r = rows.rows[di]
+        let d = docs[di]
         let d_u32 = di.to_u32()
-        let did = cell_str(r, 0)
-        let path = cell_str(r, 1)
-        let title = cell_str(r, 2)
-        let kind = cell_str(r, 3)
-        let dom = cell_str(r, 4)
-        let st = cell_str(r, 5)
-        let conf = cell_str(r, 6)
-        let evd = cell_str(r, 7)
-        let obs = cell_str(r, 8)
-        let tags = decode_str_vec_l2(cell_str(r, 9))
-        let aliases = decode_str_vec_l2(cell_str(r, 10))
-        let wallets = decode_str_vec_l2(cell_str(r, 11))
-        let t_toks_s = cell_str(r, 12)
-        let m_toks_s = cell_str(r, 13)
-        let b_toks_s = cell_str(r, 14)
-        let u_toks_s = cell_str(r, 15)
-        let bv = cell_str(r, 16)
-        let bu = cell_str(r, 17)
-
-        total_body_bytes += bv.len() + bu.len()
+        total_body_bytes += d.body_verified.len() + d.body_unverified.len()
         if total_body_bytes > 67_108_864 { bodies_in_ram = false }
-
-        doc_id_to_idx.insert(ascii_lower(did), d_u32)
-        doc_ids.push(did.clone())
-        doc_ids_low.push(ascii_lower(did))
-        paths.push(path)
-        let title_has_nn = if bodies_in_ram { haystack_has_num_norm(title) } else { false }
-        titles.push(title)
-        domains.push(dom.clone())
-        domain_ids.push(intern_domain(mut dom_map, dom))
-        kinds.push(kind.clone())
-        statuses.push(st.clone())
-        is_active.push(if st == "active" { 1u8 } else { 0u8 })
-        let is_ent_b = kind == "entity"
+        doc_id_to_idx.insert(ascii_lower(d.doc_id), d_u32)
+        doc_ids.push(d.doc_id.clone()); doc_ids_low.push(ascii_lower(d.doc_id))
+        paths.push(d.path.clone())
+        let title_has_nn = if bodies_in_ram { haystack_has_num_norm(d.title) } else { false }
+        titles.push(d.title.clone()); domains.push(d.domain.clone())
+        domain_ids.push(intern_domain(mut dom_map, d.domain))
+        kinds.push(d.kind.clone()); statuses.push(d.status.clone())
+        is_active.push(if d.status == "active" { 1u8 } else { 0u8 })
+        let is_ent_b = d.kind == "entity"
         if is_ent_b { has_entities = true }
         is_entity.push(if is_ent_b { 1u8 } else { 0u8 })
-        let sw_f = status_weight(st).to_f32()
-        let cw_f = confidence_weight(conf).to_f32()
-        status_w.push(sw_f)
-        conf_w.push(cw_f)
-        let dm = sw_f * cw_f
-        if dm > max_doc_mult { max_doc_mult = dm }
-        confidences.push(conf)
-        event_dates.push(evd.clone())
-        if evd.len() > 0 { add_u32_vec_map(mut event_date_to_docs, evd, d_u32) }
-        observed_ats.push(obs)
+        let sw_f = status_weight(d.status).to_f32()
+        let cw_f = confidence_weight(d.confidence).to_f32()
+        status_w.push(sw_f); conf_w.push(cw_f)
+        if sw_f * cw_f > max_doc_mult { max_doc_mult = sw_f * cw_f }
+        confidences.push(d.confidence.clone()); event_dates.push(d.event_date.clone())
+        if d.event_date.len() > 0 { add_u32_vec_map(mut event_date_to_docs, d.event_date, d_u32) }
+        observed_ats.push(d.observed_at.clone())
         if bodies_in_ram {
-            let has_nn = title_has_nn || haystack_has_num_norm(bv)
-            doc_has_num_norm.push(if has_nn { 1u8 } else { 0u8 })
-            body_ver.push(bv)
-            body_unver.push(bu)
-        } else {
-            doc_has_num_norm.push(0u8)
-            body_ver.push("")
-            body_unver.push("")
-        }
-
+            doc_has_num_norm.push(if title_has_nn || haystack_has_num_norm(d.body_verified) { 1u8 } else { 0u8 })
+            body_ver.push(d.body_verified.clone()); body_unver.push(d.body_unverified.clone())
+        } else { doc_has_num_norm.push(0u8); body_ver.push(""); body_unver.push("") }
         let tag_ids: Vec<u32> = []
-        for tg in tags {
+        for tg in d.tags {
             let lt = ascii_lower(tg)
             tag_ids.push(intern_str_u32(mut tag_to_id, lt))
             let stm = stem_english(lt)
             if stm != lt { tag_ids.push(intern_str_u32(mut tag_to_id, stm)) }
         }
         tags_by_doc.push(tag_ids)
-
         let al_norm_vec: Vec<str> = []
-        for al in aliases {
+        for al in d.aliases {
             let an = norm_text(al)
             if an.len() == 0 { continue }
             al_norm_vec.push(an.clone())
@@ -267,67 +224,51 @@ pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sy
             alias_list.push((an, d_u32))
         }
         aliases_by_doc.push(al_norm_vec)
-
         let wl_vec: Vec<str> = []
-        for w in wallets {
+        for w in d.wallets {
             let wl = ascii_lower(w.trim())
             if wl.len() == 0 { continue }
-            wl_vec.push(wl.clone())
-            wallet_list.push((wl, d_u32))
+            wl_vec.push(wl.clone()); wallet_list.push((wl, d_u32))
         }
         wallets_by_doc.push(wl_vec)
-
-        doc_tfs = Map.new()
-        doc_terms.clear()
-        let lt_n: u64 = 0
-        for tok in t_toks_s.split(" ") {
+        doc_tfs = Map.new(); doc_terms.clear()
+        let lt_n: u64 = 0; let lm_n: u64 = 0; let lb_n: u64 = 0; let lu_n: u64 = 0
+        for tok in d.title_toks {
             if tok.len() == 0 { continue }
             lt_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
             if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 24u32)
         }
-        let lm_n: u64 = 0
-        for tok in m_toks_s.split(" ") {
+        for tok in d.meta_toks {
             if tok.len() == 0 { continue }
             lm_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
             if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 16u32)
         }
-        let lb_n: u64 = 0
-        for tok in b_toks_s.split(" ") {
+        for tok in d.body_toks {
             if tok.len() == 0 { continue }
             lb_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
             if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 8u32)
         }
-        let lu_n: u64 = 0
-        for tok in u_toks_s.split(" ") {
+        for tok in d.unverified_toks {
             if tok.len() == 0 { continue }
             lu_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
             if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 0u32)
         }
-        len_t.push(lt_n.to_u32())
-        len_m.push(lm_n.to_u32())
-        len_b.push(lb_n.to_u32())
-        len_u.push(lu_n.to_u32())
-        sum_t += lt_n
-        sum_m += lm_n
-        sum_b += lb_n
-        sum_u += lu_n
-
+        len_t.push(lt_n.to_u32()); len_m.push(lm_n.to_u32()); len_b.push(lb_n.to_u32()); len_u.push(lu_n.to_u32())
+        sum_t += lt_n; sum_m += lm_n; sum_b += lb_n; sum_u += lu_n
         for tid in doc_terms {
             let ti = tid.to_u64()
-            let packed = doc_tfs.get(tid) ?? 0u32
             term_docs[ti].push(d_u32)
-            term_tfs[ti].push(packed)
+            term_tfs[ti].push(doc_tfs.get(tid) ?? 0u32)
         }
     }
-
     let nf = if n_docs > 0 { n_docs.to_f64() } else { 1.0 }
     let avg_t = std.num.max(1.0, sum_t.to_f64() / nf).to_f32()
     let avg_m = std.num.max(1.0, sum_m.to_f64() / nf).to_f32()
@@ -335,104 +276,85 @@ pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sy
     let avg_b_raw = std.num.max(1.0, sum_b.to_f64() / nf)
     let avg_b = std.num.max(avg_b_raw * 0.5, avgdl.to_f64() * 0.85).to_f32()
     let avg_u = std.num.max(avg_b.to_f64() * 0.25, sum_u.to_f64() / nf).to_f32()
-
-    let norm_t: Vec<f32> = Vec.with_capacity(n_docs)
-    let norm_m: Vec<f32> = Vec.with_capacity(n_docs)
-    let norm_b: Vec<f32> = Vec.with_capacity(n_docs)
-    let norm_u: Vec<f32> = Vec.with_capacity(n_docs)
+    let norm_t: Vec<f32> = Vec.with_capacity(n_docs); let norm_m: Vec<f32> = Vec.with_capacity(n_docs)
+    let norm_b: Vec<f32> = Vec.with_capacity(n_docs); let norm_u: Vec<f32> = Vec.with_capacity(n_docs)
     let okapi_norm: Vec<f32> = Vec.with_capacity(n_docs)
     for d in 0..n_docs {
-        norm_t.push((1.2f32 * (0.75f32 + 0.25f32 * (len_t[d].to_f32() / avg_t))))
-        norm_m.push((1.2f32 * (0.75f32 + 0.25f32 * (len_m[d].to_f32() / avg_m))))
-        norm_b.push((1.2f32 * (0.25f32 + 0.75f32 * (len_b[d].to_f32() / avg_b))))
-        norm_u.push((1.2f32 * (0.25f32 + 0.75f32 * (len_u[d].to_f32() / avg_u))))
-        let dl = (len_t[d] + len_m[d] + len_b[d] + len_u[d]).to_f32()
-        okapi_norm.push(1.2f32 * (0.25f32 + 0.75f32 * (dl / avgdl)))
+        norm_t.push(1.2f32 * (0.75f32 + 0.25f32 * (len_t[d].to_f32() / avg_t)))
+        norm_m.push(1.2f32 * (0.75f32 + 0.25f32 * (len_m[d].to_f32() / avg_m)))
+        norm_b.push(1.2f32 * (0.25f32 + 0.75f32 * (len_b[d].to_f32() / avg_b)))
+        norm_u.push(1.2f32 * (0.25f32 + 0.75f32 * (len_u[d].to_f32() / avg_u)))
+        okapi_norm.push(1.2f32 * (0.25f32 + 0.75f32 * ((len_t[d] + len_m[d] + len_b[d] + len_u[d]).to_f32() / avgdl)))
     }
-
     let n_terms = term_docs.len()
-    let term_df: Vec<u32> = Vec.with_capacity(n_terms)
-    let term_idf: Vec<f32> = Vec.with_capacity(n_terms)
-    let term_okapi_idf: Vec<f32> = Vec.with_capacity(n_terms)
-    let term_post_start: Vec<u32> = Vec.with_capacity(n_terms)
-    let term_post_len: Vec<u32> = Vec.with_capacity(n_terms)
-    let term_blk_start: Vec<u32> = Vec.with_capacity(n_terms)
-    let term_blk_count: Vec<u32> = Vec.with_capacity(n_terms)
-    let term_max_impact: Vec<f32> = Vec.with_capacity(n_terms)
+    let term_df: Vec<u32> = Vec.with_capacity(n_terms); let term_idf: Vec<f32> = Vec.with_capacity(n_terms)
+    let term_okapi_idf: Vec<f32> = Vec.with_capacity(n_terms); let term_post_start: Vec<u32> = Vec.with_capacity(n_terms)
+    let term_post_len: Vec<u32> = Vec.with_capacity(n_terms); let term_blk_start: Vec<u32> = Vec.with_capacity(n_terms)
+    let term_blk_count: Vec<u32> = Vec.with_capacity(n_terms); let term_max_impact: Vec<f32> = Vec.with_capacity(n_terms)
     let total_posts: u64 = 0
     for ti in 0..n_terms { total_posts += term_docs[ti].len() }
-    let post_doc: Vec<u32> = Vec.with_capacity(total_posts)
-    let post_tf_packed: Vec<u32> = Vec.with_capacity(total_posts)
-    let post_score: Vec<f32> = Vec.with_capacity(total_posts)
-    let post_hits: Vec<u8> = Vec.with_capacity(total_posts)
-    let blk_max_doc: Vec<u32> = []
-    let blk_max_impact: Vec<f32> = []
-
+    let post_doc: Vec<u32> = Vec.with_capacity(total_posts); let post_tf_packed: Vec<u32> = Vec.with_capacity(total_posts)
+    let post_score: Vec<f32> = Vec.with_capacity(total_posts); let post_hits: Vec<u8> = Vec.with_capacity(total_posts)
+    let blk_max_doc: Vec<u32> = []; let blk_max_impact: Vec<f32> = []
     for ti in 0..n_terms {
-        let dlist = term_docs[ti]
-        let tflist = term_tfs[ti]
-        let df_u64 = dlist.len()
+        let dlist = term_docs[ti]; let tflist = term_tfs[ti]; let df_u64 = dlist.len()
         let idf = lucene_idf(n_docs, df_u64).to_f32()
         let df_c = if df_u64 > n_docs { n_docs } else { df_u64 }
         let ratio = ((n_docs - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)
         let ok_idf = (if ratio > 1.0 { std.f64.ln(ratio) } else { 0.000001 }).to_f32()
-
-        let p_start = post_doc.len().to_u32()
-        let b_start = blk_max_doc.len().to_u32()
-        let tmax: f32 = 0.0f32
-        let b_cnt: u32 = 0u32
-
-        let off: u64 = 0
+        let p_start = post_doc.len().to_u32(); let b_start = blk_max_doc.len().to_u32()
+        let tmax: f32 = 0.0f32; let b_cnt: u32 = 0u32; let off: u64 = 0
         while off < df_u64 {
             let end = std.num.min(df_u64, off + BMW_BLOCK_SIZE)
-            let bmax: f32 = 0.0f32
-            let last_doc: u32 = 0u32
+            let bmax: f32 = 0.0f32; let last_doc: u32 = 0u32
             for j in off..end {
-                let d_id = dlist[j]
-                let di = d_id.to_u64()
-                let tfp = tflist[j]
-                post_doc.push(d_id)
-                post_tf_packed.push(tfp)
-                last_doc = d_id
+                let d_id = dlist[j]; let di = d_id.to_u64(); let tfp = tflist[j]
+                post_doc.push(d_id); post_tf_packed.push(tfp); last_doc = d_id
                 let imp = pack_tf_score_upper(tfp, idf, ok_idf, norm_t[di], norm_m[di], norm_b[di], norm_u[di], okapi_norm[di])
                 let hb: u8 = (if ((tfp >> 24) & 0xffu32) > 0u32 { 1u8 } else { 0u8 })
                     | (if ((tfp >> 16) & 0xffu32) > 0u32 { 2u8 } else { 0u8 })
                     | (if ((tfp >> 8) & 0xffu32) > 0u32 { 4u8 } else { 0u8 })
                     | (if (tfp & 0xffu32) > 0u32 { 8u8 } else { 0u8 })
-                post_score.push(imp)
-                post_hits.push(hb)
+                post_score.push(imp); post_hits.push(hb)
                 if imp > bmax { bmax = imp }
             }
             if bmax > tmax { tmax = bmax }
-            blk_max_doc.push(last_doc)
-            blk_max_impact.push(bmax)
-            b_cnt += 1u32
-            off = end
+            blk_max_doc.push(last_doc); blk_max_impact.push(bmax); b_cnt += 1u32; off = end
         }
-        term_df.push(df_u64.to_u32())
-        term_idf.push(idf)
-        term_okapi_idf.push(ok_idf)
-        term_post_start.push(p_start)
-        term_post_len.push(df_u64.to_u32())
-        term_blk_start.push(b_start)
-        term_blk_count.push(b_cnt)
-        term_max_impact.push(tmax)
+        term_df.push(df_u64.to_u32()); term_idf.push(idf); term_okapi_idf.push(ok_idf)
+        term_post_start.push(p_start); term_post_len.push(df_u64.to_u32())
+        term_blk_start.push(b_start); term_blk_count.push(b_cnt); term_max_impact.push(tmax)
     }
-
-    let eff_max_mult = if max_doc_mult > 0.0f32 { max_doc_mult } else { 1.0f32 }
     L2MemIndex {
-        n_docs, avg_t, avg_m, avg_b, avg_u, avgdl, bodies_in_ram, has_entities, max_doc_mult: eff_max_mult,
-        doc_ids, doc_ids_low, paths, titles, domains, kinds, statuses,
-        confidences, event_dates, observed_ats, body_ver, body_unver, doc_has_num_norm,
-        domain_ids, is_active, is_entity, status_w, conf_w,
-        norm_t, norm_m, norm_b, norm_u, okapi_norm,
+        n_docs, avg_t, avg_m, avg_b, avg_u, avgdl, bodies_in_ram, has_entities,
+        max_doc_mult: if max_doc_mult > 0.0f32 { max_doc_mult } else { 1.0f32 },
+        doc_ids, doc_ids_low, paths, titles, domains, kinds, statuses, confidences,
+        event_dates, observed_ats, body_ver, body_unver, doc_has_num_norm,
+        domain_ids, is_active, is_entity, status_w, conf_w, norm_t, norm_m, norm_b, norm_u, okapi_norm,
         tags_by_doc, aliases_by_doc, wallets_by_doc,
-        domain_to_id: dom_map, doc_id_to_idx, event_date_to_docs,
-        alias_exact, alias_list, wallet_list, tag_to_id,
-        term_to_id, term_df, term_idf, term_okapi_idf,
-        term_post_start, term_post_len, term_blk_start, term_blk_count,
-        term_max_impact, post_doc, post_tf_packed, post_score, post_hits, blk_max_doc, blk_max_impact,
+        domain_to_id: dom_map, doc_id_to_idx, event_date_to_docs, alias_exact, alias_list, wallet_list, tag_to_id,
+        term_to_id, term_df, term_idf, term_okapi_idf, term_post_start, term_post_len,
+        term_blk_start, term_blk_count, term_max_impact, post_doc, post_tf_packed, post_score, post_hits,
+        blk_max_doc, blk_max_impact,
     }
+}
+
+pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT doc_id, path, title, kind, domain, status, confidence, event_date, observed_at, tags_json, aliases_json, wallets_json, title_toks, meta_toks, body_toks, unverified_toks, body_verified, body_unverified FROM docs ORDER BY id")?
+    let docs: Vec<DocRecord> = Vec.with_capacity(rows.len())
+    for r in rows.rows {
+        docs.push(DocRecord {
+            doc_id: cell_str(r, 0), path: cell_str(r, 1), title: cell_str(r, 2),
+            kind: cell_str(r, 3), domain: cell_str(r, 4), status: cell_str(r, 5),
+            confidence: cell_str(r, 6), event_date: cell_str(r, 7), observed_at: cell_str(r, 8),
+            tags: decode_str_vec_l2(cell_str(r, 9)), aliases: decode_str_vec_l2(cell_str(r, 10)),
+            wallets: decode_str_vec_l2(cell_str(r, 11)),
+            title_toks: split_spaces(cell_str(r, 12)), meta_toks: split_spaces(cell_str(r, 13)),
+            body_toks: split_spaces(cell_str(r, 14)), unverified_toks: split_spaces(cell_str(r, 15)),
+            body_verified: cell_str(r, 16), body_unverified: cell_str(r, 17),
+        })
+    }
+    build_l2_from_docs(docs)
 }
 
 pub fn L2MemIndex.build_vec_index(idx: L2MemIndex, vec_map: Map<str, Vec<u8>>) -> FlatVecIndex {

@@ -379,19 +379,6 @@ pub fn gelu_inplace(mut x: Vec<f32>, n: u64) {
     gelu_slice_range(mut xs, 0, n)
 }
 
-pub fn linear_i8_chunk_gelu(
-    q_x: [i16], s_x: f32, seq_len: u64, buf: [u8], proj: ProjSpans,
-    n_start: u64, n_end: u64, apply_gelu: bool,
-) -> Vec<f32> {
-    if n_end <= n_start { return [] }
-    let cn = n_end - n_start
-    let total = seq_len * cn
-    let out: Vec<f32> = Vec.filled(total, 0.0f32)
-    linear_i8_simd_range(q_x, s_x, seq_len, buf, proj, n_start, n_end, 0, cn, mut out)
-    if apply_gelu { gelu_inplace(mut out, total) }
-    out
-}
-
 @inline(always)
 priv fn add_slice_f32(mut dst: [f32], src: [f32], n: u64)
     requires dst.len >= n && src.len >= n

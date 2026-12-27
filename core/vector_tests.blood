@@ -374,9 +374,10 @@ test "fuse_rrf_rank_mode and query_*_hybrid_with_vecs honor SearchMode and prelo
 
         let wdb = bsqlite.Database.open(join_rel(root, ".cache/kura.sqlite"))?
         let wres = try {
-            let (wn, wavg) = read_wiki_corpus_stats(mut wdb)?
-            let wh_strict = query_wiki_db_hybrid_with_vecs(mut wdb, "mesh routing unrelated extra missing term", SearchOptions { top: 5, min_score: 1.2, mode: "strict" }, wn, wavg, [1.0, 0.0, 0.0, 0.0], wvecs)?
-            let wh_recall = query_wiki_db_hybrid_with_vecs(mut wdb, "mesh routing unrelated extra missing term", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, wn, wavg, [1.0, 0.0, 0.0, 0.0], wvecs)?
+            let l2 = build_l2_mem_index(mut wdb)?
+            let wv = l2.build_vec_index(wvecs)
+            let wh_strict = l2.search_hybrid(wv, "mesh routing unrelated extra missing term", SearchOptions { top: 5, min_score: 1.2, mode: "strict" }, [1.0, 0.0, 0.0, 0.0])
+            let wh_recall = l2.search_hybrid(wv, "mesh routing unrelated extra missing term", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, [1.0, 0.0, 0.0, 0.0])
             (wh_strict, wh_recall)
         }
         bsqlite.Database.close(move wdb)
@@ -385,9 +386,10 @@ test "fuse_rrf_rank_mode and query_*_hybrid_with_vecs honor SearchMode and prelo
 
         let mdb = bsqlite.Database.open(join_rel(root, ".cache/kura-memory.sqlite"))?
         let mres = try {
-            let (mn, mavg) = read_mem_corpus_stats(mut mdb)?
+            let l1 = build_l1_mem_index(mut mdb)?
+            let mv = l1.build_vec_index(mvecs)
             let as_of = today_utc_date().to_epoch_days()
-            query_mem_db_hybrid_with_vecs(mut mdb, "telemetry cluster extra missing", MemorySearchOptions { top: 5, min_score: 0.0, mode: "recall" }, mn, mavg, as_of, [0.0, 1.0, 0.0, 0.0], mvecs)?
+            l1.search_hybrid(mv, "telemetry cluster extra missing", MemorySearchOptions { top: 5, min_score: 0.0, mode: "recall" }, as_of, [0.0, 1.0, 0.0, 0.0])
         }
         bsqlite.Database.close(move mdb)
         let mh = mres?

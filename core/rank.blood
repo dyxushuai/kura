@@ -1,47 +1,23 @@
-/// Hybrid BM25+ / Lucene-IDF / alias / wallet / section-weighted ranker with entity alignment and strict abstention.
+/// Canonical document/search types and single-engine L2 ranker facade backed by `L2MemIndex`.
 namespace kura_core
 
 pub struct DocRecord {
-    pub doc_id: str,
-    pub path: str,
-    pub title: str,
-    pub kind: str,
-    pub domain: str,
-    pub status: str,
-    pub confidence: str,
-    pub event_date: str,
-    pub observed_at: str,
-    pub tags: Vec<str>,
-    pub aliases: Vec<str>,
-    pub wallets: Vec<str>,
-    pub title_toks: Vec<str>,
-    pub meta_toks: Vec<str>,
-    pub body_toks: Vec<str>,
-    pub unverified_toks: Vec<str>,
-    pub body_verified: str,
-    pub body_unverified: str,
+    pub doc_id: str, pub path: str, pub title: str, pub kind: str, pub domain: str,
+    pub status: str, pub confidence: str, pub event_date: str, pub observed_at: str,
+    pub tags: Vec<str>, pub aliases: Vec<str>, pub wallets: Vec<str>,
+    pub title_toks: Vec<str>, pub meta_toks: Vec<str>, pub body_toks: Vec<str>,
+    pub unverified_toks: Vec<str>, pub body_verified: str, pub body_unverified: str,
 }
 
 @derive(std.Json)
 pub struct SearchHit {
-    pub id: str,
-    pub title: str,
-    pub path: str,
-    pub domain: str,
-    pub kind: str,
-    pub status: str,
-    pub confidence: str,
-    pub observed_at: str,
-    pub score: f64,
-    pub reasons: Vec<str>,
-    pub snippet: str,
+    pub id: str, pub title: str, pub path: str, pub domain: str, pub kind: str,
+    pub status: str, pub confidence: str, pub observed_at: str, pub score: f64,
+    pub reasons: Vec<str>, pub snippet: str,
 }
 
 @derive(Copy, std.Eq)
-pub enum SearchMode {
-    Strict,
-    Recall,
-}
+pub enum SearchMode { Strict, Recall }
 
 pub fn parse_search_mode(raw: str) -> Result<SearchMode, str> {
     match ascii_lower(raw.trim()) {
@@ -61,382 +37,21 @@ pub fn resolve_search_mode(raw: str, min_score: f64) -> SearchMode {
 }
 
 pub struct SearchOptions {
-    pub domain: str = "",
-    pub top: u64 = 5,
-    pub min_score: f64 = 1.2,
-    pub active_only: bool = false,
-    pub mode: str = "",
-}
-
-priv fn rank_candidates_core(
-    query: str,
-    n_docs: u64,
-    avgdl: f64,
-    candidates: Vec<DocRecord>,
-    df_map: Map<str, u64>,
-    opts: SearchOptions,
-    collect_strict_set: bool,
-) -> (Vec<SearchHit>, Set<str>) {
-    let empty_strict: Set<str> = Set.new()
-    if query.trim().len() == 0 || n_docs == 0 || candidates.len() == 0 { return ([], empty_strict) }
-    let q_norm = norm_text(query.trim())
-    let raw_toks = tokenize(query)
-    if raw_toks.len() == 0 { return ([], empty_strict) }
-
-    let q_w_map: Map<str, f64> = Map.new()
-    for tok in raw_toks {
-        let w = if is_high_signal_token(tok) { 1.0 } else { 0.35 }
-        let prev = q_w_map.get(tok) ?? 0.0
-        if w > prev { q_w_map.insert(tok.clone(), w) }
-    }
-    let q_weights: Vec<(str, f64)> = []
-    let q_terms: Vec<str> = []
-    let high_q: Vec<str> = []
-    let q_hex: Vec<str> = []
-    for k in q_w_map.keys_view() {
-        let w = q_w_map.get(k) ?? 0.35
-        q_weights.push((k.clone(), w))
-        q_terms.push(k.clone())
-        if is_high_signal_token(k) { high_q.push(k.clone()) }
-        if is_hex_tok_ge8(k) { q_hex.push(k.clone()) }
-    }
-    let q_dates = extract_iso_dates(q_norm)
-    let concepts = extract_concepts(query)
-    let q_phrases = extract_raw_query_bigrams_contiguous(q_norm)
-
-    let idf_map: Map<str, f64> = Map.new()
-    for k in q_w_map.keys_view() {
-        idf_map.insert(k.clone(), lucene_idf(n_docs, df_map.get(k) ?? 0))
-    }
-    for c in concepts {
-        for alt in c.alts {
-            if !idf_map.contains(alt) {
-                idf_map.insert(alt.clone(), lucene_idf(n_docs, df_map.get(alt) ?? 0))
-            }
-        }
-    }
-
-    let filtered_idx: Vec<u64> = []
-    for di in 0..candidates.len() {
-        let doc = candidates[di]
-        if opts.domain.len() > 0 && doc.domain != opts.domain { continue }
-        if opts.active_only && doc.status != "active" { continue }
-        filtered_idx.push(di)
-    }
-    if filtered_idx.len() == 0 { return ([], empty_strict) }
-
-    let eff_mode = resolve_search_mode(opts.mode, opts.min_score)
-
-    let sum_t: u64 = 0
-    let sum_m: u64 = 0
-    let sum_b: u64 = 0
-    let sum_u: u64 = 0
-    for di in filtered_idx {
-        let d = candidates[di]
-        sum_t += d.title_toks.len()
-        sum_m += d.meta_toks.len()
-        sum_b += d.body_toks.len()
-        sum_u += d.unverified_toks.len()
-    }
-    let nc = filtered_idx.len().to_f64()
-    let avg_t = std.num.max(1.0, sum_t.to_f64() / nc)
-    let avg_m = std.num.max(1.0, sum_m.to_f64() / nc)
-    let avg_b_cand = std.num.max(1.0, sum_b.to_f64() / nc)
-    let avg_b = if avgdl > 0.0 { std.num.max(avg_b_cand * 0.5, avgdl * 0.85) } else { avg_b_cand }
-    let avg_u = std.num.max(avg_b * 0.25, sum_u.to_f64() / nc)
-
-    let hits: Vec<(SearchHit, u64)> = []
-    let strict_cands: Vec<(f64, str)> = []
-    for di in filtered_idx {
-        let doc = candidates[di]
-        let t_tf = count_tf(doc.title_toks)
-        let m_tf = count_tf(doc.meta_toks)
-        let b_tf = count_tf(doc.body_toks)
-        let u_tf = count_tf(doc.unverified_toks)
-
-        let score: f64 = 0.0
-        let reasons: Vec<str> = []
-        let strong = false
-
-        let best_hx_len: u64 = 0
-        for hx in q_hex {
-            let matched_w = for w in doc.wallets {
-                if w == hx || w.starts_with(hx) { break true }
-            } else { false }
-            if matched_w && hx.len() > best_hx_len {
-                best_hx_len = hx.len()
-            }
-        }
-        if best_hx_len >= 16 {
-            score += 25.0
-            if doc.kind == "entity" { score += 4.5 }
-            strong = true
-            reasons.push("wallet")
-        } else if best_hx_len > 0 {
-            score += 4.0
-            reasons.push("wallet-short")
-        }
-
-        if q_norm == ascii_lower(doc.doc_id) {
-            score += 16.0
-            if doc.kind == "entity" { score += 3.0 }
-            strong = true
-            reasons.push("id")
-        } else if doc.event_date.len() > 0 && q_dates.contains(doc.event_date) && q_norm == doc.event_date {
-            score += 10.0
-            strong = true
-            reasons.push("event_date")
-        } else {
-            let alias_boost: f64 = 0.0
-            for alias in doc.aliases {
-                let al = norm_text(alias)
-                if q_norm == al {
-                    alias_boost = if doc.kind == "entity" { 19.0 } else { 16.0 }
-                    strong = true
-                    reasons.push("alias")
-                    break
-                }
-                if q_norm.len() >= 5 && is_ascii_word_alias(q_norm) && al.starts_with(q_norm) && alias_boost < 10.0 {
-                    alias_boost = if doc.kind == "entity" { 12.0 } else { 10.0 }
-                    strong = true
-                    reasons.push("alias-prefix")
-                } else if al.len() >= 2 {
-                    let hit = if is_ascii_word_alias(al) { contains_word_ci(q_norm, al) } else { q_norm.contains(al) }
-                    if hit {
-                        let b_val = if doc.kind == "entity" {
-                            if q_norm.len().to_f64() > 2.5 * al.len().to_f64() { 8.0 } else { 12.0 }
-                        } else if concepts.len() < 3 {
-                            if q_norm.len().to_f64() > 2.5 * al.len().to_f64() { 6.0 } else { 12.0 }
-                        } else { 2.0 }
-                        if b_val > alias_boost { alias_boost = b_val }
-                        if b_val >= 12.0 { strong = true }
-                        reasons.push("alias-phrase")
-                    }
-                } else if q_norm.len() >= 3 && al.contains(q_norm) && alias_boost < 8.0 {
-                    alias_boost = 8.0
-                    strong = true
-                    reasons.push("alias-sub")
-                }
-            }
-            score += alias_boost
-        }
-
-        let tag_set: Set<str> = Set.new()
-        for tg in doc.tags {
-            let lt = ascii_lower(tg)
-            tag_set.insert(lt.clone())
-            tag_set.insert(stem_english(lt))
-        }
-        let t_boost: f64 = 0.0
-        for hq in high_q {
-            if tag_set.contains(hq) { t_boost += 2.2 * (idf_map.get(hq) ?? 0.0) }
-        }
-        if t_boost > 0.0 {
-            score += std.num.min(t_boost, 5.5)
-            reasons.push("tag-idf")
-        }
-
-        let delta = 0.25
-        let (ts, th) = bm25_plus(t_tf, q_weights, idf_map, avg_t, 0.25, delta)
-        let (ms, mh) = bm25_plus(m_tf, q_weights, idf_map, avg_m, 0.25, delta)
-        let (bs, bh) = bm25_plus(b_tf, q_weights, idf_map, avg_b, 0.75, delta)
-        let (us, uh) = bm25_plus(u_tf, q_weights, idf_map, avg_u, 0.75, 0.0)
-        let doc_len = doc.title_toks.len() + doc.meta_toks.len() + doc.body_toks.len() + doc.unverified_toks.len()
-        score += 2.5 * ts + 2.2 * ms + 1.0 * bs + 0.15 * us
-        score += 0.15 * okapi_bm25_tiebreak(t_tf, m_tf, b_tf, u_tf, q_terms, n_docs, df_map, doc_len, avgdl)
-        let tot_h = th + mh + bh + uh
-        if tot_h > 0 { reasons.push("fts5(t=${th},m=${mh},b=${bh},u=${uh})") }
-        if doc.kind == "entity" && th >= 2 && bh >= 2 {
-            score *= 1.08
-        }
-
-        let phrase_hits = if q_phrases.len() > 0 {
-            count_adjacent_phrase_hits(q_phrases, norm_text(doc.title), norm_text(doc.body_verified))
-        } else { 0 }
-        if phrase_hits > 0 {
-            score += 3.5 * std.num.min(phrase_hits, 3).to_f64()
-            reasons.push("phrase(${phrase_hits})")
-        }
-
-        let matched_c: u64 = 0
-        let cov_mult: f64 = 1.0
-        let title_meta_specific_hits: u64 = 0
-        let body_specific_hits: u64 = 0
-        let unverified_only_c: u64 = 0
-        let idf_cov: f64 = 0.0
-        if concepts.len() > 0 {
-            let total_idf: f64 = 0.0
-            let matched_idf: f64 = 0.0
-            for c in concepts {
-                let c_max: f64 = 0.0
-                let hit_v = false
-                let hit_u = false
-                let hit_tm_spec = false
-                let hit_b_spec = false
-                for alt in c.alts {
-                    let av = idf_map.get(alt) ?? 0.0
-                    if av > c_max { c_max = av }
-                    let is_spec = (df_map.get(alt) ?? 0) * 5 < n_docs
-                    let in_tm = t_tf.contains(alt) || m_tf.contains(alt)
-                    let in_b = b_tf.contains(alt)
-                    if in_tm || in_b { hit_v = true }
-                    if u_tf.contains(alt) { hit_u = true }
-                    if in_tm && is_spec { hit_tm_spec = true }
-                    if in_b && is_spec { hit_b_spec = true }
-                }
-                total_idf += c_max
-                if hit_v {
-                    matched_c += 1
-                    matched_idf += c_max
-                    if hit_tm_spec { title_meta_specific_hits += 1 }
-                    if hit_b_spec { body_specific_hits += 1 }
-                } else if hit_u {
-                    unverified_only_c += 1
-                }
-            }
-            if matched_c == 0 {
-                for c in concepts {
-                    let c_max: f64 = 0.0
-                    let hit_a = false
-                    for alt in c.alts {
-                        let av = idf_map.get(alt) ?? 0.0
-                        if av > c_max { c_max = av }
-                        if u_tf.contains(alt) { hit_a = true }
-                    }
-                    if hit_a { matched_c += 1; matched_idf += 0.25 * c_max }
-                }
-            } else if unverified_only_c > 0 {
-                cov_mult *= 0.90
-            }
-            idf_cov = if total_idf > 0.0 { matched_idf / total_idf } else { 0.0 }
-        } else if !strong && tot_h == 0 {
-            continue
-        }
-
-        let pass_recall = if concepts.len() > 0 && !strong { matched_c > 0 || tot_h > 0 } else { true }
-        let pass_strict_gates = if concepts.len() > 0 && !strong {
-            let ok1 = !(matched_c == 0 || (concepts.len() >= 2 && idf_cov < 0.50) || (concepts.len() >= 3 && matched_c < 2))
-            let ok2 = !(concepts.len() >= 3 && matched_c < concepts.len() && phrase_hits == 0 && title_meta_specific_hits == 0 && body_specific_hits <= 1)
-            ok1 && ok2
-        } else {
-            true
-        }
-
-        let cov_recall = if concepts.len() > 0 && !strong { cov_mult * (0.35 + 0.65 * idf_cov) } else { cov_mult }
-        let cov_strict = if concepts.len() > 0 && !strong { cov_mult * (0.4 + 0.6 * idf_cov) } else { cov_mult }
-        let base_strict = if concepts.len() > 0 && !strong && concepts.len() >= 3 {
-            score + 0.8 * matched_c.to_f64()
-        } else {
-            score
-        }
-
-        let s_w = status_weight(doc.status)
-        let c_w = confidence_weight(doc.confidence)
-        let recall_score = score * cov_recall * s_w * c_w
-        let strict_score = base_strict * cov_strict * s_w * c_w
-        let pass_strict = pass_strict_gates && strict_score >= opts.min_score
-
-        if collect_strict_set && pass_strict {
-            strict_cands.push((round3(strict_score), doc.doc_id.clone()))
-        }
-
-        let emit_hit = if collect_strict_set {
-            pass_recall
-        } else if eff_mode == .Strict {
-            pass_strict
-        } else {
-            pass_recall && (opts.min_score <= 0.0 || recall_score >= opts.min_score)
-        }
-        if !emit_hit { continue }
-
-        let chosen_score = if !collect_strict_set && eff_mode == .Strict { strict_score } else { recall_score }
-        if doc.status.len() > 0 && doc.status != "active" { reasons.push("status-w=${s_w}") }
-
-        hits.push((SearchHit {
-            id: doc.doc_id.clone(),
-            title: doc.title.clone(),
-            path: doc.path.clone(),
-            domain: doc.domain.clone(),
-            kind: doc.kind.clone(),
-            status: doc.status.clone(),
-            confidence: doc.confidence.clone(),
-            observed_at: doc.observed_at.clone(),
-            score: round3(chosen_score),
-            reasons,
-            snippet: "",
-        }, di))
-    }
-
-    hits.sort_by { a, b =>
-        if a.0.score > b.0.score { Ordering.Less }
-        else if a.0.score < b.0.score { Ordering.Greater }
-        else { a.0.id.cmp(b.0.id) }
-    }
-    let snip_q = if high_q.len() > 0 { high_q } else { raw_toks }
-    let out: Vec<SearchHit> = []
-    let limit = std.num.min(opts.top, hits.len())
-    for i in 0..limit {
-        let h = hits[i].0
-        let doc = candidates[hits[i].1]
-        let snip_src = if doc.body_verified.trim().len() > 0 { doc.body_verified } else { doc.body_unverified }
-        let snip = best_snippet(snip_src, snip_q)
-        let rs: Vec<str> = []
-        for r in h.reasons { rs.push(r.clone()) }
-        out.push(SearchHit {
-            id: h.id.clone(), title: h.title.clone(), path: h.path.clone(),
-            domain: h.domain.clone(), kind: h.kind.clone(), status: h.status.clone(),
-            confidence: h.confidence.clone(), observed_at: h.observed_at.clone(),
-            score: h.score, reasons: rs, snippet: snip,
-        })
-    }
-    let strict_ids: Set<str> = Set.new()
-    if collect_strict_set && strict_cands.len() > 0 {
-        strict_cands.sort_by { a, b =>
-            if a.0 > b.0 { Ordering.Less }
-            else if a.0 < b.0 { Ordering.Greater }
-            else { a.1.cmp(b.1) }
-        }
-        let slim = std.num.min(opts.top, strict_cands.len())
-        for i in 0..slim { strict_ids.insert(strict_cands[i].1.clone()) }
-    }
-    (out, strict_ids)
-}
-
-pub fn rank_candidates_with_strict(
-    query: str,
-    n_docs: u64,
-    avgdl: f64,
-    candidates: Vec<DocRecord>,
-    df_map: Map<str, u64>,
-    opts: SearchOptions,
-) -> (Vec<SearchHit>, Set<str>) {
-    rank_candidates_core(query, n_docs, avgdl, candidates, df_map, opts, true)
+    pub domain: str = "", pub top: u64 = 5, pub min_score: f64 = 1.2,
+    pub active_only: bool = false, pub mode: str = "",
 }
 
 pub fn rank_candidates_with_avgdl(
-    query: str,
-    n_docs: u64,
-    avgdl: f64,
-    candidates: Vec<DocRecord>,
-    df_map: Map<str, u64>,
-    opts: SearchOptions,
+    query: str, _n_docs: u64, _avgdl: f64, candidates: Vec<DocRecord>,
+    _df_map: Map<str, u64>, opts: SearchOptions,
 ) -> Vec<SearchHit> {
-    let (hits, _) = rank_candidates_core(query, n_docs, avgdl, candidates, df_map, opts, false)
-    hits
+    if candidates.len() == 0 { return [] }
+    build_l2_from_docs(candidates).search(query, opts)
 }
 
 pub fn rank_candidates(
-    query: str,
-    n_docs: u64,
-    candidates: Vec<DocRecord>,
-    df_map: Map<str, u64>,
-    opts: SearchOptions,
+    query: str, n_docs: u64, candidates: Vec<DocRecord>,
+    df_map: Map<str, u64>, opts: SearchOptions,
 ) -> Vec<SearchHit> {
-    if candidates.len() == 0 { return [] }
-    let sum_all: u64 = 0
-    for d in candidates {
-        sum_all += d.title_toks.len() + d.meta_toks.len() + d.body_toks.len() + d.unverified_toks.len()
-    }
-    let avgdl = sum_all.to_f64() / candidates.len().to_f64()
-    rank_candidates_with_avgdl(query, n_docs, avgdl, candidates, df_map, opts)
+    rank_candidates_with_avgdl(query, n_docs, 0.0, candidates, df_map, opts)
 }

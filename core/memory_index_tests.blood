@@ -86,20 +86,20 @@ test "memory_index_evict_malformed_no_fts_orphans_invalid_proj_and_prefilter" {
 
         let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
         let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { assert false; return }
-        let old_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("\"ephemeraltoken\"")]
-        let old_fts = match (try { db.query_params("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", old_p.view_of())? }) {
+        let old_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("%ephemeraltoken%")]
+        let old_rows = match (try { db.query_params("SELECT id FROM memories WHERE text_toks LIKE ?", old_p.view_of())? }) {
             .Ok(r) => r,
             .Err(_) => { bsqlite.Database.close(move db); assert false; return },
         }
-        let new_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("\"freshreplacedtoken\"")]
-        let new_fts = match (try { db.query_params("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", new_p.view_of())? }) {
+        let new_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("%freshreplacedtoken%")]
+        let new_rows = match (try { db.query_params("SELECT id FROM memories WHERE text_toks LIKE ?", new_p.view_of())? }) {
             .Ok(r) => r,
             .Err(_) => { bsqlite.Database.close(move db); assert false; return },
         }
         bsqlite.Database.close(move db)
-        assert old_fts.len() == 0 && new_fts.len() == 1
+        assert old_rows.len() == 0 && new_rows.len() == 1
 
-        // Corrupt the indexed file and verify eviction removes row + FTS entry.
+        // Corrupt the indexed file and verify eviction removes row cleanly.
         let _ = try std.sys.Fs.write_atomic(join_rel(root, ep_rel), "not valid frontmatter")
         let r_corrupt = search_memories(root, "freshreplacedtoken", MemorySearchOptions {}, IndexOptions {})
         assert r_corrupt.results.len() == 0 && r_corrupt.index.deleted >= 1
@@ -110,12 +110,8 @@ test "memory_index_evict_malformed_no_fts_orphans_invalid_proj_and_prefilter" {
             .Ok(r) => r,
             .Err(_) => { bsqlite.Database.close(move db2); assert false; return },
         }
-        let fts_left = match (try { db2.query_params("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", new_p.view_of())? }) {
-            .Ok(r) => r,
-            .Err(_) => { bsqlite.Database.close(move db2); assert false; return },
-        }
         bsqlite.Database.close(move db2)
-        assert mem_left.len() == 0 && fts_left.len() == 0
+        assert mem_left.len() == 0
 
         // (c) Invalid project returns index.mode == "error".
         let r_bad_proj = search_memories(root, "anything", MemorySearchOptions { project: "bad/project" }, IndexOptions {})
@@ -192,13 +188,11 @@ test "memory_index_duplicate_id_and_resync_keep_df_exact" {
         let _ = sync_memory_index(root, IndexOptions { rebuild: false })
         let db_path = join_rel(root, ".cache/kura-memory.sqlite")
         let db = bsqlite.Database.open(db_path)?
-        let qr = try {
-            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("dupidtoken")]
-            db.query_params("SELECT df FROM mem_term_df WHERE term = ?", p.view_of())?
-        }
+        let l1_res = try { build_l1_mem_index(mut db)? }
         bsqlite.Database.close(move db)
-        let rs = qr?
-        assert rs.len() == 1 && cell_i64(rs.rows[0], 0) == 1i64
+        let l1 = l1_res?
+        let .Some(tid) = l1.term_to_id.lookup("dupidtoken") else { assert false; return }
+        assert l1.n_docs == 1 && l1.term_df[tid.to_u64()] == 1u32
     }
 }
 
