@@ -15,7 +15,7 @@ pub struct HttpServerConfig {
 
 @derive(std.Json)
 priv struct HealthPayload {
-    ok: bool, service: str, version: str, transport: str, root: str,
+    ok: bool, service: str, version: str, transport: str, root: str, root_sha256: str,
     scheduler: SchedulerStatus, soul_backrun: SoulBackrunStatus,
 }
 
@@ -310,10 +310,20 @@ priv fn dispatch_http_route(
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     if http.unmatched_response(req) is .Some(answer) { return answer }
     if req.route_id == 1u32 {
+        let canon_root = canonical_root_key(root)
+        let root_sha = kura_core.sha256_hex(canon_root)
+        let auth_on = token.len() > 0
+        let sched_out = clone_scheduler_status(sched_status)
+        let br_out = clone_backrun_status(br_status)
+        if auth_on {
+            sched_out.last_err = ""
+            br_out.proposal_path = ""
+            br_out.last_err = ""
+        }
         return json_raw_resp(200u16, std.json.encode(HealthPayload {
             ok: true, service: "kura", version: kura_core.version(), transport: "http",
-            root: canonical_root_key(root), scheduler: clone_scheduler_status(sched_status),
-            soul_backrun: clone_backrun_status(br_status),
+            root: if auth_on { "" } else { canon_root }, root_sha256: root_sha,
+            scheduler: sched_out, soul_backrun: br_out,
         }))
     }
     if req.route_id == 5u32 {

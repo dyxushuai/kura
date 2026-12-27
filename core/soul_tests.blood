@@ -229,5 +229,11 @@ test "soul budget exact newline parity, unmasked overrides, and error metadata" 
         assert rep.results[2].bytes == 4109u64
         assert rep.results[2].budget_bytes == .Some(3000u64)
         assert rep.results[2].warn.contains("3000B")
+
+        // Per-target override WITHOUT soul/<agent>.md still warns on base soul.md.
+        let pol_no_ov = SoulBudgetPolicy { default_chars: 9000u64, target_char_overrides: [("claude", 500u64)] }
+        let e_nov: Vec<str> = []; let w_nov: Vec<str> = []
+        validate_soul_files_with_policy("wpar", false, pol_no_ov, mut e_nov, mut w_nov)
+        assert e_nov.len() == 0 && w_nov.len() == 1 && w_nov[0].contains("soul.md (claude)") && w_nov[0].contains("500-char")
     }
 }

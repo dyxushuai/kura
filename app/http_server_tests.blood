@@ -39,13 +39,12 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
         assert (kura_core.write_page_cas("h1", kura_core.WriteRequest { path: "notes/alpha-note.md", content: note, sync_index: false })) is .Ok
 
         provide { OfflineEmbedder, KuraHttpApp("h1", "secret-tok") } {
-            // Health requires no token.
+            // Health requires no token; authenticated mode redacts raw root while exposing root_sha256.
             let h = http.call_req(http.TestReq.get("/health"))
             assert h.status == 200u16
-            assert (h.body_text()?).contains("\"service\":\"kura\"")
-            assert (h.body_text()?).contains("\"root\":\"")
-            assert (h.body_text()?).contains("\"scheduler\"")
-            assert (h.body_text()?).contains("\"soul_backrun\"")
+            let hb = h.body_text()?
+            assert hb.contains("\"service\":\"kura\"") && hb.contains("\"root_sha256\":\"")
+            assert hb.contains("\"root\":\"\"") && hb.contains("\"scheduler\"") && hb.contains("\"soul_backrun\"")
 
             // Missing or wrong bearer returns 401; localhost Origin on /mcp still gets CORS headers.
             let u1 = http.call_req(
@@ -364,7 +363,7 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
     assert parse_proposal_base_sha256("no header") == ""
     assert split_cmd_argv("  /bin/sh  -c\techo  ").len() == 3
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("kura-backrun-")?
         defer { let _ = try tmp.close() }
         let root = tmp.path()
@@ -392,18 +391,19 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
 
         // Discovery file never leaks token.
         let srv_cfg = HttpServerConfig { root: root.clone(), host: "0.0.0.0", port: 0u16, token: "super-secret-token" }
-        write_serve_discovery(srv_cfg, 17331u16)
+        let disc_url = write_serve_discovery(srv_cfg, 17331u16)
+        assert disc_url == "http://127.0.0.1:17331"
         let disc_path = kura_core.join_rel(root, ".cache/kura-serve.json")
         let disc = std.sys.Fs.read_text(disc_path)?
         assert disc.contains("127.0.0.1:17331") && disc.contains("\"auth_required\":true") && !disc.contains("super-secret-token")
-        remove_serve_discovery(root)
+        remove_serve_discovery(root, std.sys.Process.pid(), disc_url)
         assert !kura_core.fs_exists(disc_path)
 
         // End-to-end backrun command writes proposal and skips duplicates across restarts.
         let bcfg = SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
             command: ["/bin/sh", "-c", "printf '# Trimmed Soul\\nCompact rule.\\n'"],
-            cooldown_secs: 60u64, timeout_secs: 10u64,
+            cooldown_secs: 60u64, timeout_secs: 10u64, allow_http_soul_sync: true,
         }
         let bh1 = SoulBackrunHandle.new(bcfg)
         defer bh1.release()

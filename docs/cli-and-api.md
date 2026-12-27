@@ -29,7 +29,7 @@ This reference lists environment variables, CLI commands, MCP tools, resource UR
 
 ## CLI commands
 
-Global flags (placed **before** the subcommand): `--no-telemetry` disables telemetry; `--local` bypasses Daemon-First forwarding to a live `kura serve` discovered via `KURA_SERVER_URL` or `<root>/.cache/kura-serve.json` (verified via canonical `root` `/health`). Read-only commands fall back silently to local execution; mutating commands fail closed after connect to prevent duplicate writes.
+Global flags (placed **before** the subcommand): `--no-telemetry` disables telemetry; `--local` bypasses Daemon-First forwarding to a live `kura serve` discovered via `KURA_SERVER_URL` or loopback-only `<root>/.cache/kura-serve.json` (verified via live local PID ownership and canonical `root` / `root_sha256` on `/health`). Workspace discovery attaches `KURA_TOKEN` only when `auth_required` is true. Read-only commands fall back silently to local execution; mutating commands fail closed on missing token, HTTP `401`/`403`, or post-send failure (pass `--local` to bypass intentionally). `validate` and `maintain` run locally when `KURA_SOUL_CONFIG` is set.
 
 | Command | Summary and main flags |
 | --- | --- |
@@ -56,7 +56,7 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 | `kura embed local` | Run zero-HTTP pure-Blood GGUF tokenization, embedding, or latency benchmarking. Flags: `--gguf PATH` (or `KURA_EMBED_GGUF`), `--tokenize`, `--bench N`, `--threads N` (default `8`), `--stdin-json`, `--json`, `TEXT...` (manual flag parser: unknown `-*` tokens are treated as text). |
 | `kura recall <query>` | Run budgeted unified L1 and L2 recall. Flags: `--root DIR`, `--project P`, `--agent A`, `--budget N`, `--mode strict\|recall`, `--embed-url URL`, `--no-telemetry`, `--json`. |
 | `kura stats` | Summarize local JSONL telemetry. Flags: `--root DIR`, `--days N` (default `7`), `--json`. |
-| `kura serve` | Start HTTP REST and Streamable HTTP MCP server (auto-binds `min(8, max(1, Tasks.width()))` `SO_REUSEPORT` shards on non-macOS) and publish `<root>/.cache/kura-serve.json`. Defaults: `--host 127.0.0.1`, `--port 7331`, `--maintain-stale-days 90`, `--maintain-inbox-days 7`, `--soul-backrun-cooldown 600`, `--soul-backrun-timeout 120`. `--soul-sync` and `--run-on-start` require `--maintain-interval > 0`. Flags: `--root DIR`, `--host ADDR`, `--port PORT`, `--token TOK`, `--allow-unauthenticated`, `--maintain-interval DUR`, `--maintain-stale-days N`, `--maintain-inbox-days N`, `--no-maintain-optimize`, `--soul-sync`, `--soul-config PATH`, `--soul-backrun-cmd CMD`, `--soul-backrun-cooldown SECS`, `--soul-backrun-timeout SECS`, `--embed-gguf PATH`, `--run-on-start`, `--no-telemetry`. |
+| `kura serve` | Start HTTP REST and Streamable HTTP MCP server (auto-binds `min(8, max(1, Tasks.width()))` `SO_REUSEPORT` shards on non-macOS) and publish loopback `<root>/.cache/kura-serve.json`. Defaults: `--host 127.0.0.1`, `--port 7331`, `--maintain-stale-days 90`, `--maintain-inbox-days 7`, `--soul-backrun-cooldown 600`, `--soul-backrun-timeout 120`. `--run-on-start` requires `--maintain-interval > 0`; `--soul-sync` also works standalone to opt in `POST /api/soul/sync`. Flags: `--root DIR`, `--host ADDR`, `--port PORT`, `--token TOK`, `--allow-unauthenticated`, `--maintain-interval DUR`, `--maintain-stale-days N`, `--maintain-inbox-days N`, `--no-maintain-optimize`, `--soul-sync`, `--soul-config PATH`, `--soul-backrun-cmd CMD`, `--soul-backrun-cooldown DUR`, `--soul-backrun-timeout DUR`, `--embed-gguf PATH`, `--run-on-start`, `--no-telemetry`. |
 | `kura bench-engine` | Internal stdin/stdout NDJSON benchmark driver over the compiled in-memory engine (used by `bench/bench_vs_engines.py`). |
 
 ## MCP server reference
@@ -103,7 +103,7 @@ All routes except `/health` and `OPTIONS /mcp` enforce bearer authentication whe
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `GET` | `/health` | Unauthenticated liveness, version, canonical `root`, `scheduler.*`, and `soul_backrun.*` status. |
+| `GET` | `/health` | Unauthenticated liveness, version, `root_sha256`, `scheduler.*`, and `soul_backrun.*` status. Redacts `root`, `proposal_path`, and `last_err` when token auth is enabled. |
 | `POST`, `DELETE`, `GET`, `OPTIONS` | `/mcp` | Streamable HTTP MCP endpoint with localhost CORS (`4 MiB` body cap; `406` on incompatible `Accept`). |
 | `GET` | `/api/pages` | List pages (`domain`, `kind`, `status`). |
 | `GET` | `/api/search` | Read-only L2 search (`q`, `domain`, `top`, `min_score`, `active_only`, `mode`). Returns `400` on missing query, invalid `mode`, `rebuild=true`, or `no_cache=true`; `500` on index error. |
@@ -118,11 +118,11 @@ All routes except `/health` and `OPTIONS /mcp` enforce bearer authentication whe
 | `POST` | `/api/memory/search` | Search L1 memories (`query`, `project`, `agent`, `kind`, `mode`, `top=8`, `min_score=0.5/0.0`, `include_candidates`, `include_archived`, `all_scopes`, `query_vec`). Returns `400`/`500` on error. |
 | `POST` | `/api/memory/save` | Create or update an L1 memory (`400` invalid/bad JSON, `409` similarity or CAS conflict, `500` I/O error). |
 | `POST` | `/api/memory/forget` | Soft-archive an L1 memory (`400` on error). |
-| `POST` | `/api/memory/promote` | Promote an L1 memory to an L2 page (`id`, `wiki_path`, `content`, `summary`, `wiki_expected_sha256`, `memory_expected_sha256`, `dry_run`, `sync_index`; `400` on error). |
-| `POST` | `/api/recall` | Budgeted unified L1 and L2 recall (`query`, `project`, `agent`, `budget_bytes=24576` or `kura.json`, `top_memories=6`, `top_wiki=4`, `include_candidates`, `active_only_wiki`, `mode`, `query_vec`; `400`/`500` on error). |
+| `POST` | `/api/memory/promote` | Promote an L1 memory to an L2 page (`memory_id`, `wiki_path`, `wiki_content`, `pointer_summary`, `wiki_expected_sha256`, `memory_expected_sha256`, `dry_run`, `sync_index`; returns `warnings` on soft limit/auto-truncation; `400` on error). |
+| `POST` | `/api/recall` | Budgeted unified L1 and L2 recall (`query`, `project`, `agent`, `budget_bytes=24576` or `kura.json`; `0` disables truncation, `top_memories=6`, `top_wiki=4`, `include_candidates`, `active_only_wiki`, `mode`, `query_vec`; `400`/`500` on error). |
 | `POST` | `/api/embed/sync` | Sync embeddings using server `--embed-gguf` / `KURA_EMBED_GGUF` or `KURA_EMBED_URL`. Rejects caller `embed_url` overrides with HTTP `400`. |
 | `GET` | `/api/stats` | Return telemetry rollup (`days`). |
 | `GET` | `/api/scheduler` | Return built-in maintenance and soul-sync scheduler state. |
-| `GET` | `/api/soul/status` | Check configured `soul.json` targets against the server root without writing files. |
-| `POST` | `/api/soul/sync` | Sync configured `soul.json` targets matching the server root using unified budget policy. |
-| `GET` | `/api/soul/proposal` | Return the latest proposal-only `.cache/soul-trim-proposal.md` (`exists`, `base_sha256`, `content`, `status`). |
+| `GET` | `/api/soul/status` | Check configured `soul.json` targets against the server root without writing files (sanitized metadata only; omits raw diffs and local paths). |
+| `POST` | `/api/soul/sync` | Sync configured `soul.json` targets matching the server root using unified budget policy. Requires `--soul-sync` (HTTP `403` otherwise); omits raw diffs and local paths. |
+| `GET` | `/api/soul/proposal` | Return the latest proposal-only `.cache/soul-trim-proposal.md` (`exists`, relative `path`, `base_sha256`, `content`, `status`: `none`/`ready`/`stale`/`unknown`). |

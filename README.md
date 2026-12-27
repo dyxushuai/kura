@@ -100,7 +100,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
 ## Sync shared agent instructions
 
-`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a unified budget policy (`warn_bytes`, per-target `targets[].warn_bytes`, `kura soul set-budget`, `KURA_SOUL_WARN_BYTES`). Run `kura soul status --check` to detect drift. When configured with `--soul-backrun-cmd` (or `soul.json` `backrun`), `kura serve` triggers an optional lazy `singleflight` background job on `POST /mcp` or `POST /api/recall` to write a proposal-only `.cache/soul-trim-proposal.md` without mutating `soul.md`.
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a unified budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, legacy `soul.json` `warn_bytes`, per-target `targets[].warn_chars` / `warn_bytes`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`). Run `kura soul status --check` to detect drift. When configured with `--soul-backrun-cmd` (or `soul.json` `backrun`), `kura serve` triggers an optional lazy `singleflight` background job on `POST /mcp` or `POST /api/recall` to write a proposal-only `.cache/soul-trim-proposal.md` without mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
 
 ```sh
 kura soul presets

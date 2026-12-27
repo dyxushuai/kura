@@ -70,7 +70,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     let bool_flags: Vec<str> = ["--allow-unauthenticated", "--no-maintain-optimize", "--soul-sync", "--run-on-start", "--no-telemetry"]
     let val_flags: Vec<str> = ["--root", "--host", "--port", "--token", "--maintain-interval", "--maintain-stale-days", "--maintain-inbox-days", "--soul-config", "--soul-backrun-cmd", "--soul-backrun-cooldown", "--soul-backrun-timeout", "--embed-gguf"]
     let .Some(f) = parse_cli_flags(args, 1, "serve", FlagSpec { val_flags, bool_flags }) else { return 2u8 }
-    let root = f.get_or("--root", root0)
+    let root = canonical_root_key(f.get_or("--root", root0))
     let tel_on = tel0 && !f.has("--no-telemetry")
     let .Some(port_u64) = f.get_u64("--port", DEFAULT_HTTP_PORT.to_u64()) else { return 2u8 }
     if port_u64 > 65535 { write_stderr("ERROR: --port must be in 0..65535"); return 2u8 }
@@ -85,8 +85,8 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     let .Some(inbox_days) = f.get_i64("--maintain-inbox-days", 7i64) else { return 2u8 }
     let soul_sync = f.has("--soul-sync")
     let run_on_start = f.has("--run-on-start")
-    if maintain_interval == 0u64 && (soul_sync || run_on_start) {
-        write_stderr("ERROR: --soul-sync and --run-on-start require --maintain-interval > 0")
+    if maintain_interval == 0u64 && run_on_start {
+        write_stderr("ERROR: --run-on-start requires --maintain-interval > 0")
         return 2u8
     }
     let token = match f.get("--token") {
@@ -115,8 +115,16 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
             }
         }
     }
-    let .Some(br_cool_f) = f.get_u64("--soul-backrun-cooldown", br_cool) else { return 2u8 }
-    let .Some(br_timeout_f) = f.get_u64("--soul-backrun-timeout", br_timeout) else { return 2u8 }
+    let br_cool_f = br_cool
+    if f.get("--soul-backrun-cooldown") is .Some(v) {
+        let .Some(secs) = parse_duration_secs(v) else { write_stderr("ERROR: invalid --soul-backrun-cooldown: ${v}"); return 2u8 }
+        br_cool_f = secs
+    }
+    let br_timeout_f = br_timeout
+    if f.get("--soul-backrun-timeout") is .Some(v) {
+        let .Some(secs) = parse_duration_secs(v) else { write_stderr("ERROR: invalid --soul-backrun-timeout: ${v}"); return 2u8 }
+        br_timeout_f = secs
+    }
     let scheduler = SchedulerConfig {
         root: root.clone(), interval_secs: maintain_interval, stale_days, inbox_warn_days: inbox_days,
         optimize: !f.has("--no-maintain-optimize"), soul_sync, soul_config_path: resolved_soul_cfg.clone(),
@@ -125,6 +133,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     let backrun = SoulBackrunConfig {
         root: root.clone(), soul_config_path: resolved_soul_cfg, env_warn_chars: env_wc, env_warn_bytes: env_wb,
         command: br_cmd, cooldown_secs: br_cool_f, timeout_secs: br_timeout_f,
+        allow_http_soul_sync: soul_sync,
     }
     run_http_server(HttpServerConfig {
         root, host: f.get_or("--host", "127.0.0.1"), port: port_u64.to_u16(),

@@ -23,6 +23,7 @@ pub struct PromoteMemoryResult {
     pub pointer_text: str,
     pub dry_run: bool,
     pub err: str = "",
+    pub warnings: Vec<str> = [],
 }
 
 pub struct RecallRequest {
@@ -153,17 +154,21 @@ priv fn format_rollback_status(w_path: str, w_rb: Result<(), str>, i_rb: Result<
     }
 }
 
-priv fn compute_pointer_text(rec_text: str, summary_override: str, mem_limits: MemoryLimits) -> str {
-    let summary_src = if summary_override.trim().len() > 0 {
-        summary_override.trim()
-    } else {
-        let first_line = rec_text.lines()
-        if first_line.len() > 0 { first_line[0].clone() } else { rec_text.clone() }
+priv fn compute_pointer_text(rec_text: str, summary_override: str, mem_limits: MemoryLimits) -> (str, Vec<str>) {
+    if summary_override.trim().len() > 0 {
+        return (summary_override.trim(), [])
     }
-    truncate_utf8_chars_and_bytes(summary_src, mem_limits.pointer_warn_chars, mem_limits.pointer_hard_max_bytes)
+    let first_line = rec_text.lines()
+    let summary_src = (if first_line.len() > 0 { first_line[0].clone() } else { rec_text.clone() }).trim()
+    let out = truncate_utf8_chars_and_bytes(summary_src, mem_limits.pointer_warn_chars, mem_limits.pointer_hard_max_bytes)
+    let warns: Vec<str> = []
+    if out != summary_src {
+        warns.push("auto-generated pointer summary truncated to ${utf8_char_count(out)} chars (${out.len()}B) to fit L1 pointer budget")
+    }
+    (out, warns)
 }
 
-priv fn validate_promote_pointer(pointer_text: str, why: str, page_id: str, mem_limits: MemoryLimits) -> Vec<str> {
+priv fn validate_promote_pointer(pointer_text: str, why: str, page_id: str, mem_limits: MemoryLimits) -> (Vec<str>, Vec<str>) {
     let errs: Vec<str> = []; let warns: Vec<str> = []
     let body = pointer_text.trim()
     if body.len() == 0 {
@@ -179,7 +184,7 @@ priv fn validate_promote_pointer(pointer_text: str, why: str, page_id: str, mem_
     if !is_valid_page_id(page_id) {
         errs.push("wiki_pointer requires valid kebab-case wiki_target '${page_id}'")
     }
-    errs
+    (errs, warns)
 }
 
 priv fn promote_memory_inner(
@@ -225,8 +230,9 @@ priv fn promote_memory_inner(
         .Ok(l) => l,
         .Err(msg) => return promote_err(rec.id, wiki_rel, req.dry_run, "config invalid: ${msg}"),
     }
-    let pointer_text = compute_pointer_text(rec.text, req.pointer_summary, limits.memory)
-    let ptr_errs = validate_promote_pointer(pointer_text, rec.why, page_id, limits.memory)
+    let (pointer_text, all_warns) = compute_pointer_text(rec.text, req.pointer_summary, limits.memory)
+    let (ptr_errs, ptr_warns) = validate_promote_pointer(pointer_text, rec.why, page_id, limits.memory)
+    for w in ptr_warns { all_warns.push(w.clone()) }
     if ptr_errs.len() > 0 {
         return promote_err(rec.id, wiki_rel, req.dry_run, "memory invalid: ${std.text.join(ptr_errs, "; ")}")
     }
@@ -262,6 +268,7 @@ priv fn promote_memory_inner(
         return PromoteMemoryResult {
             ok: true, memory_id: rec.id, wiki_path: wiki_rel, wiki_page_id: page_id,
             wiki_sha256: req_wiki_sha, memory_sha256: rec.sha256, pointer_text, dry_run: true,
+            warnings: all_warns,
         }
     }
 
@@ -320,6 +327,7 @@ priv fn promote_memory_inner(
         .Saved { new_sha256, .. } => PromoteMemoryResult {
             ok: true, memory_id: rec.id, wiki_path: w_path, wiki_page_id: page_id,
             wiki_sha256: w_sha, memory_sha256: new_sha256.clone(), pointer_text, dry_run: false,
+            warnings: all_warns,
         },
         _ => {
             let l1_err = match m_out {

@@ -138,10 +138,15 @@ pub fn pack_tf_score_upper(
 }
 
 pub fn build_l2_from_docs(docs: Vec<DocRecord>) -> L2MemIndex {
-    build_l2_from_docs_with_n(docs, 0)
+    build_l2_from_docs_with_stats(docs, 0, Map.new(), .None)
 }
 
-pub fn build_l2_from_docs_with_n(docs: Vec<DocRecord>, n_docs_hint: u64) -> L2MemIndex {
+pub fn build_l2_from_docs_with_stats(
+    docs: Vec<DocRecord>,
+    n_docs_hint: u64,
+    base_live_df: Map<str, u64>,
+    avg_lens: Option<(f32, f32, f32, f32, f32)>,
+) -> L2MemIndex {
     let n_docs = docs.len()
     let corpus_n_docs = std.num.max(n_docs, n_docs_hint)
     let doc_ids: Vec<str> = Vec.with_capacity(n_docs)
@@ -177,6 +182,7 @@ pub fn build_l2_from_docs_with_n(docs: Vec<DocRecord>, n_docs_hint: u64) -> L2Me
     let wallet_list: Vec<(str, u32)> = []
     let tag_to_id: Map<str, u32> = Map.new()
     let term_to_id: Map<str, u32> = Map.new()
+    let term_strs: Vec<str> = []
     let term_docs: Vec<Vec<u32>> = []
     let term_tfs: Vec<Vec<u32>> = []
     let sum_t: u64 = 0; let sum_m: u64 = 0; let sum_b: u64 = 0; let sum_u: u64 = 0
@@ -243,28 +249,28 @@ pub fn build_l2_from_docs_with_n(docs: Vec<DocRecord>, n_docs_hint: u64) -> L2Me
             if tok.len() == 0 { continue }
             lt_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
-            if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
+            if tid.to_u64() == term_docs.len() { term_strs.push(tok.clone()); term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 24u32)
         }
         for tok in d.meta_toks {
             if tok.len() == 0 { continue }
             lm_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
-            if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
+            if tid.to_u64() == term_docs.len() { term_strs.push(tok.clone()); term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 16u32)
         }
         for tok in d.body_toks {
             if tok.len() == 0 { continue }
             lb_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
-            if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
+            if tid.to_u64() == term_docs.len() { term_strs.push(tok.clone()); term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 8u32)
         }
         for tok in d.unverified_toks {
             if tok.len() == 0 { continue }
             lu_n += 1
             let tid = intern_str_u32(mut term_to_id, tok)
-            if tid.to_u64() == term_docs.len() { term_docs.push([]); term_tfs.push([]) }
+            if tid.to_u64() == term_docs.len() { term_strs.push(tok.clone()); term_docs.push([]); term_tfs.push([]) }
             add_packed_tf(mut doc_tfs, mut doc_terms, tid, 0u32)
         }
         len_t.push(lt_n.to_u32()); len_m.push(lm_n.to_u32()); len_b.push(lb_n.to_u32()); len_u.push(lu_n.to_u32())
@@ -275,13 +281,19 @@ pub fn build_l2_from_docs_with_n(docs: Vec<DocRecord>, n_docs_hint: u64) -> L2Me
             term_tfs[ti].push(doc_tfs.get(tid) ?? 0u32)
         }
     }
-    let nf = if n_docs > 0 { n_docs.to_f64() } else { 1.0 }
-    let avg_t = std.num.max(1.0, sum_t.to_f64() / nf).to_f32()
-    let avg_m = std.num.max(1.0, sum_m.to_f64() / nf).to_f32()
-    let avgdl = std.num.max(1.0, (sum_t + sum_m + sum_b + sum_u).to_f64() / nf).to_f32()
-    let avg_b_raw = std.num.max(1.0, sum_b.to_f64() / nf)
-    let avg_b = std.num.max(avg_b_raw * 0.5, avgdl.to_f64() * 0.85).to_f32()
-    let avg_u = std.num.max(avg_b.to_f64() * 0.25, sum_u.to_f64() / nf).to_f32()
+    let (avg_t, avg_m, avg_b, avg_u, avgdl) = match avg_lens {
+        .Some(al) => al,
+        .None => {
+            let nf = if n_docs > 0 { n_docs.to_f64() } else { 1.0 }
+            let at = std.num.max(1.0, sum_t.to_f64() / nf).to_f32()
+            let am = std.num.max(1.0, sum_m.to_f64() / nf).to_f32()
+            let adl = std.num.max(1.0, (sum_t + sum_m + sum_b + sum_u).to_f64() / nf).to_f32()
+            let ab_raw = std.num.max(1.0, sum_b.to_f64() / nf)
+            let ab = std.num.max(ab_raw * 0.5, adl.to_f64() * 0.85).to_f32()
+            let au = std.num.max(ab.to_f64() * 0.25, sum_u.to_f64() / nf).to_f32()
+            (at, am, ab, au, adl)
+        },
+    }
     let norm_t: Vec<f32> = Vec.with_capacity(n_docs); let norm_m: Vec<f32> = Vec.with_capacity(n_docs)
     let norm_b: Vec<f32> = Vec.with_capacity(n_docs); let norm_u: Vec<f32> = Vec.with_capacity(n_docs)
     let okapi_norm: Vec<f32> = Vec.with_capacity(n_docs)
@@ -303,15 +315,16 @@ pub fn build_l2_from_docs_with_n(docs: Vec<DocRecord>, n_docs_hint: u64) -> L2Me
     let post_score: Vec<f32> = Vec.with_capacity(total_posts); let post_hits: Vec<u8> = Vec.with_capacity(total_posts)
     let blk_max_doc: Vec<u32> = []; let blk_max_impact: Vec<f32> = []
     for ti in 0..n_terms {
-        let dlist = term_docs[ti]; let tflist = term_tfs[ti]; let df_u64 = dlist.len()
-        let idf = lucene_idf(corpus_n_docs, df_u64).to_f32()
-        let df_c = if df_u64 > corpus_n_docs { corpus_n_docs } else { df_u64 }
+        let dlist = term_docs[ti]; let tflist = term_tfs[ti]; let post_len = dlist.len()
+        let eff_df = (base_live_df.get(term_strs[ti]) ?? 0u64) + post_len
+        let idf = lucene_idf(corpus_n_docs, eff_df).to_f32()
+        let df_c = if eff_df > corpus_n_docs { corpus_n_docs } else { eff_df }
         let ratio = ((corpus_n_docs - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)
         let ok_idf = (if ratio > 1.0 { std.f64.ln(ratio) } else { 0.000001 }).to_f32()
         let p_start = post_doc.len().to_u32(); let b_start = blk_max_doc.len().to_u32()
         let tmax: f32 = 0.0f32; let b_cnt: u32 = 0u32; let off: u64 = 0
-        while off < df_u64 {
-            let end = std.num.min(df_u64, off + BMW_BLOCK_SIZE)
+        while off < post_len {
+            let end = std.num.min(post_len, off + BMW_BLOCK_SIZE)
             let bmax: f32 = 0.0f32; let last_doc: u32 = 0u32
             for j in off..end {
                 let d_id = dlist[j]; let di = d_id.to_u64(); let tfp = tflist[j]
@@ -327,8 +340,8 @@ pub fn build_l2_from_docs_with_n(docs: Vec<DocRecord>, n_docs_hint: u64) -> L2Me
             if bmax > tmax { tmax = bmax }
             blk_max_doc.push(last_doc); blk_max_impact.push(bmax); b_cnt += 1u32; off = end
         }
-        term_df.push(df_u64.to_u32()); term_idf.push(idf); term_okapi_idf.push(ok_idf)
-        term_post_start.push(p_start); term_post_len.push(df_u64.to_u32())
+        term_df.push(eff_df.to_u32()); term_idf.push(idf); term_okapi_idf.push(ok_idf)
+        term_post_start.push(p_start); term_post_len.push(post_len.to_u32())
         term_blk_start.push(b_start); term_blk_count.push(b_cnt); term_max_impact.push(tmax)
     }
     L2MemIndex {

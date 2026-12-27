@@ -221,8 +221,9 @@ pub fn serve_http_sharded(
         .Http { url: KuraEmbedder.resolve_url(""), model: KuraEmbedder.resolve_model() }
     }
     defer release_shard_embedder(move emb)
-    write_serve_discovery(cfg, bound_port)
-    defer remove_serve_discovery(cfg.root)
+    let disc_url = write_serve_discovery(cfg, bound_port)
+    let disc_pid = std.sys.Process.pid()
+    defer remove_serve_discovery(cfg.root, disc_pid, disc_url)
     write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, shards=${shard_count}, maintain_interval=${cfg.scheduler.interval_secs}s)")
     let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
     defer std.sync.Shared.release(move stop)

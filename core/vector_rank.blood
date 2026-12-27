@@ -145,24 +145,24 @@ pub fn search_wiki_hybrid(
 pub fn pack_recall_response(
     query: str, budget_bytes: u64, mem_results: Vec<MemorySearchHit>, wiki_results: Vec<SearchHit>,
 ) -> RecallResponse {
-    let budget = if budget_bytes == 0 { 8192 } else { budget_bytes }
+    let unlimited = budget_bytes == 0
     let used: u64 = 0; let truncated = false
-    let wiki_first_est: u64 = if wiki_results.len() > 0 { std.json.encode(wiki_results[0]).len() + 1 } else { 0 }
-    let mem_cap: u64 = if wiki_first_est > 0 && budget > wiki_first_est { budget - wiki_first_est } else { budget }
+    let wiki_first_est: u64 = if !unlimited && wiki_results.len() > 0 { std.json.encode(wiki_results[0]).len() + 1 } else { 0 }
+    let mem_cap: u64 = if !unlimited && wiki_first_est > 0 && budget_bytes > wiki_first_est { budget_bytes - wiki_first_est } else { budget_bytes }
     let kept_mems: Vec<MemorySearchHit> = []
     for i in 0..mem_results.len() {
         let m = mem_results[i]; let est = std.json.encode(m).len() + 1
-        let cap = if i == 0 { budget } else { mem_cap }
-        if used + est > cap { truncated = true; continue }
+        let cap = if i == 0 { budget_bytes } else { mem_cap }
+        if !unlimited && used + est > cap { truncated = true; continue }
         used += est; kept_mems.push(m.clone())
     }
     let kept_wiki: Vec<SearchHit> = []
     for w in wiki_results {
         let est = std.json.encode(w).len() + 1
-        if used + est > budget { truncated = true; continue }
+        if !unlimited && used + est > budget_bytes { truncated = true; continue }
         used += est; kept_wiki.push(w.clone())
     }
-    RecallResponse { query: query.clone(), budget_bytes: budget, used_bytes: used, truncated, memories: kept_mems, wiki_hits: kept_wiki }
+    RecallResponse { query: query.clone(), budget_bytes, used_bytes: used, truncated, memories: kept_mems, wiki_hits: kept_wiki }
 }
 
 pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {

@@ -32,7 +32,7 @@ Every mutating write acquires an exclusive advisory `flock` on `.cache/kura-writ
 
 ## How does kura handle oversized L0 soul files?
 
-When rendered soul output exceeds the configured budget (`soul.json` `warn_bytes`, per-target `targets[].warn_bytes`, `KURA_SOUL_WARN_BYTES`, or `kura soul set-budget`), `validate`, `maintain`, and `soul status` report unified warnings (`maintain` emits `soul_budget` action items). If `--soul-backrun-cmd` (or `soul.json` `backrun`) is configured on `kura serve`, `POST /mcp` and `POST /api/recall` trigger an optional lazy `singleflight` background job with clean stdin isolated from queries and telemetry. It scans output for secrets and writes a proposal-only `.cache/soul-trim-proposal.md` with `base_sha256` without mutating `soul.md`.
+When rendered soul output exceeds the configured budget (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, `soul.json` `warn_chars` / legacy `warn_bytes`, per-target overrides, `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`, or `kura soul set-budget`), `validate`, `maintain`, and `soul status` report unified warnings (`maintain` emits `soul_budget` action items). If `--soul-backrun-cmd` (or `soul.json` `backrun`) is configured on `kura serve`, `POST /mcp` and `POST /api/recall` trigger an optional lazy `singleflight` background job with clean stdin isolated from queries and telemetry. It scans output for secrets and writes a proposal-only `.cache/soul-trim-proposal.md` with `base_sha256` without mutating `soul.md`. `POST /api/soul/sync` requires `--soul-sync`.
 
 ## Can I edit kura files in Obsidian or VS Code and track them in Git?
 

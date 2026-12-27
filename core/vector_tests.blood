@@ -400,8 +400,20 @@ test "load_vectors_for_kind filters stale mem SHA and pack_recall_response track
     assert full.used_bytes >= real_bytes
 
     let tight_budget = std.json.encode(mem_hit).len() + 10
-    let tight = pack_recall_response("q", tight_budget, [mem_hit], [wiki_hit])
+    let tight = pack_recall_response("q", tight_budget, [mem_hit.clone()], [wiki_hit.clone()])
     assert tight.truncated && tight.memories.len() == 1 && tight.wiki_hits.len() == 0
+
+    // budget_bytes == 0 disables truncation completely (no hidden 8192 fallback).
+    let many_mems: Vec<MemorySearchHit> = []
+    for i in 0..40 {
+        many_mems.push(MemorySearchHit {
+            id: "big-${i}", path: "memories/global/big-${i}.md", scope: "global", kind: "fact",
+            state: "active", observed_at: "2026-12-27", updated: "2026-12-27", wiki_target: "",
+            score: 1.0, text: "Payload block for unlimited recall packing check number ${i} with extra padding text.", why: "Testing zero budget.",
+        })
+    }
+    let unlim = pack_recall_response("q", 0, many_mems, [wiki_hit])
+    assert unlim.budget_bytes == 0 && !unlim.truncated && unlim.memories.len() == 40 && unlim.wiki_hits.len() == 1 && unlim.used_bytes > 8192
 }
 
 test "hybrid search drops stale vectors after external edit without touching vector db" {

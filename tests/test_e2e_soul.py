@@ -294,7 +294,10 @@ class KuraSoulE2ETest(unittest.TestCase):
             env["KURA_SOUL_WARN_BYTES"] = "5000"
             pv = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph", "--json"], env=env)
             self.assertEqual(pv.returncode, 0, pv.stderr)
-            self.assertFalse(any("L0 budget" in w for w in json.loads(pv.stdout)["warnings"]))
+            pv_warns = json.loads(pv.stdout)["warnings"]
+            # Base soul.md stays quiet under 5000B env default; per-target agy (3000B) still warns without soul/agy.md.
+            self.assertFalse(any(w.startswith("soul.md:") for w in pv_warns), msg=pv_warns)
+            self.assertTrue(any("soul.md (agy):" in w and "3000B" in w for w in pv_warns), msg=pv_warns)
             env_c = os.environ.copy()
             env_c["HOME"] = str(home)
             env_c["KURA_NO_TELEMETRY"] = "1"

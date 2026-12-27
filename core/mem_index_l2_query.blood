@@ -164,12 +164,16 @@ priv fn finalize_and_push(
 @derive(Copy)
 pub struct L2ScoredCand { pub rec: L2HeapRec, pub score: f64 }
 
-/// Core zero-SQL L2 search using true Block-Max WAND and fixed-size top-K heap.
-pub fn L2MemIndex.search_ranked_ids(
+pub fn L2MemIndex.search_ranked_ids(idx: L2MemIndex, query: str, opts: SearchOptions, collect_strict: bool) -> (Vec<L2ScoredCand>, Set<u32>, Vec<str>) {
+    idx.search_ranked_ids_ext(query, opts, collect_strict, Map.new())
+}
+
+pub fn L2MemIndex.search_ranked_ids_ext(
     idx: L2MemIndex,
     query: str,
     opts: SearchOptions,
     collect_strict: bool,
+    ext_idf: Map<str, f32>,
 ) -> (Vec<L2ScoredCand>, Set<u32>, Vec<str>) {
     let empty_s: Set<u32> = Set.new()
     if query.trim().len() == 0 || idx.n_docs == 0 || opts.top == 0 { return ([], empty_s, []) }
@@ -213,7 +217,7 @@ pub fn L2MemIndex.search_ranked_ids(
                     if bit != 0u64 { term_cmask.insert(tid, (term_cmask.get(tid) ?? 0u64) | bit) }
                     idx.term_idf[tid.to_u64()]
                 },
-                .None => lucene_idf(idx.corpus_n_docs, 0).to_f32(),
+                .None => ext_idf.lookup(alt) ?? lucene_idf(idx.corpus_n_docs, 0).to_f32(),
             }
             if iv > cmax { cmax = iv }
         }
@@ -246,7 +250,7 @@ pub fn L2MemIndex.search_ranked_ids(
     let q_tag_ws: Vec<f32> = []
     for hq in high_q {
         if idx.tag_to_id.lookup(hq) is .Some(tg_id) {
-            let iv = match idx.term_to_id.lookup(hq) { .Some(tid) => idx.term_idf[tid.to_u64()], .None => lucene_idf(idx.corpus_n_docs, 0).to_f32() }
+            let iv = match idx.term_to_id.lookup(hq) { .Some(tid) => idx.term_idf[tid.to_u64()], .None => ext_idf.lookup(hq) ?? lucene_idf(idx.corpus_n_docs, 0).to_f32() }
             q_tag_ids.push(tg_id); q_tag_ws.push(2.2f32 * iv)
         }
     }

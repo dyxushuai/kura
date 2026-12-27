@@ -406,3 +406,48 @@ test "L2DeltaOverlay single-doc insert preserves corpus IDF in strict mode" {
     let hits = base.search_hybrid_with_delta(delta, vec_idx, "subfresh marker", opts, [])
     assert hits.len() == 1 && hits[0].id == "sub-fresh" && hits[0].score >= 0.5
 }
+
+test "L2DeltaOverlay matches full rebuild IDF and ranking on common terms and deletions" {
+    let base_docs: Vec<DocRecord> = []
+    for i in 0..50 {
+        base_docs.push(DocRecord {
+            doc_id: "c-${i}", path: "notes/c-${i}.md", title: "Common Topic ${i}",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["common", "topic"], meta_toks: ["notes"],
+            body_toks: ["shared", "common", "routine"], unverified_toks: [],
+            body_verified: "shared common routine", body_unverified: "",
+        })
+    }
+    let base = build_l2_from_docs(base_docs)
+    let vec_idx = base.build_vec_index(Map.new())
+    let repl = ParsedDoc {
+        rel: "notes/c-5.md", mtime_ns: 2i64, ctime_ns: 2i64, inode: 5i64, size_bytes: 0i64,
+        doc_id: "c-5", title: "Common Topic 5", kind: "note", domain: "notes",
+        status: "active", confidence: "high", event_date: "", observed_at: "2026-12-27", updated: "2026-12-27",
+        tags: [], aliases: [], wallets: [],
+        t_toks: ["common", "topic"], m_toks: ["notes"],
+        b_toks: ["shared", "common", "routine"], u_toks: [],
+        body_ver: "shared common routine", body_unver: "",
+    }
+    let .Some(delta) = L2DeltaOverlay.with_patched(L2DeltaOverlay.empty(), base, repl) else { assert false; return }
+    let opts = SearchOptions { domain: "", top: 5, min_score: 0.0, active_only: false, mode: "recall" }
+    let ov_hits = base.search_hybrid_with_delta(delta, vec_idx, "common shared", opts, [])
+    let full_docs: Vec<DocRecord> = []
+    for i in 0..50 {
+        if i == 5 { full_docs.push(parsed_doc_to_record(repl)) } else { full_docs.push(clone_doc_record(base_docs[i])) }
+    }
+    let full_hits = build_l2_from_docs(full_docs).search("common shared", opts)
+    assert ov_hits.len() == full_hits.len() && ov_hits.len() == 5
+    let diff_s = ov_hits[0].score - full_hits[0].score
+    assert diff_s > -0.01 && diff_s < 0.01
+    // Common term present in all 50 docs must NOT have inflated delta-only score.
+    let .Some(tid_c) = base.term_to_id.lookup("common") else { assert false; return }
+    assert base.base_live_df("common", delta.tombstones.view_of()) == 49
+    assert base.term_df[tid_c.to_u64()] == 50u32
+    // Strict query mixing common term + absent-from-delta term uses base IDF, not max IDF.
+    let s_opts = SearchOptions { domain: "", top: 5, min_score: 0.0, active_only: false, mode: "strict" }
+    let ov_mix = base.search_hybrid_with_delta(delta, vec_idx, "common routine missingtermxyz", s_opts, [])
+    let full_mix = build_l2_from_docs(full_docs).search("common routine missingtermxyz", s_opts)
+    assert ov_mix.len() == full_mix.len()
+}

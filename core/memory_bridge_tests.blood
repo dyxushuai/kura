@@ -441,3 +441,26 @@ test "hybrid invalid project fails closed and valid empty project emits warning"
         assert ok_rc.warnings[0].contains("no memories in scope 'project:github.com/acme/demo'")
     }
 }
+
+test "promote_memory preserves explicit pointer_summary within hard cap and surfaces warnings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-ptr-soft-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "Pointer Soft Test")
+        let long_b = std.bytes.Bytes.new()
+        for _ in 0..600 { long_b.push_byte(112u8) }
+        let long_600 = long_b.to_str() ?? ""
+        let .Saved { id: m1, .. } = save_memory(root, SaveMemoryRequest { scope: "global", kind: "fact", text: "Source body 1." }) else { assert false; return }
+        let p_doc1 = "---\nid: ptr-explicit\ntitle: Ptr Explicit\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-27\ntags: [ptr]\n---\n\nExplicit summary page.\n"
+        let r1 = promote_memory(root, PromoteMemoryRequest { memory_id: m1, wiki_path: "notes/ptr-explicit.md", wiki_content: p_doc1, pointer_summary: long_600.clone(), dry_run: true })
+        assert r1.ok && r1.pointer_text.len() == 600 && r1.warnings.len() >= 1
+        assert r1.warnings[0].contains("500-char")
+
+        let .Saved { id: m2, .. } = save_memory(root, SaveMemoryRequest { scope: "global", kind: "fact", text: long_600.clone() }) else { assert false; return }
+        let p_doc2 = "---\nid: ptr-auto\ntitle: Ptr Auto\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-27\ntags: [ptr]\n---\n\nAuto summary page.\n"
+        let r2 = promote_memory(root, PromoteMemoryRequest { memory_id: m2, wiki_path: "notes/ptr-auto.md", wiki_content: p_doc2, dry_run: true })
+        assert r2.ok && r2.pointer_text.len() <= 500 && r2.warnings.len() >= 1
+        assert r2.warnings[0].contains("auto-generated pointer summary truncated")
+    }
+}

@@ -15,7 +15,11 @@ priv fn make_l2_hit(idx: L2MemIndex, di: u64, score: f64, move reasons: Vec<str>
 }
 
 pub fn L2MemIndex.search(idx: L2MemIndex, query: str, opts: SearchOptions) -> Vec<SearchHit> {
-    let (scored, _, high_q) = idx.search_ranked_ids(query, opts, false)
+    idx.search_with_ext_idf(query, opts, Map.new())
+}
+
+pub fn L2MemIndex.search_with_ext_idf(idx: L2MemIndex, query: str, opts: SearchOptions, ext_idf: Map<str, f32>) -> Vec<SearchHit> {
+    let (scored, _, high_q) = idx.search_ranked_ids_ext(query, opts, false, ext_idf)
     let lim = std.num.min(opts.top, scored.len())
     let snip_q = if high_q.len() > 0 { high_q } else { tokenize(query) }
     let out: Vec<SearchHit> = Vec.with_capacity(lim)

@@ -51,9 +51,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  read <id-or-path> [--root DIR] [--json]\n")
     out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--no-telemetry] [--root DIR]\n")
     out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n")
-    out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--soul-warn-bytes N] [--json]\n")
+    out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--soul-warn-chars N] [--soul-warn-bytes N] [--json]\n")
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
-    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--soul-warn-bytes N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
+    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--soul-warn-chars N] [--soul-warn-bytes N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
     out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
     out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
     out.push_str("  soul <init|add|rm|enable|disable|set-budget|status|diff|render|sync|presets> [options]\n")
@@ -174,7 +174,11 @@ pub fn CliFlags.get_f64(f: CliFlags, name: str, def: f64) -> Option<f64> needs {
     }
 }
 
-priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
+priv fn has_env_soul_config() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("KURA_SOUL_CONFIG") { .Some(v) => v.trim().len() > 0, .None => false }
+}
+
+priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--domain", "--embed-url", "--mode", "--top", "--min-score"],
         bool_flags: ["--active-only", "--rebuild", "--no-cache", "--no-telemetry", "--json"],
@@ -222,7 +226,7 @@ priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -
     0u8
 }
 
-priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let .Some(f) = parse_cli_flags(args, 1, "read", FlagSpec { val_flags: ["--root"], bool_flags: ["--json"], allow_many_pos: true }) else { return 2u8 }
     let target = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
     if target.len() == 0 { write_stderr("read requires <id-or-path>"); return 2u8 }
@@ -238,7 +242,7 @@ priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { s
     0u8
 }
 
-priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--file", "--expected-sha256"],
         bool_flags: ["--dry-run", "--no-sync-index", "--no-telemetry"],
@@ -286,7 +290,7 @@ priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) ->
     }
 }
 
-priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let .Some(f) = parse_cli_flags(args, 1, "inbox", FlagSpec { val_flags: ["--root", "--file", "--agent"], bool_flags: [], allow_many_pos: true }) else { return 2u8 }
     let slug = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
     let file_in = f.get_or("--file", "")
@@ -304,7 +308,7 @@ priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { 
     0u8
 }
 
-priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days", "--soul-warn-bytes", "--soul-warn-chars"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
@@ -312,10 +316,11 @@ priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
     let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
     let has_cli_swb = f.has("--soul-warn-bytes")
     let has_cli_swc = f.has("--soul-warn-chars")
+    if has_cli_swb && has_cli_swc { write_stderr("ERROR: cannot specify both --soul-warn-chars and --soul-warn-bytes"); return 2u8 }
     let cli_wb: Option<u64> = if has_cli_swb { let .Some(v) = f.get_u64("--soul-warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let cli_wc: Option<u64> = if has_cli_swc { let .Some(v) = f.get_u64("--soul-warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let strict = f.flag_wins("--strict-graph", "--no-strict-graph", true)
-    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None {
+    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None && !has_env_soul_config() {
         if try_daemon_validate(root, allow_daemon, strict, stale_days, f.has("--json")) is .Some(rc) { return rc }
     }
     let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wc, env_wb, cli_wc, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
@@ -368,7 +373,7 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
     if failed { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let spec = FlagSpec {
         val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--soul-warn-bytes", "--soul-warn-chars", "--max-bundle-bytes"],
         bool_flags: ["--optimize", "--rebuild", "--no-cache", "--write-report", "--lint-bundle", "--json"],
@@ -381,10 +386,11 @@ priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
     let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
     let has_cli_swb = f.has("--soul-warn-bytes")
     let has_cli_swc = f.has("--soul-warn-chars")
+    if has_cli_swb && has_cli_swc { write_stderr("ERROR: cannot specify both --soul-warn-chars and --soul-warn-bytes"); return 2u8 }
     let cli_wb: Option<u64> = if has_cli_swb { let .Some(v) = f.get_u64("--soul-warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let cli_wc: Option<u64> = if has_cli_swc { let .Some(v) = f.get_u64("--soul-warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let .Some(max_bundle_bytes) = f.get_u64("--max-bundle-bytes", 48000) else { return 2u8 }
-    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None && !f.has("--write-report") && !f.has("--lint-bundle") {
+    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None && !has_env_soul_config() && !f.has("--write-report") && !f.has("--lint-bundle") {
         if try_daemon_maintain(root, allow_daemon, DaemonMaintainParams {
             stale_days, inbox_warn_days: inbox_days, optimize: f.has("--optimize"),
             rebuild: f.has("--rebuild"), no_cache: f.has("--no-cache"),
@@ -404,13 +410,13 @@ priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn dispatch_list(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn dispatch_list(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     if allow_daemon && (parse_cli_flags(args, 1, "list", FlagSpec { val_flags: ["--root", "--domain", "--kind", "--status"], bool_flags: ["--json"] }) is .Some(f)) {
         if try_daemon_list(f.get_or("--root", root0), true, f.get_or("--domain", ""), f.get_or("--kind", ""), f.get_or("--status", ""), f.has("--json")) is .Some(rc) { return rc }
     }
     cmd_list(args, root0)
 }
-priv fn dispatch_log(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn dispatch_log(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     if allow_daemon && (parse_cli_flags(args, 1, "log", FlagSpec { val_flags: ["--root", "--verb", "--summary", "--detail"], bool_flags: ["--json"] }) is .Some(f)) {
         let verb = f.get_or("--verb", ""); let summary = f.get_or("--summary", "")
         if verb.len() > 0 && summary.len() > 0 {
@@ -419,7 +425,7 @@ priv fn dispatch_log(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
     }
     cmd_log(args, root0)
 }
-priv fn dispatch_stats(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn dispatch_stats(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     if allow_daemon && (parse_cli_flags(args, 1, "stats", FlagSpec { val_flags: ["--root", "--days"], bool_flags: ["--json"] }) is .Some(f)) {
         if f.get_i64("--days", 7i64) is .Some(days) {
             if try_daemon_stats(f.get_or("--root", root0), true, days, f.has("--json")) is .Some(rc) { return rc }

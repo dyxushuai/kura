@@ -179,6 +179,19 @@ priv fn lookup_u64_override(list: Vec<(str, u64)>, agent: str) -> Option<u64> {
     .None
 }
 
+pub fn policy_override_agents(policy: SoulBudgetPolicy) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for pair in policy.target_byte_overrides {
+        if is_valid_soul_agent(pair.0) && seen.insert(pair.0.clone()) { out.push(pair.0.clone()) }
+    }
+    for pair in policy.target_char_overrides {
+        if is_valid_soul_agent(pair.0) && seen.insert(pair.0.clone()) { out.push(pair.0.clone()) }
+    }
+    out.sort()
+    out
+}
+
 pub fn evaluate_soul_budget(
     policy: SoulBudgetPolicy, label: str, agent: str, rbytes: u64, rchars: u64, rtok: u64,
 ) -> SoulBudgetEval {

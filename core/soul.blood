@@ -424,7 +424,7 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
 
 /// Validate `soul.md` and `soul/*.md` files against a unified `SoulBudgetPolicy`.
 pub fn validate_soul_files_with_policy(root: str, check_secrets: bool, policy: SoulBudgetPolicy, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
-    let base_abs = join_rel(root, "soul.md"); let base_bytes: u64 = 0; let base_chars: u64 = 0; let base_clean = ""
+    let base_abs = join_rel(root, "soul.md"); let base_exists = false; let base_bytes: u64 = 0; let base_chars: u64 = 0; let base_clean = ""
     if has_symlink_component(root, "soul.md") { errors.push("soul.md: symlink rejected") }
     else if fs_exists(base_abs) {
         if !is_regular_file_nofollow(root, "soul.md") { errors.push("soul.md: must be a regular file") }
@@ -432,43 +432,50 @@ pub fn validate_soul_files_with_policy(root: str, check_secrets: bool, policy: S
             match read_soul_rel(root, "soul.md") {
                 .Ok(txt) => {
                     let clean = trim_trailing_newlines(txt)
-                    base_bytes = clean.len(); base_chars = utf8_char_count(clean); base_clean = clean.clone()
+                    base_exists = true; base_bytes = clean.len(); base_chars = utf8_char_count(clean); base_clean = clean.clone()
                     if has_soul_marker_line(clean) { errors.push("soul.md: must not contain kura soul fence markers") }
                     if check_secrets { for sk in scan_secrets_in_text(txt) { errors.push("soul.md: potential secret detected (${sk})") } }
-                    let rbytes = rendered_soul_byte_len(base_bytes, 0)
-                    let rchars = rendered_soul_char_len(base_chars, 0)
-                    let rtok = estimate_tokens(clean)
-                    let ev = evaluate_soul_budget(clone_soul_budget_policy(policy), "soul.md", "", rbytes, rchars, rtok)
+                    let rbytes = rendered_soul_byte_len(base_bytes, 0); let rchars = rendered_soul_char_len(base_chars, 0)
+                    let ev = evaluate_soul_budget(clone_soul_budget_policy(policy), "soul.md", "", rbytes, rchars, estimate_tokens(clean))
                     if ev.warn.len() > 0 { warnings.push(ev.warn) }
                 },
                 .Err(msg) => errors.push("soul.md: ${msg}"),
             }
         }
     }
-    let soul_dir = join_rel(root, "soul")
+    let soul_dir = join_rel(root, "soul"); let seen_agents: Set<str> = Set.new()
     if has_symlink_component(root, "soul") { errors.push("soul: symlink rejected"); return }
-    if !fs_exists(soul_dir) { return }
-    let entries = try { std.sys.Fs.list(soul_dir)? } catch { std.sys.IoError { .. } => [] }
-    for entry in entries {
-        let name = entry.name
-        if name.starts_with(".") { continue }
-        let rel = "soul/${name}"
-        if (entry.kind is .Symlink) || has_symlink_component(root, rel) { errors.push("${rel}: symlink rejected"); continue }
-        if !(entry.kind is .File) || !name.ends_with(".md") { continue }
-        let stem = name[0..(name.len() - 3)].clone()
-        if !is_valid_soul_agent(stem) { errors.push("${rel}: invalid soul agent filename '${stem}'"); continue }
-        match read_soul_rel(root, rel) {
-            .Ok(txt) => {
-                let clean = trim_trailing_newlines(txt)
-                if has_soul_marker_line(clean) { errors.push("${rel}: must not contain kura soul fence markers") }
-                if check_secrets { for sk in scan_secrets_in_text(txt) { errors.push("${rel}: potential secret detected (${sk})") } }
-                let rbytes = rendered_soul_byte_len(base_bytes, clean.len())
-                let rchars = rendered_soul_char_len(base_chars, utf8_char_count(clean))
-                let rtok = estimate_tokens(base_clean) + estimate_tokens(clean)
-                let ev = evaluate_soul_budget(clone_soul_budget_policy(policy), "${rel} (${stem})", stem, rbytes, rchars, rtok)
-                if ev.warn.len() > 0 { warnings.push(ev.warn) }
-            },
-            .Err(msg) => errors.push("${rel}: ${msg}"),
+    if fs_exists(soul_dir) {
+        let entries = try { std.sys.Fs.list(soul_dir)? } catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            let name = entry.name; if name.starts_with(".") { continue }
+            let rel = "soul/${name}"
+            if (entry.kind is .Symlink) || has_symlink_component(root, rel) { errors.push("${rel}: symlink rejected"); continue }
+            if !(entry.kind is .File) || !name.ends_with(".md") { continue }
+            let stem = name[0..(name.len() - 3)].clone()
+            if !is_valid_soul_agent(stem) { errors.push("${rel}: invalid soul agent filename '${stem}'"); continue }
+            seen_agents.insert(stem.clone())
+            match read_soul_rel(root, rel) {
+                .Ok(txt) => {
+                    let clean = trim_trailing_newlines(txt)
+                    if has_soul_marker_line(clean) { errors.push("${rel}: must not contain kura soul fence markers") }
+                    if check_secrets { for sk in scan_secrets_in_text(txt) { errors.push("${rel}: potential secret detected (${sk})") } }
+                    let rbytes = rendered_soul_byte_len(base_bytes, clean.len())
+                    let rchars = rendered_soul_char_len(base_chars, utf8_char_count(clean))
+                    let rtok = estimate_tokens(base_clean) + estimate_tokens(clean)
+                    let ev = evaluate_soul_budget(clone_soul_budget_policy(policy), "${rel} (${stem})", stem, rbytes, rchars, rtok)
+                    if ev.warn.len() > 0 { warnings.push(ev.warn) }
+                },
+                .Err(msg) => errors.push("${rel}: ${msg}"),
+            }
+        }
+    }
+    if base_exists {
+        let rb = rendered_soul_byte_len(base_bytes, 0); let rc = rendered_soul_char_len(base_chars, 0); let rtok = estimate_tokens(base_clean)
+        for ag in policy_override_agents(policy) {
+            if seen_agents.contains(ag) { continue }
+            let ev = evaluate_soul_budget(clone_soul_budget_policy(policy), "soul.md (${ag})", ag, rb, rc, rtok)
+            if ev.warn.len() > 0 { warnings.push(ev.warn) }
         }
     }
 }
