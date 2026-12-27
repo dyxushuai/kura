@@ -76,6 +76,13 @@ pub fn L2MemIndex.search_hybrid_with_vec_top(
         if seen.insert(d) { all_docs.push(d) }
     }
     let eff_cos = if enforce_strict { effective_vec_cos_threshold(v_cos_vals.view_of(), DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
+    let dom_lex_id: Option<u32> = if lex_cands.len() == 1 {
+        .Some(lex_cands[0].rec.doc_idx)
+    } else if lex_cands.len() >= 2 && lex_cands[0].score >= 2.0 * lex_cands[1].score {
+        .Some(lex_cands[0].rec.doc_idx)
+    } else {
+        .None
+    }
     let fused: Vec<(u32, f64, u64)> = []
     for d in all_docs {
         let lr = l_rank.get(d) ?? 0
@@ -85,7 +92,10 @@ pub fn L2MemIndex.search_hybrid_with_vec_top(
         let l_s = if lr > 0 { 1.0 / (60.0 + lr.to_f64()) } else { 0.0 }
         let v_s = if vr > 0 { 1.0 / (60.0 + vr.to_f64()) } else { 0.0 }
         let bonus = if lr > 0 && vr > 0 { 0.002 } else { 0.0 }
-        fused.push((d, round3((l_s + v_s + bonus) * 100.0), vr))
+        let ec = match l_rec.lookup(d) { .Some(r) => r.exact_code, .None => 0u8 }
+        let exact_boost = if (ec & 63u8) != 0u8 { 0.025 } else if (ec & 64u8) != 0u8 && lr == 1 { 0.020 } else { 0.0 }
+        let dom_boost = if exact_boost == 0.0 && lr == 1 && (dom_lex_id == .Some(d)) { 0.020 } else { 0.0 }
+        fused.push((d, round3((l_s + v_s + bonus + exact_boost + dom_boost) * 100.0), vr))
     }
     fused.sort_by { a, b =>
         if a.1 > b.1 { Ordering.Less }

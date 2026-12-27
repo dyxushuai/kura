@@ -179,7 +179,7 @@ priv fn record_scheduler_status(
 }
 
 /// Run one deterministic maintenance + optional `soul sync` cycle and refresh caches/status.
-pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache, backrun: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache, backrun: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
     let t0 = std.sys.Clock.now()
     let env_wb = cfg.env_soul_warn_bytes
     let env_wc = cfg.env_soul_warn_chars
@@ -205,6 +205,10 @@ pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache:
     let err_msg = ""
     if kura_core.write_maintain_reports(cfg.root, rep) is .Err(msg) {
         err_msg = msg
+    }
+    if KuraEmbedder.resolve_url("").len() > 0 {
+        let eres = sync_embeddings(cfg.root, "all", "")
+        if !eres.ok { write_stderr("WARN: kura scheduler embed sync: ${eres.err}") }
     }
     cache.invalidate_l2()
     cache.invalidate_l1()
@@ -250,7 +254,7 @@ pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache:
 }
 
 /// Background loop sleeping in bounded slices so `SIGTERM` shutdown returns promptly.
-pub fn scheduler_loop(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache, backrun: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn scheduler_loop(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache, backrun: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
     if cfg.interval_secs == 0u64 { return }
     if cfg.run_on_start && !handle.is_stopping() {
         run_scheduler_cycle(cfg, handle, cache, backrun)

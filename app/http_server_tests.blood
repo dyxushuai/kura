@@ -305,7 +305,7 @@ test "parse_duration_secs and run_scheduler_cycle maintain + soul sync" {
     assert parse_duration_secs("5x") is .None
     assert parse_duration_secs("9999999999999999999d") is .None
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, OfflineEmbedder } {
         let tmp = std.r#test.TempDir.with_prefix("kura-sched-")?
         defer { let _ = try tmp.close() }
         let root = tmp.path()
@@ -402,7 +402,7 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         // End-to-end backrun command writes proposal and skips duplicates across restarts.
         let bcfg = SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
-            command: ["/bin/sh", "-c", "printf '# Trimmed Soul\\nCompact rule.\\n'"],
+            command: ["/bin/sh", "-c", "cat >/dev/null && printf '# Trimmed Soul\\nCompact rule.\\n'"],
             cooldown_secs: 60u64, timeout_secs: 10u64, allow_http_soul_sync: true,
         }
         let bh1 = SoulBackrunHandle.new(bcfg)

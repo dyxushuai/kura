@@ -23,7 +23,7 @@ test "backrun_loop parks cleanly on channel after trigger without busy-looping" 
 
         let bcfg = SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path,
-            command: ["/bin/sh", "-c", "printf '# Trimmed\\nok\\n'"],
+            command: ["/bin/sh", "-c", "cat >/dev/null && printf '# Trimmed\\nok\\n'"],
             cooldown_secs: 60u64, timeout_secs: 5u64,
         }
         let bh = SoulBackrunHandle.new(bcfg)
@@ -89,7 +89,7 @@ test "backrun proposal regeneration on delete, cooldown, 1x backoff, and unknown
 
         let bcfg = SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
-            command: ["/bin/sh", "-c", "printf '# Trimmed\\nCompact.\\n'"],
+            command: ["/bin/sh", "-c", "cat >/dev/null && printf '# Trimmed\\nCompact.\\n'"],
             cooldown_secs: 30u64, timeout_secs: 5u64,
         }
         let bh = SoulBackrunHandle.new(bcfg)

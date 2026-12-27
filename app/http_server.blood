@@ -455,16 +455,11 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
     let backrun = SoulBackrunHandle.new(cfg.backrun)
     defer { release_http_cache(move cache); sched.release(); backrun.release() }
     let serve_opts = http.ServeOptions { addr, config: http.Config { max_body: cfg.max_body_bytes }, drain_ms: 2000 }
-    if cfg.scheduler.interval_secs == 0u64 && !backrun.is_enabled() {
+    if !backrun.is_enabled() {
         let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
         return rc
     }
     scope {
-        let bg_s: std.tasks.Task<(), std.tasks.NoError> = fork {
-            let s_sh = sched.share(); let s_c = cache.share(); let s_b = backrun.share()
-            defer { s_sh.release(); release_http_cache(move s_c); s_b.release() }
-            scheduler_loop(clone_scheduler_config(cfg.scheduler), s_sh, s_c, s_b)
-        }
         let bg_b: std.tasks.Task<(), std.tasks.NoError> = fork {
             let b_sh = backrun.share()
             defer b_sh.release()
@@ -472,7 +467,6 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
         }
         let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
         sched.request_stop(); backrun.request_stop()
-        std.tasks.Task.join_ok<()>(move bg_s)
         std.tasks.Task.join_ok<()>(move bg_b)
         rc
     }

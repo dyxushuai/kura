@@ -451,3 +451,37 @@ test "L2DeltaOverlay matches full rebuild IDF and ranking on common terms and de
     let full_mix = build_l2_from_docs(full_docs).search("common routine missingtermxyz", s_opts)
     assert ov_mix.len() == full_mix.len()
 }
+
+test "L2 hybrid RRF protects exact alias hit without vector over weak vec hits" {
+    let docs: Vec<DocRecord> = [
+        DocRecord {
+            doc_id: "exact-doc", title: "Kura Engine", path: "systems/exact.md",
+            kind: "concept", domain: "systems", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: ["kura-engine"], wallets: [],
+            title_toks: ["kura", "engine"], meta_toks: ["kura-engine"],
+            body_toks: ["kura", "engine", "architecture"], unverified_toks: [],
+            body_verified: "kura engine architecture", body_unverified: "",
+        },
+        DocRecord {
+            doc_id: "weak-doc-1", title: "Other Topic", path: "notes/w1.md",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["other", "topic"], meta_toks: [],
+            body_toks: ["engine", "reference"], unverified_toks: [],
+            body_verified: "engine reference", body_unverified: "",
+        },
+        DocRecord {
+            doc_id: "weak-doc-2", title: "Another Note", path: "notes/w2.md",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["another", "note"], meta_toks: [],
+            body_toks: ["engine", "detail"], unverified_toks: [],
+            body_verified: "engine detail", body_unverified: "",
+        },
+    ]
+    let idx = build_l2_from_docs(docs)
+    let opts = SearchOptions { domain: "", top: 3, min_score: 0.0, active_only: true, mode: "recall" }
+    let vec_top: Vec<(u32, f32)> = [(1u32, 0.90f32), (2u32, 0.85f32)]
+    let hits = idx.search_hybrid_with_vec_top("kura-engine", opts, vec_top)
+    assert hits.len() == 3 && hits[0].id == "exact-doc"
+}
