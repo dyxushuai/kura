@@ -1,0 +1,374 @@
+/// Daemon-first HTTP client and local-fallback forwarders for `kura` CLI.
+namespace kura_cli
+
+@derive(std.Json)
+pub struct DaemonServeFile { pub pid: u32, pub url: str, pub root: str, pub auth_required: bool = false }
+@derive(std.Json)
+priv struct DaemonHealthMin { ok: bool, service: str, root: str = "" }
+pub struct DaemonConn { pub url: str, pub token: str }
+priv struct DaemonErr { pre_send: bool, msg: str }
+
+@derive(std.Json)
+priv struct DcSearchReq { query: str, domain: str, top: u64, min_score: f64, active_only: bool, mode: str }
+@derive(std.Json)
+priv struct DcWriteReq { path: str, content: str, expected_sha256: Option<str> = .None, dry_run: bool, sync_index: bool }
+@derive(std.Json)
+priv struct DcWriteOk { path: str, new_sha256: str, bytes_written: u64, index_synced: bool }
+@derive(std.Json)
+priv struct DcWriteConflict { path: str, current_sha256: str, message: str, diff: str }
+@derive(std.Json)
+priv struct DcWriteErr { path: str, errors: Vec<str> }
+@derive(std.Json)
+priv struct DcInboxReq { slug: str, content: str, agent: str }
+@derive(std.Json)
+priv struct DcLogReq { verb: str, summary: str, details: Vec<str> }
+@derive(Copy, std.Json)
+priv struct DcMaintainReq { stale_days: i64, inbox_warn_days: i64, optimize: bool, rebuild: bool, no_cache: bool }
+@derive(std.Json)
+priv struct DcMemSearchReq { query: str, project: str, agent: str, kind: str, include_candidates: bool, include_archived: bool, all_scopes: bool, top: u64, min_score: f64, mode: str }
+@derive(std.Json)
+pub struct DaemonMemSaveReq {
+    pub id: Option<str> = .None, pub scope: Option<str> = .None, pub kind: Option<str> = .None,
+    pub text: str, pub why: Option<str> = .None, pub tags: Option<Vec<str>> = .None,
+    pub wiki_target: Option<str> = .None, pub origin: Option<str> = .None,
+    pub candidate: Option<bool> = .None, pub source_agent: Option<str> = .None,
+    pub source_session: Option<str> = .None, pub expected_sha256: Option<str> = .None,
+    pub force: bool = false, pub dry_run: bool = false,
+}
+@derive(std.Json)
+priv struct DcMemForgetReq { id: str, expected_sha256: Option<str> = .None }
+@derive(std.Json)
+pub struct DaemonMemPromoteReq { pub memory_id: str, pub wiki_path: str, pub wiki_content: str, pub pointer_summary: str, pub memory_expected_sha256: Option<str> = .None, pub dry_run: bool = false }
+@derive(std.Json)
+pub struct DaemonRecallReq { pub query: str, pub project: str, pub agent: str, pub budget_bytes: u64, pub mode: str }
+
+pub struct DaemonSearchParams { pub query: str, pub domain: str, pub top: u64, pub min_score: f64, pub active_only: bool, pub mode: str, pub rebuild: bool, pub no_cache: bool, pub embed_url: str, pub tel_on: bool }
+pub struct DaemonWriteParams { pub path: str, pub content: str, pub expected_sha256: str, pub dry_run: bool, pub sync_index: bool, pub tel_on: bool }
+@derive(Copy)
+pub struct DaemonMaintainParams { pub stale_days: i64, pub inbox_warn_days: i64, pub optimize: bool, pub rebuild: bool, pub no_cache: bool }
+pub struct DaemonMemSearchParams { pub query: str, pub project: str, pub agent: str, pub kind: str, pub include_candidates: bool, pub include_archived: bool, pub all_scopes: bool, pub top: u64, pub min_score: f64, pub mode: str, pub embed_url: str, pub tel_on: bool }
+pub struct DaemonMemListParams { pub scope: str, pub project: str, pub agent: str, pub kind: str, pub state: str, pub include_inactive: bool }
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == 47u8 { n -= 1 }
+    if n == s.len() { s.clone() } else { s[0..n].clone() }
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 { if n < 10u8 { 48u8 + n } else { 55u8 + n } }
+
+pub fn daemon_url_encode(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for ch in b {
+        if (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 95u8 || ch == 46u8 || ch == 126u8 {
+            out.push_byte(ch)
+        } else {
+            out.push_byte(37u8); out.push_byte(hex_upper_nibble(ch >> 4u8)); out.push_byte(hex_upper_nibble(ch & 15u8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn opt_nonempty(s: str) -> Option<str> { if s.len() > 0 { .Some(s.clone()) } else { .None } }
+priv fn is_auth_or_server_err(st: u16) -> bool { st == 401u16 || st == 403u16 || st >= 500u16 }
+priv fn daemon_req_timeout() -> http.ClientTimeout { http.ClientTimeout { connect_ms: 500, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 } }
+
+priv fn is_pre_send_err(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => true, .InvalidHeader { .. } => true, .Insecure => true,
+            .Connect { .. } => true, .Dns { .. } => true, .Tls { .. } => true, _ => false,
+        },
+        .Response { .. } => false,
+    }
+}
+
+priv fn daemon_exec(url: str, is_post: bool, body: str, token: str, timeout: http.ClientTimeout) -> Result<(u16, str), DaemonErr>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let req0 = if is_post { http.ClientRequest.post(url).with_json_body(body).with_timeout(timeout) } else { http.ClientRequest.get(url).with_timeout(timeout) }
+    let req = if token.len() > 0 {
+        match (try { req0.with_bearer(token)? }) { .Ok(r) => move r, .Err(_) => return .Err(DaemonErr { pre_send: true, msg: "invalid bearer token header" }) }
+    } else { move req0 }
+    let res = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { try { http.Client.execute(req)? } }
+    let resp = match res { .Ok(r) => move r, .Err(e) => return .Err(DaemonErr { pre_send: is_pre_send_err(e), msg: std.text.show(e) }) }
+    match (try { resp.text()? }) { .Ok(t) => .Ok((resp.status, t)), .Err(e) => .Err(DaemonErr { pre_send: false, msg: std.text.show(e) }) }
+}
+pub fn daemon_get(conn: DaemonConn, path_and_query: str) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    match daemon_exec("${conn.url}${path_and_query}", false, "", conn.token, daemon_req_timeout()) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.msg) }
+}
+pub fn daemon_post(conn: DaemonConn, path: str, json_body: str) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    match daemon_exec("${conn.url}${path}", true, json_body, conn.token, daemon_req_timeout()) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.msg) }
+}
+
+pub fn discover_live_daemon(root: str, allow_daemon: bool) -> Option<DaemonConn>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    if !allow_daemon { return .None }
+    let tok = match std.sys.Env.var("KURA_TOKEN") { .Some(v) => v.trim(), .None => "" }
+    let url = ""
+    if std.sys.Env.var("KURA_SERVER_URL") is .Some(ev) { if ev.trim().len() > 0 { url = trim_trailing_slash(ev.trim()) } }
+    let root_key = canonical_root_key(root)
+    if url.len() == 0 {
+        let sf_path = kura_core.join_rel(root, ".cache/kura-serve.json")
+        let .Ok(exists) = kura_core.check_regular_or_missing(sf_path) else { return .None }
+        if !exists { return .None }
+        let raw = try { std.sys.Fs.read_text(sf_path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+        let .Ok(sf) = (try { std.json.decode<DaemonServeFile>(raw)? }) else { return .None }
+        if sf.auth_required && tok.len() == 0 { return .None }
+        if sf.root.len() > 0 && canonical_root_key(sf.root) != root_key { return .None }
+        url = trim_trailing_slash(sf.url.trim())
+    }
+    if url.len() == 0 { return .None }
+    let probe_to = http.ClientTimeout { connect_ms: 250, headers_ms: 400, total_ms: 500, idle_ms: 400 }
+    let .Ok((status, body)) = daemon_exec("${url}/health", false, "", "", probe_to) else { return .None }
+    if status != 200u16 { return .None }
+    let .Ok(h) = (try { std.json.decode<DaemonHealthMin>(body)? }) else { return .None }
+    if !h.ok || h.service != "kura" || h.root.len() == 0 || canonical_root_key(h.root) != root_key { return .None }
+    .Some(DaemonConn { url, token: tok })
+}
+priv fn daemon_post_mut(root: str, allow_daemon: bool, path: str, json_body: str) -> Result<Option<(u16, str)>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .Ok(.None) }
+    match daemon_exec("${conn.url}${path}", true, json_body, conn.token, daemon_req_timeout()) {
+        .Ok((st, body)) => if st == 401u16 || st == 403u16 { .Ok(.None) } else { .Ok(.Some((st, body))) },
+        .Err(e) => if e.pre_send { .Ok(.None) } else { .Err(e.msg) },
+    }
+}
+priv fn try_daemon_search(root: str, allow_daemon: bool, p: DaemonSearchParams, as_json: bool) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+    if p.rebuild || p.no_cache || p.embed_url.len() > 0 || !p.tel_on { return .None }
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let body_in = std.json.encode(DcSearchReq { query: p.query.clone(), domain: p.domain.clone(), top: p.top, min_score: p.min_score, active_only: p.active_only, mode: p.mode.clone() })
+    let .Ok((st, body)) = daemon_post(conn, "/api/search", body_in) else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(resp) = (try { std.json.decode<kura_core.SearchResponse>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(resp)}\n"); return .Some(if resp.index.mode == "error" { 1u8 } else { 0u8 }) }
+    if resp.index.mode == "error" { write_stderr("ERROR: ${resp.index.err}"); return .Some(1u8) }
+    if resp.results.len() == 0 { let _ = write_stdout("No matches for '${p.query}' across ${resp.index.total} pages.\n"); return .Some(0u8) }
+    for k in 0..resp.results.len() {
+        let h = resp.results[k]
+        let _ = write_stdout("${k + 1}. [${h.score}] ${h.id} (${h.path}) [${h.status}/${h.confidence}]\n   ${h.title}\n")
+        if h.snippet.len() > 0 { let _ = write_stdout("   > ${h.snippet}\n") }
+    }
+    .Some(0u8)
+}
+
+priv fn try_daemon_read(root: str, allow_daemon: bool, target: str, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let .Ok((st, body)) = daemon_get(conn, "/api/page?target=${daemon_url_encode(target)}") else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(r) = (try { std.json.decode<kura_core.ReadPageResult>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(r)}\n"); return .Some(if r.ok { 0u8 } else { 1u8 }) }
+    if !r.ok { write_stderr("ERROR: ${r.err}"); return .Some(1u8) }
+    let _ = write_stdout("path: ${r.path}\nid: ${r.id}\nsha256: ${r.sha256}\n---\n${r.content}")
+    .Some(0u8)
+}
+
+priv fn try_daemon_list(root: str, allow_daemon: bool, domain: str, kind: str, status_f: str, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let .Ok((st, body)) = daemon_get(conn, "/api/pages?domain=${daemon_url_encode(domain)}&kind=${daemon_url_encode(kind)}&status=${daemon_url_encode(status_f)}") else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(res) = (try { std.json.decode<kura_core.ListPagesResult>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n"); return .Some(0u8) }
+    for p in res.pages { let _ = write_stdout("${p.id}\t${p.path}\t${p.kind}\t${p.status}\t${p.title}\n") }
+    .Some(0u8)
+}
+
+priv fn try_daemon_write(root: str, allow_daemon: bool, p: DaemonWriteParams) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    if !p.tel_on { return .None }
+    let body_in = std.json.encode(DcWriteReq { path: p.path.clone(), content: p.content.clone(), expected_sha256: opt_nonempty(p.expected_sha256), dry_run: p.dry_run, sync_index: p.sync_index })
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/write", body_in) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon write failed: ${m}"); return .Some(1u8) },
+    }
+    if st == 200u16 {
+        let .Ok(w) = (try { std.json.decode<DcWriteOk>(body)? }) else { write_stderr("ERROR: invalid daemon write response"); return .Some(1u8) }
+        let _ = write_stdout("OK: ${w.path} sha256=${w.new_sha256} bytes=${w.bytes_written} index_synced=${w.index_synced}\n")
+        return .Some(0u8)
+    }
+    if st == 409u16 {
+        let .Ok(w) = (try { std.json.decode<DcWriteConflict>(body)? }) else { write_stderr("CONFLICT: ${body}"); return .Some(3u8) }
+        write_stderr("CONFLICT: ${w.path} (${w.message}, current_sha256=${w.current_sha256})\n${w.diff}")
+        return .Some(3u8)
+    }
+    if st == 422u16 || st == 404u16 || st == 500u16 {
+        let .Ok(w) = (try { std.json.decode<DcWriteErr>(body)? }) else { write_stderr("ERROR: ${body}"); return .Some(1u8) }
+        let msg = if w.errors.len() > 0 { w.errors[0].clone() } else { "" }
+        if st == 422u16 { write_stderr("INVALID: ${w.path}"); for e in w.errors { write_stderr("  - ${e}") } }
+        else if st == 404u16 { write_stderr("NOT_FOUND: ${w.path} (${msg})") }
+        else { write_stderr("IO_ERROR: ${w.path} (${msg})") }
+        return .Some(1u8)
+    }
+    write_stderr("ERROR: daemon write HTTP ${st}: ${body}"); .Some(1u8)
+}
+
+priv fn try_daemon_inbox(root: str, allow_daemon: bool, slug: str, content: str, agent: str) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/inbox", std.json.encode(DcInboxReq { slug: slug.clone(), content: content.clone(), agent: agent.clone() })) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon inbox failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(res) = (try { std.json.decode<kura_core.InboxDropResult>(body)? }) else { write_stderr("ERROR: daemon inbox HTTP ${st}: ${body}"); return .Some(1u8) }
+    if !res.ok { write_stderr("ERROR: ${res.err}"); return .Some(1u8) }
+    let _ = write_stdout("OK: ${res.path} sha256=${res.sha256} bytes=${res.bytes_written}\n"); .Some(0u8)
+}
+
+priv fn try_daemon_log(root: str, allow_daemon: bool, verb: str, summary: str, details: Vec<str>, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/log", std.json.encode(DcLogReq { verb: verb.clone(), summary: summary.clone(), details: details.clone() })) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon log failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(res) = (try { std.json.decode<kura_core.LogAppendResult>(body)? }) else { write_stderr("ERROR: daemon log HTTP ${st}: ${body}"); return .Some(1u8) }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
+    else if !res.ok { write_stderr("ERROR: ${res.err}") }
+    else { let _ = write_stdout("OK: ${res.heading} sha256=${res.sha256}\n") }
+    .Some(if res.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_validate(root: str, allow_daemon: bool, strict: bool, stale_days: i64, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let sg = if strict { "true" } else { "false" }
+    let .Ok((st, body)) = daemon_get(conn, "/api/validate?strict_graph=${sg}&stale_days=${stale_days}") else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(rep) = (try { std.json.decode<kura_core.ValidateReport>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(rep)}\n") } else {
+        for w in rep.warnings { write_stderr("WARN: ${w}") }
+        if !rep.ok {
+            for e in rep.errors { write_stderr("ERROR: ${e}") }
+            write_stderr("FAIL: ${rep.errors.len()} error(s), ${rep.warnings.len()} warning(s).")
+        } else {
+            let _ = write_stdout("OK: validated ${rep.pages} wiki pages, ${rep.memory_pages} memories, ${rep.links} links, ${rep.log_entries} log entries, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked, ${rep.warnings.len()} warnings, 0 errors.\n")
+        }
+    }
+    .Some(if rep.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_maintain(root: str, allow_daemon: bool, p: DaemonMaintainParams, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let body_in = std.json.encode(DcMaintainReq { stale_days: p.stale_days, inbox_warn_days: p.inbox_warn_days, optimize: p.optimize, rebuild: p.rebuild, no_cache: p.no_cache })
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/maintain", body_in) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon maintain failed: ${m}"); return .Some(1u8) },
+    }
+    if st != 200u16 { write_stderr("ERROR: daemon maintain HTTP ${st}: ${body}"); return .Some(1u8) }
+    let .Ok(rep) = (try { std.json.decode<kura_core.MaintainReport>(body)? }) else { write_stderr("ERROR: invalid daemon maintain response"); return .Some(1u8) }
+    if as_json { let _ = write_stdout("${std.json.encode(rep)}\n") } else { let _ = write_stdout(kura_core.render_maintain_markdown(rep)) }
+    .Some(if rep.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_stats(root: str, allow_daemon: bool, days: i64, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let .Ok((st, body)) = daemon_get(conn, "/api/stats?days=${days}") else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(res) = (try { std.json.decode<kura_core.TelemetryStats>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") } else { let _ = write_stdout(kura_core.render_telemetry_markdown(res)) }
+    .Some(0u8)
+}
+
+priv fn try_daemon_recall(root: str, allow_daemon: bool, req: DaemonRecallReq, embed_url: str, tel_on: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    if embed_url.len() > 0 || !tel_on { return .None }
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let .Ok((st, body)) = daemon_post(conn, "/api/recall", std.json.encode(req)) else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(res) = (try { std.json.decode<kura_core.RecallResponse>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n"); return .Some(if res.ok { 0u8 } else { 1u8 }) }
+    if !res.ok { write_stderr("ERROR: ${res.err}"); return .Some(1u8) }
+    let _ = write_stdout("== L1 Memories (${res.memories.len()}) ==\n")
+    for m in res.memories { let _ = write_stdout("  [${m.id}] (${m.scope}|${m.kind}) ${m.text}\n") }
+    let _ = write_stdout("== L2 Wiki (${res.wiki_hits.len()}) ==\n")
+    for w in res.wiki_hits { let _ = write_stdout("  [${w.id}] (${w.path}) ${w.title}\n") }
+    .Some(0u8)
+}
+
+priv fn try_daemon_memory_search(root: str, allow_daemon: bool, p: DaemonMemSearchParams, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    if p.embed_url.len() > 0 || !p.tel_on { return .None }
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let req_json = std.json.encode(DcMemSearchReq {
+        query: p.query.clone(), project: p.project.clone(), agent: p.agent.clone(), kind: p.kind.clone(),
+        include_candidates: p.include_candidates, include_archived: p.include_archived,
+        all_scopes: p.all_scopes, top: p.top, min_score: p.min_score, mode: p.mode.clone(),
+    })
+    let .Ok((st, body)) = daemon_post(conn, "/api/memory/search", req_json) else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(resp) = (try { std.json.decode<kura_core.MemorySearchResponse>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(resp)}\n") }
+    else { for h in resp.results { let _ = write_stdout("[${h.id}] (${h.scope}|${h.kind}) score=${h.score}\n  ${h.text}\n") } }
+    .Some(if resp.index.mode == "error" { 1u8 } else { 0u8 })
+}
+
+priv fn try_daemon_memory_list(root: str, allow_daemon: bool, p: DaemonMemListParams, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let .Some(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let inc = if p.include_inactive { "true" } else { "false" }
+    let q = "/api/memory/list?scope=${daemon_url_encode(p.scope)}&project=${daemon_url_encode(p.project)}&agent=${daemon_url_encode(p.agent)}&kind=${daemon_url_encode(p.kind)}&state=${daemon_url_encode(p.state)}&include_inactive=${inc}"
+    let .Ok((st, body)) = daemon_get(conn, q) else { return .None }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(res) = (try { std.json.decode<kura_core.MemoryListResult>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
+    else if !res.ok { write_stderr("ERROR: ${res.err}") }
+    else { for m in res.memories { let _ = write_stdout("${m.id}\t${m.scope}\t${m.kind}\t${m.state}\t${m.text}\n") } }
+    .Some(if res.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_memory_save(root: str, allow_daemon: bool, req: DaemonMemSaveReq, tel_on: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    if req.dry_run || !tel_on { return .None }
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/save", std.json.encode(req)) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon memory save failed: ${m}"); return .Some(1u8) },
+    }
+    let is_err = st != 200u16
+    if as_json { let _ = write_stdout("${body}\n") } else if !is_err { let _ = write_stdout("OK: ${body}\n") } else { write_stderr("ERROR: ${body}") }
+    .Some(if is_err { 1u8 } else { 0u8 })
+}
+
+priv fn try_daemon_memory_forget(root: str, allow_daemon: bool, id: str, expected_sha256: str, tel_on: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    if !tel_on { return .None }
+    let req_json = std.json.encode(DcMemForgetReq { id: id.clone(), expected_sha256: opt_nonempty(expected_sha256) })
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/forget", req_json) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon memory forget failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(r) = (try { std.json.decode<kura_core.ForgetMemoryResult>(body)? }) else { write_stderr("ERROR: daemon memory forget HTTP ${st}: ${body}"); return .Some(1u8) }
+    if as_json { let _ = write_stdout("${std.json.encode(r)}\n") }
+    else if r.ok { let _ = write_stdout("OK: archived ${r.id} (${r.path})\n") }
+    else { write_stderr("ERROR: ${r.err}") }
+    .Some(if r.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_memory_promote(root: str, allow_daemon: bool, req: DaemonMemPromoteReq, tel_on: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    if req.dry_run || !tel_on { return .None }
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/promote", std.json.encode(req)) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon memory promote failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(res) = (try { std.json.decode<kura_core.PromoteMemoryResult>(body)? }) else { write_stderr("ERROR: daemon memory promote HTTP ${st}: ${body}"); return .Some(1u8) }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
+    else if res.ok { let _ = write_stdout("OK: promoted ${res.memory_id} -> ${res.wiki_page_id} (${res.wiki_path})\n") }
+    else { write_stderr("ERROR: ${res.err}") }
+    .Some(if res.ok { 0u8 } else { 1u8 })
+}

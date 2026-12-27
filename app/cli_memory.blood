@@ -10,7 +10,7 @@ priv fn split_csv_tags(raw: str) -> Vec<str> {
     out
 }
 
-priv fn cmd_mem_save(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_mem_save(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--id", "--scope", "--kind", "--text", "--why", "--tags", "--wiki-target", "--origin", "--source-agent", "--source-session", "--expected-sha256"],
         bool_flags: ["--candidate", "--active", "--force", "--dry-run", "--no-telemetry", "--json"],
@@ -24,14 +24,36 @@ priv fn cmd_mem_save(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.s
     let dry_run = f.has("--dry-run")
     let set_candidate = f.has("--candidate") || f.has("--active")
     let candidate = f.flag_wins("--candidate", "--active", false)
+    let id_val = f.get_or("--id", "")
+    let kind_val = f.get_or("--kind", "fact")
+    let why_val = f.get_or("--why", "")
+    let tags_val = split_csv_tags(f.get_or("--tags", ""))
+    let wt_val = f.get_or("--wiki-target", "")
+    let orig_val = f.get_or("--origin", "agent")
+    let sa_val = f.get_or("--source-agent", "")
+    let ss_val = f.get_or("--source-session", "")
+    let exp_val = f.get_or("--expected-sha256", "")
+    if try_daemon_memory_save(root, allow_daemon, DaemonMemSaveReq {
+        id: if id_val.len() > 0 { .Some(id_val.clone()) } else { .None },
+        scope: if f.has("--scope") { .Some(scope.clone()) } else { .None },
+        kind: if f.has("--kind") { .Some(kind_val.clone()) } else { .None },
+        text: text.clone(),
+        why: if f.has("--why") { .Some(why_val.clone()) } else { .None },
+        tags: if f.has("--tags") { .Some(tags_val.clone()) } else { .None },
+        wiki_target: if f.has("--wiki-target") { .Some(wt_val.clone()) } else { .None },
+        origin: if f.has("--origin") { .Some(orig_val.clone()) } else { .None },
+        candidate: if set_candidate { .Some(candidate) } else { .None },
+        source_agent: if f.has("--source-agent") { .Some(sa_val.clone()) } else { .None },
+        source_session: if f.has("--source-session") { .Some(ss_val.clone()) } else { .None },
+        expected_sha256: if exp_val.len() > 0 { .Some(exp_val.clone()) } else { .None },
+        force: f.has("--force"), dry_run,
+    }, tel_on, f.has("--json")) is .Some(rc) { return rc }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let scope_log = scope.clone()
     let out = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
-        id: f.get_or("--id", ""), scope, kind: f.get_or("--kind", "fact"), text,
-        why: f.get_or("--why", ""), tags: split_csv_tags(f.get_or("--tags", "")),
-        wiki_target: f.get_or("--wiki-target", ""), origin: f.get_or("--origin", "agent"),
-        candidate, source_agent: f.get_or("--source-agent", ""), source_session: f.get_or("--source-session", ""),
-        expected_sha256: f.get_or("--expected-sha256", ""), force: f.has("--force"), dry_run,
+        id: id_val, scope, kind: kind_val, text, why: why_val, tags: tags_val,
+        wiki_target: wt_val, origin: orig_val, candidate, source_agent: sa_val,
+        source_session: ss_val, expected_sha256: exp_val, force: f.has("--force"), dry_run,
         update_mask: kura_core.MemoryUpdateMask {
             partial: true, set_scope: f.has("--scope"), set_kind: f.has("--kind"), set_why: f.has("--why"),
             set_tags: f.has("--tags"), set_wiki_target: f.has("--wiki-target"), set_origin: f.has("--origin"),
@@ -49,7 +71,7 @@ priv fn cmd_mem_save(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.s
     if is_err { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_mem_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_mem_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--project", "--agent", "--kind", "--embed-url", "--mode", "--top", "--min-score"],
         bool_flags: ["--include-candidates", "--include-archived", "--all-scopes", "--no-telemetry", "--json"],
@@ -60,6 +82,9 @@ priv fn cmd_mem_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std
     let tel_on = tel0 && !f.has("--no-telemetry")
     let query = std.text.join(f.pos, " ")
     let project = f.get_or("--project", "")
+    let agent = f.get_or("--agent", "")
+    let kind = f.get_or("--kind", "")
+    let embed_url = f.get_or("--embed-url", "")
     let mode_raw = f.get_or("--mode", "")
     let .Some(top) = f.get_u64("--top", 8) else { return 2u8 }
     let has_min_score = f.has("--min-score")
@@ -69,11 +94,16 @@ priv fn cmd_mem_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std
         .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 },
     }
     if !has_min_score && mode_val == .Recall { min_score = 0.0 }
+    if try_daemon_memory_search(root, allow_daemon, DaemonMemSearchParams {
+        query: query.clone(), project: project.clone(), agent: agent.clone(), kind: kind.clone(),
+        include_candidates: f.has("--include-candidates"), include_archived: f.has("--include-archived"),
+        all_scopes: f.has("--all-scopes"), top, min_score, mode: mode_raw.clone(), embed_url: embed_url.clone(), tel_on,
+    }, f.has("--json")) is .Some(rc) { return rc }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: query.clone(), url_override: f.get_or("--embed-url", "") })
+    let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: query.clone(), url_override: embed_url })
     let proj_log = project.clone()
     let resp = kura_core.search_memories_hybrid(root, query, kura_core.MemorySearchOptions {
-        project, agent: f.get_or("--agent", ""), kind: f.get_or("--kind", ""),
+        project, agent, kind,
         include_candidates: f.has("--include-candidates"), include_archived: f.has("--include-archived"),
         all_scopes: f.has("--all-scopes"), top, min_score, mode: mode_raw,
     }, kura_core.IndexOptions {}, qvec.view_of())
@@ -85,16 +115,22 @@ priv fn cmd_mem_search(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std
     if resp.index.mode == "error" { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_mem_list(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_mem_list(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let spec = FlagSpec {
         val_flags: ["--root", "--scope", "--project", "--agent", "--kind", "--state"],
         bool_flags: ["--include-inactive", "--json"],
     }
     let .Some(f) = parse_cli_flags(args, 2, "memory list", spec) else { return 2u8 }
-    let res = kura_core.list_memories(f.get_or("--root", root0), kura_core.MemoryListOptions {
-        scope: f.get_or("--scope", ""), project: f.get_or("--project", ""),
-        agent: f.get_or("--agent", ""), kind: f.get_or("--kind", ""),
-        state: f.get_or("--state", ""), include_inactive: f.has("--include-inactive"),
+    let root = f.get_or("--root", root0)
+    let scope = f.get_or("--scope", ""); let project = f.get_or("--project", "")
+    let agent = f.get_or("--agent", ""); let kind = f.get_or("--kind", "")
+    let state = f.get_or("--state", ""); let include_inactive = f.has("--include-inactive")
+    if try_daemon_memory_list(root, allow_daemon, DaemonMemListParams {
+        scope: scope.clone(), project: project.clone(), agent: agent.clone(),
+        kind: kind.clone(), state: state.clone(), include_inactive,
+    }, f.has("--json")) is .Some(rc) { return rc }
+    let res = kura_core.list_memories(root, kura_core.MemoryListOptions {
+        scope, project, agent, kind, state, include_inactive,
     })
     if f.has("--json") { let _ = write_stdout("${std.json.encode(res)}\n") }
     else if !res.ok { write_stderr("ERROR: ${res.err}") }
@@ -112,13 +148,15 @@ priv fn cmd_mem_read(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.s
     if r.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_mem_forget(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_mem_forget(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let .Some(f) = parse_cli_flags(args, 2, "memory forget", FlagSpec { val_flags: ["--root", "--expected-sha256"], bool_flags: ["--no-telemetry", "--json"], allow_many_pos: true }) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let tel_on = tel0 && !f.has("--no-telemetry")
     let id = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
+    let exp_sha = f.get_or("--expected-sha256", "")
+    if try_daemon_memory_forget(root, allow_daemon, id, exp_sha, tel_on, f.has("--json")) is .Some(rc) { return rc }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let r = kura_core.forget_memory(root, id, f.get_or("--expected-sha256", ""))
+    let r = kura_core.forget_memory(root, id, exp_sha)
     if tel_on { kura_core.record_mem_forget_telemetry(root, "cli", r.ok, t0) }
     if f.has("--json") { let _ = write_stdout("${std.json.encode(r)}\n") }
     else if r.ok { let _ = write_stdout("OK: archived ${r.id} (${r.path})\n") }
@@ -126,7 +164,7 @@ priv fn cmd_mem_forget(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std
     if r.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_mem_promote(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_mem_promote(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--id", "--wiki-path", "--file", "--summary", "--memory-expected-sha256"],
         bool_flags: ["--dry-run", "--no-telemetry", "--json"],
@@ -146,10 +184,18 @@ priv fn cmd_mem_promote(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { st
         std.Malformed { .. } => { write_stderr("ERROR: invalid UTF-8 in ${content_file}"); return 1u8 },
     }
     let dry_run = f.has("--dry-run")
+    let summary = f.get_or("--summary", "")
+    let mem_exp = f.get_or("--memory-expected-sha256", "")
+    if try_daemon_memory_promote(root, allow_daemon, DaemonMemPromoteReq {
+        memory_id: mem_id.clone(), wiki_path: wiki_path.clone(), wiki_content: wiki_content.clone(),
+        pointer_summary: summary.clone(),
+        memory_expected_sha256: if mem_exp.len() > 0 { .Some(mem_exp.clone()) } else { .None },
+        dry_run,
+    }, tel_on, f.has("--json")) is .Some(rc) { return rc }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let res = kura_core.promote_memory(root, kura_core.PromoteMemoryRequest {
-        memory_id: mem_id, wiki_path, wiki_content, pointer_summary: f.get_or("--summary", ""),
-        memory_expected_sha256: f.get_or("--memory-expected-sha256", ""), dry_run,
+        memory_id: mem_id, wiki_path, wiki_content, pointer_summary: summary,
+        memory_expected_sha256: mem_exp, dry_run,
     })
     if tel_on { kura_core.record_mem_promote_telemetry(root, "cli", res.ok, t0) }
     if res.ok && !dry_run {
@@ -162,20 +208,20 @@ priv fn cmd_mem_promote(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { st
     if res.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_memory(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_memory(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
     if args.len() < 2 { write_stderr("usage: kura memory <save|search|read|list|forget|promote> [options]"); return 2u8 }
     match args[1] {
-        "save" => cmd_mem_save(args, root0, tel0),
-        "search" => cmd_mem_search(args, root0, tel0),
+        "save" => cmd_mem_save(args, root0, tel0, allow_daemon),
+        "search" => cmd_mem_search(args, root0, tel0, allow_daemon),
         "read" => cmd_mem_read(args, root0),
-        "list" => cmd_mem_list(args, root0),
-        "forget" => cmd_mem_forget(args, root0, tel0),
-        "promote" => cmd_mem_promote(args, root0, tel0),
+        "list" => cmd_mem_list(args, root0, allow_daemon),
+        "forget" => cmd_mem_forget(args, root0, tel0, allow_daemon),
+        "promote" => cmd_mem_promote(args, root0, tel0, allow_daemon),
         _ => { write_stderr("ERROR: unknown memory subcommand: ${args[1]}"); 2u8 },
     }
 }
 
-priv fn cmd_recall(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_recall(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--project", "--agent", "--embed-url", "--mode", "--budget"],
         bool_flags: ["--no-telemetry", "--json"],
@@ -186,14 +232,19 @@ priv fn cmd_recall(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys
     let tel_on = tel0 && !f.has("--no-telemetry")
     let query = std.text.join(f.pos, " ")
     let project = f.get_or("--project", "")
+    let agent = f.get_or("--agent", "")
+    let embed_url = f.get_or("--embed-url", "")
     let mode_raw = f.get_or("--mode", "")
     let .Some(budget) = f.get_u64("--budget", 8192) else { return 2u8 }
     if kura_core.parse_search_mode(mode_raw) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 2u8 }
+    if try_daemon_recall(root, allow_daemon, DaemonRecallReq {
+        query: query.clone(), project: project.clone(), agent: agent.clone(), budget_bytes: budget, mode: mode_raw.clone(),
+    }, embed_url, tel_on, f.has("--json")) is .Some(rc) { return rc }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = embed_query_for_recall(root, query, f.get_or("--embed-url", ""))
+    let qvec = embed_query_for_recall(root, query, embed_url)
     let q_log = query.clone()
     let p_log = project.clone()
-    let res = kura_core.recall_context_hybrid_with_mode(root, kura_core.RecallRequest { query, project, agent: f.get_or("--agent", ""), budget_bytes: budget, mode: mode_raw.clone() }, mode_raw, qvec.view_of())
+    let res = kura_core.recall_context_hybrid_with_mode(root, kura_core.RecallRequest { query, project, agent, budget_bytes: budget, mode: mode_raw.clone() }, mode_raw, qvec.view_of())
     if tel_on {
         kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "cli", query: q_log, scope: p_log, start_ns: t0 }, res)
     }
