@@ -89,6 +89,7 @@ pub fn try_populate_collision_maps_from_db(
         if !schema_ok || !count_ok {
             false
         } else {
+            let _ = sync_into(mut db, root, IndexOptions {}, false)?
             let page_id = fm.get_str("id") ?? ""
             if !is_index && page_id.len() > 0 {
                 if lookup_doc_collision(mut db, page_id, rel)? is .Some(prev_rel) {

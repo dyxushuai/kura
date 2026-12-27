@@ -5,10 +5,10 @@ namespace kura_core
 pub struct L2HeapRec {
     pub score: f32,
     pub doc_idx: u32,
-    pub th: u8,
-    pub hm: u8,
-    pub bh: u8,
-    pub uh: u8,
+    pub th: u32,
+    pub hm: u32,
+    pub bh: u32,
+    pub uh: u32,
     pub phrase_hits: u8,
     pub tag_hit: bool,
     pub exact_code: u8,
@@ -237,7 +237,7 @@ pub fn build_reasons(idx: L2MemIndex, rec: L2HeapRec) -> Vec<str> {
     if (ec & 64u8) != 0u8 { rs.push("alias-phrase") }
     if (ec & 128u8) != 0u8 { rs.push("alias-sub") }
     if rec.tag_hit { rs.push("tag-idf") }
-    if (rec.th + rec.hm + rec.bh + rec.uh) > 0u8 { rs.push("fts5(t=${rec.th},m=${rec.hm},b=${rec.bh},u=${rec.uh})") }
+    if (rec.th + rec.hm + rec.bh + rec.uh) > 0u32 { rs.push("fts5(t=${rec.th},m=${rec.hm},b=${rec.bh},u=${rec.uh})") }
     if rec.phrase_hits > 0u8 { rs.push("phrase(${rec.phrase_hits})") }
     let di = rec.doc_idx.to_u64()
     if idx.statuses[di].len() > 0 && idx.statuses[di] != "active" { rs.push("status-w=${idx.status_w[di]}") }

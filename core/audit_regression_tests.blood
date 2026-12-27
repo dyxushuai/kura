@@ -1,0 +1,132 @@
+/// Regression tests for v0.3.1 dual-model architecture audit fixes.
+namespace kura_core
+
+priv fn join_spaces(parts: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { b.push_byte(32u8) }
+        b.push_str(parts[i])
+    }
+    b.to_str() ?? ""
+}
+
+test "L2 long query >260 unique tokens avoids u8 overflow trap" {
+    let toks: Vec<str> = []
+    let q_parts: Vec<str> = []
+    for i in 0..270 {
+        let t = "tok${i}x"
+        toks.push(t.clone())
+        q_parts.push(t)
+    }
+    let body = join_spaces(q_parts)
+    let docs: Vec<DocRecord> = [
+        DocRecord {
+            doc_id: "mega-doc", title: "Mega Doc", path: "notes/mega.md",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["mega", "doc"], meta_toks: [],
+            body_toks: toks, unverified_toks: [],
+            body_verified: body.clone(), body_unverified: "",
+        },
+    ]
+    let idx = build_l2_from_docs(docs)
+    let opts = SearchOptions { domain: "", top: 5, min_score: 0.0, active_only: true, mode: "recall" }
+    let hits = idx.search(body, opts)
+    assert hits.len() == 1 && hits[0].id == "mega-doc"
+    let found_fts = false
+    for r in hits[0].reasons {
+        if r.starts_with("fts5(") { found_fts = true }
+    }
+    assert found_fts
+}
+
+test "L2 multi-block 63-concept query does not prune matching doc" {
+    let docs: Vec<DocRecord> = []
+    let q_parts: Vec<str> = []
+    for ci in 0..63 { q_parts.push("concept${ci}z") }
+    let query = join_spaces(q_parts)
+    for di in 0..42 {
+        let bt: Vec<str> = []
+        if di == 41 {
+            for ci in 0..63 { bt.push("concept${ci}z") }
+        } else {
+            bt.push("concept0z")
+            bt.push("filler${di}w")
+        }
+        docs.push(DocRecord {
+            doc_id: "mb-${di}", title: "Doc ${di}", path: "notes/mb-${di}.md",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["doc"], meta_toks: [],
+            body_toks: bt, unverified_toks: [],
+            body_verified: "doc body", body_unverified: "",
+        })
+    }
+    let idx = build_l2_from_docs(docs)
+    let opts = SearchOptions { domain: "", top: 1, min_score: 0.0, active_only: true, mode: "recall" }
+    let hits = idx.search(query, opts)
+    assert hits.len() == 1 && hits[0].id == "mb-41"
+}
+
+test "L2DeltaOverlay hybrid uses unified RRF scale" {
+    let base_docs: Vec<DocRecord> = [
+        DocRecord {
+            doc_id: "strong-base", title: "Alpha Signal", path: "notes/strong.md",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["alpha", "signal"], meta_toks: [],
+            body_toks: ["alpha", "signal", "metric"], unverified_toks: [],
+            body_verified: "alpha signal metric", body_unverified: "",
+        },
+        DocRecord {
+            doc_id: "weak-edit", title: "Routine Log", path: "notes/weak.md",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["routine", "log"], meta_toks: [],
+            body_toks: ["alpha", "mention"], unverified_toks: [],
+            body_verified: "alpha mention", body_unverified: "",
+        },
+    ]
+    let base = build_l2_from_docs(base_docs)
+    let vec_map: Map<str, Vec<u8>> = Map.new()
+    let v1: Vec<f64> = [1.0, 0.0]
+    let v2: Vec<f64> = [0.0, 1.0]
+    vec_map.insert("strong-base", quantize_l2_i8(v1.view_of()))
+    vec_map.insert("weak-edit", quantize_l2_i8(v2.view_of()))
+    let vec_idx = base.build_vec_index(vec_map)
+    let repl = ParsedDoc {
+        rel: "notes/weak.md", mtime_ns: 2i64, ctime_ns: 2i64, inode: 2i64, size_bytes: 0i64,
+        doc_id: "weak-edit", title: "Routine Log Updated", kind: "note", domain: "notes",
+        status: "active", confidence: "high", event_date: "", observed_at: "2026-12-27", updated: "2026-12-27",
+        tags: [], aliases: [], wallets: [],
+        t_toks: ["routine", "log", "updated"], m_toks: [],
+        b_toks: ["alpha", "signal"], u_toks: [],
+        body_ver: "alpha signal", body_unver: "",
+    }
+    let .Some(delta) = L2DeltaOverlay.with_patched(L2DeltaOverlay.empty(), base, repl) else { assert false; return }
+    let opts = SearchOptions { domain: "", top: 5, min_score: 0.0, active_only: true, mode: "recall" }
+    let qvec: Vec<f64> = [1.0, 0.0]
+    let hits = base.search_hybrid_with_delta(delta, vec_idx, "alpha signal", opts, qvec.view_of())
+    assert hits.len() == 2
+    assert hits[0].id == "strong-base"
+    // Both scores must be on the RRF*100 scale (< 10.0), NOT raw BM25.
+    assert hits[0].score < 10.0 && hits[1].score < 10.0
+    assert hits[1].id == "weak-edit"
+}
+
+test "gc_vectors fails closed when kura.sqlite is corrupted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-gc-fail-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "GC Fail Closed")
+        let v: Vec<f64> = [1.0, 0.0]
+        assert upsert_vector_batch(root, "doc", [VectorUpsertEntry { item_id: "d1", content_sha: "sha1", vec: v }]) is .Ok
+        assert has_vectors(root, "doc")
+        // Corrupt kura.sqlite; gc_vectors must refuse deletion and keep vec_items intact.
+        std.sys.write_text(join_rel(root, ".cache/kura.sqlite"), "not a sqlite database")?
+        let gc_res = gc_vectors(root, "doc")
+        assert gc_res is .Err(_)
+        assert has_vectors(root, "doc")
+    }
+}

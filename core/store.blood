@@ -402,15 +402,19 @@ pub fn write_page_cas_unlocked(root: str, req: WriteRequest) -> WriteOutcome nee
     write_page_cas_unlocked_inner(root, req, .None)
 }
 
-pub fn write_page_cas_with_l2(root: str, req: WriteRequest, base: L2MemIndex, delta: L2DeltaOverlay) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
+pub fn write_page_cas_with_l2_unlocked(root: str, req: WriteRequest, base: L2MemIndex, delta: L2DeltaOverlay) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
     let pre_check: Option<(Vec<str>, Vec<str>)> = match resolve_safe_write_rel(req.path) {
         .Some(rel) => .Some(validate_single_page_candidate_detailed_with_l2(root, rel, req.content, today_utc_date(), base, delta)),
         .None => .None,
     }
-    if req.dry_run { return write_page_cas_unlocked_inner(root, req, pre_check) }
+    write_page_cas_unlocked_inner(root, req, pre_check)
+}
+
+pub fn write_page_cas_with_l2(root: str, req: WriteRequest, base: L2MemIndex, delta: L2DeltaOverlay) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if req.dry_run { return write_page_cas_with_l2_unlocked(root, req, base, delta) }
     match open_write_lock(root) {
         .Ok(lock_fd) => {
-            let outcome = write_page_cas_unlocked_inner(root, req, pre_check)
+            let outcome = write_page_cas_with_l2_unlocked(root, req, base, delta)
             let _ = close_lock_fd(move lock_fd)
             outcome
         },

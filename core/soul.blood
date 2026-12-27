@@ -369,12 +369,8 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
             .Ok(b) => b,
             .Err(msg) => { errors += 1; results.push(make_target_err_with(t, msg, rlen, rchars, rtok, ev)); continue },
         }
-        let existing = if exists {
-            match read_target_text(t.path) {
-                .Ok(s) => s,
-                .Err(msg) => { errors += 1; results.push(make_target_err_with(t, msg, rlen, rchars, rtok, ev)); continue },
-            }
-        } else { "" }
+        let existing = if exists { match read_target_text(t.path) { .Ok(s) => s, .Err(msg) => { errors += 1; results.push(make_target_err_with(t, msg, rlen, rchars, rtok, ev)); continue } } } else { "" }
+        let before_sha = if exists { sha256_hex(existing) } else { "" }
         let next_text = match compose_target_content(SoulComposeRequest { existing: existing.clone(), mode: t.mode.clone(), frontmatter: t.frontmatter.clone(), body: rendered.clone() }) {
             .Ok(s) => s,
             .Err(msg) => { errors += 1; results.push(make_target_err_with(t, msg, rlen, rchars, rtok, ev)); continue },
@@ -401,6 +397,11 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
             let mk_ok = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
             if !mk_ok { errors += 1; results.push(make_target_err_with(t, "failed to create parent directory '${parent}'", rlen, rchars, rtok, ev)); continue }
         }
+        let cur_ok = match check_regular_or_missing(t.path) {
+            .Ok(ce) => if ce != exists { false } else if !ce { true } else { match read_target_text(t.path) { .Ok(cs) => sha256_hex(cs) == before_sha, .Err(_) => false } },
+            .Err(_) => false,
+        }
+        if !cur_ok { errors += 1; results.push(make_target_err_with(t, "target changed concurrently during soul sync", rlen, rchars, rtok, ev)); continue }
         let wr_ok = try { std.sys.Fs.write_atomic(t.path, next_text)?; true } catch { std.sys.IoError { .. } => false }
         if !wr_ok { errors += 1; results.push(make_target_err_with(t, "atomic write failed for '${t.path}'", rlen, rchars, rtok, ev)); continue }
         changed += 1

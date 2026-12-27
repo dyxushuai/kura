@@ -368,23 +368,22 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
     })
 }
 
-/// CAS-write using warm `L2MemIndex` + `L2DeltaOverlay` for O(1) in-memory collision validation.
+/// CAS-write serialized under write lock, validating against a verified-fresh `L2MemIndex` snapshot when available.
 pub fn KuraHttpCache.write_page_cas_fast(c: KuraHttpCache, req: kura_core.WriteRequest) -> kura_core.WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
-    let warm: Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)> =
-        std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)>>(c.l2, { slot =>
-            let .Some(snap) = slot.snap else { return .None }
-            let d = if slot.delta.is_empty() { kura_core.L2DeltaOverlay.empty() } else { slot.delta.duplicate() }
-            .Some((std.sync.Shared.share(snap), d))
-        })
-    match move warm {
-        .Some((snap, delta)) => {
-            let out = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s =>
-                kura_core.write_page_cas_with_l2(c.root, req, s.mem_idx, delta)
-            })
-            std.sync.Shared.release(move snap)
-            out
-        },
-        .None => kura_core.write_page_cas(c.root, req),
+    if !req.dry_run {
+        let lock_fd = match kura_core.open_write_lock(c.root) { .Ok(fd) => move fd, .Err(msg) => return kura_core.WriteOutcome.IoError { path: req.path.clone(), message: msg } }
+        let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
+        let out = match l2_try_borrow_fresh(c, kura_core.stat_file_sig(db_path), kura_core.stat_file_sig("${db_path}-wal"), false, kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), std.perf.now_ns()) {
+            .Some((snap, delta)) => { let r = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s => kura_core.write_page_cas_with_l2_unlocked(c.root, req, s.mem_idx, delta) }); std.sync.Shared.release(move snap); r },
+            .None => kura_core.write_page_cas_unlocked(c.root, req),
+        }
+        if out is .Ok { path, .. } && kura_core.is_domain_rel(path) { c.patch_l2_after_write(path) } else { c.invalidate_l2() }
+        let _ = kura_core.close_lock_fd(move lock_fd); return out
+    }
+    let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
+    match l2_try_borrow_fresh(c, kura_core.stat_file_sig(db_path), kura_core.stat_file_sig("${db_path}-wal"), false, kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), std.perf.now_ns()) {
+        .Some((snap, delta)) => { let r = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s => kura_core.write_page_cas_with_l2_unlocked(c.root, req, s.mem_idx, delta) }); std.sync.Shared.release(move snap); r },
+        .None => kura_core.write_page_cas_unlocked(c.root, req),
     }
 }
 

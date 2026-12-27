@@ -361,11 +361,7 @@ priv fn dispatch_http_route(
             json_raw_resp(if r.ok { 200u16 } else { 404u16 }, std.json.encode(r))
         },
         13u32 => {
-            let (res, patched_rel) = handle_api_write(req, root, cache, tel_on)
-            match patched_rel {
-                .Some(rel) => cache.patch_l2_after_write(rel),
-                .None => cache.invalidate_l2(),
-            }
+            let (res, _) = handle_api_write(req, root, cache, tel_on)
             res
         },
         14u32 => handle_api_inbox(req, root),

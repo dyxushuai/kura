@@ -224,7 +224,7 @@ pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { 
         return out
     }
 
-    let live_docs = live_doc_vec_shas(root)
+    let live_docs = match live_doc_vec_shas(root) { .Ok(m) => m, .Err(_) => Map.new() }
     let disk_loaded = false
     let disk_docs: Map<str, str> = Map.new()
     for row in raw {
@@ -262,24 +262,28 @@ pub fn delete_vector_item(root: str, kind: str, item_id: str) -> Result<bool, st
     }
 }
 
-priv fn live_doc_vec_shas(root: str) -> Map<str, str> needs { std.sys.Fs } {
+priv fn live_doc_vec_shas(root: str) -> Result<Map<str, str>, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
     if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura.sqlite") {
-        return out
+        return .Err("symlink rejected for .cache/kura.sqlite")
     }
     let kdb = join_rel(join_rel(root, ".cache"), "kura.sqlite")
-    if !fs_exists(kdb) { return out }
-    if (try { bsqlite.Database.open(kdb)? }) is .Ok(db) {
-        let rr = try {
-            let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs")?
-            for r in rs.rows {
-                out.insert(cell_str(r, 0), compute_doc_vec_sha(cell_str(r, 1), cell_str(r, 2), cell_str(r, 3)))
-            }
-        }
-        bsqlite.Database.close(move db)
-        let _ = rr
+    if !fs_exists(kdb) { return .Ok(out) }
+    let db = match (try { bsqlite.Database.open(kdb)? }) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err("failed to open kura.sqlite for vector gc: ${std.text.show(e)}"),
     }
-    out
+    let rr = try {
+        let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs")?
+        for r in rs.rows {
+            out.insert(cell_str(r, 0), compute_doc_vec_sha(cell_str(r, 1), cell_str(r, 2), cell_str(r, 3)))
+        }
+    }
+    bsqlite.Database.close(move db)
+    match rr {
+        .Ok(_) => .Ok(out),
+        .Err(e) => .Err("failed to read docs for vector gc: ${std.text.show(e)}"),
+    }
 }
 
 priv fn disk_doc_vec_shas(root: str) -> Map<str, str> needs { std.sys.Fs } {
@@ -312,15 +316,16 @@ pub fn gc_vectors(root: str, kind: str) -> Result<u64, str> needs { std.sys.Fs }
             if m.state == "active" || m.state == "candidate" { live_shas.insert(m.id.clone(), m.sha256.clone()) }
         }
     } else {
-        let _ = sync_index_only(root, IndexOptions {})
-        live_shas = live_doc_vec_shas(root)
+        let sr = sync_index_only(root, IndexOptions {})
+        if sr.err.len() > 0 { return .Err("refusing vector gc after failed index sync: ${sr.err}") }
+        live_shas = live_doc_vec_shas(root)?
     }
     let db = open_vec_rw(root)?
     let deleted: u64 = 0
     let gr = try {
         let tbl = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_items' LIMIT 1")?
         if tbl.len() == 0 { () } else {
-            let to_delete: Vec<str> = []
+            let to_delete: Vec<(str, str)> = []
             let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
             let rs = db.query_params("SELECT item_id, content_sha FROM vec_items WHERE kind = ?", qp.view_of())?
             for r in rs.rows {
@@ -330,14 +335,14 @@ pub fn gc_vectors(root: str, kind: str) -> Result<u64, str> needs { std.sys.Fs }
                     .Some(cur_sha) => cur_sha == sha,
                     .None => false,
                 }
-                if !keep { to_delete.push(iid) }
+                if !keep { to_delete.push((iid, sha)) }
             }
             if to_delete.len() > 0 {
                 let _ = db.exec("BEGIN IMMEDIATE")?
                 let tx = try {
-                    for iid in to_delete {
-                        let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(iid)]
-                        let n = db.exec_params("DELETE FROM vec_items WHERE kind = ? AND item_id = ?", dp.view_of())?
+                    for pair in to_delete {
+                        let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(pair.0), bsqlite.OwnedVal.text(pair.1)]
+                        let n = db.exec_params("DELETE FROM vec_items WHERE kind = ? AND item_id = ? AND content_sha = ?", dp.view_of())?
                         if n > 0i64 { deleted += n.to_u64() }
                     }
                     let _ = db.exec("COMMIT")?

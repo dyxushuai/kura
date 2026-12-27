@@ -24,9 +24,9 @@ priv fn l2_eval_doc_terms_exact(
     di: u64,
     doc_u: u32,
     cursors: Vec<TermCursor>,
-) -> (f32, u8, u8, u8, u8, u64, u64, u64, u64, u64) {
+) -> (f32, u32, u32, u32, u32, u64, u64, u64, u64, u64) {
     let s: f32 = 0.0f32
-    let th: u8 = 0u8; let hm: u8 = 0u8; let bh: u8 = 0u8; let uh: u8 = 0u8
+    let th: u32 = 0u32; let hm: u32 = 0u32; let bh: u32 = 0u32; let uh: u32 = 0u32
     let v_mask: u64 = 0u64; let u_mask: u64 = 0u64
     let tm_spec: u64 = 0u64; let b_spec: u64 = 0u64; let hit_t_mask: u64 = 0u64
     for ci in 0..cursors.len() {
@@ -36,7 +36,7 @@ priv fn l2_eval_doc_terms_exact(
         let p = bsearch_post_ge(idx, p_start, p_end, doc_u)
         if p < p_end && idx.post_doc[p] == doc_u {
             let (ts, dth, dhm, dbh, duh) = eval_posting_at(idx, di, p, cur)
-            s += ts; th += dth; hm += dhm; bh += dbh; uh += duh
+            s += ts; th += dth.to_u32(); hm += dhm.to_u32(); bh += dbh.to_u32(); uh += duh.to_u32()
             hit_t_mask = hit_t_mask | cur.q_bit
             let cm = cur.c_mask
             if cm != 0u64 {
@@ -57,7 +57,7 @@ priv fn finalize_and_push(
     di: u64,
     doc_u: u32,
     bm_s: f32,
-    th: u8, hm: u8, bh: u8, uh: u8,
+    th: u32, hm: u32, bh: u32, uh: u32,
     v_mask: u64, u_mask: u64, tm_spec: u64, b_spec: u64, hit_t_mask: u64,
     exact_score: f32, strong: bool, exact_code: u8,
     has_tag_q: bool, q_tag_ids: Vec<u32>, q_tag_ws: Vec<f32>,
@@ -107,7 +107,7 @@ priv fn finalize_and_push(
     let cov_mult: f32 = if matched_c > 0 && unv_only > 0 { 0.90f32 } else { 1.0f32 }
     let idf_cov: f32 = if total_c_idf > 0.0f32 { matched_idf / total_c_idf } else { 0.0f32 }
     let tot_h = th + hm + bh + uh
-    let pass_recall = if n_c > 0 && !strong { matched_c > 0 || tot_h > 0u8 } else { true }
+    let pass_recall = if n_c > 0 && !strong { matched_c > 0 || tot_h > 0u32 } else { true }
     let cov_r = if n_c > 0 && !strong { cov_mult * (0.35f32 + 0.65f32 * idf_cov) } else { cov_mult }
     let cov_s = if n_c > 0 && !strong { cov_mult * (0.40f32 + 0.60f32 * idf_cov) } else { cov_mult }
     let mult = idx.status_w[di] * idx.conf_w[di]
@@ -272,7 +272,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         let b_cnt = idx.term_blk_count[ti].to_u64()
         let cm = term_cmask.get(tid) ?? 0u64
         let c_ub: f32 = 0.0f32
-        if cm != 0u64 && n_c < 63 {
+        if cm != 0u64 && n_c <= 63 {
             for ci in 0..n_c { if (cm & (1u64 << ci)) != 0u64 { c_ub += c_idf_max[ci] } }
         }
         let q_bit: u64 = if cursors.len() < 63 { 1u64 << cursors.len() } else { 0u64 }
@@ -467,7 +467,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         }
         if allowed && (th + hm + bh + uh) > 0u32 {
             finalize_and_push(
-                idx, di, p_doc, s, th.to_u8(), hm.to_u8(), bh.to_u8(), uh.to_u8(), v_mask, u_mask, tm_spec, b_spec, hit_t_mask,
+                idx, di, p_doc, s, th, hm, bh, uh, v_mask, u_mask, tm_spec, b_spec, hit_t_mask,
                 0.0f32, false, 0u8, has_tag_q, q_tag_ids, q_tag_ws, p_specs, ph_base_elig, ph_req_masks,
                 c_idf_max, total_c_idf, opts, eff_mode, collect_strict, keep_k, mut heap, mut strict_ids,
             )

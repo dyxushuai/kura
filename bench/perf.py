@@ -432,7 +432,7 @@ def evaluate_gates_1k(s1k: dict[str, Any] | None, cas: dict[str, Any]) -> dict[s
         "incremental_l2_sync_le_50ms": inc["l2_sync_index"].get("p50_ms", 9999.0) <= GATES_1K["incremental_sync_p50_ms"],
         "incremental_l1_sync_le_50ms": inc["l1_memory_sync_search"].get("p50_ms", 9999.0) <= GATES_1K["incremental_sync_p50_ms"],
         "incremental_sync_zero_errors": inc["l2_sync_index"].get("errors", 0) == 0 and inc["l1_memory_sync_search"].get("errors", 0) == 0,
-        "cold_rebuild_maintain_le_1500ms": (not reb_m.get("timed_out", False)) and reb_m.get("p50_ms", 999999.0) <= GATES_1K["cold_rebuild_p50_ms"],
+        "cold_rebuild_maintain_le_1500ms": (not reb_m.get("timed_out", False)) and reb_m.get("errors", 0) == 0 and reb_m.get("p50_ms", 999999.0) <= GATES_1K["cold_rebuild_p50_ms"],
         "peak_rss_le_32mb": peak_rss <= GATES_1K["peak_rss_mb"],
         "cas_8proc_zero_corruption": cas_ok,
         "http_mcp_p50_le_15ms": mcp.get("p50_ms", 9999.0) <= GATES_1K["warm_persistent_p50_ms"],
