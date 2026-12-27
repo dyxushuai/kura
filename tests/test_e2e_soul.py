@@ -217,6 +217,71 @@ class KuraSoulE2ETest(unittest.TestCase):
             vs = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph"])
             self.assertEqual(vs.returncode, 1)
 
+    def test_soul_configurable_warn_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wiki = base / "wiki"
+            home = base / "home"
+            seed_synthetic_wiki(wiki)
+            (home / ".claude").mkdir(parents=True)
+            (wiki / "soul.md").write_text("# Big\n" + ("x" * 4200) + "\n", encoding="utf-8")
+
+            # Legacy soul.json without warn_bytes defaults to 4096
+            legacy_cfg = home / ".config" / "kura" / "legacy.json"
+            legacy_cfg.parent.mkdir(parents=True)
+            legacy_cfg.write_text(json.dumps({
+                "version": 1,
+                "root": str(wiki),
+                "targets": [{"agent": "claude", "path": str(home / ".claude" / "CLAUDE.md"), "mode": "fence", "enabled": True}],
+            }), encoding="utf-8")
+            pl = self._run_with_home(["soul", "status", "--json"], home, cfg=legacy_cfg)
+            self.assertEqual(pl.returncode, 0, pl.stderr)
+            ld = json.loads(pl.stdout)
+            self.assertEqual(ld["results"][0]["budget_bytes"], 4096)
+            self.assertEqual(len(ld["warnings"]), 1)
+
+            # init --warn-bytes 5000 stores global limit; add preserves it and sets per-target limit
+            p = self._run_with_home(["soul", "init", "--root", str(wiki), "--warn-bytes", "5000", "--json"], home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            cfg = json.loads(p.stdout)
+            self.assertEqual(cfg["warn_bytes"], 5000)
+
+            p_add = self._run_with_home(["soul", "add", "agy", str(home / ".gemini" / "GEMINI.md"), "--warn-bytes", "3000", "--json"], home)
+            self.assertEqual(p_add.returncode, 0, p_add.stderr)
+            cfg2 = json.loads(p_add.stdout)
+            self.assertEqual(cfg2["warn_bytes"], 5000)
+            agy_t = next(t for t in cfg2["targets"] if t["agent"] == "agy")
+            self.assertEqual(agy_t["warn_bytes"], 3000)
+
+            # status respects per-target budget (agy warns at 3000, claude quiet at 5000)
+            ps = self._run_with_home(["soul", "status", "--json"], home)
+            self.assertEqual(ps.returncode, 0, ps.stderr)
+            sd = json.loads(ps.stdout)
+            by_agent = {r["agent"]: r for r in sd["results"]}
+            self.assertEqual(by_agent["claude"]["budget_bytes"], 5000)
+            self.assertEqual(by_agent["claude"]["warn"], "")
+            self.assertEqual(by_agent["agy"]["budget_bytes"], 3000)
+            self.assertIn("3000B", by_agent["agy"]["warn"])
+
+            # --warn-bytes 0 disables globally (overrides per-target)
+            p0 = self._run_with_home(["soul", "status", "--warn-bytes", "0", "--json"], home)
+            self.assertEqual(p0.returncode, 0, p0.stderr)
+            d0 = json.loads(p0.stdout)
+            self.assertEqual(d0["warnings"], [])
+            self.assertEqual(d0["results"][0]["budget_bytes"], 0)
+
+            # KURA_SOUL_WARN_BYTES env overrides config default for validate and soul status
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["KURA_NO_TELEMETRY"] = "1"
+            env["KURA_SOUL_WARN_BYTES"] = "5000"
+            pv = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph", "--json"], env=env)
+            self.assertEqual(pv.returncode, 0, pv.stderr)
+            self.assertFalse(any("L0 budget" in w for w in json.loads(pv.stdout)["warnings"]))
+            pv0 = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--soul-warn-bytes", "0", "--strict-graph", "--json"])
+            self.assertEqual(pv0.returncode, 0, pv0.stderr)
+            self.assertFalse(any("L0 budget" in w for w in json.loads(pv0.stdout)["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

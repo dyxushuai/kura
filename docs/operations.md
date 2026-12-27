@@ -21,6 +21,7 @@ kura serve \
 - On Linux, `kura serve` auto-binds `min(8, max(1, Tasks.width()))` `SO_REUSEPORT` reactor shards sharing immutable snapshots. Install prebuilt Linux `x86_64` releases via `scripts/install.sh` (`--version`, `--prefix`, `--dry-run`).
 - Check `GET http://127.0.0.1:7331/health` (`scheduler.*`) or `GET http://127.0.0.1:7331/api/scheduler` (top-level fields) to verify `runs`, `last_ok`, `last_elapsed_ms`, and `last_soul_errors`.
 - Maintenance reports are written to `.cache/kura-maintenance-latest.{md,json}` and dated history is rotated under `.cache/maintenance/` (retains 30 `.md` and 30 `.json` reports).
+- L0 soul budget warnings use `soul.json` `warn_bytes` (default `4096`, `0` disables) and optional per-target `targets[].warn_bytes`; override on CLI via `--warn-bytes N` (`kura soul`) or `--soul-warn-bytes N` (`validate` / `maintain`) or via `KURA_SOUL_WARN_BYTES`.
 - Sending `SIGTERM` or `SIGINT` stops the scheduler loop cleanly before exit.
 
 ## Expose `kura serve` beyond loopback

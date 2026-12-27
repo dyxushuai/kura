@@ -89,7 +89,7 @@ Run `kura soul presets` to list all nine built-in targets relative to `$HOME`:
 | `droid` | `~/.factory/AGENTS.md` | `fence` |
 | `goose` | `~/.config/goose/.goosehints` | `fence` |
 
-Add custom targets with `kura soul add <agent> [path] --mode fence|replace` (also supports `--frontmatter` and `--disabled`). Run `kura soul status --check` to detect drift in CI or local scripts. It exits `0` when all enabled targets match `soul.md` and `1` on drift or errors.
+Add custom targets with `kura soul add <agent> [path] --mode fence|replace` (also supports `--frontmatter`, `--warn-bytes N`, and `--disabled`). Configure the soft L0 size warning globally with `soul.json` `warn_bytes` (default `4096`, `0` disables), per target with `targets[].warn_bytes`, or at runtime with `--warn-bytes N` / `KURA_SOUL_WARN_BYTES`. Run `kura soul status --check` to detect drift in CI or local scripts. It exits `0` when all enabled targets match `soul.md` and `1` on drift or errors.
 
 ## Scoping tip for multi-repo workspaces
 

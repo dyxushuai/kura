@@ -173,12 +173,15 @@ priv fn record_scheduler_status(
 /// Run one deterministic maintenance + optional `soul sync` cycle and refresh caches/status.
 pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let t0 = std.sys.Clock.now()
+    let scfg_opt: Result<kura_core.SoulConfig, str> = if cfg.soul_sync { load_soul_config(cfg.soul_config_path) } else { .Err("") }
+    let soul_warn_bytes = match scfg_opt { .Ok(sc) => sc.warn_bytes, .Err(_) => kura_core.SOUL_WARN_BYTES }
     let rep = kura_core.run_maintain(cfg.root, kura_core.MaintainOptions {
         stale_days: cfg.stale_days,
         inbox_warn_days: cfg.inbox_warn_days,
         optimize: cfg.optimize,
         rebuild: false,
         in_memory: false,
+        soul_warn_bytes,
     })
     let err_msg = ""
     if kura_core.write_maintain_reports(cfg.root, rep) is .Err(msg) {
@@ -189,9 +192,9 @@ pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache:
     let soul_changed: u64 = 0u64
     let soul_errors: u64 = 0u64
     if cfg.soul_sync {
-        match load_soul_config(cfg.soul_config_path) {
+        match scfg_opt {
             .Ok(scfg) => {
-                let srep = kura_core.sync_soul_targets(scfg.root, scfg.targets, kura_core.SoulSyncOptions {}, "")
+                let srep = kura_core.sync_soul_targets(scfg.root, scfg.targets, kura_core.SoulSyncOptions { warn_bytes: scfg.warn_bytes }, "")
                 soul_changed = srep.changed
                 soul_errors = srep.errors
                 if srep.errors > 0u64 && err_msg.len() == 0 {

@@ -23,6 +23,7 @@ This reference lists environment variables, CLI commands, MCP tools, resource UR
 | `KURA_EMBED_MODEL` | empty | Optional model name combined with `KURA_EMBED_URL` as `${url}#${model}` and hashed into `vec_meta.space_key` (`sha256:`). Ignored in GGUF mode, which uses `local-gguf://<model_name>`. |
 | `KURA_EMBED_GGUF` | empty | Optional path to a quantized BERT/XLM-R GGUF v3 model for zero-HTTP in-process inference (`embed local`, `embed sync`, `serve`, `mcp --http`). |
 | `KURA_SOUL_CONFIG` | `~/.config/kura/soul.json` | Override path for the `kura soul` configuration file. |
+| `KURA_SOUL_WARN_BYTES` | `4096` | Default L0 soul soft warning budget in bytes (`0` disables warnings; overridden by `--warn-bytes` / `--soul-warn-bytes`). |
 
 ## CLI commands
 
@@ -38,9 +39,9 @@ Global flag: `--no-telemetry` disables telemetry when placed **before** the subc
 | `kura read <id-or-path>` | Read one L2 page with its SHA-256. Flags: `--root DIR`, `--json`. |
 | `kura write <rel-path>` | Write or update an L2 page with CAS (exits `3` on conflict). Flags: `--file PATH`, `--expected-sha256 SHA`, `--dry-run`, `--no-sync-index`, `--no-telemetry`, `--root DIR`. |
 | `kura inbox <slug>` | Drop a collision-free note into `inbox/`. Flags: `--file PATH`, `--agent NAME`, `--root DIR`. |
-| `kura validate` | Validate L2 pages, L1 memories, links, sources, `soul.md`, and secrets. Flags: `--root DIR`, `--strict-graph` (default), `--no-strict-graph`, `--stale-days N` (default `90`), `--json`. |
+| `kura validate` | Validate L2 pages, L1 memories, links, sources, `soul.md`, and secrets. Flags: `--root DIR`, `--strict-graph` (default), `--no-strict-graph`, `--stale-days N` (default `90`), `--soul-warn-bytes N` (default `KURA_SOUL_WARN_BYTES` or `4096`; `0` disables), `--json`. |
 | `kura sync-index` | Sync SQLite metadata cache and CSR index (`--rebuild` parallelizes across up to 8 workers when corpus `>= 128` docs) and check or update `index.md`. JSON output keeps the legacy `fts5` field name for compatibility. Flags: `--root DIR`, `--rebuild`, `--no-cache`, `--optimize`, `--check-index`, `--sync-index`, `--json`. |
-| `kura maintain` | Run validation, index sync, mention checks, and telemetry rollup. Flags: `--root DIR`, `--stale-days N`, `--inbox-warn-days N`, `--optimize`, `--rebuild`, `--no-cache`, `--write-report`, `--lint-bundle`, `--max-bundle-bytes N`, `--json`. |
+| `kura maintain` | Run validation, index sync, mention checks, and telemetry rollup. Flags: `--root DIR`, `--stale-days N`, `--inbox-warn-days N`, `--soul-warn-bytes N`, `--optimize`, `--rebuild`, `--no-cache`, `--write-report`, `--lint-bundle`, `--max-bundle-bytes N`, `--json`. |
 | `kura timer render` | Print or write `systemd --user` timer units. Flags: `--root DIR`, `--name SLUG`, `--bin PATH` (`%h/.local/bin/kura`), `--on-calendar SPEC` (`*-*-* 04:00:00`), `--delay SPEC` (`10m`), `--stale-days N` (`90`), `--inbox-warn-days N` (`7`), `--no-optimize`, `--out-dir DIR`. |
 | `kura memory save` | Save or update an L1 memory (defaults: `--scope global`, `--kind fact`, `--origin agent`). Flags: `--root DIR`, `--id ID`, `--scope S`, `--kind K`, `--text TEXT`, `--why TEXT`, `--tags CSV`, `--wiki-target ID`, `--origin O`, `--candidate`, `--active`, `--source-agent A`, `--source-session S`, `--expected-sha256 SHA`, `--force`, `--dry-run`, `--no-telemetry`, `--json`. |
 | `kura memory search <query>` | Search L1 memories. Flags: `--root DIR`, `--project P`, `--agent A`, `--kind K`, `--mode strict\|recall`, `--include-candidates`, `--include-archived`, `--all-scopes`, `--top N`, `--min-score F`, `--embed-url URL`, `--no-telemetry`, `--json`. |
@@ -48,7 +49,7 @@ Global flag: `--no-telemetry` disables telemetry when placed **before** the subc
 | `kura memory list` | List L1 memories. Flags: `--root DIR`, `--scope S`, `--project P`, `--agent A`, `--kind K`, `--state S`, `--include-inactive`, `--json`. |
 | `kura memory forget <id>` | Soft-archive an L1 memory. Flags: `--root DIR`, `--expected-sha256 SHA`, `--no-telemetry`, `--json`. |
 | `kura memory promote` | Move an L1 memory into an L2 page and shrink it to a `wiki_pointer`. Required: `--id ID`, `--wiki-path PATH`, `--file PATH`. Optional: `--root DIR`, `--summary TEXT`, `--memory-expected-sha256 SHA`, `--dry-run`, `--no-telemetry`, `--json`. |
-| `kura soul <subcommand>` | Manage L0 soul config and sync. Subcommands: `init`, `add`, `rm`, `enable`, `disable`, `status`, `diff`, `render`, `sync`, `presets`. Run `kura soul --help` for per-subcommand flags. |
+| `kura soul <subcommand>` | Manage L0 soul config and sync (supports `--warn-bytes N` on `init`, `add`, `status`, `diff`, `sync`; `0` disables). Subcommands: `init`, `add`, `rm`, `enable`, `disable`, `status`, `diff`, `render`, `sync`, `presets`. Run `kura soul --help` for per-subcommand flags. |
 | `kura embed sync` | Compute and store local `i8` embeddings via `--embed-url URL` or `--embed-gguf PATH` (or `KURA_EMBED_GGUF`). Flags: `--root DIR`, `--kind all\|mem\|doc`, `--embed-url URL`, `--embed-gguf PATH`, `--json`. |
 | `kura embed local` | Run zero-HTTP pure-Blood GGUF tokenization, embedding, or latency benchmarking. Flags: `--gguf PATH` (or `KURA_EMBED_GGUF`), `--tokenize`, `--bench N`, `--threads N` (default `8`), `--stdin-json`, `--json`, `TEXT...` (manual flag parser: unknown `-*` tokens are treated as text). |
 | `kura recall <query>` | Run budgeted unified L1 and L2 recall. Flags: `--root DIR`, `--project P`, `--agent A`, `--budget N`, `--mode strict\|recall`, `--embed-url URL`, `--no-telemetry`, `--json`. |

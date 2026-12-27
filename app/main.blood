@@ -47,9 +47,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  read <id-or-path> [--root DIR] [--json]\n")
     out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--no-telemetry] [--root DIR]\n")
     out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n")
-    out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--json]\n")
+    out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--soul-warn-bytes N] [--json]\n")
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
-    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
+    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--soul-warn-bytes N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
     out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
     out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
     out.push_str("  soul <init|add|rm|enable|disable|status|diff|render|sync|presets> [options]\n")
@@ -286,11 +286,13 @@ priv fn cmd_inbox(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
     0u8
 }
 
-priv fn cmd_validate(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
+priv fn cmd_validate(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days", "--soul-warn-bytes"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
+    let def_swb = env_soul_warn_bytes() ?? kura_core.SOUL_WARN_BYTES
+    let .Some(soul_warn_bytes) = f.get_u64("--soul-warn-bytes", def_swb) else { return 2u8 }
     let strict = f.flag_wins("--strict-graph", "--no-strict-graph", true)
-    let rep = kura_core.validate_wiki(f.get_or("--root", root0), kura_core.ValidateOptions { strict_graph: strict, stale_days })
+    let rep = kura_core.validate_wiki(f.get_or("--root", root0), kura_core.ValidateOptions { strict_graph: strict, stale_days, soul_warn_bytes })
     if f.has("--json") {
         let _ = write_stdout("${std.json.encode(rep)}\n")
     } else {
@@ -339,19 +341,21 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
     if failed { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_maintain(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let spec = FlagSpec {
-        val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--max-bundle-bytes"],
+        val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--soul-warn-bytes", "--max-bundle-bytes"],
         bool_flags: ["--optimize", "--rebuild", "--no-cache", "--write-report", "--lint-bundle", "--json"],
     }
     let .Some(f) = parse_cli_flags(args, 1, "maintain", spec) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
     let .Some(inbox_days) = f.get_i64("--inbox-warn-days", 7) else { return 2u8 }
+    let def_swb = env_soul_warn_bytes() ?? kura_core.SOUL_WARN_BYTES
+    let .Some(soul_warn_bytes) = f.get_u64("--soul-warn-bytes", def_swb) else { return 2u8 }
     let .Some(max_bundle_bytes) = f.get_u64("--max-bundle-bytes", 48000) else { return 2u8 }
     let rep = kura_core.run_maintain(root, kura_core.MaintainOptions {
         stale_days, inbox_warn_days: inbox_days, optimize: f.has("--optimize"),
-        rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"),
+        rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), soul_warn_bytes,
     })
     if f.has("--write-report") {
         if kura_core.write_maintain_reports(root, rep) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }

@@ -7,6 +7,7 @@ pub struct ValidateOptions {
     pub max_lines: u64 = 350,
     pub max_bytes: u64 = 16384,
     pub stale_days: i64 = 90,
+    pub soul_warn_bytes: u64 = SOUL_WARN_BYTES,
     pub as_of: Option<IsoDate> = .None,
 }
 
@@ -338,7 +339,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
     } else {
         0
     }
-    validate_soul_files_opts(root, false, mut errors, mut warnings)
+    validate_soul_files_with_budget(root, false, opts.soul_warn_bytes, mut errors, mut warnings)
 
     let link_docs: Vec<str> = []
     for p in pages { link_docs.push(p.clone()) }

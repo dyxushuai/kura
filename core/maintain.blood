@@ -19,6 +19,7 @@ pub struct MaintainReport {
 pub struct MaintainOptions {
     pub stale_days: i64 = 90, pub inbox_warn_days: i64 = 7, pub optimize: bool = false,
     pub rebuild: bool = false, pub in_memory: bool = false, pub max_lines: u64 = 350, pub max_bytes: u64 = 16384,
+    pub soul_warn_bytes: u64 = SOUL_WARN_BYTES,
 }
 
 priv fn scan_inbox_items(root: str, as_of_days: i64, warn_days: i64) -> Vec<InboxItem> needs { std.sys.Fs } {
@@ -215,7 +216,7 @@ pub fn utf8_char_count(s: str) -> u64 {
 }
 
 pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
-    let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, as_of: .Some(as_of_date) }, as_of_date)
+    let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, soul_warn_bytes: opts.soul_warn_bytes, as_of: .Some(as_of_date) }, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let hard_errors = val.errors
     if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "index error" }}") }

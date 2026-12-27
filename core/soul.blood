@@ -7,46 +7,29 @@ pub const SOUL_WARN_BYTES: u64 = 4096
 
 @derive(std.Json)
 pub struct SoulTarget {
-    pub agent: str,
-    pub path: str,
-    pub mode: str = "fence",
-    pub enabled: bool = true,
-    pub frontmatter: str = "",
+    pub agent: str, pub path: str, pub mode: str = "fence", pub enabled: bool = true,
+    pub frontmatter: str = "", pub warn_bytes: Option<u64> = .None,
 }
 
 @derive(std.Json)
 pub struct SoulConfig {
-    pub version: u64 = 1,
-    pub root: str,
-    pub targets: Vec<SoulTarget>,
+    pub version: u64 = 1, pub root: str, pub warn_bytes: u64 = SOUL_WARN_BYTES, pub targets: Vec<SoulTarget>,
 }
 
 @derive(std.Json)
 pub struct SoulTargetResult {
-    pub agent: str,
-    pub path: str,
-    pub mode: str,
-    pub enabled: bool,
-    pub status: str,
-    pub bytes: u64,
-    pub changed: bool,
-    pub warn: str,
-    pub diff: str,
-    pub err: str,
+    pub agent: str, pub path: str, pub mode: str, pub enabled: bool, pub status: str,
+    pub bytes: u64, pub budget_bytes: u64, pub changed: bool, pub warn: str, pub diff: str, pub err: str,
 }
 
 @derive(std.Json)
 pub struct SoulSyncReport {
-    pub ok: bool,
-    pub root: str,
-    pub dry_run: bool,
-    pub check_only: bool,
-    pub in_sync: bool,
-    pub changed: u64,
-    pub drifted: u64,
-    pub errors: u64,
-    pub warnings: Vec<str>,
-    pub results: Vec<SoulTargetResult>,
+    pub ok: bool, pub root: str, pub dry_run: bool, pub check_only: bool, pub in_sync: bool,
+    pub changed: u64, pub drifted: u64, pub errors: u64, pub warnings: Vec<str>, pub results: Vec<SoulTargetResult>,
+}
+
+pub fn resolve_soul_budget(target_limit: Option<u64>, default_limit: u64) -> u64 {
+    match target_limit { .Some(v) => v, .None => default_limit }
 }
 
 pub fn is_valid_soul_agent(agent: str) -> bool {
@@ -93,8 +76,8 @@ priv fn line_matches_marker(line: str, marker: str) -> bool {
 
 @derive(Copy)
 pub struct SoulSyncOptions {
-    pub dry_run: bool = false,
-    pub check_only: bool = false,
+    pub dry_run: bool = false, pub check_only: bool = false,
+    pub warn_bytes: u64 = SOUL_WARN_BYTES, pub force_warn_bytes: bool = false,
 }
 
 pub struct SoulComposeRequest {
@@ -323,7 +306,7 @@ pub fn render_soul_for_agent(root: str, agent: str) -> Result<str, str> needs { 
 priv fn make_target_err(t: SoulTarget, msg: str) -> SoulTargetResult {
     SoulTargetResult {
         agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(),
-        enabled: t.enabled, status: "error", bytes: 0, changed: false,
+        enabled: t.enabled, status: "error", bytes: 0, budget_bytes: 0, changed: false,
         warn: "", diff: "", err: msg.clone(),
     }
 }
@@ -335,10 +318,10 @@ priv fn read_target_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
-priv fn make_target_res(t: SoulTarget, status: str, bytes: u64, changed: bool, warn: str, diff_s: str, err: str) -> SoulTargetResult {
+priv fn make_target_res(t: SoulTarget, status: str, bytes: u64, budget_bytes: u64, changed: bool, warn: str, diff_s: str, err: str) -> SoulTargetResult {
     SoulTargetResult {
         agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(),
-        enabled: t.enabled, status: status.clone(), bytes, changed,
+        enabled: t.enabled, status: status.clone(), bytes, budget_bytes, changed,
         warn: warn.clone(), diff: diff_s.clone(), err: err.clone(),
     }
 }
@@ -347,22 +330,20 @@ priv fn make_target_res(t: SoulTarget, status: str, bytes: u64, changed: bool, w
 pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOptions, agent_filter: str) -> SoulSyncReport needs { std.sys.Fs } {
     let results: Vec<SoulTargetResult> = []
     let warnings: Vec<str> = []
-    let changed: u64 = 0
-    let drifted: u64 = 0
-    let errors: u64 = 0
-    let matched: u64 = 0
+    let changed: u64 = 0; let drifted: u64 = 0; let errors: u64 = 0; let matched: u64 = 0
     for t in targets {
         if agent_filter.len() > 0 && t.agent != agent_filter { continue }
         matched += 1
-        if !t.enabled { results.push(make_target_res(t, "disabled", 0, false, "", "", "")); continue }
+        if !t.enabled { results.push(make_target_res(t, "disabled", 0, 0, false, "", "", "")); continue }
         if !is_valid_soul_agent(t.agent) { errors += 1; results.push(make_target_err(t, "invalid agent name '${t.agent}'")); continue }
         if t.path.trim().len() == 0 { errors += 1; results.push(make_target_err(t, "empty target path for '${t.agent}'")); continue }
         let rendered = match render_soul_for_agent(root, t.agent) {
             .Ok(s) => s,
             .Err(msg) => { errors += 1; results.push(make_target_err(t, msg)); continue },
         }
-        let warn = if rendered.len() > SOUL_WARN_BYTES {
-            let wmsg = "${t.agent}: rendered soul is ${rendered.len()} bytes (exceeds ${SOUL_WARN_BYTES}B budget)"
+        let budget = if opts.force_warn_bytes { opts.warn_bytes } else { resolve_soul_budget(t.warn_bytes, opts.warn_bytes) }
+        let warn = if budget > 0 && rendered.len() > budget {
+            let wmsg = "${t.agent}: rendered soul is ${rendered.len()} bytes (exceeds ${budget}B budget)"
             warnings.push(wmsg.clone())
             wmsg
         } else { "" }
@@ -388,14 +369,14 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
             errors += 1; results.push(make_target_err(t, "potential secret detected in target frontmatter")); continue
         }
         if exists && existing == next_text {
-            results.push(make_target_res(t, "in_sync", rendered.len(), false, warn, "", "")); continue
+            results.push(make_target_res(t, "in_sync", rendered.len(), budget, false, warn, "", "")); continue
         }
         let d = diff.format_unified(existing, next_text, t.path, "${t.path} (kura soul)", 3).to_str() ?? ""
         if opts.check_only {
-            drifted += 1; results.push(make_target_res(t, "drifted", rendered.len(), false, warn, d, "")); continue
+            drifted += 1; results.push(make_target_res(t, "drifted", rendered.len(), budget, false, warn, d, "")); continue
         }
         if opts.dry_run {
-            changed += 1; results.push(make_target_res(t, "would_update", rendered.len(), true, warn, d, "")); continue
+            changed += 1; results.push(make_target_res(t, "would_update", rendered.len(), budget, true, warn, d, "")); continue
         }
         let parent = path_parent_rel(t.path)
         if parent.len() > 0 {
@@ -405,13 +386,13 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
         let wr_ok = try { std.sys.Fs.write_atomic(t.path, next_text)?; true } catch { std.sys.IoError { .. } => false }
         if !wr_ok { errors += 1; results.push(make_target_err(t, "atomic write failed for '${t.path}'")); continue }
         changed += 1
-        results.push(make_target_res(t, "updated", rendered.len(), true, warn, d, ""))
+        results.push(make_target_res(t, "updated", rendered.len(), budget, true, warn, d, ""))
     }
     if agent_filter.len() > 0 && matched == 0 {
         errors += 1
         results.push(SoulTargetResult {
             agent: agent_filter.clone(), path: "", mode: "", enabled: false,
-            status: "error", bytes: 0, changed: false, warn: "", diff: "",
+            status: "error", bytes: 0, budget_bytes: 0, changed: false, warn: "", diff: "",
             err: "soul target '${agent_filter}' not found in config",
         })
     }
@@ -423,8 +404,8 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
     }
 }
 
-/// Validate `soul.md` and `soul/*.md` files. Set `check_secrets=false` when caller already scans tree.
-pub fn validate_soul_files_opts(root: str, check_secrets: bool, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+/// Validate `soul.md` and `soul/*.md` files with a configurable byte budget (`0` disables).
+pub fn validate_soul_files_with_budget(root: str, check_secrets: bool, warn_bytes: u64, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
     let base_abs = join_rel(root, "soul.md")
     let base_bytes: u64 = 0
     if has_symlink_component(root, "soul.md") { errors.push("soul.md: symlink rejected") }
@@ -437,7 +418,7 @@ pub fn validate_soul_files_opts(root: str, check_secrets: bool, mut errors: Vec<
                     base_bytes = clean.len()
                     if has_soul_marker_line(clean) { errors.push("soul.md: must not contain kura soul fence markers") }
                     if check_secrets { for sk in scan_secrets_in_text(txt) { errors.push("soul.md: potential secret detected (${sk})") } }
-                    if base_bytes > SOUL_WARN_BYTES { warnings.push("soul.md: ${base_bytes} bytes exceeds ${SOUL_WARN_BYTES}B L0 budget") }
+                    if warn_bytes > 0 && base_bytes > warn_bytes { warnings.push("soul.md: ${base_bytes} bytes exceeds ${warn_bytes}B L0 budget") }
                 },
                 .Err(msg) => errors.push("soul.md: ${msg}"),
             }
@@ -461,13 +442,18 @@ pub fn validate_soul_files_opts(root: str, check_secrets: bool, mut errors: Vec<
                 if has_soul_marker_line(clean) { errors.push("${rel}: must not contain kura soul fence markers") }
                 if check_secrets { for sk in scan_secrets_in_text(txt) { errors.push("${rel}: potential secret detected (${sk})") } }
                 let combined_len = if base_bytes > 0 && clean.len() > 0 { base_bytes + 2 + clean.len() } else { base_bytes + clean.len() }
-                if combined_len > SOUL_WARN_BYTES && base_bytes <= SOUL_WARN_BYTES {
-                    warnings.push("${rel}: combined soul for '${stem}' is ${combined_len} bytes (exceeds ${SOUL_WARN_BYTES}B L0 budget)")
+                if warn_bytes > 0 && combined_len > warn_bytes && base_bytes <= warn_bytes {
+                    warnings.push("${rel}: combined soul for '${stem}' is ${combined_len} bytes (exceeds ${warn_bytes}B L0 budget)")
                 }
             },
             .Err(msg) => errors.push("${rel}: ${msg}"),
         }
     }
+}
+
+/// Validate `soul.md` and `soul/*.md` files using the default `SOUL_WARN_BYTES` budget.
+pub fn validate_soul_files_opts(root: str, check_secrets: bool, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    validate_soul_files_with_budget(root, check_secrets, SOUL_WARN_BYTES, mut errors, mut warnings)
 }
 
 /// Fail-closed standalone validator for `soul.md` and `soul/*.md`.
