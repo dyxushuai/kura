@@ -4,6 +4,7 @@ namespace kura_core
 pub struct TermCursor {
     pub term_idx: u64,
     pub q_weight: f32,
+    pub blk_scale: f32,
     pub unit_qw: bool,
     pub idf: f32,
     pub ok_idf: f32,
@@ -267,7 +268,7 @@ pub fn advance_cursor_to(idx: L2MemIndex, mut c: TermCursor, target: u32) {
     } else {
         c.cur_doc = idx.post_doc[np]
         c.blk_last = idx.blk_max_doc[bp]
-        c.blk_max = if c.unit_qw { idx.blk_max_impact[bp] } else { idx.blk_max_impact[bp] * c.q_weight }
+        c.blk_max = if c.unit_qw { idx.blk_max_impact[bp] } else { idx.blk_max_impact[bp] * c.blk_scale }
     }
 }
 

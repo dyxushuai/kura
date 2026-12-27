@@ -187,7 +187,8 @@ pub fn build_l2_from_docs_with_stats(
     let term_tfs: Vec<Vec<u32>> = []
     let sum_t: u64 = 0; let sum_m: u64 = 0; let sum_b: u64 = 0; let sum_u: u64 = 0
     let total_body_bytes: u64 = 0
-    let bodies_in_ram = true
+    for d in docs { total_body_bytes += d.body_verified.len() + d.body_unverified.len() }
+    let bodies_in_ram = total_body_bytes <= 67_108_864
     let has_entities = false
     let max_doc_mult: f32 = 0.0f32
     let doc_tfs: Map<u32, u32> = Map.new()
@@ -195,12 +196,10 @@ pub fn build_l2_from_docs_with_stats(
     for di in 0..n_docs {
         let d = docs[di]
         let d_u32 = di.to_u32()
-        total_body_bytes += d.body_verified.len() + d.body_unverified.len()
-        if total_body_bytes > 67_108_864 { bodies_in_ram = false }
         doc_id_to_idx.insert(ascii_lower(d.doc_id), d_u32)
         doc_ids.push(d.doc_id.clone()); doc_ids_low.push(ascii_lower(d.doc_id))
         paths.push(d.path.clone())
-        let title_has_nn = if bodies_in_ram { haystack_has_num_norm(d.title) } else { false }
+        let title_has_nn = haystack_has_num_norm(d.title)
         titles.push(d.title.clone()); domains.push(d.domain.clone())
         domain_ids.push(intern_domain(mut dom_map, d.domain))
         kinds.push(d.kind.clone()); statuses.push(d.status.clone())
@@ -218,7 +217,7 @@ pub fn build_l2_from_docs_with_stats(
         if bodies_in_ram {
             doc_has_num_norm.push(if title_has_nn || haystack_has_num_norm(d.body_verified) { 1u8 } else { 0u8 })
             body_ver.push(d.body_verified.clone()); body_unver.push(d.body_unverified.clone())
-        } else { doc_has_num_norm.push(0u8); body_ver.push(""); body_unver.push("") }
+        } else { doc_has_num_norm.push(if title_has_nn { 1u8 } else { 0u8 }); body_ver.push(""); body_unver.push("") }
         let tag_ids: Vec<u32> = []
         for tg in d.tags {
             let lt = ascii_lower(tg)

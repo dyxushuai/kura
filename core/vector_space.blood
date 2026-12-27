@@ -42,6 +42,21 @@ priv fn vec_items_nonempty(mut db: bsqlite.Database) -> bool needs { std.sys.Fs 
     }
 }
 
+/// Reads stored hashed `space_key` from `.cache/kura-vectors.sqlite` ("" if absent/unkeyed/unsafe).
+pub fn read_vector_space_key(root: str) -> str needs { std.sys.Fs } {
+    let db_path = vectors_db_path(root)
+    if !fs_exists(db_path) { return "" }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") { return "" }
+    match (try { bsqlite.Database.open(db_path)? }) {
+        .Ok(db) => {
+            let key = read_vec_meta_key(mut db, "space_key") ?? ""
+            bsqlite.Database.close(move db)
+            key
+        },
+        .Err(_) => "",
+    }
+}
+
 /// Fast existence check for vector records of `kind` ('mem' or 'doc') without touching the network.
 pub fn has_vectors(root: str, kind: str) -> bool needs { std.sys.Fs } {
     has_vectors_for_space(root, kind, "")

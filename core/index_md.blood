@@ -134,16 +134,39 @@ priv fn is_generated_index(exists: bool, current: str) -> bool {
     !exists || has_standalone_marker_line(current, GENERATED_INDEX_MARKER, 0) || has_standalone_marker_line(current, LEGACY_GENERATED_HINT, 25)
 }
 
+priv fn find_catalog_marker_span(text: str) -> Option<(u64, u64)> {
+    let tb: [u8] = text
+    let n = tb.len
+    let pos: u64 = 0
+    let in_fence = false
+    let start_after: Option<u64> = .None
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && tb[line_end] != 10u8 { line_end += 1 }
+        let trim_end = if line_end > line_start && tb[line_end - 1] == 13u8 { line_end - 1 } else { line_end }
+        let tr = text[line_start..trim_end].trim()
+        if tr.starts_with("```") || tr.starts_with("~~~") {
+            in_fence = !in_fence
+        } else if !in_fence {
+            if start_after is .None {
+                if tr == CATALOG_START_MARKER { start_after = .Some(trim_end) }
+            } else if tr == CATALOG_END_MARKER {
+                if start_after is .Some(sa) { return .Some((sa, line_start)) }
+            }
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+    }
+    .None
+}
+
 priv fn sync_curated_with_entries(abs: str, current: str, entries: Vec<CatalogEntry>, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs } {
     let count = entries.len()
-    if (try { current.find(CATALOG_START_MARKER)? }) is .Ok(s_pos) {
-        let after_start = s_pos + CATALOG_START_MARKER.len()
-        if (try { current.find_from(CATALOG_END_MARKER, after_start)? }) is .Ok(e_pos) {
-            let doc = std.bytes.Bytes.new()
-            doc.push_str(current[0..after_start]); doc.push_byte(10u8)
-            doc.push_str(format_catalog_sections(entries)); doc.push_str(current[e_pos..current.len()])
-            return apply_index_update(abs, current, doc.to_str() ?? current.clone(), count, "index.md (catalog)", upd, action)
-        }
+    if find_catalog_marker_span(current) is .Some((after_start, e_pos)) {
+        let doc = std.bytes.Bytes.new()
+        doc.push_str(current[0..after_start]); doc.push_byte(10u8)
+        doc.push_str(format_catalog_sections(entries)); doc.push_str(current[e_pos..current.len()])
+        return apply_index_update(abs, current, doc.to_str() ?? current.clone(), count, "index.md (catalog)", upd, action)
     }
     let missing = find_missing_curated_entries(current, entries)
     if missing.len() == 0 { return SyncIndexResult { ok: true, in_sync: true, pages: count, updated: upd.clone(), diff_text: "", err: "" } }
@@ -209,8 +232,8 @@ pub fn sync_index_from_parsed(root: str, parsed: [Option<ParsedDoc>], action: In
 priv fn find_header_updated_span(current: str) -> Option<(u64, u64, str)> {
     let cb: [u8] = current
     if cb.len < 8 || !current.starts_with("---\n") { return .None }
-    let lim = std.num.min(cb.len, 512)
-    let .Ok(hdr_end) = (try { current[0..lim].find_from("\n---", 3)? }) else { return .None }
+    let .Ok(hdr_end) = (try { current.find_from("\n---", 3)? }) else { return .None }
+    if hdr_end > 512 { return .None }
     let .Ok(u_nl) = (try { current[0..hdr_end].find("\nupdated: ")? }) else { return .None }
     let u_start = u_nl + 10; let u_end = u_start
     while u_end < hdr_end && cb[u_end] != 10u8 { u_end += 1 }
@@ -219,7 +242,7 @@ priv fn find_header_updated_span(current: str) -> Option<(u64, u64, str)> {
 
 pub fn sync_index_after_page_write_unlocked(root: str, rel: str, content: str) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
     let (abs, exists, current) = match read_index_state(root) { .Ok(v) => v, .Err(e) => return e }
-    if !exists || !current[0..std.num.min(current.len(), 512)].contains(GENERATED_INDEX_MARKER) { return sync_index_unlocked(root, false) }
+    if !exists || !has_standalone_marker_line(current, GENERATED_INDEX_MARKER, 25) { return sync_index_unlocked(root, false) }
     let .Some(fm) = parse_frontmatter(content).fm else { return sync_index_unlocked(root, false) }
     let pid = fm.get_str("id") ?? file_stem_md(rel)
     let title = fm.get_str("title") ?? pid

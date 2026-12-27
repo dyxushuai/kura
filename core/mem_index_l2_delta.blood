@@ -91,6 +91,30 @@ priv fn insert_base_df(base: L2MemIndex, tombstones: [u32], mut m: Map<str, u64>
     }
 }
 
+priv fn delta_term_df(delta_opt: Option<L2MemIndex>, term: str) -> u64 {
+    match delta_opt {
+        .Some(di) => match di.term_to_id.lookup(term) { .Some(tid) => di.term_post_len[tid.to_u64()].to_u64(), .None => 0 },
+        .None => 0,
+    }
+}
+
+priv fn build_eff_df_map(base: L2MemIndex, tombs_v: [u32], delta_opt: Option<L2MemIndex>, query: str) -> Map<str, u64> {
+    let eff: Map<str, u64> = Map.new()
+    for t in tokenize(query) {
+        if t.len() > 0 && !eff.contains(t) {
+            eff.insert(t.clone(), base.base_live_df(t, tombs_v) + delta_term_df(delta_opt, t))
+        }
+    }
+    for c in extract_concepts(query) {
+        for alt in c.alts {
+            if alt.len() > 0 && !eff.contains(alt) {
+                eff.insert(alt.clone(), base.base_live_df(alt, tombs_v) + delta_term_df(delta_opt, alt))
+            }
+        }
+    }
+    eff
+}
+
 pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverlay, vec_idx: FlatVecIndex, query: str, opts: SearchOptions, query_vec: [f64]) -> Vec<SearchHit> {
     if delta.is_empty() { return idx.search_hybrid(vec_idx, query, opts, query_vec) }
     let has_q = query.trim().len() > 0
@@ -98,42 +122,56 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
     let tombs_v = delta.tombstones.view_of()
     let tomb_set: Set<u32> = Set.new()
     for tb in delta.tombstones { tomb_set.insert(tb) }
-    if has_v && has_q && delta.docs.len() > 0 {
+    if has_q {
         let eff_n = idx.n_docs + delta.docs.len() - std.num.min(idx.n_docs, delta.tombstones.len())
-        let base_df_map: Map<str, u64> = Map.new()
-        for r in delta.docs {
-            insert_base_df(idx, tombs_v, mut base_df_map, r.title_toks)
-            insert_base_df(idx, tombs_v, mut base_df_map, r.meta_toks)
-            insert_base_df(idx, tombs_v, mut base_df_map, r.body_toks)
-            insert_base_df(idx, tombs_v, mut base_df_map, r.unverified_toks)
-        }
-        let delta_idx = build_l2_from_docs_with_stats(delta.docs, eff_n, base_df_map, .Some((idx.avg_t, idx.avg_m, idx.avg_b, idx.avg_u, idx.avgdl)))
-        let ext_idf: Map<str, f32> = Map.new()
-        for t in tokenize(query) {
-            if !delta_idx.term_to_id.contains(t) && !ext_idf.contains(t) { ext_idf.insert(t.clone(), lucene_idf(eff_n, idx.base_live_df(t, tombs_v)).to_f32()) }
-        }
-        for c in extract_concepts(query) {
-            for alt in c.alts {
-                if !delta_idx.term_to_id.contains(alt) && !ext_idf.contains(alt) { ext_idf.insert(alt.clone(), lucene_idf(eff_n, idx.base_live_df(alt, tombs_v)).to_f32()) }
+        let delta_opt: Option<L2MemIndex> = if delta.docs.len() > 0 {
+            let base_df_map: Map<str, u64> = Map.new()
+            for r in delta.docs {
+                insert_base_df(idx, tombs_v, mut base_df_map, r.title_toks)
+                insert_base_df(idx, tombs_v, mut base_df_map, r.meta_toks)
+                insert_base_df(idx, tombs_v, mut base_df_map, r.body_toks)
+                insert_base_df(idx, tombs_v, mut base_df_map, r.unverified_toks)
             }
-        }
+            .Some(build_l2_from_docs_with_stats(delta.docs, eff_n, base_df_map, .Some((idx.avg_t, idx.avg_m, idx.avg_b, idx.avg_u, idx.avgdl))))
+        } else { .None }
+        let eff_df = build_eff_df_map(idx, tombs_v, delta_opt, query)
         let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
         let eff_top = std.num.min(opts.top, MAX_SEARCH_TOP)
-        let top_cand = std.num.max(eff_top * 10, 64)
+        let top_cand = if has_v { std.num.max(eff_top * 10, 64) } else { eff_top }
         let opts_lex = SearchOptions { domain: opts.domain.clone(), top: top_cand + delta.tombstones.len(), min_score: opts.min_score, active_only: opts.active_only, mode: opts.mode.clone() }
-        let (b_cands, b_strict, high_q) = idx.search_ranked_ids(query, opts_lex, enforce_strict)
-        let (d_cands, d_strict, _) = delta_idx.search_ranked_ids_ext(query, opts_lex, enforce_strict, ext_idf)
-        // Tuple: (is_delta, doc_idx, score, id, rec)
+        let (b_cands, b_strict, high_q) = idx.search_ranked_ids_ext(query, opts_lex, has_v && enforce_strict, eff_n, eff_df)
+        let (d_cands, d_strict): (Vec<L2ScoredCand>, Set<u32>) = match delta_opt {
+            .Some(di) => { let (dc, ds, _) = di.search_ranked_ids_ext(query, opts_lex, has_v && enforce_strict, eff_n, eff_df); (dc, ds) },
+            .None => ([], Set.new()),
+        }
         let lex_all: Vec<(bool, u32, f64, str, L2HeapRec)> = []
         for bc in b_cands {
             if tomb_set.contains(bc.rec.doc_idx) { continue }
             lex_all.push((false, bc.rec.doc_idx, bc.score, idx.doc_ids[bc.rec.doc_idx.to_u64()].clone(), bc.rec))
         }
-        for dc in d_cands {
-            lex_all.push((true, dc.rec.doc_idx, dc.score, delta_idx.doc_ids[dc.rec.doc_idx.to_u64()].clone(), dc.rec))
+        if delta_opt is .Some(di) {
+            for dc in d_cands {
+                lex_all.push((true, dc.rec.doc_idx, dc.score, di.doc_ids[dc.rec.doc_idx.to_u64()].clone(), dc.rec))
+            }
         }
         lex_all.sort_by { a, b =>
             if a.2 > b.2 { Ordering.Less } else if a.2 < b.2 { Ordering.Greater } else { a.3.cmp(b.3) }
+        }
+        let snip_q = if high_q.len() > 0 { high_q } else { tokenize(query) }
+        if !has_v {
+            let lim = std.num.min(opts.top, lex_all.len())
+            let out: Vec<SearchHit> = Vec.with_capacity(lim)
+            for i in 0..lim {
+                let entry = lex_all[i]
+                if entry.0 {
+                    if delta_opt is .Some(di) {
+                        out.push(make_l2_hit(di, entry.1.to_u64(), round3(entry.2), build_reasons(di, entry.4), snip_q))
+                    }
+                } else {
+                    out.push(make_l2_hit(idx, entry.1.to_u64(), round3(entry.2), build_reasons(idx, entry.4), snip_q))
+                }
+            }
+            return out
         }
         let l_rank: Map<str, u64> = Map.new(); let l_src: Map<str, (bool, u32, L2HeapRec)> = Map.new()
         let strict_ids: Set<str> = Set.new(); let seen: Set<str> = Set.new(); let all_keys: Vec<str> = []
@@ -156,18 +194,17 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
         let flag_opt: Option<u8> = if opts.active_only { .Some(1u8) } else { .None }
         let v_raw = vec_idx.search_topk(query_vec, top_cand + delta.tombstones.len(), dom_opt, flag_opt)
         let v_rank: Map<str, u64> = Map.new(); let v_cos: Map<str, f64> = Map.new(); let v_base: Map<str, u32> = Map.new()
-        let v_cos_vals: Vec<f64> = []
         let vr_pos: u64 = 0
         for pair in v_raw {
             if tomb_set.contains(pair.0) { continue }
             let id = idx.doc_ids[pair.0.to_u64()].clone()
             let cv = pair.1.to_f64()
             vr_pos += 1
-            v_rank.insert(id.clone(), vr_pos); v_cos.insert(id.clone(), cv); v_base.insert(id.clone(), pair.0); v_cos_vals.push(cv)
+            v_rank.insert(id.clone(), vr_pos); v_cos.insert(id.clone(), cv); v_base.insert(id.clone(), pair.0)
             if seen.insert(id.clone()) { all_keys.push(id) }
             if vr_pos >= top_cand { break }
         }
-        let eff_cos = if enforce_strict { effective_vec_cos_threshold(v_cos_vals.view_of(), DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
+        let eff_cos = if enforce_strict { vec_idx.effective_strict_cos(query_vec, DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
         let fused: Vec<(str, f64, u64)> = []
         for id in all_keys {
             let lr = l_rank.get(id) ?? 0; let vr = v_rank.get(id) ?? 0; let cos = v_cos.get(id) ?? 0.0
@@ -184,15 +221,22 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
             if a.1 > b.1 { Ordering.Less } else if a.1 < b.1 { Ordering.Greater } else { a.0.cmp(b.0) }
         }
         let lim = std.num.min(opts.top, fused.len())
-        let snip_q = if high_q.len() > 0 { high_q } else { tokenize(query) }
         let out: Vec<SearchHit> = Vec.with_capacity(lim)
         for i in 0..lim {
             let id = fused[i].0; let vr = fused[i].2
             match l_src.lookup(id) {
                 .Some(t) => {
-                    let rs = if t.0 { build_reasons(delta_idx, t.2) } else { build_reasons(idx, t.2) }
-                    if vr > 0 { rs.push("vec-rrf") }
-                    out.push(if t.0 { make_l2_hit(delta_idx, t.1.to_u64(), fused[i].1, move rs, snip_q) } else { make_l2_hit(idx, t.1.to_u64(), fused[i].1, move rs, snip_q) })
+                    if t.0 {
+                        if delta_opt is .Some(di) {
+                            let rs = build_reasons(di, t.2)
+                            if vr > 0 { rs.push("vec-rrf") }
+                            out.push(make_l2_hit(di, t.1.to_u64(), fused[i].1, move rs, snip_q))
+                        }
+                    } else {
+                        let rs = build_reasons(idx, t.2)
+                        if vr > 0 { rs.push("vec-rrf") }
+                        out.push(make_l2_hit(idx, t.1.to_u64(), fused[i].1, move rs, snip_q))
+                    }
                 },
                 .None => {
                     let bd = v_base.get(id) ?? 0u32
@@ -210,30 +254,6 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
     for bi in delta.tombstones { let i = bi.to_u64(); if i < idx.doc_ids.len() { tomb_ids.insert(idx.doc_ids[i].clone()) } }
     let merged: Vec<SearchHit> = Vec.with_capacity(over_top)
     for h in base_hits { if !tomb_ids.contains(h.id) { merged.push(h.clone()) } }
-    if delta.docs.len() > 0 && has_q {
-        let eff_n = idx.n_docs + delta.docs.len() - std.num.min(idx.n_docs, delta.tombstones.len())
-        let base_df_map: Map<str, u64> = Map.new()
-        for r in delta.docs {
-            insert_base_df(idx, tombs_v, mut base_df_map, r.title_toks)
-            insert_base_df(idx, tombs_v, mut base_df_map, r.meta_toks)
-            insert_base_df(idx, tombs_v, mut base_df_map, r.body_toks)
-            insert_base_df(idx, tombs_v, mut base_df_map, r.unverified_toks)
-        }
-        let delta_idx = build_l2_from_docs_with_stats(delta.docs, eff_n, base_df_map, .Some((idx.avg_t, idx.avg_m, idx.avg_b, idx.avg_u, idx.avgdl)))
-        let ext_idf: Map<str, f32> = Map.new()
-        for t in tokenize(query) {
-            if !delta_idx.term_to_id.contains(t) && !ext_idf.contains(t) { ext_idf.insert(t.clone(), lucene_idf(eff_n, idx.base_live_df(t, tombs_v)).to_f32()) }
-        }
-        for c in extract_concepts(query) {
-            for alt in c.alts {
-                if !delta_idx.term_to_id.contains(alt) && !ext_idf.contains(alt) { ext_idf.insert(alt.clone(), lucene_idf(eff_n, idx.base_live_df(alt, tombs_v)).to_f32()) }
-            }
-        }
-        for dh in delta_idx.search_with_ext_idf(query, opts, ext_idf) { merged.push(dh.clone()) }
-    }
-    merged.sort_by { a, b =>
-        if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.id.cmp(b.id) }
-    }
     let lim = std.num.min(opts.top, merged.len())
     let out: Vec<SearchHit> = Vec.with_capacity(lim)
     for i in 0..lim { out.push(merged[i].clone()) }

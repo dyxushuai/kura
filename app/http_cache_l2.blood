@@ -6,6 +6,7 @@ pub struct L2ReadSnap {
     pub stats: kura_core.IndexSyncStats,
     pub mem_idx: kura_core.L2MemIndex,
     pub vecs_loaded: bool,
+    pub vec_space_key: str,
     pub vec_db_sig: kura_core.DbStatSig,
     pub vec_wal_sig: kura_core.DbStatSig,
     pub vec_idx: kura_core.FlatVecIndex,
@@ -190,9 +191,9 @@ priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.Inde
         bsqlite.Database.close(move db)
         let .Ok((st, mem_idx, uv)) = run_res else { return (.None, .None) }
 
-        let vec_idx = if load_vecs && cur_vdb.exists {
-            mem_idx.build_vec_index(kura_core.load_vectors_for_kind(c.root, "doc"))
-        } else { kura_core.empty_flat_vec_index(mem_idx.n_docs) }
+        let (vec_idx, vec_space_key) = if load_vecs && cur_vdb.exists {
+            (mem_idx.build_vec_index(kura_core.load_vectors_for_kind(c.root, "doc")), kura_core.read_vector_space_key(c.root))
+        } else { (kura_core.empty_flat_vec_index(mem_idx.n_docs), "") }
         let db_b = kura_core.db_file_size(db_path)
         let sync_stats = kura_core.IndexSyncStats {
             mode: "disk", db_path: db_path.clone(), total: st.0, indexed: st.1,
@@ -204,7 +205,7 @@ priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.Inde
         }
         let new_snap = std.sync.Shared.new(L2ReadSnap {
             user_ver: uv, stats: cached_stats, mem_idx: move mem_idx,
-            vecs_loaded: load_vecs, vec_db_sig: cur_vdb, vec_wal_sig: cur_vwal, vec_idx: move vec_idx,
+            vecs_loaded: load_vecs, vec_space_key, vec_db_sig: cur_vdb, vec_wal_sig: cur_vwal, vec_idx: move vec_idx,
         })
         let new_db_sig = kura_core.stat_file_sig(db_path)
         let new_wal_sig = kura_core.stat_file_sig("${db_path}-wal")
@@ -240,7 +241,7 @@ pub fn KuraHttpCache.write_page_cas_fast(c: KuraHttpCache, req: kura_core.WriteR
     }
 }
 
-pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions, query_vec: [f64]) -> kura_core.SearchResponse needs { std.sys.Fs } {
+pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions, query_vec: [f64], expected_space: str = "") -> kura_core.SearchResponse needs { std.sys.Fs } {
     if idx_opts.rebuild || idx_opts.in_memory || idx_opts.optimize {
         c.invalidate_l2()
         return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec)
@@ -249,8 +250,11 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
     let now_ns = std.perf.now_ns()
     if l2_try_borrow_coalesced(c, need_vecs, now_ns) is .Some((snap, delta)) {
         let resp = std.sync.Shared.with<L2ReadSnap, kura_core.SearchResponse>(snap, { s =>
-            let hits = s.mem_idx.search_hybrid_with_delta(delta, s.vec_idx, query, opts, query_vec)
-            kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits }
+            let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
+            let use_qv = if mismatch { [] } else { query_vec }
+            let hits = s.mem_idx.search_hybrid_with_delta(delta, s.vec_idx, query, opts, use_qv)
+            let warns: Vec<str> = if mismatch { ["vector space mismatch between embedder and cached vectors; fallback to lexical"] } else { [] }
+            kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: warns }
         })
         std.sync.Shared.release(move snap)
         return resp
@@ -264,8 +268,11 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
     let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
     if l2_try_borrow_fresh(c, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns, false) is .Some((snap, delta)) {
         let resp = std.sync.Shared.with<L2ReadSnap, kura_core.SearchResponse>(snap, { s =>
-            let hits = s.mem_idx.search_hybrid_with_delta(delta, s.vec_idx, query, opts, query_vec)
-            kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits }
+            let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
+            let use_qv = if mismatch { [] } else { query_vec }
+            let hits = s.mem_idx.search_hybrid_with_delta(delta, s.vec_idx, query, opts, use_qv)
+            let warns: Vec<str> = if mismatch { ["vector space mismatch between embedder and cached vectors; fallback to lexical"] } else { [] }
+            kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: warns }
         })
         std.sync.Shared.release(move snap)
         return resp
@@ -273,12 +280,15 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
     let (miss_snap, miss_stats) = refresh_l2_snap(c, db_path, idx_opts, need_vecs, now_ns)
     match move miss_snap {
         .Some(snap) => {
-            let (hits, fb_stats) = std.sync.Shared.with<L2ReadSnap, (Vec<kura_core.SearchHit>, kura_core.IndexSyncStats)>(snap, { s =>
-                (s.mem_idx.search_hybrid(s.vec_idx, query, opts, query_vec), s.stats.clone())
+            let (hits, warns, fb_stats) = std.sync.Shared.with<L2ReadSnap, (Vec<kura_core.SearchHit>, Vec<str>, kura_core.IndexSyncStats)>(snap, { s =>
+                let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
+                let use_qv = if mismatch { [] } else { query_vec }
+                let ws: Vec<str> = if mismatch { ["vector space mismatch between embedder and cached vectors; fallback to lexical"] } else { [] }
+                (s.mem_idx.search_hybrid(s.vec_idx, query, opts, use_qv), ws, s.stats.clone())
             })
             std.sync.Shared.release(move snap)
             let st = match move miss_stats { .Some(ms) => move ms, .None => fb_stats }
-            return kura_core.SearchResponse { query: query.clone(), index: st, results: hits }
+            return kura_core.SearchResponse { query: query.clone(), index: st, results: hits, warnings: warns }
         },
         .None => (),
     }

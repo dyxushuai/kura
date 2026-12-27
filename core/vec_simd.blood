@@ -414,3 +414,29 @@ pub fn build_flat_vec_index_from_map(
     let with_ivf = build_ivf_flat_index(move flat)
     build_bbq_index(move with_ivf)
 }
+
+/// Deterministic stride sample of corpus cosines against `qvec` for background anisotropy estimation.
+pub fn FlatVecIndex.sample_bg_cosines(idx: FlatVecIndex, qvec: [f64], max_samples: u64) -> Vec<f64> {
+    if idx.n_vecs == 0 || idx.dim == 0 || qvec.len != idx.dim || max_samples == 0 { return [] }
+    let (q_i16, q_inv) = quantize_query_i16_padded(qvec, idx.dim_padded)
+    if q_inv == 0.0f32 { return [] }
+    let count = std.num.min(idx.n_vecs, max_samples)
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let q_s = q_i16.view_of()
+    let qv_s = idx.qvecs.view_of()
+    let dp = idx.dim_padded
+    for k in 0..count {
+        let row = (k * idx.n_vecs) / count
+        let off = row * dp
+        let dot = dot1_i8_sliced(q_s, qv_s[off..off + dp], dp)
+        out.push((dot.to_f32() * q_inv * idx.inv_norms[row]).to_f64())
+    }
+    out
+}
+
+/// Compute strict cosine abstention threshold from a corpus-wide stride sample (independent of top-K).
+pub fn FlatVecIndex.effective_strict_cos(idx: FlatVecIndex, qvec: [f64], base_threshold: f64) -> f64 {
+    if idx.n_vecs < 8 { return base_threshold }
+    let bg = idx.sample_bg_cosines(qvec, 32)
+    effective_vec_cos_threshold(bg.view_of(), base_threshold)
+}

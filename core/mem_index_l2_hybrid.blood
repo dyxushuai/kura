@@ -15,11 +15,11 @@ priv fn make_l2_hit(idx: L2MemIndex, di: u64, score: f64, move reasons: Vec<str>
 }
 
 pub fn L2MemIndex.search(idx: L2MemIndex, query: str, opts: SearchOptions) -> Vec<SearchHit> {
-    idx.search_with_ext_idf(query, opts, Map.new())
+    idx.search_with_ext_df(query, opts, 0, Map.new())
 }
 
-pub fn L2MemIndex.search_with_ext_idf(idx: L2MemIndex, query: str, opts: SearchOptions, ext_idf: Map<str, f32>) -> Vec<SearchHit> {
-    let (scored, _, high_q) = idx.search_ranked_ids_ext(query, opts, false, ext_idf)
+pub fn L2MemIndex.search_with_ext_df(idx: L2MemIndex, query: str, opts: SearchOptions, eff_n: u64, ext_df: Map<str, u64>) -> Vec<SearchHit> {
+    let (scored, _, high_q) = idx.search_ranked_ids_ext(query, opts, false, eff_n, ext_df)
     let lim = std.num.min(opts.top, scored.len())
     let snip_q = if high_q.len() > 0 { high_q } else { tokenize(query) }
     let out: Vec<SearchHit> = Vec.with_capacity(lim)
@@ -36,6 +36,7 @@ pub fn L2MemIndex.search_hybrid_with_vec_top(
     query: str,
     opts: SearchOptions,
     vec_top: Vec<(u32, f32)>,
+    eff_cos_override: f64 = 0.0,
 ) -> Vec<SearchHit> {
     let has_q = query.trim().len() > 0
     if !has_q {
@@ -67,16 +68,16 @@ pub fn L2MemIndex.search_hybrid_with_vec_top(
     }
     let v_rank: Map<u32, u64> = Map.new()
     let v_cos: Map<u32, f64> = Map.new()
-    let v_cos_vals: Vec<f64> = Vec.with_capacity(vec_top.len())
     for i in 0..vec_top.len() {
         let d = vec_top[i].0
         let cv = vec_top[i].1.to_f64()
         v_rank.insert(d, i + 1)
         v_cos.insert(d, cv)
-        v_cos_vals.push(cv)
         if seen.insert(d) { all_docs.push(d) }
     }
-    let eff_cos = if enforce_strict { effective_vec_cos_threshold(v_cos_vals.view_of(), DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
+    let eff_cos = if enforce_strict {
+        if eff_cos_override > 0.0 { eff_cos_override } else { DEFAULT_VEC_COS_THRESHOLD }
+    } else { DEFAULT_VEC_COS_THRESHOLD }
     let dom_lex_id: Option<u32> = if lex_cands.len() == 1 {
         .Some(lex_cands[0].rec.doc_idx)
     } else if lex_cands.len() >= 2 && lex_cands[0].score >= 2.0 * lex_cands[1].score {
@@ -139,5 +140,8 @@ pub fn L2MemIndex.search_hybrid(
     let eff_top = std.num.min(opts.top, MAX_SEARCH_TOP)
     let want_k = if !has_q { eff_top } else { std.num.max(eff_top * 10, 64) }
     let vec_top = vec_idx.search_topk(query_vec, want_k, dom_opt, flag_opt)
-    idx.search_hybrid_with_vec_top(query, opts, vec_top)
+    let eff_cos_ov = if resolve_search_mode(opts.mode, opts.min_score) == .Strict {
+        vec_idx.effective_strict_cos(query_vec, DEFAULT_VEC_COS_THRESHOLD)
+    } else { DEFAULT_VEC_COS_THRESHOLD }
+    idx.search_hybrid_with_vec_top(query, opts, vec_top, eff_cos_ov)
 }

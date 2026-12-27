@@ -23,6 +23,7 @@ pub struct L1ReadSnap {
     pub stats: kura_core.IndexSyncStats,
     pub mem_idx: kura_core.L1MemIndex,
     pub vecs_loaded: bool,
+    pub vec_space_key: str,
     pub vec_db_sig: kura_core.DbStatSig,
     pub vec_wal_sig: kura_core.DbStatSig,
     pub vec_idx: kura_core.FlatVecIndex,
@@ -164,9 +165,9 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
         }
         bsqlite.Database.close(move db)
         let .Ok((st, mem_idx, uv)) = run_res else { return (.None, .None) }
-        let vec_idx = if load_vecs && cur_vdb.exists {
-            mem_idx.build_vec_index(kura_core.load_vectors_for_kind(c.root, "mem"))
-        } else { kura_core.empty_flat_vec_index(mem_idx.n_docs) }
+        let (vec_idx, vec_space_key) = if load_vecs && cur_vdb.exists {
+            (mem_idx.build_vec_index(kura_core.load_vectors_for_kind(c.root, "mem")), kura_core.read_vector_space_key(c.root))
+        } else { (kura_core.empty_flat_vec_index(mem_idx.n_docs), "") }
         let cached_stats = kura_core.IndexSyncStats {
             mode: "disk", db_path: db_path.clone(), total: st.total, indexed: 0,
             skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "",
@@ -175,7 +176,7 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
             sigs: cur_sigs, dir_paths: cur_dir_paths.clone(), dir_sigs: cur_dirs.clone(),
             db_sig: kura_core.stat_file_sig(db_path), wal_sig: kura_core.stat_file_sig("${db_path}-wal"),
             user_ver: uv, last_full_scan_ns: std.sync.Atomic.new(now_ns), stats: cached_stats,
-            mem_idx: move mem_idx, vecs_loaded: load_vecs,
+            mem_idx: move mem_idx, vecs_loaded: load_vecs, vec_space_key,
             vec_db_sig: cur_vdb, vec_wal_sig: cur_vwal, vec_idx: move vec_idx,
         })
         replace_l1_snap(c.l1, .Some(std.sync.Shared.share(new_snap)), cur_dir_paths, cur_dirs, false, .Some(gen0))
@@ -183,7 +184,7 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
     })
 }
 
-pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core.MemorySearchOptions, query_vec: [f64]) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core.MemorySearchOptions, query_vec: [f64], expected_space: str = "") -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
     let as_of_days = kura_core.today_utc_date().to_epoch_days()
     let (eff_opts, extra_warns) = match kura_core.resolve_search_project_opts(c.root, opts) {
         .Ok(p) => p,
@@ -201,8 +202,12 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
         let r = std.sync.Shared.with<L1ReadSnap, Option<kura_core.MemorySearchResponse>>(snap, { s =>
             if !l1_snap_fresh_o1(c.root, s, dp, ds, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns, c.freshness_ns) { .None }
             else {
-                let hits = s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, query_vec)
-                .Some(kura_core.MemorySearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: kura_core.merge_unique_warnings(extra_warns, s.mem_idx.scope_warnings(eff_opts)) })
+                let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
+                let use_qv = if mismatch { [] } else { query_vec }
+                let hits = s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, use_qv)
+                let ws = kura_core.merge_unique_warnings(extra_warns, s.mem_idx.scope_warnings(eff_opts))
+                if mismatch { ws = kura_core.merge_unique_warnings(ws, ["vector space mismatch between embedder and cached vectors; fallback to lexical"]) }
+                .Some(kura_core.MemorySearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: ws })
             }
         })
         std.sync.Shared.release(move snap)
@@ -211,7 +216,11 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
     let (miss_snap, miss_stats) = refresh_l1_snap(c, db_path, need_vecs, now_ns)
     if (move miss_snap) is .Some(snap) {
         let (hits, warns, fb_stats) = std.sync.Shared.with<L1ReadSnap, (Vec<kura_core.MemorySearchHit>, Vec<str>, kura_core.IndexSyncStats)>(snap, { s =>
-            (s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, query_vec), s.mem_idx.scope_warnings(eff_opts), s.stats.clone())
+            let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
+            let use_qv = if mismatch { [] } else { query_vec }
+            let ws = s.mem_idx.scope_warnings(eff_opts)
+            if mismatch { ws = kura_core.merge_unique_warnings(ws, ["vector space mismatch between embedder and cached vectors; fallback to lexical"]) }
+            (s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, use_qv), ws, s.stats.clone())
         })
         std.sync.Shared.release(move snap)
         let st = match move miss_stats { .Some(ms) => move ms, .None => fb_stats }
@@ -230,8 +239,8 @@ pub fn KuraHttpCache.candidate_backlog(c: KuraHttpCache) -> (u64, i64) needs { s
     (0u64, 0i64)
 }
 
-pub fn KuraHttpCache.recall(c: KuraHttpCache, req: kura_core.RecallRequest, query_vec: [f64]) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+pub fn KuraHttpCache.recall(c: KuraHttpCache, req: kura_core.RecallRequest, query_vec: [f64], expected_space: str = "") -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
     let plan = match kura_core.prepare_recall_plan(c.root, req, "") { .Ok(p) => p, .Err(err_r) => return err_r }
-    let mem_resp = c.search_memory(req.query, plan.mem_opts, query_vec); let wiki_resp = c.search_wiki(req.query, plan.wiki_opts, kura_core.IndexOptions {}, query_vec)
+    let mem_resp = c.search_memory(req.query, plan.mem_opts, query_vec, expected_space); let wiki_resp = c.search_wiki(req.query, plan.wiki_opts, kura_core.IndexOptions {}, query_vec, expected_space)
     kura_core.with_recall_warnings(kura_core.assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
 }

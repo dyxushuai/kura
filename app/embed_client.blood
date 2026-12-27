@@ -67,6 +67,10 @@ priv fn embed_space_key(url: str) -> str needs { KuraEmbedder } {
     if m.len() > 0 { "${u}#${m}" } else { u.clone() }
 }
 
+pub fn current_embed_space_hash(url_override: str) -> str needs { KuraEmbedder } {
+    kura_core.hash_vector_space_key(embed_space_key(KuraEmbedder.resolve_url(url_override)))
+}
+
 pub fn embed_texts_live(embed_url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
 {

@@ -206,10 +206,39 @@ pub fn step_cursor_next(idx: L2MemIndex, mut c: TermCursor) {
             while c.blk_pos < c.blk_end && idx.blk_max_doc[c.blk_pos] < nd { c.blk_pos += 1 }
             if c.blk_pos < c.blk_end {
                 c.blk_last = idx.blk_max_doc[c.blk_pos]
-                c.blk_max = if c.unit_qw { idx.blk_max_impact[c.blk_pos] } else { idx.blk_max_impact[c.blk_pos] * c.q_weight }
+                c.blk_max = if c.unit_qw { idx.blk_max_impact[c.blk_pos] } else { idx.blk_max_impact[c.blk_pos] * c.blk_scale }
             }
         }
     }
+}
+
+pub fn resolve_l2_term_idf(
+    idx: L2MemIndex,
+    ti: u64,
+    term: str,
+    qw: f32,
+    eff_n: u64,
+    ext_df: Map<str, u64>,
+) -> (f32, f32, f32, bool, bool, bool) {
+    let base_df = idx.term_df[ti].to_u64()
+    if eff_n == 0 {
+        return (idx.term_idf[ti], idx.term_okapi_idf[ti], qw, qw == 1.0f32, (base_df * 5) < idx.corpus_n_docs, false)
+    }
+    let df = ext_df.lookup(term) ?? base_df
+    if eff_n == idx.corpus_n_docs && df == base_df {
+        return (idx.term_idf[ti], idx.term_okapi_idf[ti], qw, qw == 1.0f32, (base_df * 5) < idx.corpus_n_docs, false)
+    }
+    let eff_idf = lucene_idf(eff_n, df).to_f32()
+    let df_c = if df > eff_n { eff_n } else { df }
+    let ratio = ((eff_n - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)
+    let eff_ok = (if ratio > 1.0 { std.f64.ln(ratio) } else { 0.000001 }).to_f32()
+    let old_idf = idx.term_idf[ti]
+    let old_ok = idx.term_okapi_idf[ti]
+    let zero_ok_flipped = old_ok <= 1e-6f32 && eff_ok > 0.0f32
+    let s1 = if old_idf > 1e-6f32 { eff_idf / old_idf } else { 1.0f32 }
+    let s2 = if old_ok > 1e-6f32 { eff_ok / old_ok } else { 1.0f32 }
+    let scale = std.num.max(1.0f32, std.num.max(s1, s2))
+    (eff_idf, eff_ok, qw * scale, false, (df * 5) < eff_n, zero_ok_flipped)
 }
 
 pub fn l2_tag_boost(idx: L2MemIndex, di: u64, q_tag_ids: Vec<u32>, q_tag_ws: Vec<f32>) -> f32 {

@@ -215,9 +215,9 @@ test "BMW low-signal query terms match exhaustive ranking across multiple blocks
     }
     let idx = build_l2_from_docs(docs)
     let opts = SearchOptions { top: 5, min_score: 0.0, mode: "recall" }
-    let empty_e: Map<str, f32> = Map.new()
-    let (bmw, _, _) = idx.search_ranked_ids_ext("x 中 路由", opts, false, empty_e)
-    let (exh, _, _) = idx.search_ranked_ids_ext("x 中 路由", SearchOptions { top: 48, min_score: 0.0, mode: "recall" }, true, empty_e)
+    let empty_e: Map<str, u64> = Map.new()
+    let (bmw, _, _) = idx.search_ranked_ids_ext("x 中 路由", opts, false, 0, empty_e)
+    let (exh, _, _) = idx.search_ranked_ids_ext("x 中 路由", SearchOptions { top: 48, min_score: 0.0, mode: "recall" }, true, 0, empty_e)
     assert bmw.len() == 5 && exh.len() >= 5
     for i in 0..5u64 {
         assert bmw[i].rec.doc_idx == exh[i].rec.doc_idx
@@ -247,4 +247,82 @@ test "search_topk_bbq handles wide 3072-dim vectors without i16 overflow" {
     let q_i16: Vec<i16> = Vec.filled(dim, 127i16)
     let hits = search_topk_bbq(vidx, q_i16.view_of(), 1.0f32, 3u64, .None, .None)
     assert hits.len() == 3 && hits[0].0 == 37u32
+}
+
+priv fn mk_delta_doc(id: str, title: str, body: str) -> DocRecord {
+    DocRecord {
+        doc_id: id.clone(), path: "notes/${id}.md", title: title.clone(), kind: "note", domain: "notes",
+        status: "active", confidence: "high", event_date: "", observed_at: "2026-12-27",
+        tags: [], aliases: [], wallets: [],
+        title_toks: tokenize(title), meta_toks: [], body_toks: tokenize(body), unverified_toks: [],
+        body_verified: body.clone(), body_unverified: "",
+    }
+}
+
+test "L2DeltaOverlay matches full rebuild IDF and top-1 after DF shift" {
+    let base_docs: Vec<DocRecord> = [
+        mk_delta_doc("note-a", "Note A", "cobalt"),
+        mk_delta_doc("note-b", "Note B", "cobalt"),
+        mk_delta_doc("note-z", "Note Z", "quartz"),
+    ]
+    let base = build_l2_from_docs(base_docs)
+    let edited = mk_delta_doc("note-a", "Note A", "quartz")
+    let full_docs: Vec<DocRecord> = [
+        mk_delta_doc("note-a", "Note A", "quartz"),
+        mk_delta_doc("note-b", "Note B", "cobalt"),
+        mk_delta_doc("note-z", "Note Z", "quartz"),
+    ]
+    let full = build_l2_from_docs(full_docs)
+    let delta = L2DeltaOverlay { tombstones: [0u32], docs: [edited] }
+    let opts = SearchOptions { top: 3, min_score: 0.0, mode: "recall" }
+    let empty_v = empty_flat_vec_index(3)
+    let got = base.search_hybrid_with_delta(delta, empty_v, "cobalt quartz", opts, [])
+    let want = full.search("cobalt quartz", opts)
+    assert got.len() == 3 && want.len() == 3
+    assert got[0].id == "note-b" && want[0].id == "note-b"
+    assert got[0].id == want[0].id && std.f64.abs(got[0].score - want[0].score) < 0.01
+}
+
+test "stopword-only exact alias lookup still matches" {
+    let d = DocRecord {
+        doc_id: "golang-ref", path: "notes/golang-ref.md", title: "Runtime Notes", kind: "note", domain: "notes",
+        status: "active", confidence: "high", event_date: "", observed_at: "2026-12-27",
+        tags: [], aliases: ["Go"], wallets: [],
+        title_toks: tokenize("Runtime Notes"), meta_toks: [], body_toks: tokenize("Concurrency scheduler"), unverified_toks: [],
+        body_verified: "Concurrency scheduler", body_unverified: "",
+    }
+    let idx = build_l2_from_docs([d])
+    let hits = idx.search("Go", SearchOptions { top: 5, min_score: 0.0, mode: "recall" })
+    assert hits.len() == 1 && hits[0].id == "golang-ref"
+}
+
+test "effective_strict_cos uses corpus background sample rather than top-K hits" {
+    let dim: u64 = 32
+    let n: u64 = 64
+    let ids: Vec<str> = []; let doms: Vec<u16> = []; let act: Vec<u8> = []
+    let vm_iso: Map<str, Vec<u8>> = Map.new()
+    let vm_aniso: Map<str, Vec<u8>> = Map.new()
+    let q: Vec<f64> = Vec.filled(dim, 0.0)
+    q[0] = 1.0
+    let hit_v: Vec<f64> = Vec.filled(dim, 0.0)
+    hit_v[0] = 0.75; hit_v[1] = 0.66
+    let bg_v: Vec<f64> = Vec.filled(dim, 0.0)
+    bg_v[2] = 1.0
+    let an_v: Vec<f64> = Vec.filled(dim, 0.0)
+    an_v[0] = 0.78; an_v[3] = 0.62
+    let q_hit = quantize_l2_i8(hit_v.view_of())
+    let q_bg = quantize_l2_i8(bg_v.view_of())
+    let q_an = quantize_l2_i8(an_v.view_of())
+    for i in 0..n {
+        let id = "v${i}"
+        ids.push(id.clone()); doms.push(0u16); act.push(1u8)
+        vm_iso.insert(id.clone(), if i < 20 { q_hit.clone() } else { q_bg.clone() })
+        vm_aniso.insert(id, q_an.clone())
+    }
+    let idx_iso = build_flat_vec_index_from_map(n, ids, doms, act, vm_iso)
+    let idx_aniso = build_flat_vec_index_from_map(n, ids, doms, act, vm_aniso)
+    let t_iso = idx_iso.effective_strict_cos(q.view_of(), DEFAULT_VEC_COS_THRESHOLD)
+    let t_aniso = idx_aniso.effective_strict_cos(q.view_of(), DEFAULT_VEC_COS_THRESHOLD)
+    assert t_iso == DEFAULT_VEC_COS_THRESHOLD
+    assert t_aniso > 0.85
 }

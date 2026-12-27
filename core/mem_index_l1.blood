@@ -455,7 +455,7 @@ pub fn L1MemIndex.search_hybrid(
     let l_rank: Map<u32, u64> = Map.new(); let seen: Set<u32> = Set.new(); let all_docs: Vec<u32> = []
     let l_lim = std.num.min(top_cand, lex_cands.len())
     for i in 0..l_lim { let d = lex_cands[i].0; l_rank.insert(d, i + 1); if seen.insert(d) { all_docs.push(d) } }
-    let v_rank: Map<u32, u64> = Map.new(); let v_cos: Map<u32, f64> = Map.new(); let v_cos_vals: Vec<f64> = Vec.with_capacity(top_cand)
+    let v_rank: Map<u32, u64> = Map.new(); let v_cos: Map<u32, f64> = Map.new()
     let vr_pos: u64 = 0
     for pair in v_raw {
         let di = pair.0.to_u64()
@@ -464,12 +464,12 @@ pub fn L1MemIndex.search_hybrid(
         if kind_filter.len() > 0 && idx.kinds[di] != kind_filter { continue }
         vr_pos += 1
         let cv = pair.1.to_f64()
-        v_rank.insert(pair.0, vr_pos); v_cos.insert(pair.0, cv); v_cos_vals.push(cv)
+        v_rank.insert(pair.0, vr_pos); v_cos.insert(pair.0, cv)
         if seen.insert(pair.0) { all_docs.push(pair.0) }
         if vr_pos >= top_cand { break }
     }
     let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
-    let eff_cos = if enforce_strict { effective_vec_cos_threshold(v_cos_vals.view_of(), DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
+    let eff_cos = if enforce_strict { vec_idx.effective_strict_cos(query_vec, DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
     let dom_id: Option<u32> = if lex_cands.len() == 1 { .Some(lex_cands[0].0) } else if lex_cands.len() >= 2 && lex_cands[0].1 >= 2.0 * lex_cands[1].1 { .Some(lex_cands[0].0) } else { .None }
     let fused: Vec<(u32, f64)> = []
     for d in all_docs {

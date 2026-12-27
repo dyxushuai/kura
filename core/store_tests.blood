@@ -183,3 +183,30 @@ test "cold and warm alias validation match on normalized-equal distinct aliases"
         assert warm_errs.len() == 0
     }
 }
+
+test "sync_index ignores fenced catalog markers and updates only real marker span" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let w = "0x5555555555555555555555555555555555555555"
+        let _ = write_page_cas("cf1", WriteRequest { path: "markets/entities/alpha-trader.md", content: sample_entity_md("Beta", w), sync_index: false })
+        let fenced_only = "---\nid: index\ntitle: Notes\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n```\n${CATALOG_START_MARKER}\nold\n${CATALOG_END_MARKER}\n```\n"
+        std.sys.write_text("cf1/index.md", fenced_only)?
+        let r1 = sync_index("cf1", false)
+        assert r1.ok && (std.sys.Fs.read_text("cf1/index.md")?) == fenced_only
+        let mixed = "${fenced_only}\n${CATALOG_START_MARKER}\nstale\n${CATALOG_END_MARKER}\n"
+        std.sys.write_text("cf1/index.md", mixed)?
+        let r2 = sync_index("cf1", false)
+        assert r2.ok
+        let after = std.sys.Fs.read_text("cf1/index.md")?
+        assert after.contains("```\n${CATALOG_START_MARKER}\nold\n${CATALOG_END_MARKER}\n```")
+        assert after.contains("markets/entities/alpha-trader.md") && !after.contains("\nstale\n")
+    }
+}
+
+test "read_vector_space_key returns empty for unkeyed and hash for keyed db" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        assert read_vector_space_key("vs-none") == ""
+        let _ = upsert_vector_batch_in_space("vs-k", "doc", "http://127.0.0.1:9/emb#m1", [VectorUpsertEntry { item_id: "d1", content_sha: "s1", vec: [1.0, 0.0] }])
+        let key = read_vector_space_key("vs-k")
+        assert key.starts_with("sha256:") && key == hash_vector_space_key("http://127.0.0.1:9/emb#m1")
+    }
+}

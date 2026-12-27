@@ -17,7 +17,7 @@ pub struct IndexSyncStats {
 }
 
 @derive(std.Json)
-pub struct SearchResponse { pub query: str, pub index: IndexSyncStats, pub results: Vec<SearchHit> }
+pub struct SearchResponse { pub query: str, pub index: IndexSyncStats, pub results: Vec<SearchHit>, pub warnings: Vec<str> = [] }
 
 pub struct ParsedDoc {
     pub rel: str, pub mtime_ns: i64, pub ctime_ns: i64, pub inode: i64, pub size_bytes: i64,

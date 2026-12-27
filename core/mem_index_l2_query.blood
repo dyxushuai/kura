@@ -117,7 +117,7 @@ priv fn finalize_and_push(
     let eff_cov = if use_strict_score { cov_s } else { cov_r }
     let eff_add = if use_strict_score { strict_add } else { 0.0f32 }
     let has_ph = ph_base_elig > 0 || ph_req_masks.len() > 0
-    let elig_ph = if has_ph && idx.bodies_in_ram {
+    let elig_ph = if has_ph {
         count_eligible_masks(ph_base_elig, ph_req_masks.view_of(), hit_t_mask)
     } else { 0 }
     let ph_ub: f32 = 3.5f32 * std.num.min(elig_ph, 3).to_f32()
@@ -135,7 +135,7 @@ priv fn finalize_and_push(
             else if gap > 0.0f32 { need_hits = 1 }
         }
     }
-    let phrase_hits: u64 = if elig_ph > 0 && idx.bodies_in_ram {
+    let phrase_hits: u64 = if elig_ph > 0 {
         count_phrase_hits_needed(p_specs, hit_t_mask, idx.titles[di], idx.body_ver[di], idx.doc_has_num_norm[di] != 0u8, elig_ph, need_hits)
     } else { 0 }
     if phrase_hits > 0 { score += 3.5f32 * std.num.min(phrase_hits, 3).to_f32() }
@@ -165,7 +165,7 @@ priv fn finalize_and_push(
 pub struct L2ScoredCand { pub rec: L2HeapRec, pub score: f64 }
 
 pub fn L2MemIndex.search_ranked_ids(idx: L2MemIndex, query: str, opts: SearchOptions, collect_strict: bool) -> (Vec<L2ScoredCand>, Set<u32>, Vec<str>) {
-    idx.search_ranked_ids_ext(query, opts, collect_strict, Map.new())
+    idx.search_ranked_ids_ext(query, opts, collect_strict, 0, Map.new())
 }
 
 pub fn L2MemIndex.search_ranked_ids_ext(
@@ -173,13 +173,13 @@ pub fn L2MemIndex.search_ranked_ids_ext(
     query: str,
     opts: SearchOptions,
     collect_strict: bool,
-    ext_idf: Map<str, f32>,
+    eff_n: u64,
+    ext_df: Map<str, u64>,
 ) -> (Vec<L2ScoredCand>, Set<u32>, Vec<str>) {
     let empty_s: Set<u32> = Set.new()
     if query.trim().len() == 0 || idx.n_docs == 0 || opts.top == 0 { return ([], empty_s, []) }
     let q_norm = norm_text(query.trim())
     let raw_toks = tokenize(query)
-    if raw_toks.len() == 0 { return ([], empty_s, []) }
 
     let q_w_map: Map<str, f32> = Map.new()
     let high_q: Vec<str> = []
@@ -208,6 +208,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
     let c_idf_max: Vec<f32> = Vec.with_capacity(n_c)
     let term_cmask: Map<u32, u64> = Map.new()
     let total_c_idf: f32 = 0.0f32
+    let df_n = if eff_n > 0 { eff_n } else { idx.corpus_n_docs }
     for ci in 0..n_c {
         let cmax: f32 = 0.0f32
         let bit: u64 = if ci < 63 { 1u64 << ci } else { 0u64 }
@@ -215,9 +216,9 @@ pub fn L2MemIndex.search_ranked_ids_ext(
             let iv: f32 = match idx.term_to_id.lookup(alt) {
                 .Some(tid) => {
                     if bit != 0u64 { term_cmask.insert(tid, (term_cmask.get(tid) ?? 0u64) | bit) }
-                    idx.term_idf[tid.to_u64()]
+                    if eff_n > 0 { lucene_idf(eff_n, ext_df.lookup(alt) ?? idx.term_df[tid.to_u64()].to_u64()).to_f32() } else { idx.term_idf[tid.to_u64()] }
                 },
-                .None => ext_idf.lookup(alt) ?? lucene_idf(idx.corpus_n_docs, 0).to_f32(),
+                .None => lucene_idf(df_n, ext_df.lookup(alt) ?? 0).to_f32(),
             }
             if iv > cmax { cmax = iv }
         }
@@ -246,11 +247,15 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         }
     }
 
+    if raw_toks.len() == 0 && exact_docs.len() == 0 { return ([], empty_s, []) }
     let q_tag_ids: Vec<u32> = []
     let q_tag_ws: Vec<f32> = []
     for hq in high_q {
         if idx.tag_to_id.lookup(hq) is .Some(tg_id) {
-            let iv = match idx.term_to_id.lookup(hq) { .Some(tid) => idx.term_idf[tid.to_u64()], .None => ext_idf.lookup(hq) ?? lucene_idf(idx.corpus_n_docs, 0).to_f32() }
+            let iv = match idx.term_to_id.lookup(hq) {
+                .Some(tid) => if eff_n > 0 { lucene_idf(eff_n, ext_df.lookup(hq) ?? idx.term_df[tid.to_u64()].to_u64()).to_f32() } else { idx.term_idf[tid.to_u64()] },
+                .None => lucene_idf(df_n, ext_df.lookup(hq) ?? 0).to_f32(),
+            }
             q_tag_ids.push(tg_id); q_tag_ws.push(2.2f32 * iv)
         }
     }
@@ -261,6 +266,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
     let cov_base: f32 = if use_strict_cov { 0.40f32 } else { 0.35f32 }
     let cov_scale: f32 = if cov_active { (if use_strict_cov { 0.60f32 } else { 0.65f32 }) / total_c_idf } else { 0.0f32 }
     let cursors: Vec<TermCursor> = []
+    let no_prune = false
     for k in q_w_map.keys_view() {
         let .Some(tid) = idx.term_to_id.lookup(k) else { continue }
         let ti = tid.to_u64()
@@ -276,18 +282,19 @@ pub fn L2MemIndex.search_ranked_ids_ext(
             for ci in 0..n_c { if (cm & (1u64 << ci)) != 0u64 { c_ub += c_idf_max[ci] } }
         }
         let q_bit: u64 = if cursors.len() < 63 { 1u64 << cursors.len() } else { 0u64 }
+        let (t_idf, t_ok, b_sc, u_qw, is_sp, z_flip) = resolve_l2_term_idf(idx, ti, k, qw, eff_n, ext_df)
+        no_prune = no_prune || z_flip
         cursors.push(TermCursor {
-            term_idx: ti, q_weight: qw, unit_qw: qw == 1.0f32,
-            idf: idx.term_idf[ti], ok_idf: idx.term_okapi_idf[ti],
+            term_idx: ti, q_weight: qw, blk_scale: b_sc, unit_qw: u_qw,
+            idf: t_idf, ok_idf: t_ok,
             pos: p_start, end: p_start + p_len, blk_pos: b_start, blk_end: b_start + b_cnt,
-            cur_doc: idx.post_doc[p_start], blk_max: idx.blk_max_impact[b_start] * qw,
-            blk_last: idx.blk_max_doc[b_start], max_imp: idx.term_max_impact[ti] * qw,
-            c_mask: cm, c_cov_ub: c_ub * cov_scale, q_bit,
-            is_spec: (idx.term_df[ti].to_u64() * 5) < idx.corpus_n_docs,
+            cur_doc: idx.post_doc[p_start], blk_max: idx.blk_max_impact[b_start] * b_sc,
+            blk_last: idx.blk_max_doc[b_start], max_imp: idx.term_max_impact[ti] * b_sc,
+            c_mask: cm, c_cov_ub: c_ub * cov_scale, q_bit, is_spec: is_sp,
         })
     }
 
-    let p_specs = if idx.bodies_in_ram && q_phrases.len() > 0 { compile_phrase_specs(idx, q_phrases, cursors) } else { [] }
+    let p_specs = if q_phrases.len() > 0 { compile_phrase_specs(idx, q_phrases, cursors) } else { [] }
     let ph_base_elig: u64 = 0
     let ph_req_masks: Vec<u64> = []
     for sp in p_specs {
@@ -335,7 +342,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         if n_act == 0 { break }
 
         let p_doc = (ord[0] >> 32).to_u32()
-        let can_prune = heap.len() >= keep_k || min_thresh > 0.0f32
+        let can_prune = !no_prune && (heap.len() >= keep_k || min_thresh > 0.0f32)
         if can_prune && !collect_strict {
             let thresh = (if heap.len() >= keep_k { std.num.max(heap[0].score, min_thresh) } else { min_thresh }) - 0.002f32
             let sum_max: f32 = 0.0f32

@@ -87,7 +87,8 @@ priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, te
     }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let qvec = resolve_search_query_vec(root, "doc", q, [], false)
-    let resp = cache.search_wiki(q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of())
+    let exp_sp = if qvec.len() > 0 { current_embed_space_hash("") } else { "" }
+    let resp = cache.search_wiki(q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of(), exp_sp)
     if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
@@ -118,7 +119,8 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         .Err(msg) => return json_err_resp(400u16, msg),
     }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = resolve_search_query_vec(root, "doc", q, caller_vec, false)
+    let qvec = resolve_search_query_vec(root, "doc", q, caller_vec.clone(), false)
+    let exp_sp = if caller_vec.len() == 0 && qvec.len() > 0 { current_embed_space_hash("") } else { "" }
     let resp = cache.search_wiki(
         q,
         kura_core.SearchOptions {
@@ -130,6 +132,7 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         },
         kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false },
         qvec.view_of(),
+        exp_sp,
     )
     if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))

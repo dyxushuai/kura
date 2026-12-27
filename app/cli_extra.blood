@@ -184,7 +184,17 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
             return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to create .cache" }, im)
         }
     }
-    let lock_opt: Option<std.os.Fd> = if write_idx || !no_cache { match kura_core.open_write_lock(root) { .Ok(fd) => .Some(move fd), .Err(_) => .None } } else { .None }
+    let lock_opt: Option<std.os.Fd> = if write_idx || !no_cache {
+        match kura_core.open_write_lock(root) {
+            .Ok(fd) => .Some(move fd),
+            .Err(msg) => {
+                return (
+                    kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg.clone() },
+                    kura_core.SyncIndexResult { ok: false, in_sync: false, pages: 0, updated: "", diff_text: "", err: msg },
+                )
+            },
+        }
+    } else { .None }
     let fresh_sigs = kura_core.scan_domain_sigs(root)
     let stale = !kura_core.file_sigs_equal(fresh_sigs, orig_sigs)
     let idx_md = if stale {

@@ -187,14 +187,16 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
         .WikiSearch { id, query, opts, idx_opts } => {
             let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
             let qvec: Vec<f64> = if has_emb { embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: query.clone(), url_override: "" }) } else { [] }
+            let exp_sp = if qvec.len() > 0 { current_embed_space_hash("") } else { "" }
             let q_log = query.clone()
-            let resp = cache.search_wiki(query, opts, idx_opts, qvec.view_of())
+            let resp = cache.search_wiki(query, opts, idx_opts, qvec.view_of(), exp_sp)
             if cache.telemetry_enabled { kura_core.record_wiki_search_telemetry(root, "mcp", q_log, resp, t0) }
             kura_core.mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
         },
         .MemSearch { id, query, opts, scope_log } => {
             let (qvec, emb_warn): (Vec<f64>, Option<str>) = if has_emb { embed_query_if_ready_warn(EmbedQueryReq { root: root.clone(), kind: "mem", query: query.clone(), url_override: "" }) } else { ([], .None) }
-            let resp = svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of())
+            let exp_sp = if qvec.len() > 0 { current_embed_space_hash("") } else { "" }
+            let resp = svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of(), exp_sp)
             if emb_warn is .Some(ew) {
                 resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
             }
@@ -202,7 +204,8 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
         },
         .Recall { id, req: rreq } => {
             let (qvec, emb_warn): (Vec<f64>, Option<str>) = if has_emb { embed_query_for_recall_warn(root, rreq.query, "") } else { ([], .None) }
-            let res = svc_recall(root, cache, backrun, "mcp", rreq, qvec.view_of())
+            let exp_sp = if qvec.len() > 0 { current_embed_space_hash("") } else { "" }
+            let res = svc_recall(root, cache, backrun, "mcp", rreq, qvec.view_of(), exp_sp)
             if emb_warn is .Some(ew) {
                 res = kura_core.with_recall_warnings(res, [ew])
             }

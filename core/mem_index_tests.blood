@@ -260,12 +260,12 @@ test "Wave 6: digit-word SIMD guard, alnum phrase masks, and unit_qw/low-signal 
             let t1 = mi.term_to_id.lookup("cluster07") ?? 0u32
             let cs: Vec<TermCursor> = [
                 TermCursor {
-                    term_idx: t0.to_u64(), q_weight: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
+                    term_idx: t0.to_u64(), q_weight: 1.0f32, blk_scale: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
                     pos: 0, end: 1, blk_pos: 0, blk_end: 1, cur_doc: 0u32, blk_max: 1.0f32, blk_last: 0u32,
                     max_imp: 1.0f32, c_mask: 1u64, c_cov_ub: 1.0f32, q_bit: 1u64, is_spec: true,
                 },
                 TermCursor {
-                    term_idx: t1.to_u64(), q_weight: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
+                    term_idx: t1.to_u64(), q_weight: 1.0f32, blk_scale: 1.0f32, unit_qw: true, idf: 1.0f32, ok_idf: 1.0f32,
                     pos: 0, end: 1, blk_pos: 0, blk_end: 1, cur_doc: 0u32, blk_max: 1.0f32, blk_last: 0u32,
                     max_imp: 1.0f32, c_mask: 2u64, c_cov_ub: 1.0f32, q_bit: 2u64, is_spec: true,
                 },

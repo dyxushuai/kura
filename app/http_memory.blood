@@ -107,7 +107,10 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         .Ok(v) => v,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
-    let (qvec, emb_warn) = resolve_search_query_vec_warn(root, "mem", args.query, args.query_vec ?? [], false)
+    let caller_vec = args.query_vec ?? []
+    let has_caller_v = caller_vec.len() > 0
+    let (qvec, emb_warn) = resolve_search_query_vec_warn(root, "mem", args.query, caller_vec, false)
+    let exp_sp = if !has_caller_v && qvec.len() > 0 { current_embed_space_hash("") } else { "" }
     let proj_str = args.project ?? ""
     let resp = svc_mem_search(root, cache, "http", args.query, proj_str, kura_core.MemorySearchOptions {
         project: proj_str.clone(),
@@ -119,7 +122,7 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         top: std.num.min(args.top ?? 8, kura_core.MAX_SEARCH_TOP),
         min_score,
         mode: mode_raw,
-    }, qvec.view_of())
+    }, qvec.view_of(), exp_sp)
     if emb_warn is .Some(ew) {
         resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
     }
@@ -209,7 +212,10 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, ba
         return json_err_resp(400u16, msg)
     }
     let proj_str = args.project ?? ""
-    let (qvec, emb_warn) = resolve_search_query_vec_warn(root, "mem", args.query, args.query_vec ?? [], true)
+    let caller_vec = args.query_vec ?? []
+    let has_caller_v = caller_vec.len() > 0
+    let (qvec, emb_warn) = resolve_search_query_vec_warn(root, "mem", args.query, caller_vec, true)
+    let exp_sp = if !has_caller_v && qvec.len() > 0 { current_embed_space_hash("") } else { "" }
     let def_budget = kura_core.load_kura_limits_or_default(root).recall.default_budget_bytes
     let res = svc_recall(root, cache, backrun, "http", kura_core.RecallRequest {
         query: args.query,
@@ -221,7 +227,7 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, ba
         include_candidates: args.include_candidates ?? false,
         active_only_wiki: args.active_only_wiki ?? true,
         mode: mode_raw,
-    }, qvec.view_of())
+    }, qvec.view_of(), exp_sp)
     if emb_warn is .Some(ew) {
         res = kura_core.with_recall_warnings(res, [ew])
     }
