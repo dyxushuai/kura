@@ -10,10 +10,14 @@ pub struct HttpServerConfig {
     pub telemetry_enabled: bool = true, pub max_body_bytes: u64 = DEFAULT_HTTP_MAX_BODY,
     pub embed_gguf: str = "",
     pub scheduler: SchedulerConfig = SchedulerConfig {},
+    pub backrun: SoulBackrunConfig = SoulBackrunConfig {},
 }
 
 @derive(std.Json)
-priv struct HealthPayload { ok: bool, service: str, version: str, transport: str, scheduler: SchedulerStatus }
+priv struct HealthPayload {
+    ok: bool, service: str, version: str, transport: str, root: str,
+    scheduler: SchedulerStatus, soul_backrun: SoulBackrunStatus,
+}
 
 @derive(std.Json)
 priv struct HttpErrorPayload { ok: bool, error: str }
@@ -287,6 +291,9 @@ priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(.Post, "/api/embed/sync", 26u32)?
     b.add(.Get, "/api/stats", 27u32)?
     b.add(.Get, "/api/scheduler", 28u32)?
+    b.add(.Get, "/api/soul/status", 29u32)?
+    b.add(.Post, "/api/soul/sync", 30u32)?
+    b.add(.Get, "/api/soul/proposal", 31u32)?
 }
 
 priv fn default_disabled_status() -> SchedulerStatus { initial_scheduler_status(false, 0u64, false) }
@@ -298,11 +305,15 @@ priv fn dispatch_http_route(
     tel_on: bool,
     cache: KuraHttpCache,
     sched_status: SchedulerStatus,
+    br_cfg: SoulBackrunConfig,
+    br_status: SoulBackrunStatus,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     if http.unmatched_response(req) is .Some(answer) { return answer }
     if req.route_id == 1u32 {
         return json_raw_resp(200u16, std.json.encode(HealthPayload {
-            ok: true, service: "kura", version: kura_core.version(), transport: "http", scheduler: clone_scheduler_status(sched_status),
+            ok: true, service: "kura", version: kura_core.version(), transport: "http",
+            root: canonical_root_key(root), scheduler: clone_scheduler_status(sched_status),
+            soul_backrun: clone_backrun_status(br_status),
         }))
     }
     if req.route_id == 5u32 {
@@ -349,35 +360,8 @@ priv fn dispatch_http_route(
         },
         14u32 => handle_api_inbox(req, root),
         15u32 => handle_api_log(req, root),
-        16u32 => {
-            let pairs = query_form(req)
-            let strict_raw = http.Form.get_cloned(pairs.view_of(), "strict_graph") ?? "true"
-            let strict = parse_query_bool(strict_raw)
-            let sd_opt: Option<i64> = match http.Form.get_cloned(pairs.view_of(), "stale_days") {
-                .Some(s) => try { std.num.parse_i64(s)? },
-                .None => .Some(90i64),
-            }
-            let rep = kura_core.validate_wiki(root, kura_core.ValidateOptions { strict_graph: strict, stale_days: sd_opt ?? 90i64 })
-            json_raw_resp(200u16, std.json.encode(rep))
-        },
-        17u32 => {
-            let raw = (std.text.from_utf8_slice(req.body_bytes()) ?? "").trim()
-            let args = if raw.len() == 0 {
-                MaintainApiArgs {}
-            } else {
-                match (try { std.json.decode<MaintainApiArgs>(raw)? }) {
-                    .Ok(a) => a,
-                    .Err(_) => return json_err_resp(400u16, "invalid maintain JSON body"),
-                }
-            }
-            let rep = kura_core.run_maintain(root, kura_core.MaintainOptions {
-                stale_days: args.stale_days ?? 90i64, inbox_warn_days: args.inbox_warn_days ?? 7i64,
-                optimize: args.optimize ?? false, rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false,
-            })
-            cache.invalidate_l2()
-            cache.invalidate_l1()
-            json_raw_resp(200u16, std.json.encode(rep))
-        },
+        16u32 => handle_api_validate(req, root, br_cfg),
+        17u32 => handle_api_maintain(req, root, cache, br_cfg),
         20u32 => handle_api_memory_list(req, root),
         21u32 => handle_api_memory_search(req, root, cache, tel_on),
         22u32 => handle_api_memory_save(req, root, cache, tel_on),
@@ -387,43 +371,54 @@ priv fn dispatch_http_route(
         26u32 => handle_api_embed_sync(req, root, cache),
         27u32 => handle_api_stats(req, root),
         28u32 => json_raw_resp(200u16, std.json.encode(sched_status)),
+        29u32 => handle_api_soul_sync_or_status(root, br_cfg, true),
+        30u32 => handle_api_soul_sync_or_status(root, br_cfg, false),
+        31u32 => handle_api_soul_proposal(root, br_cfg),
         _ => http.Response.status(404u16),
     }
     if is_mcp { attach_localhost_cors(cors_orig, move resp) } else { resp }
 }
 
 priv fn dispatch_with_live_sched(
-    mut req: http.Request, root: str, token: str, tel_on: bool, cache: KuraHttpCache, sched: SchedulerHandle,
+    mut req: http.Request, root: str, token: str, tel_on: bool, cache: KuraHttpCache, sched: SchedulerHandle, backrun: SoulBackrunHandle,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
-    let sst = if req.route_id == 1u32 || req.route_id == 28u32 { sched.snapshot() } else { default_disabled_status() }
-    dispatch_http_route(mut req, root, token, tel_on, cache, sst)
+    let rid = req.route_id
+    let sst = if rid == 1u32 || rid == 28u32 { sched.snapshot() } else { default_disabled_status() }
+    let bst = if rid == 1u32 { backrun.snapshot() } else { initial_backrun_status(false, "") }
+    let resp = dispatch_http_route(mut req, root, token, tel_on, cache, sst, backrun.cfg, bst)
+    if (rid == 2u32 || rid == 25u32) && resp.status < 400u16 { backrun.maybe_trigger() }
+    resp
 }
 
 layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let cache: KuraHttpCache = KuraHttpCache.new(root, true)
     defer release_http_cache(move cache)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { dispatch_http_route(mut req, root, token, true, cache, default_disabled_status()) }
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_http_route(mut req, root, token, true, cache, default_disabled_status(), SoulBackrunConfig { root: root.clone() }, initial_backrun_status(false, ""))
+    }
 }
 
 layer KuraHttpAppLive(root: str, token: str, telemetry_enabled: bool): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let cache: KuraHttpCache = KuraHttpCache.new(root, telemetry_enabled)
     defer release_http_cache(move cache)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { dispatch_http_route(mut req, root, token, telemetry_enabled, cache, default_disabled_status()) }
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, default_disabled_status(), SoulBackrunConfig { root: root.clone() }, initial_backrun_status(false, ""))
+    }
 }
 
-layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: KuraHttpCache, sched: SchedulerHandle): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: KuraHttpCache, sched: SchedulerHandle, backrun: SoulBackrunHandle): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { dispatch_with_live_sched(mut req, root, token, telemetry_enabled, cache, sched) }
+    fn handle(mut req: http.Request) -> http.Response { dispatch_with_live_sched(mut req, root, token, telemetry_enabled, cache, sched, backrun) }
 }
 
 priv fn serve_reactor_shared(
     listener: std.os.Fd, signals: std.sys.SignalWatcher, serve_opts: http.ServeOptions,
-    cfg: HttpServerConfig, cache: KuraHttpCache, sched: SchedulerHandle,
+    cfg: HttpServerConfig, cache: KuraHttpCache, sched: SchedulerHandle, backrun: SoulBackrunHandle,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
     try {
-        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched) } {
+        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched, backrun) } {
             http.serve_on_signals(listener, signals, serve_opts, { _ => http.TickAction.Continue })?
         }
         0u8
@@ -438,7 +433,7 @@ priv fn serve_reactor_shared(
     }
 }
 
-pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
+pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     let .Some(addr) = parse_ipv4_host(cfg.host) else { write_stderr("ERROR: invalid IPv4 --host address: ${cfg.host}"); return 2u8 }
     if !is_loopback_u32(addr) && cfg.token.len() == 0 && !cfg.allow_unauthenticated {
         write_stderr("ERROR: refusing non-loopback bind (${cfg.host}) without --token (or $$KURA_TOKEN) or --allow-unauthenticated"); return 2u8
@@ -447,23 +442,28 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
     defer { signals.close() ?? () }
     let cache = KuraHttpCache.new(cfg.root, cfg.telemetry_enabled)
     let sched = SchedulerHandle.new(cfg.scheduler)
-    defer { release_http_cache(move cache); sched.release() }
+    let backrun = SoulBackrunHandle.new(cfg.backrun)
+    defer { release_http_cache(move cache); sched.release(); backrun.release() }
     let serve_opts = http.ServeOptions { addr, config: http.Config { max_body: cfg.max_body_bytes }, drain_ms: 2000 }
-    if cfg.scheduler.interval_secs == 0u64 {
-        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched)
+    if cfg.scheduler.interval_secs == 0u64 && !backrun.is_enabled() {
+        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
         return rc
     }
     scope {
-        let bg: std.tasks.Task<(), std.tasks.NoError> = fork {
-            let bg_sched = sched.share()
-            let bg_cache = cache.share()
-            defer bg_sched.release()
-            defer release_http_cache(move bg_cache)
-            scheduler_loop(clone_scheduler_config(cfg.scheduler), bg_sched, bg_cache)
+        let bg_s: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let s_sh = sched.share(); let s_c = cache.share(); let s_b = backrun.share()
+            defer { s_sh.release(); release_http_cache(move s_c); s_b.release() }
+            scheduler_loop(clone_scheduler_config(cfg.scheduler), s_sh, s_c, s_b)
         }
-        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched)
-        sched.request_stop()
-        std.tasks.Task.join_ok<()>(move bg)
+        let bg_b: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let b_sh = backrun.share()
+            defer b_sh.release()
+            backrun_loop(b_sh)
+        }
+        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
+        sched.request_stop(); backrun.request_stop()
+        std.tasks.Task.join_ok<()>(move bg_s)
+        std.tasks.Task.join_ok<()>(move bg_b)
         rc
     }
 }

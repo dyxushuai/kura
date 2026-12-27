@@ -14,6 +14,7 @@ pub struct SchedulerStatus {
     pub last_elapsed_ms: u64,
     pub last_errors: u64,
     pub last_warnings: u64,
+    pub last_soul_warnings: u64,
     pub last_soul_changed: u64,
     pub last_soul_errors: u64,
     pub last_err: str,
@@ -27,6 +28,7 @@ pub struct SchedulerConfig {
     pub optimize: bool = true,
     pub soul_sync: bool = false,
     pub soul_config_path: str = "",
+    pub env_soul_warn_bytes: Option<u64> = .None,
     pub run_on_start: bool = false,
 }
 
@@ -39,6 +41,7 @@ pub fn clone_scheduler_config(c: SchedulerConfig) -> SchedulerConfig {
         optimize: c.optimize,
         soul_sync: c.soul_sync,
         soul_config_path: c.soul_config_path.clone(),
+        env_soul_warn_bytes: c.env_soul_warn_bytes,
         run_on_start: c.run_on_start,
     }
 }
@@ -74,7 +77,7 @@ priv fn initial_scheduler_status(enabled: bool, interval_secs: u64, soul_sync_en
     SchedulerStatus {
         enabled, interval_secs, soul_sync_enabled,
         runs: 0u64, last_run_at: "", last_ok: true, last_elapsed_ms: 0u64,
-        last_errors: 0u64, last_warnings: 0u64,
+        last_errors: 0u64, last_warnings: 0u64, last_soul_warnings: 0u64,
         last_soul_changed: 0u64, last_soul_errors: 0u64, last_err: "",
     }
 }
@@ -84,6 +87,7 @@ pub fn clone_scheduler_status(s: SchedulerStatus) -> SchedulerStatus {
         enabled: s.enabled, interval_secs: s.interval_secs, soul_sync_enabled: s.soul_sync_enabled,
         runs: s.runs, last_run_at: s.last_run_at.clone(), last_ok: s.last_ok,
         last_elapsed_ms: s.last_elapsed_ms, last_errors: s.last_errors, last_warnings: s.last_warnings,
+        last_soul_warnings: s.last_soul_warnings,
         last_soul_changed: s.last_soul_changed, last_soul_errors: s.last_soul_errors, last_err: s.last_err.clone(),
     }
 }
@@ -153,6 +157,7 @@ priv fn record_scheduler_status(
     elapsed_ms: u64,
     errs: u64,
     warns: u64,
+    soul_warns: u64,
     soul_changed: u64,
     soul_errors: u64,
     err_msg: str,
@@ -164,6 +169,7 @@ priv fn record_scheduler_status(
         s.last_elapsed_ms = elapsed_ms
         s.last_errors = errs
         s.last_warnings = warns
+        s.last_soul_warnings = soul_warns
         s.last_soul_changed = soul_changed
         s.last_soul_errors = soul_errors
         s.last_err = err_msg.clone()
@@ -171,34 +177,51 @@ priv fn record_scheduler_status(
 }
 
 /// Run one deterministic maintenance + optional `soul sync` cycle and refresh caches/status.
-pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache, backrun: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let t0 = std.sys.Clock.now()
-    let scfg_opt: Result<kura_core.SoulConfig, str> = if cfg.soul_sync { load_soul_config(cfg.soul_config_path) } else { .Err("") }
-    let soul_warn_bytes = match scfg_opt { .Ok(sc) => sc.warn_bytes, .Err(_) => kura_core.SOUL_WARN_BYTES }
-    let rep = kura_core.run_maintain(cfg.root, kura_core.MaintainOptions {
+    let env_wb = cfg.env_soul_warn_bytes
+    let soul_cfg_path = cfg.soul_config_path.clone()
+    let policy = match load_matching_soul_policy(cfg.root, soul_cfg_path, env_wb, .None) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            write_stderr("WARN: kura scheduler: ${msg}")
+            kura_core.SoulBudgetPolicy { default_bytes: env_wb ?? kura_core.SOUL_WARN_BYTES }
+        },
+    }
+    let rep = kura_core.run_maintain_with_policy(cfg.root, kura_core.MaintainOptions {
         stale_days: cfg.stale_days,
         inbox_warn_days: cfg.inbox_warn_days,
         optimize: cfg.optimize,
         rebuild: false,
         in_memory: false,
-        soul_warn_bytes,
-    })
+    }, policy)
     let err_msg = ""
     if kura_core.write_maintain_reports(cfg.root, rep) is .Err(msg) {
         err_msg = msg
     }
     cache.invalidate_l2()
     cache.invalidate_l1()
+    let maintain_soul_warns: u64 = 0u64
+    for ai in rep.action_items {
+        if ai.category == "soul_budget" { maintain_soul_warns += 1u64 }
+    }
     let soul_changed: u64 = 0u64
     let soul_errors: u64 = 0u64
+    let sync_soul_warns: u64 = 0u64
     if cfg.soul_sync {
-        match scfg_opt {
+        match load_soul_config(soul_cfg_path) {
             .Ok(scfg) => {
-                let srep = kura_core.sync_soul_targets(scfg.root, scfg.targets, kura_core.SoulSyncOptions { warn_bytes: scfg.warn_bytes }, "")
-                soul_changed = srep.changed
-                soul_errors = srep.errors
-                if srep.errors > 0u64 && err_msg.len() == 0 {
-                    err_msg = "soul sync finished with ${srep.errors} error(s)"
+                if canonical_root_key(scfg.root) != canonical_root_key(cfg.root) {
+                    soul_errors = 1u64
+                    if err_msg.len() == 0 { err_msg = "soul config root does not match server root" }
+                } else {
+                    let srep = kura_core.sync_soul_targets(scfg.root, scfg.targets, kura_core.SoulSyncOptions { warn_bytes: env_wb ?? scfg.warn_bytes }, "")
+                    soul_changed = srep.changed
+                    soul_errors = srep.errors
+                    sync_soul_warns = srep.warnings.len()
+                    if srep.errors > 0u64 && err_msg.len() == 0 {
+                        err_msg = "soul sync finished with ${srep.errors} error(s)"
+                    }
                 }
             },
             .Err(msg) => {
@@ -207,21 +230,23 @@ pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache:
             },
         }
     }
+    backrun.maybe_trigger()
     let t1 = std.sys.Clock.now()
     let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
     let stamp = kura_core.utc_compact_stamp()
     let ok = rep.ok && soul_errors == 0u64 && err_msg.len() == 0
     let errs = rep.hard_errors.len()
     let warns = rep.action_items.len()
-    record_scheduler_status(handle, stamp, ok, elapsed_ms, errs, warns, soul_changed, soul_errors, err_msg)
-    write_stderr("kura scheduler: ok=${ok} errors=${errs} warnings=${warns} soul_changed=${soul_changed} soul_errors=${soul_errors} elapsed_ms=${elapsed_ms}")
+    let soul_warns = std.num.max(maintain_soul_warns, sync_soul_warns)
+    record_scheduler_status(handle, stamp, ok, elapsed_ms, errs, warns, soul_warns, soul_changed, soul_errors, err_msg)
+    write_stderr("kura scheduler: ok=${ok} errors=${errs} warnings=${warns} soul_warnings=${soul_warns} soul_changed=${soul_changed} soul_errors=${soul_errors} elapsed_ms=${elapsed_ms}")
 }
 
 /// Background loop sleeping in bounded slices so `SIGTERM` shutdown returns promptly.
-pub fn scheduler_loop(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn scheduler_loop(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache, backrun: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if cfg.interval_secs == 0u64 { return }
     if cfg.run_on_start && !handle.is_stopping() {
-        run_scheduler_cycle(cfg, handle, cache)
+        run_scheduler_cycle(cfg, handle, cache, backrun)
     }
     let interval_ns = if cfg.interval_secs > (18_446_744_073_709_551_615u64 / 1_000_000_000u64) {
         18_446_744_073_709_551_615u64
@@ -237,7 +262,7 @@ pub fn scheduler_loop(cfg: SchedulerConfig, handle: SchedulerHandle, cache: Kura
             waited += slice
         }
         if !handle.is_stopping() {
-            run_scheduler_cycle(cfg, handle, cache)
+            run_scheduler_cycle(cfg, handle, cache, backrun)
         }
     }
 }

@@ -43,7 +43,9 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
             let h = http.call_req(http.TestReq.get("/health"))
             assert h.status == 200u16
             assert (h.body_text()?).contains("\"service\":\"kura\"")
+            assert (h.body_text()?).contains("\"root\":\"")
             assert (h.body_text()?).contains("\"scheduler\"")
+            assert (h.body_text()?).contains("\"soul_backrun\"")
 
             // Missing or wrong bearer returns 401; localhost Origin on /mcp still gets CORS headers.
             let u1 = http.call_req(
@@ -327,14 +329,109 @@ test "parse_duration_secs and run_scheduler_cycle maintain + soul sync" {
             run_on_start: true,
         }
         let h = SchedulerHandle.new(scfg)
+        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), soul_config_path: scfg.soul_config_path.clone() })
         let cache = KuraHttpCache.new(root, false)
-        defer { h.release(); release_http_cache(move cache) }
-        run_scheduler_cycle(scfg, h, cache)
+        defer { h.release(); br.release(); release_http_cache(move cache) }
+        run_scheduler_cycle(scfg, h, cache, br)
         let snap = h.snapshot()
         assert snap.enabled && snap.soul_sync_enabled && snap.runs == 1u64
         assert snap.last_ok && snap.last_soul_changed == 1u64 && snap.last_soul_errors == 0u64
+        assert snap.last_soul_warnings == 0u64
         assert kura_core.fs_exists(kura_core.join_rel(root, ".cache/kura-maintenance-latest.json"))
         assert (std.sys.Fs.read_text(target_md)?).contains("Test rule.")
+
+        // Oversized soul with tight budget sets last_soul_warnings > 0; warn_bytes=0 clears it.
+        let big_cfg = kura_core.SoulConfig {
+            version: 1, root: root.clone(), warn_bytes: 5u64,
+            targets: [kura_core.SoulTarget { agent: "claude", path: target_md.clone(), mode: "fence", enabled: true }],
+        }
+        assert save_soul_config(scfg.soul_config_path, big_cfg) is .Ok
+        run_scheduler_cycle(scfg, h, cache, br)
+        assert h.snapshot().last_soul_warnings > 0u64
+
+        let zero_cfg = kura_core.SoulConfig {
+            version: 1, root: root.clone(), warn_bytes: 0u64,
+            targets: [kura_core.SoulTarget { agent: "claude", path: target_md.clone(), mode: "fence", enabled: true }],
+        }
+        assert save_soul_config(scfg.soul_config_path, zero_cfg) is .Ok
+        run_scheduler_cycle(scfg, h, cache, br)
+        assert h.snapshot().last_soul_warnings == 0u64
+    }
+}
+
+test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and discovery file" {
+    assert parse_proposal_base_sha256("<!-- kura-proposal: base_sha256=abc123 -->\n\nbody\n") == "abc123"
+    assert parse_proposal_base_sha256("no header") == ""
+    assert split_cmd_argv("  /bin/sh  -c\techo  ").len() == 3
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-backrun-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = kura_core.init_wiki(root, "Backrun Test")
+        let soul_txt = "# Soul\nRule alpha beta gamma delta.\n"
+        std.sys.write_text(kura_core.join_rel(root, "soul.md"), soul_txt)?
+        let target_md = kura_core.join_rel(root, "claude-target.md")
+        let scfg_path = kura_core.join_rel(root, "soul.json")
+        let scfg = kura_core.SoulConfig {
+            version: 1, root: root.clone(), warn_bytes: 10u64,
+            targets: [kura_core.SoulTarget { agent: "claude", path: target_md.clone(), mode: "fence", enabled: true }],
+        }
+        assert save_soul_config(scfg_path, scfg) is .Ok
+
+        // Fingerprint + overflow bundle.
+        let .Some((fp1, bundle1)) = compute_soul_fingerprint_and_overflow(root, scfg_path, .None) else { assert false; return }
+        assert bundle1.contains("base_sha256=${fp1}") && bundle1.contains("Rule alpha")
+        assert compute_soul_fingerprint_and_overflow(root, scfg_path, .Some(0u64)) is .None
+
+        // Secret rejection does not write proposal.
+        let tok_pfx = "ghp_"
+        let tok = "${tok_pfx}123456789012345678901234567890123456"
+        assert validate_and_write_proposal(root, fp1, "leaked ${tok}") is .Err(_)
+        assert !kura_core.fs_exists(kura_core.join_rel(root, ".cache/soul-trim-proposal.md"))
+
+        // Discovery file never leaks token.
+        let srv_cfg = HttpServerConfig { root: root.clone(), host: "0.0.0.0", port: 0u16, token: "super-secret-token" }
+        write_serve_discovery(srv_cfg, 17331u16)
+        let disc_path = kura_core.join_rel(root, ".cache/kura-serve.json")
+        let disc = std.sys.Fs.read_text(disc_path)?
+        assert disc.contains("127.0.0.1:17331") && disc.contains("\"auth_required\":true") && !disc.contains("super-secret-token")
+        remove_serve_discovery(root)
+        assert !kura_core.fs_exists(disc_path)
+
+        // End-to-end backrun command writes proposal and skips duplicates across restarts.
+        let bcfg = SoulBackrunConfig {
+            root: root.clone(), soul_config_path: scfg_path.clone(),
+            command: ["/bin/sh", "-c", "printf '# Trimmed Soul\\nCompact rule.\\n'"],
+            cooldown_secs: 60u64, timeout_secs: 10u64,
+        }
+        let bh1 = SoulBackrunHandle.new(bcfg)
+        defer bh1.release()
+        run_backrun_once(bh1)
+        let st1 = bh1.snapshot()
+        assert st1.runs == 1u64 && st1.last_ok && st1.proposal_ready && st1.last_base_sha256 == fp1
+        assert (std.sys.Fs.read_text(kura_core.join_rel(root, "soul.md"))?) == soul_txt
+        let prop_txt = std.sys.Fs.read_text(kura_core.join_rel(root, ".cache/soul-trim-proposal.md"))?
+        assert parse_proposal_base_sha256(prop_txt) == fp1 && prop_txt.contains("Compact rule.")
+
+        // Fresh handle simulating restart sees matching base_sha256 header and skips rerun.
+        let bh2 = SoulBackrunHandle.new(bcfg)
+        defer bh2.release()
+        run_backrun_once(bh2)
+        assert bh2.snapshot().runs == 0u64 && bh2.snapshot().proposal_ready
+
+        // REST endpoints: proposal, status, sync.
+        let cache = KuraHttpCache.new(root, false)
+        let sched = SchedulerHandle.new(SchedulerConfig { root: root.clone() })
+        defer { release_http_cache(move cache); sched.release() }
+        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, sched, bh2) } {
+            let rp = http.call_req(http.TestReq.get("/api/soul/proposal").bearer("tok"))
+            assert rp.status == 200u16 && (rp.body_text()?).contains("\"status\":\"ready\"")
+            let rs = http.call_req(http.TestReq.get("/api/soul/status").bearer("tok"))
+            assert rs.status == 200u16 && (rs.body_text()?).contains("drifted")
+            let ry = http.call_req(http.TestReq.post("/api/soul/sync").bearer("tok"))
+            assert ry.status == 200u16 && (ry.body_text()?).contains("\"changed\":1")
+        }
     }
 }
 
