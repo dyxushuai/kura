@@ -288,7 +288,9 @@ pub fn parse_memory_markdown(rel: str, raw: str, sha: str) -> Result<MemoryRecor
     let .Some(fm) = parsed.fm else { return .Err("${rel}: ${parsed.err}") }
     let id = (fm.get_str("id") ?? file_stem_md(rel)).trim()
     if !is_valid_mem_id(id) { return .Err("${rel}: invalid memory id '${id}'") }
-    let scope_val = parse_scope(fm.get_str("scope") ?? "")?
+    let scope_raw = (fm.get_str("scope") ?? "").trim()
+    if scope_raw.len() == 0 { return .Err("${rel}: missing required scope") }
+    let scope_val = parse_scope(scope_raw)?
     let kind_val = parse_memory_kind(fm.get_str("kind") ?? "")?
     let state_val = parse_memory_state(fm.get_str("state") ?? (fm.get_str("status") ?? "active"))?
     let origin = ascii_lower((fm.get_str("origin") ?? "agent").trim())

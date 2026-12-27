@@ -219,3 +219,46 @@ test "scoped L1 hybrid search is not starved by 300 unrelated vectors" {
         assert hits.len() == 1 && hits[0].id == "m_target"
     }
 }
+
+test "parse_memory_markdown rejects missing or blank scope" {
+    let raw = "---\nid: m_noscope\nkind: fact\nstate: active\nobserved_at: 2026-12-27\nupdated: 2026-12-27\n---\n\nNo scope here.\n"
+    match parse_memory_markdown("memories/global/m_noscope.md", raw, "abc") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("missing required scope"),
+    }
+    let raw_blank = "---\nid: m_blankscope\nscope: \"   \"\nkind: fact\nstate: active\nobserved_at: 2026-12-27\nupdated: 2026-12-27\n---\n\nBlank scope.\n"
+    match parse_memory_markdown("memories/global/m_blankscope.md", raw_blank, "def") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("missing required scope"),
+    }
+}
+
+test "restore_snapshot_if_matching preserves concurrent edits and promote keeps pre-existing wiki page" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-p1-rb-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Rollback Test")
+        let rel = "notes/rb-page.md"
+        let orig = "---\nid: rb-page\ntitle: Original\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-27\ntags: [rb]\n---\n\nOriginal body.\n"
+        std.sys.write_text(join_rel(root, rel), orig)?
+        let snap = match snapshot_file_nofollow(root, rel) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let promoted = "---\nid: rb-page\ntitle: Promoted\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-27\ntags: [rb]\n---\n\nPromoted body.\n"
+        std.sys.write_text(join_rel(root, rel), promoted)?
+        let ext_edit = "---\nid: rb-page\ntitle: External\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-27\ntags: [rb]\n---\n\nExternal edit.\n"
+        std.sys.write_text(join_rel(root, rel), ext_edit)?
+        match restore_snapshot_if_matching(root, snap, sha256_hex(promoted)) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("modified concurrently"),
+        }
+        assert (std.sys.Fs.read_text(join_rel(root, rel))?) == ext_edit
+
+        // If L2 page already matched wiki_content before promote and L1 save fails, existing L2 page stays untouched.
+        let saved = save_memory(root, SaveMemoryRequest { scope: "global", kind: "fact", text: "Durable promote fact.", tags: ["rb"] })
+        let .Saved { id: mid, .. } = saved else { assert false; return }
+        let res = promote_memory_with_saver(root, PromoteMemoryRequest {
+            memory_id: mid, wiki_path: rel.clone(), wiki_content: ext_edit.clone(), sync_index: false,
+        }, { _, _ => SaveMemoryOutcome.IoError { message: "injected l1 failure" } })
+        assert !res.ok && (std.sys.Fs.read_text(join_rel(root, rel))?) == ext_edit
+    }
+}

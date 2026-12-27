@@ -328,6 +328,17 @@ pub fn restore_snapshot_if_changed(root: str, snap: FileSnapshot) -> Result<(), 
     restore_file_snapshot(root, snap)
 }
 
+pub fn restore_snapshot_if_matching(root: str, snap: FileSnapshot, expected_post_sha: str) -> Result<(), str> needs { std.sys.Fs } {
+    let cur = snapshot_file_nofollow(root, snap.rel)?
+    if cur.exists == snap.exists && cur.sha256 == snap.sha256 {
+        return .Ok(())
+    }
+    if expected_post_sha.len() > 0 && (!cur.exists || cur.sha256 != expected_post_sha) {
+        return .Err("skipped rollback for ${snap.rel}: modified concurrently")
+    }
+    restore_file_snapshot(root, snap)
+}
+
 priv fn write_page_cas_unlocked_inner(root: str, req: WriteRequest, pre_check: Option<(Vec<str>, Vec<str>)>) -> WriteOutcome needs { std.sys.Fs, std.sys.Clock } {
     let .Some(rel) = resolve_safe_write_rel(req.path) else {
         return WriteOutcome.Invalid { path: req.path.clone(), errors: ["disallowed or unsafe path '${req.path}'"] }

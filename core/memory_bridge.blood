@@ -293,7 +293,7 @@ priv fn promote_memory_inner(
         match w_out {
             .Ok { path, new_sha256, index_synced, .. } => {
                 if req.sync_index && !index_synced {
-                    let w_rb = restore_snapshot_if_changed(root, wiki_snap)
+                    let w_rb = restore_snapshot_if_matching(root, wiki_snap, new_sha256)
                     let i_rb = restore_snapshot_if_changed(root, idx_snap)
                     let rb_msg = format_rollback_status(path, w_rb, i_rb)
                     return promote_err(rec.id, path, false, "wiki index sync failed; ${rb_msg}")
@@ -307,6 +307,9 @@ priv fn promote_memory_inner(
         }
     }
 
+    let idx_post_sha = if req.sync_index {
+        match snapshot_file_nofollow(root, "index.md") { .Ok(s) => s.sha256, .Err(_) => "" }
+    } else { "" }
     let m_out = save_l1(root, SaveMemoryRequest {
         id: rec.id.clone(),
         scope: rec.scope,
@@ -337,8 +340,8 @@ priv fn promote_memory_inner(
                 .IoError { message } => "memory io error: ${message}",
                 .Saved { .. } => "",
             }
-            let w_rb = restore_snapshot_if_changed(root, wiki_snap)
-            let i_rb: Result<(), str> = if req.sync_index { restore_snapshot_if_changed(root, idx_snap) } else { .Ok(()) }
+            let w_rb: Result<(), str> = if l2_already_written { .Ok(()) } else { restore_snapshot_if_matching(root, wiki_snap, w_sha) }
+            let i_rb: Result<(), str> = if req.sync_index { restore_snapshot_if_matching(root, idx_snap, idx_post_sha) } else { .Ok(()) }
             let rb_msg = format_rollback_status(w_path, w_rb, i_rb)
             promote_err(rec.id, w_path, false, "${l1_err}; ${rb_msg}")
         },

@@ -216,7 +216,8 @@ priv fn cmd_soul_add(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let en_flag = f.flag_wins("--enabled", "--disabled", true)
     let cfg_path = cfg_path_from(f)
     let agent = if f.pos.len() >= 1 { f.pos[0].clone() } else { "" }
-    let custom_path = if f.pos.len() >= 2 { expand_home(f.pos[1]) } else { "" }
+    let custom_raw = if f.pos.len() >= 2 { expand_home(f.pos[1]) } else { "" }
+    let custom_path = if custom_raw.len() > 0 && !custom_raw.starts_with("/") { canonical_root_key(custom_raw) } else { custom_raw }
     if !kura_core.is_valid_soul_agent(agent) { write_stderr("ERROR: invalid or missing agent name '${agent}'"); return 2u8 }
     let mode_arg = f.get_or("--mode", "")
     if has_mode && mode_arg != "fence" && mode_arg != "replace" {
@@ -257,6 +258,13 @@ priv fn cmd_soul_add(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         out_path = np.clone(); out_mode = nm.clone()
         next_targets.push(kura_core.SoulTarget { agent: agent.clone(), path: np, mode: nm, enabled: !f.has("--disabled"), frontmatter: nf, warn_bytes: twb, warn_chars: twc })
     }
+    let out_key = canonical_root_key(out_path)
+    for t in next_targets {
+        if t.agent != agent && canonical_root_key(t.path) == out_key {
+            write_stderr("ERROR: target path '${out_path}' is already owned by agent '${t.agent}'")
+            return 2u8
+        }
+    }
     let next_cfg = with_targets(cfg, move next_targets)
     if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
     if f.has("--json") { let _ = write_stdout("${std.json.encode(next_cfg)}\n") }
@@ -278,21 +286,36 @@ priv fn cmd_soul_rm(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     let .Some(removed) = removed_opt else { write_stderr("ERROR: soul target '${agent}' not found"); return 1u8 }
     let cleaned_note = "no"
     if f.has("--clean") {
-        let exists = match kura_core.check_regular_or_missing(removed.path) { .Ok(b) => b, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
-        if exists {
-            if removed.mode == "fence" {
-                let raw = try { std.sys.Fs.read_text(removed.path)? } catch {
-                    std.sys.IoError { .. } => { write_stderr("ERROR: failed to read ${removed.path}"); return 1u8 },
-                    std.Malformed { .. } => { write_stderr("ERROR: invalid UTF-8 in ${removed.path}"); return 1u8 },
+        let rm_key = canonical_root_key(removed.path)
+        let shared = for t in next_targets {
+            if canonical_root_key(t.path) == rm_key { break true }
+        } else { false }
+        if shared {
+            cleaned_note = "skipped_shared_path"
+        } else {
+            let exists = match kura_core.check_regular_or_missing(removed.path) { .Ok(b) => b, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+            if exists {
+                match removed.mode {
+                    "fence" => {
+                        let raw = try { std.sys.Fs.read_text(removed.path)? } catch {
+                            std.sys.IoError { .. } => { write_stderr("ERROR: failed to read ${removed.path}"); return 1u8 },
+                            std.Malformed { .. } => { write_stderr("ERROR: invalid UTF-8 in ${removed.path}"); return 1u8 },
+                        }
+                        let stripped = match kura_core.strip_soul_fence(raw) { .Ok(s) => s, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+                        let wr_ok = try { std.sys.Fs.write_atomic(removed.path, stripped)?; true } catch { std.sys.IoError { .. } => false }
+                        if !wr_ok { write_stderr("ERROR: failed to update ${removed.path}"); return 1u8 }
+                        cleaned_note = "fence_stripped"
+                    },
+                    "replace" => {
+                        let rm_ok = try { std.sys.Fs.remove(removed.path)?; true } catch { std.sys.IoError { .. } => false }
+                        if !rm_ok { write_stderr("ERROR: failed to remove ${removed.path}"); return 1u8 }
+                        cleaned_note = "file_removed"
+                    },
+                    _ => {
+                        write_stderr("ERROR: refused --clean for unknown soul mode '${removed.mode}'")
+                        return 1u8
+                    },
                 }
-                let stripped = match kura_core.strip_soul_fence(raw) { .Ok(s) => s, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
-                let wr_ok = try { std.sys.Fs.write_atomic(removed.path, stripped)?; true } catch { std.sys.IoError { .. } => false }
-                if !wr_ok { write_stderr("ERROR: failed to update ${removed.path}"); return 1u8 }
-                cleaned_note = "fence_stripped"
-            } else {
-                let rm_ok = try { std.sys.Fs.remove(removed.path)?; true } catch { std.sys.IoError { .. } => false }
-                if !rm_ok { write_stderr("ERROR: failed to remove ${removed.path}"); return 1u8 }
-                cleaned_note = "file_removed"
             }
         }
     }

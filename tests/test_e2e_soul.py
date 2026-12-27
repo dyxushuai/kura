@@ -447,6 +447,39 @@ class KuraSoulE2ETest(unittest.TestCase):
                 self.assertEqual(proc.wait(timeout=5.0), 0)
             self.assertFalse(disc.exists())
 
+    def test_soul_ownership_guards_and_relative_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-soul-own-") as td:
+            base = Path(td)
+            wiki = base / "wiki"
+            home = base / "home"
+            home.mkdir()
+            seed_synthetic_wiki(wiki)
+            (wiki / "soul.md").write_text("# Soul\nSafe.\n", encoding="utf-8")
+            cfg = base / "soul.json"
+            self.assertEqual(self._run_with_home(["soul", "init", "--root", str(wiki), "--config", str(cfg)], home).returncode, 0)
+            target_a = base / "shared-rules.md"
+            self.assertEqual(self._run_with_home(["soul", "add", "bot_a", str(target_a), "--config", str(cfg)], home).returncode, 0)
+            # Duplicate destination owned by another agent is rejected (exit 2).
+            dup = self._run_with_home(["soul", "add", "bot_b", str(target_a), "--config", str(cfg)], home)
+            self.assertEqual(dup.returncode, 2, dup.stdout + dup.stderr)
+            self.assertIn("already owned", dup.stderr)
+            # Hand-edited unknown mode refuses --clean without deleting file.
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            target_u = base / "unknown-mode.md"
+            target_u.write_text("KEEP ME\n", encoding="utf-8")
+            data["targets"].append({"agent": "bot_u", "path": str(target_u), "mode": "bogus", "enabled": True})
+            cfg.write_text(json.dumps(data), encoding="utf-8")
+            rm_u = self._run_with_home(["soul", "rm", "bot_u", "--clean", "--config", str(cfg)], home)
+            self.assertEqual(rm_u.returncode, 1)
+            self.assertTrue(target_u.exists())
+            # Shared path in hand-edited config skips --clean deletion.
+            data["targets"].append({"agent": "bot_s", "path": str(target_a), "mode": "replace", "enabled": True})
+            target_a.write_text("SHARED KEEP\n", encoding="utf-8")
+            cfg.write_text(json.dumps(data), encoding="utf-8")
+            rm_s = self._run_with_home(["soul", "rm", "bot_s", "--clean", "--config", str(cfg)], home)
+            self.assertEqual(rm_s.returncode, 0, rm_s.stderr)
+            self.assertTrue(target_a.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
