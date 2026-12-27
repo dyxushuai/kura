@@ -317,7 +317,7 @@ pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str
     .Ok(latest_md)
 }
 
-priv fn utf8_char_count(s: str) -> u64 {
+pub fn utf8_char_count(s: str) -> u64 {
     let b: [u8] = s
     let n: u64 = 0
     let i: u64 = 0

@@ -77,30 +77,27 @@ pub fn dyn_quantize_tensor_i16(x: [f32], n: u64, mut q_out: Vec<i16>) -> f32 {
     let xmin: f32 = 0.0f32
     let xmax: f32 = 0.0f32
     let i: u64 = 0
-    if n >= 8 {
-        let min_v = std.simd.f32x8.splat(0.0f32)
-        let max_v = std.simd.f32x8.splat(0.0f32)
-        while i + 8 <= n {
-            let v = std.simd.f32x8.load_slice(x, i)
-            min_v = std.simd.f32x8.min(min_v, v)
-            max_v = std.simd.f32x8.max(max_v, v)
-            i += 8
-        }
-        xmin = std.simd.f32x8.reduce_min(min_v)
-        xmax = std.simd.f32x8.reduce_max(max_v)
-    }
     while i < n {
         let v = x[i]
-        if v < xmin { xmin = v }
-        if v > xmax { xmax = v }
+        if std.f32.is_finite(v) {
+            if v < xmin { xmin = v }
+            if v > xmax { xmax = v }
+        }
         i += 1
     }
-    let scale: f32 = if xmax > xmin { (xmax - xmin) / 255.0f32 } else { 1.0f32 }
+    let raw_scale: f32 = if xmax > xmin { (xmax - xmin) / 255.0f32 } else { 1.0f32 }
+    if !(raw_scale > 0.0f32 && std.f32.is_finite(raw_scale)) {
+        i = 0
+        while i < n { q_out[i] = 0i16; i += 1 }
+        return 1.0f32
+    }
+    let scale = raw_scale
     let zp_f = std.f32.round_ties_even(-xmin / scale)
     let zp: i32 = if zp_f < 0.0f32 { 0i32 } else if zp_f > 255.0f32 { 255i32 } else { zp_f.to_i32() }
     i = 0
     while i < n {
-        let qf = std.f32.round_ties_even(x[i] / scale) + zp.to_f32()
+        let v = if std.f32.is_finite(x[i]) { x[i] } else { 0.0f32 }
+        let qf = std.f32.round_ties_even(v / scale) + zp.to_f32()
         let qi: i32 = if qf < 0.0f32 { 0i32 } else if qf > 255.0f32 { 255i32 } else { qf.to_i32() }
         q_out[i] = (qi - zp).to_i16()
         i += 1

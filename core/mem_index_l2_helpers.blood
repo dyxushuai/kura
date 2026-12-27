@@ -136,11 +136,11 @@ pub fn l2_term_score(tfp: u32, qw: f32, idf: f32, ok_idf: f32, nt: f32, nm: f32,
 }
 
 @inline(always)
-pub fn l2_rec_worse(a: L2HeapRec, b: L2HeapRec) -> bool {
-    a.score < b.score || (a.score == b.score && a.doc_idx > b.doc_idx)
+pub fn l2_rec_worse(idx: L2MemIndex, a: L2HeapRec, b: L2HeapRec) -> bool {
+    a.score < b.score || (a.score == b.score && idx.doc_ids[a.doc_idx.to_u64()] > idx.doc_ids[b.doc_idx.to_u64()])
 }
 
-pub fn l2_heap_push_rec(mut heap: Vec<L2HeapRec>, k: u64, rec: L2HeapRec) {
+pub fn l2_heap_push_rec(idx: L2MemIndex, mut heap: Vec<L2HeapRec>, k: u64, rec: L2HeapRec) {
     if k == 0 { return }
     let n = heap.len()
     if n < k {
@@ -148,22 +148,22 @@ pub fn l2_heap_push_rec(mut heap: Vec<L2HeapRec>, k: u64, rec: L2HeapRec) {
         let i = n
         while i > 0 {
             let p = (i - 1) / 2
-            if l2_rec_worse(heap[i], heap[p]) {
+            if l2_rec_worse(idx, heap[i], heap[p]) {
                 let tmp = heap[i]; heap[i] = heap[p]; heap[p] = tmp
                 i = p
             } else { break }
         }
         return
     }
-    if l2_rec_worse(rec, heap[0]) { return }
+    if l2_rec_worse(idx, rec, heap[0]) { return }
     heap[0] = rec
     let i: u64 = 0
     while true {
         let left = i * 2 + 1
         if left >= k { break }
         let right = left + 1
-        let sm = if right < k && l2_rec_worse(heap[right], heap[left]) { right } else { left }
-        if !l2_rec_worse(heap[sm], heap[i]) { break }
+        let sm = if right < k && l2_rec_worse(idx, heap[right], heap[left]) { right } else { left }
+        if !l2_rec_worse(idx, heap[sm], heap[i]) { break }
         let tmp = heap[i]; heap[i] = heap[sm]; heap[sm] = tmp
         i = sm
     }

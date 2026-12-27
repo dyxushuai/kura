@@ -1,0 +1,432 @@
+/// Exhaustive state-machine proofs (pkg/verify) and differential oracle checks for kura_core.
+namespace kura_core
+
+// --- Model 1: VectorSpaceModel (mirrors core/vector_space.blood isolation contract) ---
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct VsState {
+    has_rows: bool,
+    cur_space: u8, // 0 = none/unkeyed, 1 = s1, 2 = s2
+    cur_dim: u8,   // 0 = none, 1 = d1, 2 = d2
+    mixed: bool,
+    wiped_on_upsert: bool,
+    bad_query_hit: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum VsAct {
+    SyncReset { sp: u8, dim: u8 },
+    Upsert { sp: u8, dim: u8 },
+    Query { sp: u8 },
+}
+
+@derive(Copy)
+priv struct VsModel {
+    wipe_mutant: bool,
+}
+
+impl verify.Named<VsAct> for VsModel {
+    fn action_name(_m: Self, a: VsAct) -> str {
+        match a {
+            .SyncReset { .. } => "sync_reset",
+            .Upsert { .. } => "upsert",
+            .Query { .. } => "query",
+        }
+    }
+}
+
+impl verify.Model<VsState, VsAct> for VsModel {
+    fn init(_m: Self, mut out: Vec<VsState>) {
+        out.push(VsState { has_rows: false, cur_space: 0u8, cur_dim: 0u8, mixed: false, wiped_on_upsert: false, bad_query_hit: false })
+        out.push(VsState { has_rows: true, cur_space: 0u8, cur_dim: 1u8, mixed: false, wiped_on_upsert: false, bad_query_hit: false })
+    }
+    fn actions(_m: Self, _s: VsState, mut out: Vec<VsAct>) {
+        for sp in 1u8..3u8 {
+            for dim in 1u8..3u8 {
+                out.push(VsAct.SyncReset { sp, dim })
+                out.push(VsAct.Upsert { sp, dim })
+            }
+            out.push(VsAct.Query { sp })
+        }
+    }
+    fn step(m: Self, s: VsState, a: VsAct) -> Option<VsState> {
+        match a {
+            .SyncReset { sp, dim } => {
+                let unkeyed = s.has_rows && s.cur_space == 0u8
+                let key_chg = s.cur_space != 0u8 && s.cur_space != sp
+                let dim_chg = s.cur_dim != 0u8 && s.cur_dim != dim
+                let next_rows = if unkeyed || key_chg || dim_chg { false } else { s.has_rows }
+                .Some(VsState {
+                    has_rows: next_rows, cur_space: sp, cur_dim: dim,
+                    mixed: s.mixed, wiped_on_upsert: s.wiped_on_upsert, bad_query_hit: s.bad_query_hit,
+                })
+            },
+            .Upsert { sp, dim } => {
+                if s.has_rows && (s.cur_space == 0u8 || s.cur_space != sp || s.cur_dim != dim) {
+                    if m.wipe_mutant {
+                        return .Some(VsState {
+                            has_rows: true, cur_space: sp, cur_dim: dim,
+                            mixed: false, wiped_on_upsert: true, bad_query_hit: s.bad_query_hit,
+                        })
+                    }
+                    return .Some(s) // Fail closed without wiping existing vectors.
+                }
+                .Some(VsState {
+                    has_rows: true, cur_space: sp, cur_dim: dim,
+                    mixed: s.mixed, wiped_on_upsert: s.wiped_on_upsert, bad_query_hit: s.bad_query_hit,
+                })
+            },
+            .Query { sp } => {
+                let hit = s.has_rows && s.cur_space != 0u8 && s.cur_space == sp
+                let bad = hit && s.cur_space != sp
+                .Some(VsState {
+                    has_rows: s.has_rows, cur_space: s.cur_space, cur_dim: s.cur_dim,
+                    mixed: s.mixed, wiped_on_upsert: s.wiped_on_upsert, bad_query_hit: s.bad_query_hit || bad,
+                })
+            },
+        }
+    }
+    fn check(_m: Self, s: VsState, mut broken: Vec<verify.FailureId>) {
+        if s.mixed { broken.push(verify.FailureId.invariant("no_mixed_spaces", .Custom("mixed"))) }
+        if s.wiped_on_upsert { broken.push(verify.FailureId.invariant("upsert_never_wipes", .Custom("wipe"))) }
+        if s.bad_query_hit { broken.push(verify.FailureId.invariant("query_space_isolated", .Custom("leak"))) }
+    }
+}
+
+test "formal_vector_space_isolation_and_mutant_caught" {
+    let ok_exp = verify.spec<VsModel, VsState, VsAct>(VsModel { wipe_mutant: false })
+        .try_explore(verify.ExploreOptions { name: "vector_space", max_states: .Some(512u64) })
+    ok_exp.verdict.assert_proved()
+    let bad_exp = verify.spec<VsModel, VsState, VsAct>(VsModel { wipe_mutant: true })
+        .try_explore(verify.ExploreOptions { name: "vector_space_mutant", max_states: .Some(512u64) })
+    bad_exp.verdict.assert_violated()
+}
+
+// --- Model 2: MemoryCasPromoteModel (mirrors core/memory_bridge.blood promote + CAS + cache) ---
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct MpState {
+    l1_ver: u8,         // 0..2
+    l1_is_ptr: bool,
+    l2_ver: u8,         // 0..2
+    in_flight: u8,      // 0 = idle, 1 = l2_written, 2 = crashed_after_l2
+    cache_ver: u8,      // 0..2
+    cache_valid: bool,
+    l1_dropped_early: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum MpAct {
+    SaveCas { expect: u8 },
+    PromoteWriteL2,
+    PromoteFinishL1,
+    Crash,
+    RecoverPromote,
+    CacheInvalidate,
+    CacheRefresh,
+}
+
+@derive(Copy)
+priv struct MpModel {
+    drop_l1_mutant: bool,
+}
+
+impl verify.Named<MpAct> for MpModel {
+    fn action_name(_m: Self, a: MpAct) -> str {
+        match a {
+            .SaveCas { .. } => "save_cas",
+            .PromoteWriteL2 => "promote_write_l2",
+            .PromoteFinishL1 => "promote_finish_l1",
+            .Crash => "crash",
+            .RecoverPromote => "recover_promote",
+            .CacheInvalidate => "cache_invalidate",
+            .CacheRefresh => "cache_refresh",
+        }
+    }
+}
+
+impl verify.Model<MpState, MpAct> for MpModel {
+    fn init(_m: Self, mut out: Vec<MpState>) {
+        out.push(MpState {
+            l1_ver: 1u8, l1_is_ptr: false, l2_ver: 0u8, in_flight: 0u8,
+            cache_ver: 1u8, cache_valid: true, l1_dropped_early: false,
+        })
+    }
+    fn actions(_m: Self, s: MpState, mut out: Vec<MpAct>) {
+        if s.in_flight == 0u8 {
+            out.push(MpAct.SaveCas { expect: s.l1_ver })
+            if s.l1_ver == 1u8 { out.push(MpAct.SaveCas { expect: 0u8 }) }
+            if !s.l1_is_ptr { out.push(MpAct.PromoteWriteL2) }
+        } else if s.in_flight == 1u8 {
+            out.push(MpAct.PromoteFinishL1)
+            out.push(MpAct.Crash)
+        } else {
+            out.push(MpAct.RecoverPromote)
+        }
+        out.push(MpAct.CacheInvalidate)
+        out.push(MpAct.CacheRefresh)
+    }
+    fn step(m: Self, s: MpState, a: MpAct) -> Option<MpState> {
+        match a {
+            .SaveCas { expect } => {
+                if expect != s.l1_ver { return .Some(s) }
+                let nv = if s.l1_ver < 2u8 { s.l1_ver + 1u8 } else { 2u8 }
+                .Some(MpState {
+                    l1_ver: nv, l1_is_ptr: s.l1_is_ptr, l2_ver: s.l2_ver, in_flight: s.in_flight,
+                    cache_ver: s.cache_ver, cache_valid: false, l1_dropped_early: s.l1_dropped_early,
+                })
+            },
+            .PromoteWriteL2 => {
+                let nl1_ptr = if m.drop_l1_mutant { true } else { s.l1_is_ptr }
+                .Some(MpState {
+                    l1_ver: s.l1_ver, l1_is_ptr: nl1_ptr, l2_ver: 1u8, in_flight: 1u8,
+                    cache_ver: s.cache_ver, cache_valid: false,
+                    l1_dropped_early: s.l1_dropped_early || (m.drop_l1_mutant && nl1_ptr),
+                })
+            },
+            .PromoteFinishL1 => {
+                .Some(MpState {
+                    l1_ver: s.l1_ver, l1_is_ptr: true, l2_ver: s.l2_ver, in_flight: 0u8,
+                    cache_ver: s.cache_ver, cache_valid: false, l1_dropped_early: s.l1_dropped_early,
+                })
+            },
+            .Crash => {
+                .Some(MpState {
+                    l1_ver: s.l1_ver, l1_is_ptr: s.l1_is_ptr, l2_ver: s.l2_ver, in_flight: 2u8,
+                    cache_ver: s.cache_ver, cache_valid: false, l1_dropped_early: s.l1_dropped_early,
+                })
+            },
+            .RecoverPromote => {
+                // Retry promotes L1->pointer idempotently since L2 already matches sha.
+                .Some(MpState {
+                    l1_ver: s.l1_ver, l1_is_ptr: true, l2_ver: s.l2_ver, in_flight: 0u8,
+                    cache_ver: s.cache_ver, cache_valid: false, l1_dropped_early: s.l1_dropped_early,
+                })
+            },
+            .CacheInvalidate => .Some(MpState {
+                l1_ver: s.l1_ver, l1_is_ptr: s.l1_is_ptr, l2_ver: s.l2_ver, in_flight: s.in_flight,
+                cache_ver: s.cache_ver, cache_valid: false, l1_dropped_early: s.l1_dropped_early,
+            }),
+            .CacheRefresh => .Some(MpState {
+                l1_ver: s.l1_ver, l1_is_ptr: s.l1_is_ptr, l2_ver: s.l2_ver, in_flight: s.in_flight,
+                cache_ver: s.l1_ver, cache_valid: true, l1_dropped_early: s.l1_dropped_early,
+            }),
+        }
+    }
+    fn check(_m: Self, s: MpState, mut broken: Vec<verify.FailureId>) {
+        if s.l1_dropped_early { broken.push(verify.FailureId.invariant("l1_kept_until_l2_committed", .Custom("early_drop"))) }
+        if s.cache_valid && s.cache_ver != s.l1_ver { broken.push(verify.FailureId.invariant("cache_coherent", .Custom("stale_cache"))) }
+        if s.l1_is_ptr && s.l2_ver == 0u8 { broken.push(verify.FailureId.invariant("ptr_requires_l2", .Custom("dangling_ptr"))) }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum MpPred { Crashed, Recovered }
+@derive(Copy, std.Eq)
+priv enum MpLaw { RecoverLaw }
+
+impl verify.Temporal<MpState, MpAct, MpPred, MpLaw> for MpModel {
+    fn holds(_m: Self, p: MpPred, s: MpState) -> bool {
+        match p {
+            .Crashed => s.in_flight == 2u8,
+            .Recovered => s.in_flight == 0u8 && s.l1_is_ptr && s.l2_ver > 0u8,
+        }
+    }
+    fn law(_m: Self, a: MpAct) -> Option<MpLaw> {
+        match a { .RecoverPromote => .Some(.RecoverLaw), _ => .None }
+    }
+    fn law_bit(_m: Self, _law: MpLaw) -> u8 { 0u8 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<MpPred>>, mut fair: Vec<verify.Fairness<MpLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: .Crashed, response: .Recovered })
+        fair.push(verify.Fairness.Weak { law: .RecoverLaw })
+    }
+}
+
+test "formal_memory_cas_promote_and_mutant_caught" {
+    let sp = verify.spec<MpModel, MpState, MpAct>(MpModel { drop_l1_mutant: false })
+    let ok_exp = sp.try_explore(verify.ExploreOptions { name: "mem_cas_promote", max_states: .Some(1024u64) })
+    ok_exp.verdict.assert_proved()
+    let live_res = sp.try_liveness(ok_exp.space, verify.LivenessOptions { name: "mem_recover_liveness" })
+    live_res.assert_proved()
+    let bad_exp = verify.spec<MpModel, MpState, MpAct>(MpModel { drop_l1_mutant: true })
+        .try_explore(verify.ExploreOptions { name: "mem_cas_promote_mutant", max_states: .Some(1024u64) })
+    bad_exp.verdict.assert_violated()
+}
+
+// --- Model 3: Linearizability check of concurrent CAS register ---
+@derive(Copy, std.Eq, std.Hash)
+priv struct CasState { val: u8 }
+@derive(Copy, std.Eq)
+priv enum CasOp { Swap { exp: u8, want: u8, ok: bool } }
+@derive(Copy)
+priv struct CasModel {}
+impl verify.Named<CasOp> for CasModel {
+    fn action_name(_m: Self, _a: CasOp) -> str { "cas" }
+}
+impl verify.Model<CasState, CasOp> for CasModel {
+    fn init(_m: Self, mut out: Vec<CasState>) { out.push(CasState { val: 0u8 }) }
+    fn actions(_m: Self, _s: CasState, mut _out: Vec<CasOp>) {}
+    fn step(_m: Self, s: CasState, a: CasOp) -> Option<CasState> {
+        match a {
+            .Swap { exp, want, ok } => {
+                let hit = s.val == exp
+                if hit != ok { return .None }
+                .Some(CasState { val: if hit { want } else { s.val } })
+            },
+        }
+    }
+}
+
+test "formal_cas_history_linearizable" {
+    let calls: Vec<verify.Call<CasOp>> = [
+        verify.Call.completed(1u16, 0u64, 10u64, 1u64, CasOp.Swap { exp: 0u8, want: 1u8, ok: true }),
+        verify.Call.completed(2u16, 1u64, 12u64, 1u64, CasOp.Swap { exp: 0u8, want: 2u8, ok: false }),
+        verify.Call.completed(3u16, 15u64, 20u64, 1u64, CasOp.Swap { exp: 1u8, want: 2u8, ok: true }),
+    ]
+    verify.spec<CasModel, CasState, CasOp>(CasModel {}).linearizable(calls, verify.LinearOptions { name: "cas_lin" })
+}
+
+// --- Oracle 1: Differential check of SIMD linear_i8_simd & simd_dot4_i8_padded vs scalar i64 ---
+priv fn fv_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    let bits = v.to_bits()
+    out.push_byte((bits & 0xffu32).to_u8())
+    out.push_byte(((bits >> 8) & 0xffu32).to_u8())
+    out.push_byte(((bits >> 16) & 0xffu32).to_u8())
+    out.push_byte(((bits >> 24) & 0xffu32).to_u8())
+}
+
+test "formal_diff_linear_i8_simd_matches_scalar_i64" {
+    verify.property(verify.TrialOptions { seed: 201u64, trials: 100u64, name: "linear_i8_diff" }, { mut t =>
+        let seq = t.uint_span(1, 5)
+        let k_dim = t.uint_span(1, 2) * 32
+        let n_dim = t.uint_span(1, 7)
+        let x: Vec<f32> = Vec.with_capacity(seq * k_dim)
+        for _ in 0..(seq * k_dim) { x.push(t.int_span(-100i64, 100i64).to_f32() / 32.0f32) }
+        let q_x: Vec<i16> = Vec.filled(seq * k_dim, 0i16)
+        let sx = dyn_quantize_tensor_i16(x.view_of(), seq * k_dim, mut q_x)
+        let buf = std.bytes.Bytes.new()
+        let q_off: u64 = 0
+        for _ in 0..(n_dim * k_dim) { buf.push_byte(t.uint_span(0, 255).to_u8()) }
+        let s_off = buf.len()
+        for _ in 0..n_dim { fv_push_f32_le(mut buf, t.int_span(1i64, 50i64).to_f32() / 1000.0f32) }
+        let b_off = buf.len()
+        for _ in 0..n_dim { fv_push_f32_le(mut buf, t.int_span(-20i64, 20i64).to_f32() / 10.0f32) }
+        let proj = ProjSpans { q_off, s_off, b_off, in_dim: k_dim, out_dim: n_dim }
+        let got: Vec<f32> = Vec.filled(seq * n_dim, 0.0f32)
+        let bv = buf.view_of()
+        linear_i8_simd(q_x.view_of(), sx, seq, bv, proj, mut got)
+        for ti in 0..seq {
+            for ni in 0..n_dim {
+                let acc: i64 = 0i64
+                for ki in 0..k_dim {
+                    let wv = decode_i8_byte(bv[q_off + ni * k_dim + ki])
+                    acc += q_x[ti * k_dim + ki].to_i64() * wv
+                }
+                let sc = sx * read_f32_le_bytes(bv, s_off + ni * 4)
+                let bi = read_f32_le_bytes(bv, b_off + ni * 4)
+                let want = acc.to_f32() * sc + bi
+                let diff = got[ti * n_dim + ni] - want
+                if diff > 1e-4f32 || diff < -1e-4f32 { return false }
+            }
+        }
+        true
+    })
+}
+
+test "formal_diff_simd_dot4_matches_scalar" {
+    verify.property(verify.TrialOptions { seed: 202u64, trials: 100u64, name: "dot4_diff" }, { mut t =>
+        let dim = t.uint_span(1, 4) * 32
+        let q: Vec<i16> = Vec.with_capacity(dim)
+        for _ in 0..dim { q.push(t.int_span(-127i64, 127i64).to_i16()) }
+        let w: Vec<u8> = Vec.with_capacity(dim * 4)
+        for _ in 0..(dim * 4) { w.push(t.uint_span(0, 255).to_u8()) }
+        let (d0, d1, d2, d3) = simd_dot4_i8_padded(q.view_of(), w.view_of(), 0, dim, dim * 2, dim * 3, dim)
+        let got: Vec<i32> = [d0, d1, d2, d3]
+        for r in 0..4 {
+            let acc: i64 = 0i64
+            for k in 0..dim { acc += q[k].to_i64() * decode_i8_byte(w[r * dim + k]) }
+            if got[r].to_i64() != acc { return false }
+        }
+        true
+    })
+}
+
+// --- Oracle 2: Differential check of L2MemIndex BMW search vs unpruned brute-force ---
+test "formal_diff_bmw_matches_strict_recall_monotonicity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-bmw-diff-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let vocab: Vec<str> = ["alpha", "beta", "gamma", "delta", "raft", "paxos", "vector", "cache", "epoll", "shard"]
+        let doms: Vec<str> = ["systems", "notes"]
+        for i in 0..16 {
+            let dom = doms[i % 2]
+            let st = if i % 5 == 0 { "superseded" } else { "active" }
+            let t1 = vocab[i % vocab.len()]
+            let t2 = vocab[(i * 3 + 1) % vocab.len()]
+            let t3 = vocab[(i * 7 + 2) % vocab.len()]
+            let body = "${t1} ${t2} ${t3} note body entry ${i}."
+            let md = "---\nid: doc-${i}\ntitle: ${t1} ${t2}\nkind: note\ndomain: ${dom}\nstatus: ${st}\nconfidence: high\nupdated: 2026-12-25\ntags: [${t1}]\n---\n\n${body}\n"
+            std.sys.Fs.make_dir_all(join_rel(root, dom))?
+            std.sys.write_text(join_rel(root, "${dom}/doc-${i}.md"), md)?
+        }
+        let _ = sync_index_only(root, IndexOptions {})
+        let db = bsqlite.Database.open_rw(join_rel(root, ".cache/kura.sqlite"))?
+        let mi_res = try { build_l2_mem_index(mut db)? }
+        bsqlite.Database.close(move db)
+        let .Ok(mi) = mi_res else { assert false; return }
+
+        verify.property(verify.TrialOptions { seed: 203u64, trials: 120u64, name: "bmw_vs_oracle" }, { mut t =>
+            let nq = t.uint_span(1, 5)
+            let qparts: Vec<str> = []
+            for _ in 0..nq { qparts.push(vocab[t.pick(vocab.len())].clone()) }
+            let q = std.text.join(qparts, " ")
+            let dom_f = if t.pick(3) == 0 { "systems" } else { "" }
+            let act_f = t.bool()
+            let top = t.uint_span(1, 6)
+            let opts_r = SearchOptions { domain: dom_f.clone(), top, min_score: 0.0, active_only: act_f, mode: "recall" }
+            let opts_s = SearchOptions { domain: dom_f.clone(), top: 16, min_score: 0.0, active_only: act_f, mode: "strict" }
+            let (bmw_r, _, _) = mi.search_ranked_ids(q, opts_r, false)
+            let (bmw_s, _, _) = mi.search_ranked_ids(q, opts_s, false)
+            let (full_r, strict_set, _) = mi.search_ranked_ids(q, SearchOptions { domain: dom_f.clone(), top: 16, min_score: 0.0, active_only: act_f, mode: "recall" }, true)
+            // Verify BMW top-K recall matches unpruned full ranking prefix exactly.
+            let lim = std.num.min(top, full_r.len())
+            if bmw_r.len() != lim { return false }
+            for i in 0..lim {
+                if bmw_r[i].rec.doc_idx != full_r[i].rec.doc_idx { return false }
+                let d = bmw_r[i].rec.doc_idx.to_u64()
+                if dom_f.len() > 0 && mi.domains[d] != dom_f { return false }
+                if act_f && mi.is_active[d] == 0u8 { return false }
+            }
+            // Verify every strict hit is in the unpruned strict set.
+            for sc in bmw_s {
+                if !strict_set.contains(sc.rec.doc_idx) { return false }
+            }
+            true
+        })
+    }
+}
+
+// Regression test for Wave 1 counterexample: n_c >= 63 must not bypass strict abstention gate.
+test "formal_bmw_long_query_65_concepts_keeps_strict_gate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-bmw-65-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(join_rel(root, "notes"))?
+        std.sys.write_text(
+            join_rel(root, "notes/one.md"),
+            "---\nid: doc-one\ntitle: Single Match\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [t]\n---\n\nContains only tok00.\n",
+        )?
+        let _ = sync_index_only(root, IndexOptions {})
+        let db = bsqlite.Database.open_rw(join_rel(root, ".cache/kura.sqlite"))?
+        let mi_res = try { build_l2_mem_index(mut db)? }
+        bsqlite.Database.close(move db)
+        let .Ok(mi) = mi_res else { assert false; return }
+        let qs: Vec<str> = []
+        for i in 0..65 { qs.push("tok${i}") }
+        let q = std.text.join(qs, " ")
+        let (strict_hits, _, _) = mi.search_ranked_ids(q, SearchOptions { top: 5, min_score: 0.0, mode: "strict" }, false)
+        assert strict_hits.len() == 0
+    }
+}

@@ -145,7 +145,7 @@ priv fn unigram_lookup(buf: [u8], tok: TokSpans, piece: [u8], start: u64, end: u
     let max_probes = tok.ht_mask + 1
     while probes < max_probes {
         let raw = read_i32_le_bytes(buf, tok.ht_off + slot * 4)
-        if raw == 0i32 { return .None }
+        if raw <= 0i32 { return .None }
         let idx = (raw - 1i32).to_u64()
         if idx < tok.vocab_len {
             let s_off = read_i32_le_bytes(buf, tok.offsets_off + idx * 4).to_u64()

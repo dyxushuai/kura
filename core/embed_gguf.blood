@@ -149,6 +149,9 @@ priv fn parse_tok_spans(buf: [u8], info: gguf.Info) -> Result<TokSpans, str> {
     if (ht_size & ht_mask) != 0 || ht_size < vocab_len {
         return .Err("invalid tokenizer hash table mask in GGUF metadata")
     }
+    if bos_id.to_u64() >= vocab_len || pad_id.to_u64() >= vocab_len || eos_id.to_u64() >= vocab_len || unk_id.to_u64() >= vocab_len {
+        return .Err("tokenizer special token id out of vocab_len range")
+    }
     let cm_sp = checked_tensor_span(buf, info, "tok.charsmap", GGML_TYPE_I8, 0)?
     if cm_sp.len < 4 + trie_bytes || (trie_bytes % 4) != 0 {
         return .Err("invalid tok.charsmap layout")
@@ -157,6 +160,23 @@ priv fn parse_tok_spans(buf: [u8], info: gguf.Info) -> Result<TokSpans, str> {
     let off_sp = checked_tensor_span(buf, info, "tok.offsets", GGML_TYPE_I32, (vocab_len + 1) * 4)?
     let sc_sp = checked_tensor_span(buf, info, "tok.scores", GGML_TYPE_F32, vocab_len * 4)?
     let ht_sp = checked_tensor_span(buf, info, "tok.ht", GGML_TYPE_I32, ht_size * 4)?
+    let prev_off = read_i32_le_bytes(buf, off_sp.offset)
+    if prev_off < 0i32 || prev_off.to_u64() > str_sp.len {
+        return .Err("invalid tok.offsets[0]")
+    }
+    for i in 1..(vocab_len + 1) {
+        let cur_off = read_i32_le_bytes(buf, off_sp.offset + i * 4)
+        if cur_off < prev_off || cur_off.to_u64() > str_sp.len {
+            return .Err("non-monotonic or out-of-bounds tok.offsets")
+        }
+        prev_off = cur_off
+    }
+    for i in 0..ht_size {
+        let raw = read_i32_le_bytes(buf, ht_sp.offset + i * 4)
+        if raw < 0i32 || (raw > 0i32 && (raw - 1i32).to_u64() >= vocab_len) {
+            return .Err("invalid tok.ht entry")
+        }
+    }
     .Ok(TokSpans {
         charsmap_off: cm_sp.offset,
         charsmap_len: cm_sp.len,
@@ -176,7 +196,7 @@ priv fn parse_tok_spans(buf: [u8], info: gguf.Info) -> Result<TokSpans, str> {
     })
 }
 
-priv fn parse_bert_gguf_view(buf: [u8]) -> Result<(BertConfig, TokSpans, EmbSpans, Vec<LayerSpans>, str), str> {
+pub fn parse_bert_gguf_view(buf: [u8]) -> Result<(BertConfig, TokSpans, EmbSpans, Vec<LayerSpans>, str), str> {
     let info = gguf.inspect_strict(buf, buf.len)
     if !info.is_ok() {
         return .Err("invalid GGUF file (status=${std.text.show(info.status)})")
@@ -200,8 +220,11 @@ priv fn parse_bert_gguf_view(buf: [u8]) -> Result<(BertConfig, TokSpans, EmbSpan
         return .Err("missing f32 GGUF metadata: kura.embed.word_scale")
     }
     let word_zp = require_u32_kv(buf, "kura.embed.word_zp")?.to_i32()
-    if hidden == 0 || n_layers == 0 || n_heads == 0 || (hidden % n_heads) != 0 {
+    if vocab_size == 0 || max_pos == 0 || hidden == 0 || n_layers == 0 || n_heads == 0 || (hidden % n_heads) != 0 {
         return .Err("invalid BERT dimensions in GGUF metadata")
+    }
+    if !std.f32.is_finite(ln_eps) || ln_eps <= 0.0f32 || !std.f32.is_finite(word_scale) {
+        return .Err("non-finite or non-positive GGUF float metadata")
     }
     if (hidden % 32) != 0 || (ffn_dim % 32) != 0 {
         return .Err("hidden and ffn_dim must be multiples of 32 for AVX2 kernels")
@@ -223,6 +246,9 @@ priv fn parse_bert_gguf_view(buf: [u8]) -> Result<(BertConfig, TokSpans, EmbSpan
         word_zp,
     }
     let tok = parse_tok_spans(buf, info)?
+    if tok.bos_id.to_u64() >= vocab_size || tok.eos_id.to_u64() >= vocab_size || tok.unk_id.to_u64() >= vocab_size {
+        return .Err("tokenizer special token id exceeds bert.vocab_size")
+    }
     let wq_sp = checked_tensor_span(buf, info, "emb.word.q", GGML_TYPE_I8, vocab_size * hidden)?
     let pf_sp = checked_tensor_span(buf, info, "emb.pos.f32", GGML_TYPE_F32, max_pos * hidden * 4)?
     let elw_sp = checked_tensor_span(buf, info, "emb.ln.w", GGML_TYPE_F32, hidden * 4)?

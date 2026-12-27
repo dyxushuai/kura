@@ -337,3 +337,26 @@ test "parse_duration_secs and run_scheduler_cycle maintain + soul sync" {
         assert (std.sys.Fs.read_text(target_md)?).contains("Test rule.")
     }
 }
+
+test "prop_http_host_guard_rejects_dns_rebinding" {
+    let bad_suffixes: Vec<str> = [".evil.com", ".attacker.local", "x.com", "-fake", ":abc", ":", ":/", "@evil.com"]
+    let bases: Vec<str> = ["localhost", "127.0.0.1", "[::1]"]
+    for b in bases {
+        assert is_allowed_localhost_host(b)
+        assert is_allowed_localhost_host("${b}:7331")
+        assert is_allowed_localhost_origin("http://${b}:7331")
+        assert is_allowed_localhost_origin("https://${b}")
+        for suf in bad_suffixes {
+            assert !is_allowed_localhost_host("${b}${suf}")
+            assert !is_allowed_localhost_origin("http://${b}${suf}")
+        }
+        assert !is_allowed_localhost_host("evil-${b}")
+        assert !is_allowed_localhost_origin("ftp://${b}:7331")
+    }
+    // Check IPv4 loopback parser rejects out-of-range octets & non-loopback
+    assert parse_ipv4_host("127.0.0.1") is .Some(a) && is_loopback_u32(a)
+    assert parse_ipv4_host("127.255.255.254") is .Some(b) && is_loopback_u32(b)
+    assert parse_ipv4_host("128.0.0.1") is .Some(c) && !is_loopback_u32(c)
+    assert parse_ipv4_host("256.0.0.1") is .None
+    assert parse_ipv4_host("127.0.0") is .None
+}

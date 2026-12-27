@@ -1,0 +1,401 @@
+/// Property tests converting every historical fix(...) commit and GGUF bug into executable invariants.
+namespace kura_core
+
+priv fn build_synthetic_utf8(mut t: std.Tape, max_chars: u64) -> (str, u64) {
+    let n = t.uint_span(0, max_chars)
+    let out = std.bytes.Bytes.with_capacity(n * 4)
+    let c: u64 = 0
+    while c < n {
+        let kind = t.pick(4)
+        if kind == 0 {
+            out.push_byte((97u64 + t.pick(26)).to_u8())
+        } else if kind == 1 {
+            // 2-byte UTF-8: e.g. U+00E9
+            out.push_byte(0xc3u8); out.push_byte((0xa0u64 + t.pick(24)).to_u8())
+        } else if kind == 2 {
+            // 3-byte CJK U+4E00..U+4E3F
+            out.push_byte(0xe4u8); out.push_byte(0xb8u8); out.push_byte((0x80u64 + t.pick(64)).to_u8())
+        } else {
+            // 4-byte emoji U+1F600..U+1F60F
+            out.push_byte(0xf0u8); out.push_byte(0x9fu8); out.push_byte(0x98u8); out.push_byte((0x80u64 + t.pick(16)).to_u8())
+        }
+        c += 1
+    }
+    (out.to_str() ?? "", n)
+}
+
+priv fn prop_ascii_word(mut t: std.Tape, min_l: u64, max_l: u64) -> str {
+    let n = t.uint_span(min_l, max_l)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { out.push_byte((97u64 + t.pick(26)).to_u8()) }
+    out.to_str() ?? "a"
+}
+
+// c3650d2: index.md footprint counted in Unicode code points, never raw UTF-8 bytes.
+test "prop_c3650d2_utf8_char_count_exact" {
+    verify.property(verify.TrialOptions { seed: 101u64, trials: 200u64, name: "utf8_char_count" }, { mut t =>
+        let (s, expected_chars) = build_synthetic_utf8(mut t, 48)
+        let got = utf8_char_count(s)
+        got == expected_chars && got <= s.len()
+    })
+}
+
+// 9e12dbd: effective_vec_cos_threshold respects base floor and raises on anisotropic distributions.
+test "prop_9e12dbd_effective_vec_cos_threshold_monotonic" {
+    verify.property(verify.TrialOptions { seed: 102u64, trials: 200u64, name: "vec_cos_floor" }, { mut t =>
+        let n = t.uint_span(0, 24)
+        let xs: Vec<f64> = Vec.with_capacity(n)
+        for _ in 0..n { xs.push(t.int_span(-100i64, 100i64).to_f64() / 100.0) }
+        let base = t.uint_span(0, 95).to_f64() / 100.0
+        let eff = effective_vec_cos_threshold(xs.view_of(), base)
+        let shifted: Vec<f64> = Vec.with_capacity(n)
+        for v in xs { shifted.push(v + 0.15) }
+        let eff_hi = effective_vec_cos_threshold(shifted.view_of(), base)
+        if n < 8 {
+            eff == base
+        } else {
+            let sorted = xs.clone()
+            sorted.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+            let med = sorted[n / 2]
+            let floor_ok = eff >= base && eff <= 1.2
+            let aniso_ok = if med > ANISO_MEDIAN_FLOOR { eff >= med + ANISO_MIN_MARGIN - 1e-12 } else { eff == base }
+            floor_ok && aniso_ok && eff_hi >= eff - 1e-12
+        }
+    })
+}
+
+// 9163a65: normalize_rel_inside confines paths inside repo root; secret scanner catches synthetic keys.
+test "prop_9163a65_path_confinement_and_secret_scan" {
+    verify.property(verify.TrialOptions { seed: 103u64, trials: 200u64, name: "path_confinement" }, { mut t =>
+        let depth = t.uint_span(1, 5)
+        let segs: Vec<str> = []
+        for _ in 0..depth {
+            let k = t.pick(5)
+            if k == 0 { segs.push("..") }
+            else if k == 1 { segs.push(".") }
+            else { segs.push(prop_ascii_word(mut t, 1, 6)) }
+        }
+        let target = std.text.join(segs, "/")
+        let base = if t.bool() { "markets/entities" } else { "" }
+        match normalize_rel_inside(base, target) {
+            .None => true,
+            .Some(norm) => !norm.starts_with("/") && !norm.contains("..") && !norm.contains("//") && norm != ".",
+        }
+    })
+    // Synthetic secret assembled at runtime so static repo scanner never flags source.
+    let ghp = "gh"
+    ghp.push("p_")
+    for _ in 0..36 { ghp.push("A") }
+    assert scan_secrets_in_text("token=${ghp}").len() > 0
+    let sk = "sk"
+    sk.push("-")
+    for _ in 0..24 { sk.push("b") }
+    assert scan_secrets_in_text("key=${sk}").len() > 0
+    assert scan_secrets_in_text("ordinary note about markets and Raft consensus").len() == 0
+}
+
+// 904d6f1 + d7bc7f6 + 97cbc5e: vector space key hashing is deterministic, non-leaking, and tokenizer tag non-empty.
+test "prop_904d6f1_vector_space_key_hash_and_tokenizer_tag" {
+    verify.property(verify.TrialOptions { seed: 104u64, trials: 150u64, name: "vec_space_hash" }, { mut t =>
+        let raw = prop_ascii_word(mut t, 0, 16)
+        let h1 = hash_vector_space_key(raw)
+        let h2 = hash_vector_space_key("  ${raw}  ")
+        if raw.len() == 0 {
+            h1 == "" && h2 == ""
+        } else {
+            h1 == h2 && h1.starts_with("sha256:") && h1.len() == 71
+        }
+    })
+    let tag = tokenizer_schema_tag()
+    assert tag.len() >= 8 && tag == tokenizer_schema_tag()
+}
+
+// a482729: tokenize is deterministic, UTF-8 safe, non-empty for alnum/CJK, and has no empty tokens.
+test "prop_a482729_tokenize_utf8_determinism" {
+    verify.property(verify.TrialOptions { seed: 105u64, trials: 200u64, name: "tokenize_utf8" }, { mut t =>
+        let (s, _) = build_synthetic_utf8(mut t, 32)
+        let t1 = tokenize(s)
+        let t2 = tokenize(s)
+        if t1.len() != t2.len() { return false }
+        for i in 0..t1.len() {
+            if t1[i] != t2[i] || t1[i].len() == 0 { return false }
+        }
+        true
+    })
+}
+
+// b6f4c3b: normalize_project_key is idempotent and rejects traversal / malformed keys.
+test "prop_b6f4c3b_normalize_project_key_idempotent" {
+    verify.property(verify.TrialOptions { seed: 106u64, trials: 200u64, name: "project_key" }, { mut t =>
+        let owner = prop_ascii_word(mut t, 1, 8)
+        let repo = prop_ascii_word(mut t, 1, 8)
+        let form = t.pick(4)
+        let raw = if form == 0 { "github.com/${owner}/${repo}" }
+            else if form == 1 { "https://GITHUB.COM/${owner}/${repo}.git/" }
+            else if form == 2 { "git@github.com:${owner}/${repo}.git" }
+            else { "project:github.com/${owner}/${repo}" }
+        match normalize_project_key(raw) {
+            .Ok(k) => match normalize_project_key(k) {
+                .Ok(k2) => k == k2 && k == "github.com/${owner}/${repo}",
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        }
+    })
+    assert normalize_project_key("not-a-repo") is .Err(_)
+    assert normalize_project_key("/tmp/../etc") is .Err(_)
+    assert normalize_project_key("github.com/../repo") is .Err(_)
+}
+
+// b6f4c3b + e0e5a98: cross-lingual 2-rare-ASCII & small-corpus strict rare-pair non-abstention.
+test "prop_e0e5a98_b6f4c3b_memory_strict_gates" {
+    verify.property(verify.TrialOptions { seed: 107u64, trials: 80u64, name: "mem_strict_gates" }, { mut t =>
+        let n_docs = t.uint_span(2, 25)
+        let cands: Vec<MemCandRow> = [MemCandRow {
+            id: "m_rare", path: "memories/global/m_rare.md", scope: "global",
+            kind: "fact", state: "active", observed_at: "2026-12-25", updated: "2026-12-25",
+            why: "benchmark note", wiki_target: "", text_body: "alphaqzx betaqzx latency",
+            tags_toks: "", why_toks: "benchmark note", text_toks: "alphaqzx betaqzx latency", tok_count: 5i64,
+        }]
+        let df_map: Map<str, u64> = Map.new()
+        df_map.insert("alphaqzx", 1)
+        df_map.insert("betaqzx", 1)
+        let opts = MemorySearchOptions { top: 5, min_score: 0.5, mode: "strict" }
+        let hs = score_memory_candidates("alphaqzx betaqzx 中文查询词", cands, df_map, n_docs, 6.0, opts, "", 20400i64)
+        hs.len() == 1 && hs[0].id == "m_rare"
+    })
+}
+
+// 01be55a + 4dc5ed6: MemoryUpdateMask partial preserves untouched fields; scope rejects cross-project leaks.
+test "prop_01be55a_4dc5ed6_scope_isolation_and_partial_mask" {
+    verify.property(verify.TrialOptions { seed: 108u64, trials: 200u64, name: "scope_isolation" }, { mut t =>
+        let a = prop_ascii_word(mut t, 2, 6)
+        let b = prop_ascii_word(mut t, 2, 6)
+        let opts = MemorySearchOptions { project: "github.com/org/${a}", all_scopes: false }
+        let ok_same = mem_scope_allowed("project:github.com/org/${a}", opts, "github.com/org/${a}")
+        let ok_global = mem_scope_allowed("global", opts, "github.com/org/${a}")
+        let ok_other = mem_scope_allowed("project:github.com/org/${b}", opts, "github.com/org/${a}")
+        ok_same && ok_global && (if a == b { ok_other } else { !ok_other })
+    })
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-prop-mask-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let saved = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "rule", text: "Original rule text for partial update.", why: "initial rationale", tags: ["keep-tag"],
+        })
+        let .Saved { id, new_sha256, .. } = saved else { assert false; return }
+        let upd = save_memory(root, SaveMemoryRequest {
+            id: id.clone(), text: "Updated rule text only.", expected_sha256: new_sha256,
+            update_mask: MemoryUpdateMask { partial: true },
+        })
+        let .Saved { .. } = upd else { assert false; return }
+        let rd = read_memory(root, id)
+        let .Some(rec) = rd.memory else { assert false; return }
+        assert rec.kind == "rule" && rec.why == "initial rationale" && rec.tags.len() == 1 && rec.tags[0] == "keep-tag"
+    }
+}
+
+// c3d325e: stale-SHA vectors are filtered out on load_vectors_for_kind and removed by gc_vectors.
+test "prop_c3d325e_stale_sha_vector_filter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-prop-vecsha-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let saved = save_memory(root, SaveMemoryRequest { scope: "global", kind: "fact", text: "Vector staleness test fact." })
+        let .Saved { id, new_sha256, .. } = saved else { assert false; return }
+        let ent: Vec<VectorUpsertEntry> = [VectorUpsertEntry { item_id: id.clone(), content_sha: "deadbeef", vec: [1.0, 0.0, 0.0, 0.0] }]
+        assert upsert_vector_batch_in_space(root, "mem", "test-sp", ent) is .Ok(1)
+        assert !load_vectors_for_kind(root, "mem").contains(id)
+        let ent2: Vec<VectorUpsertEntry> = [VectorUpsertEntry { item_id: id.clone(), content_sha: new_sha256, vec: [1.0, 0.0, 0.0, 0.0] }]
+        assert upsert_vector_batch_in_space(root, "mem", "test-sp", ent2) is .Ok(1)
+        assert load_vectors_for_kind(root, "mem").contains(id)
+    }
+}
+
+// Native seeded fuzz targets runnable via `blood test --fuzz 3s -k fuzz_`
+test "fuzz_gguf_parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(160)
+    let ok = match parse_bert_gguf_view(raw.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => true,
+    }
+    assert ok
+}
+
+test "fuzz_tokenize_and_frontmatter" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.utf8(64)
+    let ts1 = tokenize(s)
+    let ts2 = tokenize(s)
+    assert ts1.len() == ts2.len()
+    let _ = parse_frontmatter(s)
+}
+
+test "fuzz_path_confinement" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rel = t.ascii(48)
+    let ok = match normalize_rel_inside("notes", rel) {
+        .None => true,
+        .Some(norm) => {
+            if norm.starts_with("/") || norm == "." { false } else {
+                let good = true
+                for seg in norm.split("/") {
+                    if seg.len() == 0 || seg == "." || seg == ".." { good = false }
+                }
+                good
+            }
+        },
+    }
+    assert ok
+}
+
+// cf5f866 + 1fc8810: prepare_recall_plan forwards mode and rejects invalid project deterministically.
+test "prop_cf5f866_1fc8810_recall_plan_mode_and_errors" {
+    verify.property(verify.TrialOptions { seed: 109u64, trials: 150u64, name: "recall_plan" }, { mut t =>
+        let m = if t.bool() { "strict" } else { "recall" }
+        let ov = if t.pick(3) == 0 { "" } else if t.bool() { "strict" } else { "recall" }
+        let want = if ov.len() > 0 { ov.clone() } else { m.clone() }
+        let req = RecallRequest { query: "test", mode: m.clone() }
+        let ok_plan = match prepare_recall_plan(req, ov) {
+            .Ok(p) => p.mem_opts.mode == want && p.wiki_opts.mode == want,
+            .Err(_) => false,
+        }
+        let bad_req = RecallRequest { query: "test", project: "invalid_bare_name", mode: m }
+        let bad_err = match prepare_recall_plan(bad_req, ov) {
+            .Ok(_) => false,
+            .Err(r) => !r.ok && r.err.len() > 0,
+        }
+        ok_plan && bad_err
+    })
+}
+
+// 9ee7e5c: ISO date epoch conversion round-trips for all generated valid dates; frontmatter rejects bad headers.
+test "prop_9ee7e5c_iso_date_roundtrip_and_frontmatter" {
+    verify.property(verify.TrialOptions { seed: 110u64, trials: 250u64, name: "iso_date_rt" }, { mut t =>
+        let d = t.int_span(-50000i64, 50000i64)
+        let iso = iso_date_from_epoch_days(d)
+        let back = iso.to_epoch_days()
+        back == d && (validate_iso_date(iso.format()) is .Some(parsed) && parsed == iso)
+    })
+    verify.property(verify.TrialOptions { seed: 111u64, trials: 150u64, name: "fm_roundtrip" }, { mut t =>
+        let id = prop_ascii_word(mut t, 2, 10)
+        let title = prop_ascii_word(mut t, 2, 12)
+        let doc = "---\nid: ${id}\ntitle: ${title}\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [alpha, beta]\n---\n\nBody text.\n"
+        match parse_frontmatter(doc).fm {
+            .Some(fm) => (fm.get_str("id") ?? "") == id && (fm.get_str("title") ?? "") == title,
+            .None => false,
+        }
+    })
+    assert parse_frontmatter("no frontmatter here").fm is .None
+    assert parse_frontmatter("---\nid: a\n").fm is .None
+}
+
+// 1de0a38: catalog markers preserve arbitrary surrounding hand-curated prose byte-for-byte.
+test "prop_1de0a38_catalog_markers_preserve_surrounding_prose" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-prop-idx-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(join_rel(root, "notes"))?
+        std.sys.write_text(
+            join_rel(root, "notes/sample.md"),
+            "---\nid: sample\ntitle: Sample\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [a]\n---\n\nBody.\n",
+        )?
+        verify.property(verify.TrialOptions { seed: 112u64, trials: 40u64, name: "index_markers" }, { mut t =>
+            let prefix = "HEADER-${prop_ascii_word(mut t, 1, 16)}\n\n"
+            let suffix = "\n\nFOOTER-${prop_ascii_word(mut t, 1, 16)}\n"
+            let idx_doc = "${prefix}${CATALOG_START_MARKER}\nold\n${CATALOG_END_MARKER}${suffix}"
+            let wr = try std.sys.write_text(join_rel(root, "index.md"), idx_doc)
+            if wr is .Err(_) { return false }
+            let sr = sync_index_unlocked(root, false)
+            if !sr.ok { return false }
+            let after: Option<str> = try { std.sys.Fs.read_text(join_rel(root, "index.md"))? }
+            match after {
+                .Some(txt) => txt.starts_with(prefix) && txt.ends_with(suffix) && txt.contains("notes/sample.md"),
+                .None => false,
+            }
+        })
+    }
+}
+
+// da43d54: systemd WorkingDirectory stays unquoted and control/quote/$/% chars are rejected.
+test "prop_da43d54_timer_working_dir_unquoted_and_safe" {
+    verify.property(verify.TrialOptions { seed: 113u64, trials: 150u64, name: "timer_units" }, { mut t =>
+        let seg = prop_ascii_word(mut t, 1, 8)
+        let root = "/opt/kura/${seg}"
+        let r = render_timer_units(TimerConfig { root, name: seg.clone() })
+        r.ok && r.service_content.contains("WorkingDirectory=/opt/kura/${seg}\n")
+    })
+    assert !render_timer_units(TimerConfig { root: "/tmp/bad\"path" }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/bad$$path" }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/bad%path" }).ok
+    assert !render_timer_units(TimerConfig { root: "/tmp/bad\npath" }).ok
+}
+
+// c3d325e + 24c2a0f: quantize_l2_i8 preserves bounds and pack_recall_response respects budget.
+test "prop_c3d325e_24c2a0f_quant_bounds_and_recall_budget" {
+    verify.property(verify.TrialOptions { seed: 114u64, trials: 200u64, name: "quant_i8_bounds" }, { mut t =>
+        let n = t.uint_span(1, 64)
+        let v: Vec<f64> = Vec.with_capacity(n)
+        for _ in 0..n { v.push(t.int_span(-1000i64, 1000i64).to_f64() / 37.0) }
+        let q = quantize_l2_i8(v.view_of())
+        if q.len() != n { return false }
+        let all_in_range = true
+        for b in q {
+            let x = decode_i8_byte(b)
+            if x < -127i64 || x > 127i64 { all_in_range = false }
+        }
+        let (qv, qn) = unpack_i8_norm(q.view_of())
+        let self_cos = qvec_cosine(qv.view_of(), qn, q.view_of())
+        all_in_range && (if qn > 0.0 { self_cos > 0.9999 && self_cos < 1.0001 } else { self_cos == 0.0 })
+    })
+    verify.property(verify.TrialOptions { seed: 115u64, trials: 100u64, name: "recall_budget" }, { mut t =>
+        let budget = t.uint_span(200, 4000)
+        let ms: Vec<MemorySearchHit> = []
+        let nm = t.uint_span(0, 6)
+        for i in 0..nm {
+            ms.push(MemorySearchHit {
+                id: "m${i}", path: "p", scope: "global", kind: "fact", state: "active",
+                observed_at: "2026-12-25", updated: "2026-12-25", wiki_target: "", score: 1.0,
+                text: "memory payload ${i}", why: "",
+            })
+        }
+        let ws: Vec<SearchHit> = []
+        let nw = t.uint_span(0, 4)
+        for i in 0..nw {
+            ws.push(SearchHit {
+                id: "w${i}", title: "T${i}", path: "notes/w${i}.md", domain: "notes",
+                kind: "note", status: "active", confidence: "high", observed_at: "2026-12-25",
+                score: 1.0, reasons: ["id"], snippet: "snip ${i}",
+            })
+        }
+        let packed = pack_recall_response("q", budget, ms, ws)
+        packed.used_bytes <= budget
+    })
+}
+
+// 38687d1: GGUF parser rejects arbitrary truncated/corrupted bytes without panicking; dyn_quantize handles NaN/Inf/subnormals.
+test "prop_38687d1_gguf_corrupt_and_dyn_quant_finite" {
+    verify.property(verify.TrialOptions { seed: 116u64, trials: 200u64, name: "gguf_fuzz" }, { mut t =>
+        let raw = t.bytes(128)
+        let buf = std.bytes.Bytes.from_vec(move raw)
+        let res = load_bert_gguf_bytes(move buf)
+        match move res {
+            .Ok(m) => { close_bert_gguf(move m); true },
+            .Err(_) => true,
+        }
+    })
+    // Counterexample regression: NaN, +Inf, -Inf, and subnormal delta must never produce NaN scale or trap.
+    let sub_x: Vec<f32> = [0.0f32, 1.0e-43f32, 0.0f32, -1.0e-43f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let q_out: Vec<i16> = Vec.filled(8, 0i16)
+    let sc1 = dyn_quantize_tensor_i16(sub_x.view_of(), 8, mut q_out)
+    assert std.f32.is_finite(sc1) && sc1 > 0.0f32
+    let nan_v = 0.0f32 / 0.0f32
+    let inf_v = 1.0f32 / 0.0f32
+    let bad_x: Vec<f32> = [nan_v, inf_v, -inf_v, 1.0f32, -1.0f32, 0.5f32, -0.5f32, 0.0f32]
+    let sc2 = dyn_quantize_tensor_i16(bad_x.view_of(), 8, mut q_out)
+    assert std.f32.is_finite(sc2) && sc2 > 0.0f32
+    for q in q_out { assert q >= -255i16 && q <= 255i16 }
+}
