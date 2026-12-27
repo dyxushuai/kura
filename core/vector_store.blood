@@ -13,12 +13,6 @@ pub struct VectorUpsertEntry {
     pub vec: Vec<f64>,
 }
 
-pub struct QuantVecRecord {
-    pub item_id: str,
-    pub dim: u64,
-    pub qvec: Vec<u8>,
-}
-
 priv fn round_clamp_i8(v: f64) -> i64 {
     let clamped = if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
     let scaled = clamped * 127.0

@@ -287,19 +287,3 @@ pub fn stat_dir_paths_match(paths: Vec<str>, expected: Vec<DbStatSig>) -> bool n
     }
     true
 }
-
-pub fn scan_domain_dir_sigs(root: str) -> Vec<DbStatSig> needs { std.sys.Fs } {
-    scan_domain_dirs(root).1
-}
-
-pub fn scan_memory_dir_sigs(root: str) -> Vec<DbStatSig> needs { std.sys.Fs } {
-    scan_memory_dirs(root).1
-}
-
-pub fn stat_sigs_equal(a: Vec<DbStatSig>, b: Vec<DbStatSig>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if sig_changed(a[i], b[i]) { return false }
-    }
-    true
-}

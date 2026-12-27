@@ -465,7 +465,3 @@ pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str,
 pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
     recall_context_hybrid_with_mode(root, req, mode, [])
 }
-
-pub fn recall_context_hybrid(root: str, req: RecallRequest, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    recall_context_hybrid_with_mode(root, req, req.mode, query_vec)
-}

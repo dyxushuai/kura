@@ -158,10 +158,6 @@ pub fn fetch_wiki_cand_pool_with_df_opts(mut db: bsqlite.Database, query: str, n
     (docs, df_map)
 }
 
-pub fn fetch_wiki_cand_pool_with_df(mut db: bsqlite.Database, query: str, n_docs: u64, max_lex: u64) -> (Vec<DocRecord>, Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    fetch_wiki_cand_pool_with_df_opts(mut db, query, n_docs, max_lex, SearchOptions {})?
-}
-
 pub fn query_candidates_with_stats(mut db: bsqlite.Database, query: str, opts: SearchOptions, n_docs: u64, avgdl: f64) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
     let max_lex = std.num.max(400, opts.top * 40)
     let (docs, df_map) = fetch_wiki_cand_pool_with_df_opts(mut db, query, n_docs, max_lex, opts)?

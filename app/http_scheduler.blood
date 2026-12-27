@@ -104,10 +104,6 @@ pub fn SchedulerHandle.new(cfg: SchedulerConfig) -> SchedulerHandle {
     }
 }
 
-pub fn SchedulerHandle.disabled() -> SchedulerHandle {
-    SchedulerHandle.new(SchedulerConfig {})
-}
-
 pub fn SchedulerHandle.share(h: SchedulerHandle) -> SchedulerHandle {
     SchedulerHandle {
         stopping: std.sync.Shared.share(h.stopping),

@@ -155,26 +155,6 @@ priv fn merge_delta_base_hits(
     out
 }
 
-/// Hybrid search using a precomputed `vec_top` (e.g. parallel multi-core exact SIMD) with optional `L2DeltaOverlay`.
-pub fn L2MemIndex.search_hybrid_with_delta_vec_top(
-    idx: L2MemIndex,
-    delta: L2DeltaOverlay,
-    query: str,
-    opts: SearchOptions,
-    vec_top: Vec<(u32, f32)>,
-) -> Vec<SearchHit> {
-    if delta.is_empty() {
-        return idx.search_hybrid_with_vec_top(query, opts, vec_top)
-    }
-    let over_top = opts.top + delta.tombstones.len() + delta.docs.len()
-    let base_opts = SearchOptions {
-        domain: opts.domain.clone(), top: over_top, min_score: opts.min_score,
-        active_only: opts.active_only, mode: opts.mode.clone(),
-    }
-    let base_hits = idx.search_hybrid_with_vec_top(query, base_opts, vec_top)
-    merge_delta_base_hits(idx, delta, query, opts, base_hits, over_top)
-}
-
 /// Hybrid search combining immutable `L2MemIndex` + `FlatVecIndex` with optional live `L2DeltaOverlay`.
 /// Fast path when `delta` is empty delegates directly with zero overhead.
 pub fn L2MemIndex.search_hybrid_with_delta(

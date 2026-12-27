@@ -241,10 +241,6 @@ pub fn KuraSessionCache.search_memory_vec(mut c: KuraSessionCache, query: str, o
     search_memories_hybrid(c.root, query, opts, IndexOptions {}, query_vec)
 }
 
-pub fn KuraSessionCache.recall(mut c: KuraSessionCache, req: RecallRequest) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    c.recall_vec(req, [])
-}
-
 pub fn KuraSessionCache.recall_vec(mut c: KuraSessionCache, req: RecallRequest, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
     let plan = match prepare_recall_plan(req, "") {
         .Ok(p) => p,

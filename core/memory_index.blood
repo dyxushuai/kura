@@ -57,21 +57,6 @@ pub fn mem_token_set(text: str) -> Set<str> {
     out
 }
 
-pub fn token_overlap_metrics(a: str, b: str) -> (f64, f64, u64) {
-    let sa = mem_token_set(a)
-    let sb = mem_token_set(b)
-    if sa.len() == 0 || sb.len() == 0 { return (0.0, 0.0, 0) }
-    let inter: u64 = 0
-    for tok in sa.items_view() {
-        if sb.contains(tok) { inter += 1 }
-    }
-    let union = sa.len() + sb.len() - inter
-    let min_len = std.num.min(sa.len(), sb.len())
-    let jaccard = if union > 0 { inter.to_f64() / union.to_f64() } else { 0.0 }
-    let containment = if min_len > 0 { inter.to_f64() / min_len.to_f64() } else { 0.0 }
-    (jaccard, containment, min_len)
-}
-
 pub struct SimilarQuery {
     pub scope: str,
     pub kind: str,

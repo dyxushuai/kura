@@ -101,10 +101,6 @@ priv fn run_one_bench_query(
     ids
 }
 
-priv fn json_ids_arr(ids: Vec<str>) -> str {
-    std.json.encode(ids)
-}
-
 priv fn handle_bench_open(parts: Vec<str>) -> Result<BenchState, str> needs { std.sys.Fs } {
     if parts.len() < 4 { return .Err("open requires wiki_root, queries_tsv, query_vecs_bin") }
     let root = parts[1].clone()

@@ -162,17 +162,6 @@ pub fn compile_phrase_specs(idx: L2MemIndex, q_phrases: Vec<str>, cursors: Vec<T
     out
 }
 
-pub fn count_eligible_phrases(specs: Vec<PhraseSpec>, hit_mask: u64) -> u64 {
-    let cnt: u64 = 0
-    for sp in specs {
-        if sp.impossible { continue }
-        if sp.req_mask == 0u64 || (hit_mask & sp.req_mask) == sp.req_mask {
-            cnt += 1
-        }
-    }
-    cnt
-}
-
 pub fn count_phrase_hits_needed(
     specs: Vec<PhraseSpec>,
     hit_mask: u64,
@@ -193,22 +182,6 @@ pub fn count_phrase_hits_needed(
             if hits >= 3 { break }
         } else if need_hits > 0 && hits + rem < need_hits {
             return 0
-        }
-    }
-    hits
-}
-
-pub fn count_phrase_hits_fast_known(specs: Vec<PhraseSpec>, hit_mask: u64, title: str, body: str, doc_has_num_norm: bool) -> u64 {
-    count_phrase_hits_needed(specs, hit_mask, title, body, doc_has_num_norm, 0, 0)
-}
-
-pub fn count_phrase_hits_fast(specs: Vec<PhraseSpec>, hit_mask: u64, title: str, body: str) -> u64 {
-    let hits: u64 = 0
-    for sp in specs {
-        if sp.impossible { continue }
-        if sp.req_mask != 0u64 && (hit_mask & sp.req_mask) != sp.req_mask { continue }
-        if contains_word_ci_fast(title, sp.text) || contains_word_ci_fast(body, sp.text) {
-            hits += 1
         }
     }
     hits

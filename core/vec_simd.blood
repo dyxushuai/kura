@@ -69,21 +69,64 @@ pub fn quantize_query_i16_padded(qvec: [f64], dim_padded: u64) -> (Vec<i16>, f32
 }
 
 @overflow(wrap) @inline(always)
-pub fn simd_dot_i8_padded(q_i16: [i16], qvecs: [u8], row_off: u64, dim_padded: u64) -> i32 {
+priv fn dot1_i8_sliced(q: [i16], w: [u8], dim_padded: u64) -> i32
+    requires q.len >= dim_padded && w.len >= dim_padded
+{
     let acc0 = std.simd.i32x8.splat(0i32)
     let acc1 = std.simd.i32x8.splat(0i32)
     let i: u64 = 0
-    while i < dim_padded {
-        let d0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, row_off + i))
-        let q0 = std.simd.i16x16.load_slice(q_i16, i)
+    while i + 32 <= dim_padded {
+        let d0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, i))
+        let q0 = std.simd.i16x16.load_slice(q, i)
         acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(q0, d0))
 
-        let d1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, row_off + i + 16))
-        let q1 = std.simd.i16x16.load_slice(q_i16, i + 16)
+        let d1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, i + 16))
+        let q1 = std.simd.i16x16.load_slice(q, i + 16)
         acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(q1, d1))
         i += 32
     }
     std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
+}
+
+@overflow(wrap) @inline(always)
+pub fn simd_dot_i8_padded(q_i16: [i16], qvecs: [u8], row_off: u64, dim_padded: u64) -> i32 {
+    if dim_padded > q_i16.len || row_off + dim_padded > qvecs.len { return 0i32 }
+    dot1_i8_sliced(q_i16[0..dim_padded], qvecs[row_off..(row_off + dim_padded)], dim_padded)
+}
+
+@overflow(wrap) @inline(always)
+priv fn dot4_i8_sliced(
+    q: [i16], w0: [u8], w1: [u8], w2: [u8], w3: [u8], dim_padded: u64,
+) -> (i32, i32, i32, i32)
+    requires q.len >= dim_padded
+    requires w0.len >= dim_padded && w1.len >= dim_padded && w2.len >= dim_padded && w3.len >= dim_padded
+{
+    let a0 = std.simd.i32x8.splat(0i32)
+    let a1 = std.simd.i32x8.splat(0i32)
+    let a2 = std.simd.i32x8.splat(0i32)
+    let a3 = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0
+    while i + 32 <= dim_padded {
+        let ql = std.simd.i16x16.load_slice(q, i)
+        let qh = std.simd.i16x16.load_slice(q, i + 16)
+
+        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, i))))
+        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, i))))
+        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, i))))
+        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, i))))
+
+        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, i + 16))))
+        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, i + 16))))
+        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, i + 16))))
+        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, i + 16))))
+        i += 32
+    }
+    (
+        std.simd.i32x8.reduce_add(a0),
+        std.simd.i32x8.reduce_add(a1),
+        std.simd.i32x8.reduce_add(a2),
+        std.simd.i32x8.reduce_add(a3),
+    )
 }
 
 @overflow(wrap) @inline(always)
@@ -96,31 +139,21 @@ pub fn simd_dot4_i8_padded(
     off3: u64,
     dim_padded: u64,
 ) -> (i32, i32, i32, i32) {
-    let a0 = std.simd.i32x8.splat(0i32)
-    let a1 = std.simd.i32x8.splat(0i32)
-    let a2 = std.simd.i32x8.splat(0i32)
-    let a3 = std.simd.i32x8.splat(0i32)
-    let i: u64 = 0
-    while i < dim_padded {
-        let ql = std.simd.i16x16.load_slice(q_i16, i)
-        let qh = std.simd.i16x16.load_slice(q_i16, i + 16)
-
-        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off0 + i))))
-        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off1 + i))))
-        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off2 + i))))
-        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off3 + i))))
-
-        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off0 + i + 16))))
-        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off1 + i + 16))))
-        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off2 + i + 16))))
-        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(qvecs, off3 + i + 16))))
-        i += 32
+    if dim_padded > q_i16.len
+        || off0 + dim_padded > qvecs.len
+        || off1 + dim_padded > qvecs.len
+        || off2 + dim_padded > qvecs.len
+        || off3 + dim_padded > qvecs.len
+    {
+        return (0i32, 0i32, 0i32, 0i32)
     }
-    (
-        std.simd.i32x8.reduce_add(a0),
-        std.simd.i32x8.reduce_add(a1),
-        std.simd.i32x8.reduce_add(a2),
-        std.simd.i32x8.reduce_add(a3),
+    dot4_i8_sliced(
+        q_i16[0..dim_padded],
+        qvecs[off0..(off0 + dim_padded)],
+        qvecs[off1..(off1 + dim_padded)],
+        qvecs[off2..(off2 + dim_padded)],
+        qvecs[off3..(off3 + dim_padded)],
+        dim_padded,
     )
 }
 
