@@ -14,6 +14,7 @@ from pathlib import Path
 
 FULL_SOURCES = (
     "README.md",
+    "docs/agent-install.md",
     "docs/architecture.md",
     "docs/integrations.md",
     "docs/cli-and-api.md",
@@ -30,6 +31,7 @@ LINK_CHECK_DOCS = (
     "CONTRIBUTING.md",
     "SECURITY.md",
     "bench/README.md",
+    "docs/agent-install.md",
     "docs/architecture.md",
     "docs/cli-and-api.md",
     "docs/comparison.md",
@@ -49,6 +51,8 @@ NO_DASH_FILES = (
     "site/sitemap.xml",
     "site/llms.txt",
     "site/llms-full.txt",
+    "docs/agent-install.md",
+    "site/install.md",
 )
 
 STALE_CHECK_FILES = (
@@ -79,6 +83,8 @@ BANNED_STALE_PHRASES = (
     "mcp --http",
     "core/index_cache.blood",
     "measure_stdio_mcp",
+    "--soul-backrun-cmd",
+    "tools (15)",
 )
 
 REPO_PATH_RE = re.compile(r"`((?:core|app|bench|scripts)/[A-Za-z0-9_./-]+\.(?:blood|py|sh|java))`")
@@ -386,11 +392,13 @@ def _check_no_dashes(root: Path, errors: list[str]) -> None:
 def write_artifacts(root: Path) -> None:
     llms_src = (root / "llms.txt").read_text(encoding="utf-8")
     full_txt = build_llms_full(root)
+    install_src = (root / "docs" / "agent-install.md").read_text(encoding="utf-8")
     (root / "llms-full.txt").write_text(full_txt, encoding="utf-8")
     site_dir = root / "site"
     site_dir.mkdir(parents=True, exist_ok=True)
     (site_dir / "llms.txt").write_text(llms_src, encoding="utf-8")
     (site_dir / "llms-full.txt").write_text(full_txt, encoding="utf-8")
+    (site_dir / "install.md").write_text(install_src, encoding="utf-8")
 
 
 def check_artifacts(root: Path) -> list[str]:
@@ -402,10 +410,12 @@ def check_artifacts(root: Path) -> list[str]:
     if (root / "llms.txt").is_file() and all((root / s).is_file() for s in FULL_SOURCES):
         expected_llms = (root / "llms.txt").read_text(encoding="utf-8")
         expected_full = build_llms_full(root)
+        expected_inst = (root / "docs" / "agent-install.md").read_text(encoding="utf-8")
         for target, exp in (
             ("llms-full.txt", expected_full),
             ("site/llms.txt", expected_llms),
             ("site/llms-full.txt", expected_full),
+            ("site/install.md", expected_inst),
         ):
             tp = root / target
             if not tp.is_file():

@@ -33,6 +33,18 @@ All soft budgets (CJK-fair Unicode characters) and hard DoS byte ceilings are ce
 
 ## Quickstart
 
+**Install with a coding agent:** paste this prompt into Claude Code, Codex, Cursor, or any MCP-capable agent (see [Agent install guide](docs/agent-install.md) or `https://dyxushuai.github.io/kura/install.md`):
+
+```text
+Install and configure kura on this machine by following https://dyxushuai.github.io/kura/install.md
+```
+
+Or run the one-line Linux `x86_64` installer + daemon setup:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh -s -- --setup --root ~/wiki
+```
+
 In five steps you will build `kura`, initialize a directory, save and recall a memory, and connect a coding agent.
 
 1. Install `kura` (prebuilt Linux `x86_64` release or build from source with Blood `0.0.25`):
@@ -152,6 +164,7 @@ Read the full engineering breakdown and when not to use `kura` in [How kura comp
 
 ## Documentation and AI context
 
+- [Agent install guide](docs/agent-install.md): Copy-paste prompt, one-line `--setup` installer, `systemd --user` service, and MCP snippets for coding agents.
 - [llms.txt](llms.txt) and [llms-full.txt](llms-full.txt): Structured index and full single-file Markdown bundle for AI agents.
 - [Integrations guide](docs/integrations.md): MCP and `kura soul` setup for Claude Code, Codex CLI, Cursor, and all 9 presets.
 - [How kura compares](docs/comparison.md): Tradeoffs against static prompt files, local MCP servers, and cloud memory platforms.

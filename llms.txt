@@ -17,6 +17,7 @@ Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
 ## Start here
 
 - [README](README.md): Project overview, three-layer model, 5-step Quickstart, agent preset summary, benchmark summary, and documentation map.
+- [Agent install guide](docs/agent-install.md): Copy-paste prompt, one-line `--setup` installer, `systemd --user` service, and MCP snippets for coding agents.
 - [Integrations guide](docs/integrations.md): MCP and `kura soul` setup recipes for Claude Code, Codex CLI, Cursor, and all 9 built-in agent presets.
 - [Frequently asked questions](docs/faq.md): Direct answers about setup, concurrency, `strict` vs `recall`, Streamable HTTP-only MCP, L0 soul trim proposals, secret scanning, and benchmarks.
 

@@ -256,6 +256,7 @@
       <p class="lead">Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md / AGENTS.md sync manager for AI coding agents. Compiles to one native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF BERT/XLM-R or HTTP i8 hybrid vectors, 16 MCP tools over Streamable HTTP (/mcp), a Daemon-First CLI, and zero external runtime dependencies.</p>
       <div class="cta-row">
         <a class="btn btn-primary" href="https://github.com/dyxushuai/kura">View on GitHub</a>
+        <a class="btn" href="install.md">Agent install</a>
         <a class="btn" href="llms.txt">llms.txt</a>
         <a class="btn" href="llms-full.txt">llms-full.txt</a>
         <a class="btn" href="https://github.com/dyxushuai/kura/blob/main/docs/integrations.md">Integrations</a>
@@ -282,7 +283,12 @@
 
     <section aria-labelledby="quickstart-heading">
       <h2 id="quickstart-heading">Quickstart</h2>
-      <pre><code>curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
+      <p><strong>Install with your coding agent:</strong> paste this prompt into Claude Code, Codex, Cursor, or any MCP-capable agent (full playbook at <a href="install.md">install.md</a>):</p>
+      <pre><code>Install and configure kura on this machine by following https://dyxushuai.github.io/kura/install.md</code></pre>
+      <pre><code># One-line Linux x86_64 install + workspace init + systemd daemon:
+curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh -s -- --setup --root ~/wiki
+# Or install binary only:
+# curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
 # Or build from source with Blood 0.0.25:
 # export PATH="$HOME/.blood/bin:$PATH"
 # blood pkg fetch && blood build kura_cli.main --release --opt 3 --lto thin -o ./kura
@@ -376,6 +382,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
     <section aria-labelledby="docs-heading">
       <h2 id="docs-heading">Documentation and machine-readable context</h2>
       <ul class="links">
+        <li><a href="install.md">Agent install guide (install.md)</a></li>
         <li><a href="llms.txt">llms.txt (LLM index)</a></li>
         <li><a href="llms-full.txt">llms-full.txt (Full bundle)</a></li>
         <li><a href="https://github.com/dyxushuai/kura/blob/main/docs/architecture.md">Architecture and design</a></li>
