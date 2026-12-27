@@ -57,13 +57,13 @@ On Linux with `systemd --user`, create `~/.config/systemd/user/kura-serve.servic
 
 ```ini
 [Unit]
-Description=Kura local HTTP/MCP server and scheduler
+Description=Kura local HTTP/MCP server
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=<ABSOLUTE_ROOT>
-ExecStart=<ABSOLUTE_BIN> serve --root <ABSOLUTE_ROOT> --host 127.0.0.1 --port 7331 --maintain-interval 4h --maintain-stale-days 90 --maintain-inbox-days 7 --soul-sync --run-on-start
+ExecStart=<ABSOLUTE_BIN> serve --root <ABSOLUTE_ROOT> --host 127.0.0.1 --port 7331 --soul-sync
 Restart=on-failure
 RestartSec=2
 
@@ -81,7 +81,7 @@ systemctl --user enable --now kura-serve.service
 On macOS or containers without `systemd --user`, start `kura serve` directly in the background:
 
 ```sh
-nohup ~/.local/bin/kura serve --root "$KURA_ROOT" --host 127.0.0.1 --port 7331 --maintain-interval 4h --soul-sync --run-on-start >/tmp/kura-serve.log 2>&1 &
+nohup ~/.local/bin/kura serve --root "$KURA_ROOT" --host 127.0.0.1 --port 7331 --soul-sync >/tmp/kura-serve.log 2>&1 &
 ```
 
 Verify liveness:

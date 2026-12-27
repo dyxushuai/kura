@@ -20,7 +20,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 - `kura` targets single-user local workspaces. Advisory lock files (`.cache/kura-write.lock`, `.cache/kura-memory.lock`, and `.cache/kura-telemetry.lock`) open with `O_NOFOLLOW`.
 - Reads and writes reject symlinks, dotfiles, path-traversal segments, and disallowed extensions across wiki, memory, soul, and cache directories.
 - `<root>/kura.json` is operator-managed and not writable via `wiki_write`; `load_kura_limits` rejects symlinks, non-regular files, and configs exceeding `64 KiB`.
-- `kura soul` configs, `kura soul` targets, and `kura timer render --out-dir` verify both ancestor directories and leaf paths before reading, writing, or deleting. Local multi-user TOCTOU races between `lstat` and `open` on regular files are outside the single-user threat model.
+- `kura soul` configs and `kura soul` targets verify both ancestor directories and leaf paths before reading, writing, or deleting. Local multi-user TOCTOU races between `lstat` and `open` on regular files are outside the single-user threat model.
 - `kura_core` declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`; `test_caps` adds `.Env`). Optional HTTP embedding requests live only in `kura_cli`. The `diff` package is the sole `allow_ffi: true` dependency in `kura_core` (restricted to an explicit callback allowlist).
 - Caller-driven singleflight soul compression never spawns subprocesses or leaks caller queries into prompts; `soul_propose_trim` and `POST /api/soul/proposal` verify `base_sha256`, enforce cooldown and lease TTL, scan submitted proposals for secrets before writing `.cache/soul-trim-proposal.md`, and never mutate `soul.md` or `soul/*.md`.
 - Local GGUF model files passed via `--embed-gguf` or `KURA_EMBED_GGUF` are parsed in pure Blood without network access (`core/embed_gguf.blood`) and fuzzed by `fuzz_gguf_parser` (`core/prop_bug_tests.blood`).
@@ -30,7 +30,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 
 ## Supported versions
 
-Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.4.2`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
+Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.5.0`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
 
 ## Reporting a vulnerability
 

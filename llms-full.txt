@@ -63,7 +63,7 @@ In five steps you will build `kura`, initialize a directory, save and recall a m
 curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
 ```
 
-	Pass `--version v0.4.2`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
+	Pass `--version v0.5.0`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
 
 	Or build from source with Blood `0.0.25`:
 
@@ -74,7 +74,7 @@ blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-	Verify the binary with `kura --version`. You should see `kura 0.4.2`.
+	Verify the binary with `kura --version`. You should see `kura 0.5.0`.
 
 2. Initialize a knowledge directory:
 
@@ -120,7 +120,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
 ## Sync shared agent instructions
 
-`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a unified budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, legacy `soul.json` `warn_bytes`, per-target `targets[].warn_chars` / `warn_bytes`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`). Run `kura soul status --check` to detect drift. When rendered soul output exceeds budget, `kura serve` uses a `singleflight` lease (enabled by default; disable with `--no-soul-prompt`) to append one agent-agnostic compression prompt to `kura_recall` `warnings` so the calling agent can submit a proposal-only `.cache/soul-trim-proposal.md` via `soul_propose_trim` or `POST /api/soul/proposal` without spawning subprocesses or mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a character-based budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, `soul.json` `warn_chars`, per-target `targets[].warn_chars`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS`). Run `kura soul status --check` to detect drift. When rendered soul output exceeds budget, `kura serve` uses a `singleflight` lease (enabled by default; disable with `--no-soul-prompt`) to append one agent-agnostic compression prompt to `kura_recall` `warnings` so the calling agent can submit a proposal-only `.cache/soul-trim-proposal.md` via `soul_propose_trim` or `POST /api/soul/proposal` without spawning subprocesses or mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
 
 ```sh
 kura soul presets
@@ -250,13 +250,13 @@ On Linux with `systemd --user`, create `~/.config/systemd/user/kura-serve.servic
 
 ```ini
 [Unit]
-Description=Kura local HTTP/MCP server and scheduler
+Description=Kura local HTTP/MCP server
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=<ABSOLUTE_ROOT>
-ExecStart=<ABSOLUTE_BIN> serve --root <ABSOLUTE_ROOT> --host 127.0.0.1 --port 7331 --maintain-interval 4h --maintain-stale-days 90 --maintain-inbox-days 7 --soul-sync --run-on-start
+ExecStart=<ABSOLUTE_BIN> serve --root <ABSOLUTE_ROOT> --host 127.0.0.1 --port 7331 --soul-sync
 Restart=on-failure
 RestartSec=2
 
@@ -274,7 +274,7 @@ systemctl --user enable --now kura-serve.service
 On macOS or containers without `systemd --user`, start `kura serve` directly in the background:
 
 ```sh
-nohup ~/.local/bin/kura serve --root "$KURA_ROOT" --host 127.0.0.1 --port 7331 --maintain-interval 4h --soul-sync --run-on-start >/tmp/kura-serve.log 2>&1 &
+nohup ~/.local/bin/kura serve --root "$KURA_ROOT" --host 127.0.0.1 --port 7331 --soul-sync >/tmp/kura-serve.log 2>&1 &
 ```
 
 Verify liveness:
@@ -358,8 +358,8 @@ This document explains why `kura` separates knowledge into three layers, how it 
 
 Putting every instruction, fact, and long research note into one prompt file wastes context tokens and hides contradictions. `kura` splits storage by read frequency and mutation rate.
 
-- **L0 soul (`soul.md` and `soul/<agent>.md`).** Loaded into every session. Keep it under a configurable soft budget (default `8,192` Unicode chars per agent, CJK-fair; configurable via `<root>/kura.json` `limits.soul`, `soul.json`, `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`, or `kura soul set-budget --unit chars|bytes`). Unified budget evaluation runs across CLI, HTTP, MCP, and scheduler checks; `maintain` emits `soul_budget` action items on overflow.
-- **L1 memories (`memories/`).** Short, typed records (`profile`, `preference`, `rule`, `fact`, `procedure`, `episode`, `wiki_pointer`). Soft budgets use Unicode chars (`2,000` body, `1,500` promote hint, `1,000` `why`, `500` `wiki_pointer`) while hard DoS byte ceilings (`16,384 B` body, `8,192 B` `why`, `4,096 B` `wiki_pointer`) reject abusive payloads. Each file lives in a canonical scope bucket (`global`, `project:<host/owner/repo>`, `project:dir:<abs>`, or `agent:<name>`).
+- **L0 soul (`soul.md` and `soul/<agent>.md`).** Loaded into every session. Keep it under a configurable soft budget (default `8,192` Unicode chars per agent, CJK-fair; configurable via `<root>/kura.json` `limits.soul`, `soul.json`, `KURA_SOUL_WARN_CHARS`, or `kura soul set-budget`). Unified budget evaluation runs across CLI, HTTP, MCP, and on-demand `maintain`; `maintain` emits `soul_budget` action items on overflow.
+- **L1 memories (`memories/`).** Short, typed records (`profile`, `preference`, `rule`, `fact`, `procedure`, `episode`, `wiki_pointer`). Soft budgets use Unicode chars (`2,000` body, `1,500` promote hint, `1,000` `why`, `500` `wiki_pointer`) while hard DoS byte ceilings (`16,384 B` body, `8,192 B` `why`, `4,096 B` `wiki_pointer`) reject abusive payloads. Each file lives in a canonical scope bucket (`global`, `project:<host/owner/repo>`, `project:dir:<abs>`, or `agent:<name>`). Unreviewed `candidate` memories expire past a 30-day read-time hard TTL (`CANDIDATE_HARD_TTL_DAYS = 30`) and stay hidden unless `include_archived` is set.
 - **L2 wiki (`markets/`, `systems/`, `ops/`, `notes/`).** Longer compiled pages with soft limits (`32,768` chars, `800` lines) and a generous hard DoS byte ceiling (`262,144 B`), connected by Markdown links and wikilinks, indexed by `index.md`, and audited in `log.md`.
 
 All limits live in one module (`core/limits.blood`) and can be customized per workspace in `<root>/kura.json`. When an L1 memory grows past `promote_warn_chars` (default `1,500` chars) or turns into durable reference material, `memory_promote` moves the full text into an L2 page and replaces the memory with a short `wiki_pointer`. Overturned L2 facts stay on disk with `status: superseded` and `superseded_by: <id>` instead of disappearing silently.
@@ -402,7 +402,9 @@ For warm serving (`kura serve` and `kura bench-engine`), `kura` compiles derived
 - **L2 CSR inverted index (`core/mem_index_l2.blood`, `core/mem_index_l2_query.blood`).** Dense Struct-of-Arrays metadata, CSR posting lists with 32-document Block-Max WAND bounds, precomputed unit-weight BM25+ plus Okapi scores (`post_score` and `post_hits`), multi-cursor advance with pre-scaled `c_cov_ub` bounds, packed `u64` cursor sorting, and 32-byte AVX2 two-byte SIMD phrase/snippet scanning with `need_hits` early abort and per-document `doc_has_num_norm` guards.
 - **Vector engine (`core/vec_simd.blood`, `core/vec_bbq.blood`, `core/vec_ivf.blood`).** Contiguous 32-byte padded max-abs `i8` matrix scored with inlined AVX2 `VPMADDWD` (`i16x16.madd`), three-stage asymmetric Better Binary Quantization (`1-bit XOR Hamming -> 4-bit BBQ -> AVX2 VPMADDWD` when `n > 8192 && unfiltered && words == 6` for 384-dim vectors, two-pass `4-bit BBQ` for smaller or filtered sets) at `>= 8,192` vectors, and zero-extra-RAM IVF-Flat cluster probing at `>= 65,536` vectors.
 - **Sub-millisecond live updates (`core/mem_index_l2_delta.blood`, `core/validate_fast.blood`).** Single-document writes validate collisions in O(1) against warm `L2MemIndex` + `L2DeltaOverlay` (falling back to indexed SQLite lookups above 256 docs without a warm snapshot), write durably to Markdown and `index.md` under `flock` + `expected_sha256` CAS, and patch `L2DeltaOverlay` immediately without rebuilding the base index while preserving `corpus_n_docs` for accurate BM25+ IDF scoring (compacting cleanly at `L2_DELTA_MAX_DOCS = 32` or on key/alias/wallet changes).
-- **Daemon-First CLI and caller-driven soul trim lease (`app/daemon_client.blood`, `app/soul_backrun.blood`).** CLI commands discover a live `kura serve` via `KURA_SERVER_URL` or `<root>/.cache/kura-serve.json` with a canonical `root` `/health` check (bypassed with `--local`). Read-only calls fall back silently to local execution; mutating calls fail closed after connect to avoid duplicate writes. Inside `kura serve`, a zero-subprocess `singleflight` lease coordinates L0 compression: when `soul.md` overflows budget without a matching proposal, exactly one `kura_recall` response appends a `[kura:soul_trim_requested base_sha256=...]` directive to `warnings`, and callers submit validated proposals via MCP `soul_propose_trim` or `POST /api/soul/proposal` to `.cache/soul-trim-proposal.md` without mutating `soul.md`.
+- **SQLite cache boundary (`core/safe_io.blood`).** All read-write `.cache/*.sqlite` opens go through `open_kura_db_rw` / `open_kura_db_path_rw` (symlink checks, 5s busy timeout, and WAL mode), enforced by `scripts/check_repo_invariants.py`.
+- **Snapshot cache & HTTP/MCP facade (`app/http_cache.blood`, `app/http_cache_l2.blood`, `app/service.blood`).** L1 and L2 snapshot caches live in separate modules, and `app/service.blood` (`svc_recall`, `svc_mem_search`, `svc_mem_save`, `svc_mem_forget`, `svc_mem_promote`) keeps cache invalidation, lease claims, embedding hooks, and telemetry ordering identical across REST and MCP.
+- **Daemon-First CLI and caller-driven recall leases (`app/daemon_client.blood`, `app/serve_discovery.blood`, `app/recall_leases.blood`).** CLI commands discover a live `kura serve` via `KURA_SERVER_URL` or `<root>/.cache/kura-serve.json` with a canonical `root` `/health` check (bypassed with `--local`). Read-only calls fall back silently to local execution; mutating calls fail closed after connect to avoid duplicate writes. Inside `kura serve`, zero-subprocess `singleflight` leases coordinate L0 soul trim prompts (`[kura:soul_trim_requested base_sha256=...]`) and L1 candidate consolidation prompts (`[kura:memory_consolidate_requested pending_candidates=...]`). Callers submit validated soul proposals via MCP `soul_propose_trim` or `POST /api/soul/proposal` to `.cache/soul-trim-proposal.md` without mutating `soul.md`.
 - **Verification layer.** `core/formal_verify_tests.blood` provides 7 state-machine and differential BMW/SIMD proofs; `core/prop_bug_tests.blood` holds 19 bug-regression property tests and 3 native fuzz targets (`fuzz_gguf_parser`, `fuzz_tokenize_and_frontmatter`, `fuzz_path_confinement`).
 - **Write serialization.** Mutating operations acquire an exclusive advisory `flock` on `.cache/kura-write.lock` or `.cache/kura-memory.lock` opened with `O_NOFOLLOW`.
 - **Fail-closed project scopes.** Short repository names such as `my-repo` are rejected rather than guessed. Valid project scopes with zero stored memories return `ok: true` with an explicit warning so callers notice possible path or remote mismatches.
@@ -422,7 +424,7 @@ This guide shows how to connect `kura` to local AI coding agents over MCP and ho
 
 ## Single Streamable HTTP transport (`kura serve`)
 
-All MCP clients connect to **Streamable HTTP (`kura serve` on `/mcp`)**. One server process shares immutable read snapshots across concurrent callers, serializes writes with `flock` and `expected_sha256`, accepts Daemon-First CLI forwarding (via `<root>/.cache/kura-serve.json` or `KURA_SERVER_URL`, bypassed with `--local`), optionally runs zero-Python pure-Blood GGUF hybrid search with `--embed-gguf` / `KURA_EMBED_GGUF`, and runs periodic maintenance, `kura soul sync`, and optional `singleflight` soul trim proposals.
+All MCP clients connect to **Streamable HTTP (`kura serve` on `/mcp`)**. One server process shares immutable read snapshots across concurrent callers, serializes writes with `flock` and `expected_sha256`, accepts Daemon-First CLI forwarding (via `<root>/.cache/kura-serve.json` or `KURA_SERVER_URL`, bypassed with `--local`), optionally runs zero-Python pure-Blood GGUF hybrid search with `--embed-gguf` / `KURA_EMBED_GGUF`, and provides on-demand maintenance, opt-in `POST /api/soul/sync` (`--soul-sync`), and caller-driven `singleflight` recall leases.
 
 ## Claude Code
 
@@ -484,7 +486,7 @@ Run `kura soul presets` to list all nine built-in targets relative to `$HOME`:
 | `droid` | `~/.factory/AGENTS.md` | `fence` |
 | `goose` | `~/.config/goose/.goosehints` | `fence` |
 
-Add custom targets with `kura soul add <agent> [path] --mode fence|replace` (also supports `--frontmatter`, `--warn-chars N`, `--warn-bytes N`, and `--enabled`/`--disabled`; omitting flags on an existing target preserves its stored fields). Configure the soft L0 size warning in `<root>/kura.json` (`limits.soul.warn_chars`, default `8192`, `0` disables), in `soul.json` (`warn_chars`/`warn_bytes` or per-target overrides via `kura soul set-budget <agent|default> <N|inherit> [--unit chars|bytes]`), or at runtime with `--warn-chars N` / `--warn-bytes N` / `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`. Run `kura soul status --check` to detect drift in CI or local scripts. It exits `0` when all enabled targets match `soul.md` and `1` on drift or errors.
+Add custom targets with `kura soul add <agent> [path] --mode fence|replace` (also supports `--frontmatter`, `--warn-chars N`, and `--enabled`/`--disabled`; omitting flags on an existing target preserves its stored fields). Configure the soft L0 size warning in `<root>/kura.json` (`limits.soul.warn_chars`, default `8192`, `0` disables), in `soul.json` (`warn_chars` or per-target overrides via `kura soul set-budget <agent|default> <N|inherit>`), or at runtime with `--warn-chars N` / `KURA_SOUL_WARN_CHARS`. Run `kura soul status --check` to detect drift in CI or local scripts. It exits `0` when all enabled targets match `soul.md` and `1` on drift or errors.
 
 ## Scoping tip for multi-repo workspaces
 
@@ -496,7 +498,7 @@ Pass `project` to `kura_recall` and `memory_search` as `host/owner/repo` from `g
 
 # CLI, MCP, and HTTP reference
 
-This reference lists environment variables, CLI commands, MCP tools, resource URIs, and HTTP routes implemented in `kura 0.4.2`.
+This reference lists environment variables, CLI commands, MCP tools, resource URIs, and HTTP routes implemented in `kura 0.5.0`.
 
 ## Root resolution
 
@@ -521,7 +523,6 @@ This reference lists environment variables, CLI commands, MCP tools, resource UR
 | `KURA_EMBED_GGUF` | empty | Optional path to a quantized BERT/XLM-R GGUF v3 model for zero-HTTP in-process inference (`embed local`, `embed sync`, `serve`). |
 | `KURA_SOUL_CONFIG` | `~/.config/kura/soul.json` | Override path for the `kura soul` configuration file. |
 | `KURA_SOUL_WARN_CHARS` | `8192` | Default L0 soul soft warning budget in Unicode characters (`0` disables warnings; invalid values exit `2`; overridden by `--warn-chars` / `--soul-warn-chars`). |
-| `KURA_SOUL_WARN_BYTES` | unset | Optional legacy L0 soul byte-mode override (`0` disables warnings; invalid values exit `2`; overridden by `--warn-bytes` / `--soul-warn-bytes`). |
 
 ## CLI commands
 
@@ -529,7 +530,7 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 
 | Command | Summary and main flags |
 | --- | --- |
-| `kura --version` | Print `kura 0.4.2`. |
+| `kura --version` | Print `kura 0.5.0`. |
 | `kura init` | Create a new wiki layout. Flags: `--root DIR`, `--title TITLE`, `--json`. |
 | `kura list` | List L2 pages. Flags: `--root DIR`, `--domain D`, `--kind K`, `--status S`, `--json`. |
 | `kura log` | Append to `log.md`. Flags: `--verb ingest\|query\|lint`, `--summary TEXT`, `--detail LINE`, `--root DIR`, `--json`. |
@@ -537,22 +538,21 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 | `kura read <id-or-path>` | Read one L2 page with its SHA-256. Flags: `--root DIR`, `--json`. |
 | `kura write <rel-path>` | Write or update an L2 page with CAS (exits `3` on conflict). Flags: `--file PATH`, `--expected-sha256 SHA`, `--dry-run`, `--no-sync-index`, `--no-telemetry`, `--root DIR`. |
 | `kura inbox <slug>` | Drop a collision-free note into `inbox/`. Flags: `--file PATH`, `--agent NAME`, `--root DIR`. |
-| `kura validate` | Validate L2 pages, L1 memories, links, sources, `soul.md`, `<root>/kura.json`, and secrets. Flags: `--root DIR`, `--strict-graph` (default), `--no-strict-graph`, `--stale-days N` (default `90`), `--soul-warn-chars N`, `--soul-warn-bytes N`, `--json`. |
+| `kura validate` | Validate L2 pages, L1 memories, links, sources, `soul.md`, `<root>/kura.json`, and secrets. Flags: `--root DIR`, `--strict-graph` (default), `--no-strict-graph`, `--stale-days N` (default `90`), `--soul-warn-chars N`, `--json`. |
 | `kura sync-index` | Sync SQLite metadata cache and CSR index (`--rebuild` parallelizes across up to 8 workers when corpus `>= 128` docs) and check or update `index.md`. JSON output keeps the legacy `fts5` field name for compatibility. Flags: `--root DIR`, `--rebuild`, `--no-cache`, `--optimize`, `--check-index`, `--sync-index`, `--json`. |
-| `kura maintain` | Run validation, index sync, mention checks, and telemetry rollup. Flags: `--root DIR`, `--stale-days N`, `--inbox-warn-days N`, `--soul-warn-chars N`, `--soul-warn-bytes N`, `--optimize`, `--rebuild`, `--no-cache`, `--write-report`, `--lint-bundle`, `--max-bundle-bytes N`, `--json`. |
-| `kura timer render` | Print or write `systemd --user` timer units. Flags: `--root DIR`, `--name SLUG`, `--bin PATH` (`%h/.local/bin/kura`), `--on-calendar SPEC` (`*-*-* 04:00:00`), `--delay SPEC` (`10m`), `--stale-days N` (`90`), `--inbox-warn-days N` (`7`), `--no-optimize`, `--out-dir DIR`. |
+| `kura maintain` | Run validation, index sync, mention checks, and telemetry rollup. Flags: `--root DIR`, `--stale-days N`, `--inbox-warn-days N`, `--soul-warn-chars N`, `--optimize`, `--rebuild`, `--no-cache`, `--write-report`, `--lint-bundle`, `--max-bundle-bytes N`, `--json`. |
 | `kura memory save` | Save or update an L1 memory (defaults: `--scope global`, `--kind fact`, `--origin agent`). Flags: `--root DIR`, `--id ID`, `--scope S`, `--kind K`, `--text TEXT`, `--why TEXT`, `--tags CSV`, `--wiki-target ID`, `--origin O`, `--candidate`, `--active`, `--source-agent A`, `--source-session S`, `--expected-sha256 SHA`, `--force`, `--dry-run`, `--no-telemetry`, `--json`. |
 | `kura memory search <query>` | Search L1 memories. Flags: `--root DIR`, `--project P`, `--agent A`, `--kind K`, `--mode strict\|recall`, `--include-candidates`, `--include-archived`, `--all-scopes`, `--top N`, `--min-score F`, `--embed-url URL`, `--no-telemetry`, `--json`. |
 | `kura memory read <id>` | Read one L1 memory record. Flags: `--root DIR`, `--json`. |
 | `kura memory list` | List L1 memories. Flags: `--root DIR`, `--scope S`, `--project P`, `--agent A`, `--kind K`, `--state S`, `--include-inactive`, `--json`. |
 | `kura memory forget <id>` | Soft-archive an L1 memory. Flags: `--root DIR`, `--expected-sha256 SHA`, `--no-telemetry`, `--json`. |
 | `kura memory promote` | Move an L1 memory into an L2 page and shrink it to a `wiki_pointer`. Required: `--id ID`, `--wiki-path PATH`, `--file PATH`. Optional: `--root DIR`, `--summary TEXT`, `--memory-expected-sha256 SHA`, `--dry-run`, `--no-telemetry`, `--json`. |
-| `kura soul <subcommand>` | Manage L0 soul config and sync (supports `--warn-chars N` and `--warn-bytes N` on `init`, `add`, `status`, `diff`, `sync`; `0` disables). Subcommands: `init`, `add`, `rm`, `enable`, `disable`, `set-budget <agent\|default> <N\|inherit> [--unit chars\|bytes]`, `status`, `diff`, `render`, `sync`, `presets`. Run `kura soul --help` for per-subcommand flags. |
+| `kura soul <subcommand>` | Manage L0 soul config and sync (supports `--warn-chars N` on `init`, `add`, `status`, `diff`, `sync`; `0` disables). Subcommands: `init`, `add`, `rm`, `enable`, `disable`, `set-budget <agent\|default> <N\|inherit>`, `status`, `diff`, `render`, `sync`, `presets`. Run `kura soul --help` for per-subcommand flags. |
 | `kura embed sync` | Compute and store local `i8` embeddings via `--embed-url URL` or `--embed-gguf PATH` (or `KURA_EMBED_GGUF`). Flags: `--root DIR`, `--kind all\|mem\|doc`, `--embed-url URL`, `--embed-gguf PATH`, `--json`. |
 | `kura embed local` | Run zero-HTTP pure-Blood GGUF tokenization, embedding, or latency benchmarking. Flags: `--gguf PATH` (or `KURA_EMBED_GGUF`), `--tokenize`, `--bench N`, `--threads N` (default `8`), `--stdin-json`, `--json`, `TEXT...` (manual flag parser: unknown `-*` tokens are treated as text). |
 | `kura recall <query>` | Run budgeted unified L1 and L2 recall. Flags: `--root DIR`, `--project P`, `--agent A`, `--budget N`, `--mode strict\|recall`, `--embed-url URL`, `--no-telemetry`, `--json`. |
 | `kura stats` | Summarize local JSONL telemetry. Flags: `--root DIR`, `--days N` (default `7`), `--json`. |
-| `kura serve` | Start HTTP REST and Streamable HTTP MCP server (auto-binds `min(8, max(1, Tasks.width()))` `SO_REUSEPORT` shards on non-macOS) and publish loopback `<root>/.cache/kura-serve.json`. Defaults: `--host 127.0.0.1`, `--port 7331`, `--maintain-stale-days 90`, `--maintain-inbox-days 7`, `--soul-backrun-cooldown 600`, `--soul-backrun-timeout 120`. `--run-on-start` requires `--maintain-interval > 0`; `--soul-sync` also works standalone to opt in `POST /api/soul/sync`. Flags: `--root DIR`, `--host ADDR`, `--port PORT`, `--token TOK`, `--allow-unauthenticated`, `--maintain-interval DUR`, `--maintain-stale-days N`, `--maintain-inbox-days N`, `--no-maintain-optimize`, `--soul-sync`, `--soul-config PATH`, `--no-soul-prompt`, `--soul-backrun-cooldown DUR`, `--soul-backrun-timeout DUR`, `--embed-gguf PATH`, `--run-on-start`, `--no-telemetry`. |
+| `kura serve` | Start HTTP REST and Streamable HTTP MCP server (auto-binds `min(8, max(1, Tasks.width()))` `SO_REUSEPORT` shards on non-macOS) and publish loopback `<root>/.cache/kura-serve.json`. Defaults: `--host 127.0.0.1`, `--port 7331`, `--soul-backrun-cooldown 600`, `--soul-backrun-timeout 120`. `--soul-sync` opts in `POST /api/soul/sync`. Flags: `--root DIR`, `--host ADDR`, `--port PORT`, `--token TOK`, `--allow-unauthenticated`, `--soul-sync`, `--soul-config PATH`, `--no-soul-prompt`, `--soul-backrun-cooldown DUR`, `--soul-backrun-timeout DUR`, `--embed-gguf PATH`, `--no-telemetry`. |
 | `kura bench-engine` | Internal stdin/stdout NDJSON benchmark driver over the compiled in-memory engine (used by `bench/bench_vs_engines.py`). |
 
 ## MCP server reference
@@ -600,7 +600,7 @@ All routes except `/health` and `OPTIONS /mcp` enforce bearer authentication whe
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `GET` | `/health` | Unauthenticated liveness, version, `root_sha256`, `scheduler.*`, and `soul_backrun.*` status. Redacts `root`, `proposal_path`, and `last_err` when token auth is enabled. |
+| `GET` | `/health` | Unauthenticated liveness, version, `root_sha256`, and `soul_backrun.*` status. Redacts `root`, `proposal_path`, and `last_err` when token auth is enabled. |
 | `POST`, `DELETE`, `GET`, `OPTIONS` | `/mcp` | Streamable HTTP MCP endpoint with localhost CORS (`4 MiB` body cap; `406` on incompatible `Accept`). |
 | `GET` | `/api/pages` | List pages (`domain`, `kind`, `status`). |
 | `GET` | `/api/search` | Read-only L2 search (`q`, `domain`, `top`, `min_score`, `active_only`, `mode`). Returns `400` on missing query, invalid `mode`, `rebuild=true`, or `no_cache=true`; `500` on index error. |
@@ -619,7 +619,6 @@ All routes except `/health` and `OPTIONS /mcp` enforce bearer authentication whe
 | `POST` | `/api/recall` | Budgeted unified L1 and L2 recall (`query`, `project`, `agent`, `budget_bytes=24576` or `kura.json`; `0` disables truncation, `top_memories=6`, `top_wiki=4`, `include_candidates`, `active_only_wiki`, `mode`, `query_vec`; `400`/`500` on error). When L0 exceeds budget without a matching proposal, `warnings` appends one singleflight `[kura:soul_trim_requested base_sha256=...]` hint. |
 | `POST` | `/api/embed/sync` | Sync embeddings using server `--embed-gguf` / `KURA_EMBED_GGUF` or `KURA_EMBED_URL`. Rejects caller `embed_url` overrides with HTTP `400`. |
 | `GET` | `/api/stats` | Return telemetry rollup (`days`). |
-| `GET` | `/api/scheduler` | Return built-in maintenance and soul-sync scheduler state. |
 | `GET` | `/api/soul/status` | Check configured `soul.json` targets against the server root without writing files (sanitized metadata only; omits raw diffs and local paths). |
 | `POST` | `/api/soul/sync` | Sync configured `soul.json` targets matching the server root using unified budget policy. Requires `--soul-sync` (HTTP `403` otherwise); omits raw diffs and local paths. |
 | `GET` | `/api/soul/proposal` | Return the latest proposal-only `.cache/soul-trim-proposal.md` (`exists`, relative `path`, `base_sha256`, `content`, `status`: `none`/`ready`/`stale`/`unknown`). |
@@ -631,31 +630,27 @@ All routes except `/health` and `OPTIONS /mcp` enforce bearer authentication whe
 
 # Operations guide
 
-These procedures cover running `kura serve` as a background daemon, configuring optional embeddings, inspecting telemetry, installing maintenance timers, and running end-to-end tests.
+These procedures cover running `kura serve` as a background daemon, configuring optional embeddings, inspecting telemetry, running on-demand maintenance, and running end-to-end tests.
 
-## Run `kura serve` with built-in maintenance
+## Run `kura serve`
 
-`kura serve` can run periodic maintenance and `kura soul sync` inside the server process, so you do not need a separate cron daemon.
+`kura serve` exposes REST, Streamable HTTP MCP, and caller-driven `singleflight` recall leases in one process without a periodic background scheduler.
 
 ```sh
 kura serve \
 	--root ~/my-wiki \
 	--host 127.0.0.1 \
 	--port 7331 \
-	--maintain-interval 24h \
-	--maintain-stale-days 90 \
-	--maintain-inbox-days 7 \
-	--soul-sync \
-	--run-on-start
+	--soul-sync
 ```
 
 - On Linux, `kura serve` auto-binds `min(8, max(1, Tasks.width()))` `SO_REUSEPORT` reactor shards sharing immutable snapshots. Install prebuilt Linux `x86_64` releases via `scripts/install.sh` (`--version`, `--prefix`, `--dry-run`).
-- Check `GET http://127.0.0.1:7331/health` (`root`, `scheduler.*`, `soul_backrun.*`) or `GET http://127.0.0.1:7331/api/scheduler` (top-level fields) to verify `runs`, `last_ok`, `last_elapsed_ms`, and `last_soul_errors`.
-- Maintenance reports are written to `.cache/kura-maintenance-latest.{md,json}` and dated history is rotated under `.cache/maintenance/` (retains 30 `.md` and 30 `.json` reports).
-- Workspace limits across L0/L1/L2/Recall are centralized in optional `<root>/kura.json` (CJK-fair Unicode character soft warnings plus generous byte hard DoS ceilings; `0` disables any limit). L0 soul budgets also support legacy `soul.json` `warn_bytes`, per-target overrides (`kura soul set-budget <agent|default> <N|inherit> [--unit chars|bytes]`), `--warn-chars` / `--warn-bytes` (`kura soul`), `--soul-warn-chars` / `--soul-warn-bytes` (`validate` / `maintain`), and `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`. `maintain` emits `soul_budget`, `memory_oversize`, and `wiki_oversize` action items.
+- Check `GET http://127.0.0.1:7331/health` (`root`, `root_sha256`, `soul_backrun.*`) to verify liveness and lease status.
+- Run on-demand hygiene via `kura maintain --root ~/my-wiki` or `POST /api/maintain`. Maintenance reports are written to `.cache/kura-maintenance-latest.{md,json}` and dated history is rotated under `.cache/maintenance/` (retains 30 `.md` and 30 `.json` reports).
+- Workspace limits across L0/L1/L2/Recall are centralized in optional `<root>/kura.json` (CJK-fair Unicode character soft warnings plus generous byte hard DoS ceilings; `0` disables any limit). L0 soul budgets use `soul.json` `warn_chars`, per-target overrides (`kura soul set-budget <agent|default> <N|inherit>`), `--warn-chars` (`kura soul`), `--soul-warn-chars` (`validate` / `maintain`), and `KURA_SOUL_WARN_CHARS`. `maintain` emits `soul_budget`, `memory_oversize`, and `wiki_oversize` action items. Unreviewed `candidate` memories expire past a 30-day read-time hard TTL (`CANDIDATE_HARD_TTL_DAYS = 30`).
 - `kura serve` writes loopback `<root>/.cache/kura-serve.json` (no bearer token stored, includes `root_sha256`) on startup and removes it on shutdown only when `pid` and `url` match itself. Local CLI calls accept only loopback discovery URLs with a live same-user PID (or explicit `KURA_SERVER_URL`), attach `KURA_TOKEN` only when `auth_required` is true (or `KURA_SERVER_URL` is set), and fail closed on auth rejection for mutating commands; pass `--local` before the subcommand to bypass the daemon.
-- Caller-driven `singleflight` soul compression prompts are enabled by default on `kura serve` (disable with `--no-soul-prompt`; tune cooldown/lease with `--soul-backrun-cooldown DUR`, default `600`, and `--soul-backrun-timeout DUR`, default `120`; accepts integer seconds or `s`/`m`/`h`/`d`). When L0 `soul.md` exceeds budget and no matching proposal exists, exactly one `kura_recall` response (`MCP` or `POST /api/recall`) includes a `[kura:soul_trim_requested base_sha256=...]` directive in `warnings`. The calling agent submits a proposal-only `.cache/soul-trim-proposal.md` via MCP `soul_propose_trim` or `POST /api/soul/proposal` (validated for `base_sha256` and scanned for secrets). Inspect via sanitized `GET /api/soul/status`, opt-in `POST /api/soul/sync` (requires `--soul-sync`), and `GET /api/soul/proposal`.
-- Sending `SIGTERM` or `SIGINT` stops the scheduler and any active backrun process cleanly before exit.
+- Caller-driven `singleflight` soul compression and candidate triage prompts are enabled by default on `kura serve` (disable with `--no-soul-prompt`; tune cooldown/lease with `--soul-backrun-cooldown DUR`, default `600`, and `--soul-backrun-timeout DUR`, default `120`; accepts integer seconds or `s`/`m`/`h`/`d`). When L0 `soul.md` exceeds budget and no matching proposal exists, exactly one `kura_recall` response (`MCP` or `POST /api/recall`) includes a `[kura:soul_trim_requested base_sha256=...]` directive in `warnings`. The calling agent submits a proposal-only `.cache/soul-trim-proposal.md` via MCP `soul_propose_trim` or `POST /api/soul/proposal` (validated for `base_sha256` and scanned for secrets). Inspect via sanitized `GET /api/soul/status`, opt-in `POST /api/soul/sync` (requires `--soul-sync`), and `GET /api/soul/proposal`.
+- Sending `SIGTERM` or `SIGINT` drains active connections and removes the discovery file cleanly before exit.
 
 ## Expose `kura serve` beyond loopback
 
@@ -704,18 +699,6 @@ kura stats --root ~/my-wiki --days 7 --json
 ```
 
 To skip telemetry during tests, scripts, or benchmarks, pass `--no-telemetry` (before the subcommand or on supporting subcommands) or set `KURA_NO_TELEMETRY` to `1`, `true`, or `yes` (case-insensitive). Read-only directories skip telemetry writes silently.
-
-## Install a standalone `systemd --user` timer
-
-If you prefer CLI-only scheduling instead of `kura serve --maintain-interval`, install a `systemd --user` timer with `scripts/install_timer.sh` (also supports `--bin`, `--delay`, `--stale-days`, and `--inbox-warn-days`):
-
-```sh
-./scripts/install_timer.sh --root ~/my-wiki
-./scripts/install_timer.sh --root ~/other-wiki --name other --on-calendar "*-*-* 05:30:00"
-./scripts/install_timer.sh --name other --uninstall
-```
-
-You can inspect generated units without installing them by running `kura timer render --root ~/my-wiki`.
 
 ## Run verification suites
 
@@ -838,11 +821,11 @@ Every mutating write acquires an exclusive advisory `flock` on `.cache/kura-writ
 
 ## Why does kura use Streamable HTTP MCP only?
 
-`kura serve` unifies MCP (`/mcp`), REST (`/api/*`), Daemon-First CLI calls, periodic maintenance, and optional `singleflight` soul trim proposals in one process. Multiple coding agents, subagents, and CLI invocations share immutable in-memory read snapshots, serialized writes, and consistent L0 soul budget policy without duplicate caches or cross-process lock races. Pass `--local` before a CLI subcommand when you need offline direct execution.
+`kura serve` unifies MCP (`/mcp`), REST (`/api/*`), Daemon-First CLI calls, on-demand maintenance, and caller-driven `singleflight` recall leases in one process. Multiple coding agents, subagents, and CLI invocations share immutable in-memory read snapshots, serialized writes, and consistent L0 soul budget policy without duplicate caches or cross-process lock races. Pass `--local` before a CLI subcommand when you need offline direct execution.
 
 ## How does kura handle oversized L0 soul files?
 
-When rendered soul output exceeds the configured budget (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, `soul.json` `warn_chars` / legacy `warn_bytes`, per-target overrides, `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`, or `kura soul set-budget`), `validate`, `maintain`, and `soul status` report unified warnings (`maintain` emits `soul_budget` action items). By default on `kura serve` (disable with `--no-soul-prompt`), a `singleflight` lease attaches one agent-agnostic `[kura:soul_trim_requested base_sha256=...]` prompt to `kura_recall` `warnings` without spawning subprocesses. The calling agent submits a proposal-only `.cache/soul-trim-proposal.md` via MCP `soul_propose_trim` or `POST /api/soul/proposal` (validated for `base_sha256` and scanned for secrets) without mutating `soul.md`. `POST /api/soul/sync` requires `--soul-sync`.
+When rendered soul output exceeds the configured budget (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, `soul.json` `warn_chars`, per-target overrides, `KURA_SOUL_WARN_CHARS`, or `kura soul set-budget`), `validate`, `maintain`, and `soul status` report unified warnings (`maintain` emits `soul_budget` action items). By default on `kura serve` (disable with `--no-soul-prompt`), a `singleflight` lease attaches one agent-agnostic `[kura:soul_trim_requested base_sha256=...]` prompt to `kura_recall` `warnings` without spawning subprocesses. The calling agent submits a proposal-only `.cache/soul-trim-proposal.md` via MCP `soul_propose_trim` or `POST /api/soul/proposal` (validated for `base_sha256` and scanned for secrets) without mutating `soul.md`. `POST /api/soul/sync` requires `--soul-sync`.
 
 ## Can I edit kura files in Obsidian or VS Code and track them in Git?
 
@@ -1071,7 +1054,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 - `kura` targets single-user local workspaces. Advisory lock files (`.cache/kura-write.lock`, `.cache/kura-memory.lock`, and `.cache/kura-telemetry.lock`) open with `O_NOFOLLOW`.
 - Reads and writes reject symlinks, dotfiles, path-traversal segments, and disallowed extensions across wiki, memory, soul, and cache directories.
 - `<root>/kura.json` is operator-managed and not writable via `wiki_write`; `load_kura_limits` rejects symlinks, non-regular files, and configs exceeding `64 KiB`.
-- `kura soul` configs, `kura soul` targets, and `kura timer render --out-dir` verify both ancestor directories and leaf paths before reading, writing, or deleting. Local multi-user TOCTOU races between `lstat` and `open` on regular files are outside the single-user threat model.
+- `kura soul` configs and `kura soul` targets verify both ancestor directories and leaf paths before reading, writing, or deleting. Local multi-user TOCTOU races between `lstat` and `open` on regular files are outside the single-user threat model.
 - `kura_core` declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`; `test_caps` adds `.Env`). Optional HTTP embedding requests live only in `kura_cli`. The `diff` package is the sole `allow_ffi: true` dependency in `kura_core` (restricted to an explicit callback allowlist).
 - Caller-driven singleflight soul compression never spawns subprocesses or leaks caller queries into prompts; `soul_propose_trim` and `POST /api/soul/proposal` verify `base_sha256`, enforce cooldown and lease TTL, scan submitted proposals for secrets before writing `.cache/soul-trim-proposal.md`, and never mutate `soul.md` or `soul/*.md`.
 - Local GGUF model files passed via `--embed-gguf` or `KURA_EMBED_GGUF` are parsed in pure Blood without network access (`core/embed_gguf.blood`) and fuzzed by `fuzz_gguf_parser` (`core/prop_bug_tests.blood`).
@@ -1081,7 +1064,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 
 ## Supported versions
 
-Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.4.2`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
+Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.5.0`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
 
 ## Reporting a vulnerability
 

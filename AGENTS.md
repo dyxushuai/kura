@@ -21,7 +21,8 @@
 | Tokenizer edits auto-invalidate L1 & L2 SQLite indexes | Architecture (`tokenizer_schema_tag()` in `core/tokenize.blood`) + `core/vector_space_tests.blood` |
 | Vector space isolation & sync-only resets (`upsert_vector_batch_in_space`, `reset_vector_space_for_sync`) | Architecture (`core/vector_space.blood`) + `scripts/check_repo_invariants.py` (`vector_space_boundary`) |
 | No Blood `0.0.25` / `bsqlite` runtime traps (`i8x32.sdot`, `PRAGMA temp_store`, `VALUES('rebuild')`, `COUNT(*) FROM docs`, `std.tasks`/`std.sys.Net` in `core/`) | `scripts/check_repo_invariants.py` (`blood_runtime_traps`) + `tests/test_e2e_security.py` |
-| No filesystem syscalls inside `L2SnapSlot` mutex; unified `StaticEmbedder` across all HTTP shards | Architecture (`app/http_cache.blood`, `app/http_sharded.blood`) + `scripts/check_repo_invariants.py` (`no_syscalls_under_cache_mutex`) |
+| No filesystem syscalls inside `L2SnapSlot` mutex; unified `StaticEmbedder` across all HTTP shards | Architecture (`app/http_cache.blood`, `app/http_cache_l2.blood`, `app/http_sharded.blood`) + `scripts/check_repo_invariants.py` (`no_syscalls_under_cache_mutex`) |
+| Single SQLite RW open boundary (`open_kura_db_rw` / `open_kura_db_path_rw` in `core/safe_io.blood`) | Architecture (`core/safe_io.blood`) + `scripts/check_repo_invariants.py` (`single_sqlite_open_boundary`) |
 | `GET /api/search` stays read-only (`rebuild: false, in_memory: false`) | `scripts/check_repo_invariants.py` (`http_get_readonly`) + `app/http_search.blood` + `app/http_server_tests.blood` |
 | No secrets or personal homelab/trader identifiers in `.blood`/`.py`/`.md`/`.sh`/`.yml` | `scripts/check_repo_invariants.py` (`no_secrets_or_personal_data`) |
 | No em/en dashes in `.blood`/`.py`/`.md`/`.sh`/`.yml` | `scripts/check_repo_invariants.py` (`no_typographic_dashes`) |

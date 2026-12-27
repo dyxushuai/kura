@@ -55,7 +55,7 @@ In five steps you will build `kura`, initialize a directory, save and recall a m
 curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
 ```
 
-	Pass `--version v0.4.2`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
+	Pass `--version v0.5.0`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
 
 	Or build from source with Blood `0.0.25`:
 
@@ -66,7 +66,7 @@ blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-	Verify the binary with `kura --version`. You should see `kura 0.4.2`.
+	Verify the binary with `kura --version`. You should see `kura 0.5.0`.
 
 2. Initialize a knowledge directory:
 
@@ -112,7 +112,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
 ## Sync shared agent instructions
 
-`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a unified budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, legacy `soul.json` `warn_bytes`, per-target `targets[].warn_chars` / `warn_bytes`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`). Run `kura soul status --check` to detect drift. When rendered soul output exceeds budget, `kura serve` uses a `singleflight` lease (enabled by default; disable with `--no-soul-prompt`) to append one agent-agnostic compression prompt to `kura_recall` `warnings` so the calling agent can submit a proposal-only `.cache/soul-trim-proposal.md` via `soul_propose_trim` or `POST /api/soul/proposal` without spawning subprocesses or mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a character-based budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, `soul.json` `warn_chars`, per-target `targets[].warn_chars`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS`). Run `kura soul status --check` to detect drift. When rendered soul output exceeds budget, `kura serve` uses a `singleflight` lease (enabled by default; disable with `--no-soul-prompt`) to append one agent-agnostic compression prompt to `kura_recall` `warnings` so the calling agent can submit a proposal-only `.cache/soul-trim-proposal.md` via `soul_propose_trim` or `POST /api/soul/proposal` without spawning subprocesses or mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
 
 ```sh
 kura soul presets
