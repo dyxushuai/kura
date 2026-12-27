@@ -1,36 +1,44 @@
 /// Pure-Blood quantized BERT/XLM-R forward pass with reusable scratch buffers and L2-normalized mean pooling.
 namespace kura_core
 
+priv const INV_SQRT2_F32: f32 = 0.7071067811865475f32
+
 pub struct BertScratch {
-    pub x: Vec<f32>,
-    pub q: Vec<f32>,
-    pub k: Vec<f32>,
-    pub v: Vec<f32>,
-    pub ctx: Vec<f32>,
-    pub ff: Vec<f32>,
-    pub scores: Vec<f32>,
-    pub q_x: Vec<i16>,
+    pub x: Vec<f32>, pub q: Vec<f32>, pub k: Vec<f32>, pub v: Vec<f32>,
+    pub ctx: Vec<f32>, pub ff: Vec<f32>, pub scores: Vec<f32>,
+    pub q_x: Vec<i16>, pub w_i16: Vec<i16>,
 }
 
 pub fn new_bert_scratch() -> BertScratch {
-    BertScratch { x: [], q: [], k: [], v: [], ctx: [], ff: [], scores: [], q_x: [] }
+    BertScratch { x: [], q: [], k: [], v: [], ctx: [], ff: [], scores: [], q_x: [], w_i16: [] }
 }
 
 priv fn ensure_f32_len(mut buf: Vec<f32>, n: u64) {
-    if buf.len() < n {
-        buf.reserve(n - buf.len())
-        while buf.len() < n { buf.push(0.0f32) }
-    }
+    if buf.len() < n { buf.reserve(n - buf.len()); while buf.len() < n { buf.push(0.0f32) } }
 }
 
 priv fn ensure_i16_len(mut buf: Vec<i16>, n: u64) {
-    if buf.len() < n {
-        buf.reserve(n - buf.len())
-        while buf.len() < n { buf.push(0i16) }
-    }
+    if buf.len() < n { buf.reserve(n - buf.len()); while buf.len() < n { buf.push(0i16) } }
 }
 
+/// Branchless AVX2 exp(x) for x <= 0 via (P6(clamp(x, -88, 0) / 64))^64 (max abs err 2.72e-6).
 @inline(always)
+priv fn fast_exp_neg_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let u = std.simd.f32x8.mul(std.simd.f32x8.clamp(x, -88.0f32, 0.0f32), std.simd.f32x8.splat(0.015625f32))
+    let p = std.simd.f32x8.fma(std.simd.f32x8.splat(0.0013888889f32), u, std.simd.f32x8.splat(0.0083333333f32))
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(0.0416666667f32))
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(0.1666666667f32))
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(0.5f32))
+    let one = std.simd.f32x8.splat(1.0f32)
+    p = std.simd.f32x8.fma(p, u, one)
+    p = std.simd.f32x8.fma(p, u, one)
+    p = std.simd.f32x8.mul(p, p); p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p); p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    std.simd.f32x8.mul(p, p)
+}
+
+@overflow(wrap) @inline(always)
 priv fn mha_forward_slice(
     q: [f32], k: [f32], v: [f32], seq_len: u64, hidden: u64, n_heads: u64,
     h_start: u64, h_end: u64, mut scores: [f32], mut out: [f32],
@@ -64,21 +72,37 @@ priv fn mha_forward_slice(
                 scores[tj] = s
                 if s > max_s { max_s = s }
             }
-            let sum_e: f32 = 0.0f32
-            for tj in 0..seq_len {
+            let max_v = std.simd.f32x8.splat(max_s)
+            let sum_v = std.simd.f32x8.splat(0.0f32)
+            let tj: u64 = 0
+            while tj + 8 <= seq_len {
+                let ev = fast_exp_neg_f32x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(scores, tj), max_v))
+                std.simd.f32x8.store_slice(ev, mut scores, tj)
+                sum_v = std.simd.f32x8.add(sum_v, ev)
+                tj += 8
+            }
+            let sum_e = std.simd.f32x8.reduce_add(sum_v)
+            while tj < seq_len {
                 let e = std.f32.exp(scores[tj] - max_s)
                 scores[tj] = e
                 sum_e += e
+                tj += 1
             }
             let inv_sum = 1.0f32 / sum_e
-            for tj in 0..seq_len { scores[tj] = scores[tj] * inv_sum }
+            let inv_v = std.simd.f32x8.splat(inv_sum)
+            tj = 0
+            while tj + 8 <= seq_len {
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(scores, tj), inv_v), mut scores, tj)
+                tj += 8
+            }
+            while tj < seq_len { scores[tj] = scores[tj] * inv_sum; tj += 1 }
             let o_row = ti * hidden + h_off
             if hdim == 32 && o_row + 32 <= out.len {
                 let a0 = std.simd.f32x8.splat(0.0f32); let a1 = std.simd.f32x8.splat(0.0f32)
                 let a2 = std.simd.f32x8.splat(0.0f32); let a3 = std.simd.f32x8.splat(0.0f32)
-                for tj in 0..seq_len {
-                    let pv = std.simd.f32x8.splat(scores[tj])
-                    let vr = tj * hidden + h_off
+                for tj2 in 0..seq_len {
+                    let pv = std.simd.f32x8.splat(scores[tj2])
+                    let vr = tj2 * hidden + h_off
                     a0 = std.simd.f32x8.fma(pv, std.simd.f32x8.load_slice(v, vr), a0)
                     a1 = std.simd.f32x8.fma(pv, std.simd.f32x8.load_slice(v, vr + 8), a1)
                     a2 = std.simd.f32x8.fma(pv, std.simd.f32x8.load_slice(v, vr + 16), a2)
@@ -92,16 +116,16 @@ priv fn mha_forward_slice(
                 let d: u64 = 0
                 while d + 8 <= hdim {
                     let acc = std.simd.f32x8.splat(0.0f32)
-                    for tj in 0..seq_len {
-                        let pv = std.simd.f32x8.splat(scores[tj])
-                        acc = std.simd.f32x8.fma(pv, std.simd.f32x8.load_slice(v, tj * hidden + h_off + d), acc)
+                    for tj2 in 0..seq_len {
+                        let pv = std.simd.f32x8.splat(scores[tj2])
+                        acc = std.simd.f32x8.fma(pv, std.simd.f32x8.load_slice(v, tj2 * hidden + h_off + d), acc)
                     }
                     std.simd.f32x8.store_slice(acc, mut out, o_row + d)
                     d += 8
                 }
                 while d < hdim {
                     let acc: f32 = 0.0f32
-                    for tj in 0..seq_len { acc += scores[tj] * v[tj * hidden + h_off + d] }
+                    for tj2 in 0..seq_len { acc += scores[tj2] * v[tj2 * hidden + h_off + d] }
                     out[o_row + d] = acc
                     d += 1
                 }
@@ -120,7 +144,7 @@ pub fn mha_forward_range(
     if sh > q.len || sh > k.len || sh > v.len || sh > out.len() || seq_len > scores.len() { return }
     let sc_s = scores.view_of_mut()
     let out_s = out.view_of_mut()
-    mha_forward_slice(q, k, v, seq_len, hidden, n_heads, h_start, h_end, mut sc_s, mut out_s)
+    mha_forward_slice(q[0..sh], k[0..sh], v[0..sh], seq_len, hidden, n_heads, h_start, h_end, mut sc_s, mut out_s)
 }
 
 pub fn mha_forward(
@@ -133,11 +157,9 @@ pub fn mha_forward(
 pub fn embed_tokens_norm_into(
     buf: [u8], cfg: BertConfig, emb: EmbSpans, ids: [u32], mut x: Vec<f32>,
 ) {
-    let seq_len = ids.len
-    let hidden = cfg.hidden
+    let seq_len = ids.len; let hidden = cfg.hidden
     if seq_len * hidden > x.len() { return }
-    let w_zp = cfg.word_zp
-    let w_scale = cfg.word_scale
+    let w_zp = cfg.word_zp; let w_scale = cfg.word_scale
     let xs = x.view_of_mut()
     let zp_v = std.simd.i32x8.splat(w_zp)
     let sc_v = std.simd.f32x8.splat(w_scale)
@@ -178,8 +200,7 @@ pub fn bert_pool_norm(x: [f32], seq_len: u64, hidden: u64) -> Vec<f64> {
         let sum: f64 = 0.0
         for t in 0..seq_len { sum += x[t * hidden + d].to_f64() }
         let val = sum * inv_s
-        pooled.push(val)
-        norm_sq += val * val
+        pooled.push(val); norm_sq += val * val
     }
     if norm_sq > 0.0 {
         let inv_n = 1.0 / std.f64.sqrt(norm_sq)
@@ -191,39 +212,40 @@ pub fn bert_pool_norm(x: [f32], seq_len: u64, hidden: u64) -> Vec<f64> {
 pub fn bert_embed_ids_into(
     buf: [u8], cfg: BertConfig, emb: EmbSpans, layers: [LayerSpans], ids: [u32], mut sc: BertScratch,
 ) -> Vec<f64> {
-    let seq_len = ids.len
-    let hidden = cfg.hidden
+    let seq_len = ids.len; let hidden = cfg.hidden
     if seq_len == 0 || hidden == 0 { return Vec.filled(hidden, 0.0) }
-    let sh = seq_len * hidden
-    let sf = seq_len * cfg.ffn_dim
+    let sh = seq_len * hidden; let sf = seq_len * cfg.ffn_dim
     let q_need = std.num.max(sh, sf)
+    let w_need = 4 * std.num.max(hidden, cfg.ffn_dim)
     ensure_f32_len(mut sc.x, sh); ensure_f32_len(mut sc.q, sh)
     ensure_f32_len(mut sc.k, sh); ensure_f32_len(mut sc.v, sh)
     ensure_f32_len(mut sc.ctx, sh); ensure_f32_len(mut sc.ff, sf)
     ensure_f32_len(mut sc.scores, seq_len); ensure_i16_len(mut sc.q_x, q_need)
+    ensure_i16_len(mut sc.w_i16, w_need)
 
     embed_tokens_norm_into(buf, cfg, emb, ids, mut sc.x)
+    let wt = sc.w_i16.view_of_mut()
 
     for l in 0..cfg.n_layers {
         let ly = layers[l]
         let sx = dyn_quantize_tensor_i16(sc.x.view_of()[0..sh], sh, mut sc.q_x)
-        linear_i8_simd(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.q, mut sc.q)
-        linear_i8_simd(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.k, mut sc.k)
-        linear_i8_simd(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.v, mut sc.v)
+        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.q, mut wt, mut sc.q)
+        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.k, mut wt, mut sc.k)
+        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.v, mut wt, mut sc.v)
         mha_forward(
             sc.q.view_of()[0..sh], sc.k.view_of()[0..sh], sc.v.view_of()[0..sh],
             seq_len, hidden, cfg.n_heads, mut sc.scores, mut sc.ctx,
         )
         let sc_ctx = dyn_quantize_tensor_i16(sc.ctx.view_of()[0..sh], sh, mut sc.q_x)
-        linear_i8_simd(sc.q_x.view_of()[0..sh], sc_ctx, seq_len, buf, ly.o, mut sc.q)
+        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sc_ctx, seq_len, buf, ly.o, mut wt, mut sc.q)
         add_inplace_f32(mut sc.x, sc.q.view_of()[0..sh], sh)
         layer_norm_inplace(mut sc.x, seq_len, hidden, buf, ly.attn_ln_w_off, ly.attn_ln_b_off, cfg.ln_eps)
 
         let sx2 = dyn_quantize_tensor_i16(sc.x.view_of()[0..sh], sh, mut sc.q_x)
-        linear_i8_simd(sc.q_x.view_of()[0..sh], sx2, seq_len, buf, ly.ff1, mut sc.ff)
+        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx2, seq_len, buf, ly.ff1, mut wt, mut sc.ff)
         gelu_inplace(mut sc.ff, sf)
         let sff = dyn_quantize_tensor_i16(sc.ff.view_of()[0..sf], sf, mut sc.q_x)
-        linear_i8_simd(sc.q_x.view_of()[0..sf], sff, seq_len, buf, ly.ff2, mut sc.q)
+        linear_i8_simd_w(sc.q_x.view_of()[0..sf], sff, seq_len, buf, ly.ff2, mut wt, mut sc.q)
         add_inplace_f32(mut sc.x, sc.q.view_of()[0..sh], sh)
         layer_norm_inplace(mut sc.x, seq_len, hidden, buf, ly.ffn_ln_w_off, ly.ffn_ln_b_off, cfg.ln_eps)
     }
@@ -239,4 +261,125 @@ pub fn bert_embed_text(m: BertGgufModel, text: str) -> Vec<f64> {
     let sc = new_bert_scratch()
     let ids = bert_tokenize(m, text)
     bert_embed_ids(m, ids.view_of(), mut sc)
+}
+
+@inline(always)
+priv fn layer_norm_rows(
+    mut x: [f32], seq_len: u64, dim: u64, w_buf: [u8], b_buf: [u8], eps: f32,
+)
+    requires x.len >= seq_len * dim
+    requires w_buf.len >= dim * 4
+    requires b_buf.len >= dim * 4
+{
+    let inv_dim = 1.0f32 / dim.to_f32()
+    for t in 0..seq_len {
+        let row = t * dim
+        if row + dim > x.len { return }
+        let sum_v = std.simd.f32x8.splat(0.0f32)
+        let i: u64 = 0
+        while i + 8 <= dim {
+            sum_v = std.simd.f32x8.add(sum_v, std.simd.f32x8.load_slice(x, row + i))
+            i += 8
+        }
+        let mean = std.simd.f32x8.reduce_add(sum_v)
+        while i < dim { mean += x[row + i]; i += 1 }
+        mean = mean * inv_dim
+        let mean_v = std.simd.f32x8.splat(mean)
+        let var_v = std.simd.f32x8.splat(0.0f32)
+        i = 0
+        while i + 8 <= dim {
+            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, row + i), mean_v)
+            var_v = std.simd.f32x8.fma(d, d, var_v)
+            i += 8
+        }
+        let var_sum = std.simd.f32x8.reduce_add(var_v)
+        while i < dim { let d = x[row + i] - mean; var_sum += d * d; i += 1 }
+        let inv_std = 1.0f32 / std.f32.sqrt(var_sum * inv_dim + eps)
+        let inv_v = std.simd.f32x8.splat(inv_std)
+        i = 0
+        while i + 8 <= dim {
+            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, row + i), mean_v)
+            let wv = std.simd.f32x8.load(w_buf, i * 4)
+            let bv = std.simd.f32x8.load(b_buf, i * 4)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.mul(d, inv_v), wv, bv), mut x, row + i)
+            i += 8
+        }
+        while i < dim {
+            x[row + i] = (x[row + i] - mean) * inv_std * read_f32_le_bytes(w_buf, i * 4) + read_f32_le_bytes(b_buf, i * 4)
+            i += 1
+        }
+    }
+}
+
+pub fn layer_norm_inplace(
+    mut x: Vec<f32>, seq_len: u64, dim: u64, buf: [u8], w_off: u64, b_off: u64, eps: f32,
+) {
+    let sh = seq_len * dim
+    let wb = dim * 4
+    if sh > x.len() || w_off + wb > buf.len || b_off + wb > buf.len { return }
+    let xs = x.view_of_mut()
+    layer_norm_rows(mut xs, seq_len, dim, buf[w_off..(w_off + wb)], buf[b_off..(b_off + wb)], eps)
+}
+
+/// Branchless AVX2 exact erf-GELU via Abramowitz & Stegun 7.1.28 (|err| <= 3e-7).
+@inline(always)
+priv fn gelu_slice_range(mut x: [f32], start: u64, n: u64)
+    requires start + n <= x.len
+{
+    let end = start + n
+    let zero = std.simd.f32x8.splat(0.0f32); let half = std.simd.f32x8.splat(0.5f32)
+    let one = std.simd.f32x8.splat(1.0f32); let inv_sqrt2 = std.simd.f32x8.splat(INV_SQRT2_F32)
+    let a1 = std.simd.f32x8.splat(0.0705230784f32); let a2 = std.simd.f32x8.splat(0.0422820123f32)
+    let a3 = std.simd.f32x8.splat(0.0092705272f32); let a4 = std.simd.f32x8.splat(0.0001520143f32)
+    let a5 = std.simd.f32x8.splat(0.0002765672f32); let a6 = std.simd.f32x8.splat(0.0000430638f32)
+    let i = start
+    while i + 8 <= end {
+        let v = std.simd.f32x8.load_slice(x, i)
+        let av = std.simd.f32x8.max(v, std.simd.f32x8.sub(zero, v))
+        let z = std.simd.f32x8.clamp(std.simd.f32x8.mul(av, inv_sqrt2), 0.0f32, 6.0f32)
+        let p = std.simd.f32x8.fma(z, a6, a5)
+        p = std.simd.f32x8.fma(p, z, a4); p = std.simd.f32x8.fma(p, z, a3)
+        p = std.simd.f32x8.fma(p, z, a2); p = std.simd.f32x8.fma(p, z, a1)
+        p = std.simd.f32x8.fma(p, z, one)
+        let p2 = std.simd.f32x8.mul(p, p); let p4 = std.simd.f32x8.mul(p2, p2)
+        let p8 = std.simd.f32x8.mul(p4, p4); let p16 = std.simd.f32x8.mul(p8, p8)
+        let pos = std.simd.f32x8.max(v, zero)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(pos, std.simd.f32x8.div(std.simd.f32x8.mul(half, av), p16)), mut x, i)
+        i += 8
+    }
+    while i < end {
+        let v = x[i]; let av = if v < 0.0f32 { -v } else { v }
+        let z = av * INV_SQRT2_F32; if z > 6.0f32 { z = 6.0f32 }
+        let p = (((((0.0000430638f32 * z + 0.0002765672f32) * z + 0.0001520143f32) * z + 0.0092705272f32) * z + 0.0422820123f32) * z + 0.0705230784f32) * z + 1.0f32
+        let p2 = p * p; let p4 = p2 * p2; let p8 = p4 * p4; let p16 = p8 * p8
+        x[i] = (if v > 0.0f32 { v } else { 0.0f32 }) - (0.5f32 * av) / p16
+        i += 1
+    }
+}
+
+pub fn gelu_inplace(mut x: Vec<f32>, n: u64) {
+    if n > x.len() { return }
+    let xs = x.view_of_mut()
+    gelu_slice_range(mut xs, 0, n)
+}
+
+@inline(always)
+priv fn add_slice_f32(mut dst: [f32], src: [f32], n: u64)
+    requires dst.len >= n && src.len >= n
+{
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(dst, i), std.simd.f32x8.load_slice(src, i)),
+            mut dst, i,
+        )
+        i += 8
+    }
+    while i < n { dst[i] = dst[i] + src[i]; i += 1 }
+}
+
+pub fn add_inplace_f32(mut dst: Vec<f32>, src: [f32], n: u64) {
+    if n > dst.len() || n > src.len { return }
+    let ds = dst.view_of_mut()
+    add_slice_f32(mut ds, src, n)
 }

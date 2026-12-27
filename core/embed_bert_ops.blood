@@ -1,65 +1,7 @@
 /// Zero-trap BIR-proved AVX2 SIMD kernels for quantized BERT/XLM-R forward pass (zero-copy over GGUF mmap bytes).
 namespace kura_core
 
-priv const INV_SQRT2_F32: f32 = 0.7071067811865475f32
-
-@inline(always)
-priv fn layer_norm_rows(
-    mut x: [f32], seq_len: u64, dim: u64, w_buf: [u8], b_buf: [u8], eps: f32,
-)
-    requires x.len >= seq_len * dim
-    requires w_buf.len >= dim * 4
-    requires b_buf.len >= dim * 4
-{
-    let inv_dim = 1.0f32 / dim.to_f32()
-    for t in 0..seq_len {
-        let row = t * dim
-        if row + dim > x.len { return }
-        let sum_v = std.simd.f32x8.splat(0.0f32)
-        let i: u64 = 0
-        while i + 8 <= dim {
-            sum_v = std.simd.f32x8.add(sum_v, std.simd.f32x8.load_slice(x, row + i))
-            i += 8
-        }
-        let mean = std.simd.f32x8.reduce_add(sum_v)
-        while i < dim { mean += x[row + i]; i += 1 }
-        mean = mean * inv_dim
-        let mean_v = std.simd.f32x8.splat(mean)
-        let var_v = std.simd.f32x8.splat(0.0f32)
-        i = 0
-        while i + 8 <= dim {
-            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, row + i), mean_v)
-            var_v = std.simd.f32x8.fma(d, d, var_v)
-            i += 8
-        }
-        let var_sum = std.simd.f32x8.reduce_add(var_v)
-        while i < dim { let d = x[row + i] - mean; var_sum += d * d; i += 1 }
-        let inv_std = 1.0f32 / std.f32.sqrt(var_sum * inv_dim + eps)
-        let inv_v = std.simd.f32x8.splat(inv_std)
-        i = 0
-        while i + 8 <= dim {
-            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, row + i), mean_v)
-            let wv = std.simd.f32x8.load(w_buf, i * 4)
-            let bv = std.simd.f32x8.load(b_buf, i * 4)
-            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.mul(d, inv_v), wv, bv), mut x, row + i)
-            i += 8
-        }
-        while i < dim {
-            x[row + i] = (x[row + i] - mean) * inv_std * read_f32_le_bytes(w_buf, i * 4) + read_f32_le_bytes(b_buf, i * 4)
-            i += 1
-        }
-    }
-}
-
-pub fn layer_norm_inplace(
-    mut x: Vec<f32>, seq_len: u64, dim: u64, buf: [u8], w_off: u64, b_off: u64, eps: f32,
-) {
-    let sh = seq_len * dim
-    let wb = dim * 4
-    if sh > x.len() || w_off + wb > buf.len || b_off + wb > buf.len { return }
-    let xs = x.view_of_mut()
-    layer_norm_rows(mut xs, seq_len, dim, buf[w_off..(w_off + wb)], buf[b_off..(b_off + wb)], eps)
-}
+priv const ROUND_MAGIC_F32: f32 = 12582912.0f32
 
 @inline(always)
 priv fn dyn_quantize_scalar_safe(x: [f32], n: u64, mut q_out: [i16]) -> f32
@@ -95,45 +37,79 @@ priv fn dyn_quantize_scalar_safe(x: [f32], n: u64, mut q_out: [i16]) -> f32
     scale
 }
 
-@inline(always)
+@overflow(wrap) @inline(always)
+priv fn quantize_store_8_i16(
+    v: simd<f32, 8>, scale_v: simd<f32, 8>, magic_v: simd<f32, 8>, zp_v: simd<f32, 8>,
+) -> simd<i32, 8> {
+    let r = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.div(v, scale_v), magic_v), magic_v)
+    let qf = std.simd.f32x8.clamp(std.simd.f32x8.add(r, zp_v), 0.0f32, 255.0f32)
+    std.simd.f32x8.to_i32(std.simd.f32x8.sub(qf, zp_v))
+}
+
+@overflow(wrap) @inline(always)
 priv fn dyn_quantize_simd_core(x: [f32], n: u64, mut q_out: [i16]) -> f32
     requires x.len >= n && q_out.len >= n
 {
-    let xmin: f32 = 0.0f32
-    let xmax: f32 = 0.0f32
+    let xmin: f32 = 0.0f32; let xmax: f32 = 0.0f32; let sum_check: f32 = 0.0f32
     let i: u64 = 0
     if n >= 8 {
         let min_v = std.simd.f32x8.splat(0.0f32)
         let max_v = std.simd.f32x8.splat(0.0f32)
+        let sum_v = std.simd.f32x8.splat(0.0f32)
         while i + 8 <= n {
             let v = std.simd.f32x8.load_slice(x, i)
             min_v = std.simd.f32x8.min(min_v, v)
             max_v = std.simd.f32x8.max(max_v, v)
+            sum_v = std.simd.f32x8.add(sum_v, v)
             i += 8
         }
         xmin = std.simd.f32x8.reduce_min(min_v)
         xmax = std.simd.f32x8.reduce_max(max_v)
+        sum_check = std.simd.f32x8.reduce_add(sum_v)
     }
     while i < n {
         let v = x[i]
         if v < xmin { xmin = v }
         if v > xmax { xmax = v }
+        sum_check = sum_check + v
         i += 1
     }
-    if !std.f32.is_finite(xmin) || !std.f32.is_finite(xmax) {
+    if !std.f32.is_finite(xmin) || !std.f32.is_finite(xmax) || !std.f32.is_finite(sum_check) {
         return dyn_quantize_scalar_safe(x, n, mut q_out)
     }
-    let scale: f32 = if xmax > xmin { (xmax - xmin) / 255.0f32 } else { 1.0f32 }
-    if !(scale > 0.0f32 && std.f32.is_finite(scale)) {
+    let span = xmax - xmin
+    let scale: f32 = if span > 0.0f32 { span / 255.0f32 } else { 1.0f32 }
+    let inv_scale = 1.0f32 / scale
+    if !(scale > 0.0f32 && std.f32.is_finite(span) && std.f32.is_finite(scale) && std.f32.is_finite(inv_scale)) {
         i = 0
         while i < n { q_out[i] = 0i16; i += 1 }
         return 1.0f32
     }
     let zp_f = std.f32.round_ties_even(-xmin / scale)
     let zp: i32 = if zp_f < 0.0f32 { 0i32 } else if zp_f > 255.0f32 { 255i32 } else { zp_f.to_i32() }
+    let zp_f32 = zp.to_f32()
+    let scale_v = std.simd.f32x8.splat(scale)
+    let magic_v = std.simd.f32x8.splat(ROUND_MAGIC_F32)
+    let zp_v = std.simd.f32x8.splat(zp_f32)
     i = 0
+    while i + 16 <= n {
+        let a = std.simd.i32x8.to_array(quantize_store_8_i16(std.simd.f32x8.load_slice(x, i), scale_v, magic_v, zp_v))
+        let b = std.simd.i32x8.to_array(quantize_store_8_i16(std.simd.f32x8.load_slice(x, i + 8), scale_v, magic_v, zp_v))
+        std.simd.i16x16.store_slice(std.simd.i16x16.from_array([
+            a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+            a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+            b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(),
+            b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16(),
+        ]), mut q_out, i)
+        i += 16
+    }
+    while i + 8 <= n {
+        let a = std.simd.i32x8.to_array(quantize_store_8_i16(std.simd.f32x8.load_slice(x, i), scale_v, magic_v, zp_v))
+        for k in 0..8u64 { q_out[i + k] = a[k].to_i16() }
+        i += 8
+    }
     while i < n {
-        let qf = std.f32.round_ties_even(x[i] / scale) + zp.to_f32()
+        let qf = std.f32.round_ties_even(x[i] / scale) + zp_f32
         let qi: i32 = if qf < 0.0f32 { 0i32 } else if qf > 255.0f32 { 255i32 } else { qf.to_i32() }
         q_out[i] = (qi - zp).to_i16()
         i += 1
@@ -145,14 +121,115 @@ priv fn dyn_quantize_simd_core(x: [f32], n: u64, mut q_out: [i16]) -> f32
 pub fn dyn_quantize_tensor_i16(x: [f32], n: u64, mut q_out: Vec<i16>) -> f32 {
     if n == 0 || n > x.len || n > q_out.len() { return 1.0f32 }
     let qs = q_out.view_of_mut()
-    let has_nan = false
-    let i: u64 = 0
-    while i < n {
-        if !std.f32.is_finite(x[i]) { has_nan = true; break }
-        i += 1
-    }
-    if has_nan { return dyn_quantize_scalar_safe(x, n, mut qs) }
     dyn_quantize_simd_core(x, n, mut qs)
+}
+
+@overflow(wrap) @inline(always)
+priv fn widen_4cols_i8_to_i16(ws0: [u8], ws1: [u8], ws2: [u8], ws3: [u8], k_dim: u64, mut dst: [i16])
+    requires ws0.len >= k_dim && ws1.len >= k_dim && ws2.len >= k_dim && ws3.len >= k_dim
+    requires dst.len >= 4 * k_dim
+{
+    let k: u64 = 0
+    while k + 16 <= k_dim {
+        std.simd.i16x16.store_slice(std.simd.i16x16.widen_i8(std.simd.i8x16.load(ws0, k)), mut dst, k)
+        std.simd.i16x16.store_slice(std.simd.i16x16.widen_i8(std.simd.i8x16.load(ws1, k)), mut dst, k_dim + k)
+        std.simd.i16x16.store_slice(std.simd.i16x16.widen_i8(std.simd.i8x16.load(ws2, k)), mut dst, 2 * k_dim + k)
+        std.simd.i16x16.store_slice(std.simd.i16x16.widen_i8(std.simd.i8x16.load(ws3, k)), mut dst, 3 * k_dim + k)
+        k += 16
+    }
+}
+
+@overflow(wrap) @inline(always)
+priv fn dot_3x4_i16(
+    q0: [i16], q1: [i16], q2: [i16], w0: [i16], w1: [i16], w2: [i16], w3: [i16], k_dim: u64,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)
+    requires q0.len >= k_dim && q1.len >= k_dim && q2.len >= k_dim
+    requires w0.len >= k_dim && w1.len >= k_dim && w2.len >= k_dim && w3.len >= k_dim
+{
+    let a00 = std.simd.i32x8.splat(0i32); let a01 = std.simd.i32x8.splat(0i32)
+    let a02 = std.simd.i32x8.splat(0i32); let a03 = std.simd.i32x8.splat(0i32)
+    let a10 = std.simd.i32x8.splat(0i32); let a11 = std.simd.i32x8.splat(0i32)
+    let a12 = std.simd.i32x8.splat(0i32); let a13 = std.simd.i32x8.splat(0i32)
+    let a20 = std.simd.i32x8.splat(0i32); let a21 = std.simd.i32x8.splat(0i32)
+    let a22 = std.simd.i32x8.splat(0i32); let a23 = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0
+    while k + 16 <= k_dim {
+        let p0 = std.simd.i16x16.load_slice(q0, k)
+        let p1 = std.simd.i16x16.load_slice(q1, k)
+        let p2 = std.simd.i16x16.load_slice(q2, k)
+        let d0 = std.simd.i16x16.load_slice(w0, k)
+        a00 = std.simd.i32x8.wrapping_add(a00, std.simd.i16x16.madd(p0, d0))
+        a10 = std.simd.i32x8.wrapping_add(a10, std.simd.i16x16.madd(p1, d0))
+        a20 = std.simd.i32x8.wrapping_add(a20, std.simd.i16x16.madd(p2, d0))
+        let d1 = std.simd.i16x16.load_slice(w1, k)
+        a01 = std.simd.i32x8.wrapping_add(a01, std.simd.i16x16.madd(p0, d1))
+        a11 = std.simd.i32x8.wrapping_add(a11, std.simd.i16x16.madd(p1, d1))
+        a21 = std.simd.i32x8.wrapping_add(a21, std.simd.i16x16.madd(p2, d1))
+        let d2 = std.simd.i16x16.load_slice(w2, k)
+        a02 = std.simd.i32x8.wrapping_add(a02, std.simd.i16x16.madd(p0, d2))
+        a12 = std.simd.i32x8.wrapping_add(a12, std.simd.i16x16.madd(p1, d2))
+        a22 = std.simd.i32x8.wrapping_add(a22, std.simd.i16x16.madd(p2, d2))
+        let d3 = std.simd.i16x16.load_slice(w3, k)
+        a03 = std.simd.i32x8.wrapping_add(a03, std.simd.i16x16.madd(p0, d3))
+        a13 = std.simd.i32x8.wrapping_add(a13, std.simd.i16x16.madd(p1, d3))
+        a23 = std.simd.i32x8.wrapping_add(a23, std.simd.i16x16.madd(p2, d3))
+        k += 16
+    }
+    (
+        std.simd.i32x8.reduce_add(a00), std.simd.i32x8.reduce_add(a01), std.simd.i32x8.reduce_add(a02), std.simd.i32x8.reduce_add(a03),
+        std.simd.i32x8.reduce_add(a10), std.simd.i32x8.reduce_add(a11), std.simd.i32x8.reduce_add(a12), std.simd.i32x8.reduce_add(a13),
+        std.simd.i32x8.reduce_add(a20), std.simd.i32x8.reduce_add(a21), std.simd.i32x8.reduce_add(a22), std.simd.i32x8.reduce_add(a23),
+    )
+}
+
+@overflow(wrap) @inline(always)
+priv fn dot_2x4_i16(
+    q0: [i16], q1: [i16], w0: [i16], w1: [i16], w2: [i16], w3: [i16], k_dim: u64,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32)
+    requires q0.len >= k_dim && q1.len >= k_dim
+    requires w0.len >= k_dim && w1.len >= k_dim && w2.len >= k_dim && w3.len >= k_dim
+{
+    let a00 = std.simd.i32x8.splat(0i32); let a01 = std.simd.i32x8.splat(0i32)
+    let a02 = std.simd.i32x8.splat(0i32); let a03 = std.simd.i32x8.splat(0i32)
+    let a10 = std.simd.i32x8.splat(0i32); let a11 = std.simd.i32x8.splat(0i32)
+    let a12 = std.simd.i32x8.splat(0i32); let a13 = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0
+    while k + 16 <= k_dim {
+        let p0 = std.simd.i16x16.load_slice(q0, k); let p1 = std.simd.i16x16.load_slice(q1, k)
+        let d0 = std.simd.i16x16.load_slice(w0, k)
+        a00 = std.simd.i32x8.wrapping_add(a00, std.simd.i16x16.madd(p0, d0)); a10 = std.simd.i32x8.wrapping_add(a10, std.simd.i16x16.madd(p1, d0))
+        let d1 = std.simd.i16x16.load_slice(w1, k)
+        a01 = std.simd.i32x8.wrapping_add(a01, std.simd.i16x16.madd(p0, d1)); a11 = std.simd.i32x8.wrapping_add(a11, std.simd.i16x16.madd(p1, d1))
+        let d2 = std.simd.i16x16.load_slice(w2, k)
+        a02 = std.simd.i32x8.wrapping_add(a02, std.simd.i16x16.madd(p0, d2)); a12 = std.simd.i32x8.wrapping_add(a12, std.simd.i16x16.madd(p1, d2))
+        let d3 = std.simd.i16x16.load_slice(w3, k)
+        a03 = std.simd.i32x8.wrapping_add(a03, std.simd.i16x16.madd(p0, d3)); a13 = std.simd.i32x8.wrapping_add(a13, std.simd.i16x16.madd(p1, d3))
+        k += 16
+    }
+    (
+        std.simd.i32x8.reduce_add(a00), std.simd.i32x8.reduce_add(a01), std.simd.i32x8.reduce_add(a02), std.simd.i32x8.reduce_add(a03),
+        std.simd.i32x8.reduce_add(a10), std.simd.i32x8.reduce_add(a11), std.simd.i32x8.reduce_add(a12), std.simd.i32x8.reduce_add(a13),
+    )
+}
+
+@overflow(wrap) @inline(always)
+priv fn dot_1x4_i16(
+    q0: [i16], w0: [i16], w1: [i16], w2: [i16], w3: [i16], k_dim: u64,
+) -> (i32, i32, i32, i32)
+    requires q0.len >= k_dim && w0.len >= k_dim && w1.len >= k_dim && w2.len >= k_dim && w3.len >= k_dim
+{
+    let a0 = std.simd.i32x8.splat(0i32); let a1 = std.simd.i32x8.splat(0i32)
+    let a2 = std.simd.i32x8.splat(0i32); let a3 = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0
+    while k + 16 <= k_dim {
+        let p0 = std.simd.i16x16.load_slice(q0, k)
+        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(p0, std.simd.i16x16.load_slice(w0, k)))
+        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(p0, std.simd.i16x16.load_slice(w1, k)))
+        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(p0, std.simd.i16x16.load_slice(w2, k)))
+        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(p0, std.simd.i16x16.load_slice(w3, k)))
+        k += 16
+    }
+    (std.simd.i32x8.reduce_add(a0), std.simd.i32x8.reduce_add(a1), std.simd.i32x8.reduce_add(a2), std.simd.i32x8.reduce_add(a3))
 }
 
 @overflow(wrap) @inline(always)
@@ -170,37 +247,23 @@ priv fn dot_2x4_i8(
     while k + 32 <= k_dim {
         let p0l = std.simd.i16x16.load_slice(q0, k); let p0h = std.simd.i16x16.load_slice(q0, k + 16)
         let p1l = std.simd.i16x16.load_slice(q1, k); let p1h = std.simd.i16x16.load_slice(q1, k + 16)
-        let d0l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k))
-        a00 = std.simd.i32x8.wrapping_add(a00, std.simd.i16x16.madd(p0l, d0l))
-        a10 = std.simd.i32x8.wrapping_add(a10, std.simd.i16x16.madd(p1l, d0l))
-        let d0h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k + 16))
-        a00 = std.simd.i32x8.wrapping_add(a00, std.simd.i16x16.madd(p0h, d0h))
-        a10 = std.simd.i32x8.wrapping_add(a10, std.simd.i16x16.madd(p1h, d0h))
-        let d1l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, k))
-        a01 = std.simd.i32x8.wrapping_add(a01, std.simd.i16x16.madd(p0l, d1l))
-        a11 = std.simd.i32x8.wrapping_add(a11, std.simd.i16x16.madd(p1l, d1l))
-        let d1h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, k + 16))
-        a01 = std.simd.i32x8.wrapping_add(a01, std.simd.i16x16.madd(p0h, d1h))
-        a11 = std.simd.i32x8.wrapping_add(a11, std.simd.i16x16.madd(p1h, d1h))
-        let d2l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, k))
-        a02 = std.simd.i32x8.wrapping_add(a02, std.simd.i16x16.madd(p0l, d2l))
-        a12 = std.simd.i32x8.wrapping_add(a12, std.simd.i16x16.madd(p1l, d2l))
-        let d2h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, k + 16))
-        a02 = std.simd.i32x8.wrapping_add(a02, std.simd.i16x16.madd(p0h, d2h))
-        a12 = std.simd.i32x8.wrapping_add(a12, std.simd.i16x16.madd(p1h, d2h))
-        let d3l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, k))
-        a03 = std.simd.i32x8.wrapping_add(a03, std.simd.i16x16.madd(p0l, d3l))
-        a13 = std.simd.i32x8.wrapping_add(a13, std.simd.i16x16.madd(p1l, d3l))
-        let d3h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, k + 16))
-        a03 = std.simd.i32x8.wrapping_add(a03, std.simd.i16x16.madd(p0h, d3h))
-        a13 = std.simd.i32x8.wrapping_add(a13, std.simd.i16x16.madd(p1h, d3h))
+        let d0l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k)); let d0h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, k + 16))
+        a00 = std.simd.i32x8.wrapping_add(a00, std.simd.i16x16.madd(p0l, d0l)); a10 = std.simd.i32x8.wrapping_add(a10, std.simd.i16x16.madd(p1l, d0l))
+        a00 = std.simd.i32x8.wrapping_add(a00, std.simd.i16x16.madd(p0h, d0h)); a10 = std.simd.i32x8.wrapping_add(a10, std.simd.i16x16.madd(p1h, d0h))
+        let d1l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, k)); let d1h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, k + 16))
+        a01 = std.simd.i32x8.wrapping_add(a01, std.simd.i16x16.madd(p0l, d1l)); a11 = std.simd.i32x8.wrapping_add(a11, std.simd.i16x16.madd(p1l, d1l))
+        a01 = std.simd.i32x8.wrapping_add(a01, std.simd.i16x16.madd(p0h, d1h)); a11 = std.simd.i32x8.wrapping_add(a11, std.simd.i16x16.madd(p1h, d1h))
+        let d2l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, k)); let d2h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, k + 16))
+        a02 = std.simd.i32x8.wrapping_add(a02, std.simd.i16x16.madd(p0l, d2l)); a12 = std.simd.i32x8.wrapping_add(a12, std.simd.i16x16.madd(p1l, d2l))
+        a02 = std.simd.i32x8.wrapping_add(a02, std.simd.i16x16.madd(p0h, d2h)); a12 = std.simd.i32x8.wrapping_add(a12, std.simd.i16x16.madd(p1h, d2h))
+        let d3l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, k)); let d3h = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, k + 16))
+        a03 = std.simd.i32x8.wrapping_add(a03, std.simd.i16x16.madd(p0l, d3l)); a13 = std.simd.i32x8.wrapping_add(a13, std.simd.i16x16.madd(p1l, d3l))
+        a03 = std.simd.i32x8.wrapping_add(a03, std.simd.i16x16.madd(p0h, d3h)); a13 = std.simd.i32x8.wrapping_add(a13, std.simd.i16x16.madd(p1h, d3h))
         k += 32
     }
     (
-        std.simd.i32x8.reduce_add(a00), std.simd.i32x8.reduce_add(a01),
-        std.simd.i32x8.reduce_add(a02), std.simd.i32x8.reduce_add(a03),
-        std.simd.i32x8.reduce_add(a10), std.simd.i32x8.reduce_add(a11),
-        std.simd.i32x8.reduce_add(a12), std.simd.i32x8.reduce_add(a13),
+        std.simd.i32x8.reduce_add(a00), std.simd.i32x8.reduce_add(a01), std.simd.i32x8.reduce_add(a02), std.simd.i32x8.reduce_add(a03),
+        std.simd.i32x8.reduce_add(a10), std.simd.i32x8.reduce_add(a11), std.simd.i32x8.reduce_add(a12), std.simd.i32x8.reduce_add(a13),
     )
 }
 
@@ -208,8 +271,7 @@ priv fn dot_2x4_i8(
 priv fn dot_1x4_i8(
     q0: [i16], w0: [u8], w1: [u8], w2: [u8], w3: [u8], k_dim: u64,
 ) -> (i32, i32, i32, i32)
-    requires q0.len >= k_dim
-    requires w0.len >= k_dim && w1.len >= k_dim && w2.len >= k_dim && w3.len >= k_dim
+    requires q0.len >= k_dim && w0.len >= k_dim && w1.len >= k_dim && w2.len >= k_dim && w3.len >= k_dim
 {
     let a0 = std.simd.i32x8.splat(0i32); let a1 = std.simd.i32x8.splat(0i32)
     let a2 = std.simd.i32x8.splat(0i32); let a3 = std.simd.i32x8.splat(0i32)
@@ -243,9 +305,20 @@ priv fn dot_1x1_i8(q0: [i16], w0: [u8], k_dim: u64) -> i32
     std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(a0, a1))
 }
 
+@overflow(wrap) @inline(always)
+priv fn store_4cols_row(
+    mut out: [f32], y: u64, d0: i32, d1: i32, d2: i32, d3: i32,
+    s0: f32, b0: f32, s1: f32, b1: f32, s2: f32, b2: f32, s3: f32, b3: f32,
+)
+    requires y + 4 <= out.len
+{
+    out[y] = d0.to_f32() * s0 + b0; out[y + 1] = d1.to_f32() * s1 + b1
+    out[y + 2] = d2.to_f32() * s2 + b2; out[y + 3] = d3.to_f32() * s3 + b3
+}
+
 @overflow(wrap) @inline(never)
 priv fn linear_4cols_i8(
-    q_x: [i16], ws0: [u8], ws1: [u8], ws2: [u8], ws3: [u8],
+    q_x: [i16], ws0: [u8], ws1: [u8], ws2: [u8], ws3: [u8], mut w_i16: [i16],
     s0: f32, b0: f32, s1: f32, b1: f32, s2: f32, b2: f32, s3: f32, b3: f32,
     seq_len: u64, k_dim: u64, col: u64, out_stride: u64, mut out: [f32],
 )
@@ -254,61 +327,84 @@ priv fn linear_4cols_i8(
     requires out.len >= seq_len * out_stride && col + 4 <= out_stride
 {
     let t: u64 = 0
+    if seq_len >= 4 && w_i16.len >= 4 * k_dim && (k_dim & 15) == 0 {
+        widen_4cols_i8_to_i16(ws0, ws1, ws2, ws3, k_dim, mut w_i16)
+        let wt0 = w_i16[0..k_dim]; let wt1 = w_i16[k_dim..(2 * k_dim)]
+        let wt2 = w_i16[(2 * k_dim)..(3 * k_dim)]; let wt3 = w_i16[(3 * k_dim)..(4 * k_dim)]
+        while t + 2 < seq_len {
+            let x0 = t * k_dim; let x1 = x0 + k_dim; let x2 = x1 + k_dim
+            let (d00, d01, d02, d03, d10, d11, d12, d13, d20, d21, d22, d23) = dot_3x4_i16(
+                q_x[x0..(x0 + k_dim)], q_x[x1..(x1 + k_dim)], q_x[x2..(x2 + k_dim)], wt0, wt1, wt2, wt3, k_dim,
+            )
+            let y0 = t * out_stride + col; let y1 = y0 + out_stride; let y2 = y1 + out_stride
+            store_4cols_row(mut out, y0, d00, d01, d02, d03, s0, b0, s1, b1, s2, b2, s3, b3)
+            store_4cols_row(mut out, y1, d10, d11, d12, d13, s0, b0, s1, b1, s2, b2, s3, b3)
+            store_4cols_row(mut out, y2, d20, d21, d22, d23, s0, b0, s1, b1, s2, b2, s3, b3)
+            t += 3
+        }
+        while t + 1 < seq_len {
+            let x0 = t * k_dim; let x1 = x0 + k_dim
+            let (d00, d01, d02, d03, d10, d11, d12, d13) = dot_2x4_i16(q_x[x0..(x0 + k_dim)], q_x[x1..(x1 + k_dim)], wt0, wt1, wt2, wt3, k_dim)
+            let y0 = t * out_stride + col
+            store_4cols_row(mut out, y0, d00, d01, d02, d03, s0, b0, s1, b1, s2, b2, s3, b3)
+            store_4cols_row(mut out, y0 + out_stride, d10, d11, d12, d13, s0, b0, s1, b1, s2, b2, s3, b3)
+            t += 2
+        }
+        if t < seq_len {
+            let x0 = t * k_dim
+            let (d0, d1, d2, d3) = dot_1x4_i16(q_x[x0..(x0 + k_dim)], wt0, wt1, wt2, wt3, k_dim)
+            store_4cols_row(mut out, t * out_stride + col, d0, d1, d2, d3, s0, b0, s1, b1, s2, b2, s3, b3)
+        }
+        return
+    }
     while t + 1 < seq_len {
         let x0 = t * k_dim; let x1 = x0 + k_dim
-        let (d00, d01, d02, d03, d10, d11, d12, d13) = dot_2x4_i8(
-            q_x[x0..(x0 + k_dim)], q_x[x1..(x1 + k_dim)], ws0, ws1, ws2, ws3, k_dim,
-        )
-        let y0 = t * out_stride + col; let y1 = y0 + out_stride
-        out[y0] = d00.to_f32() * s0 + b0; out[y0 + 1] = d01.to_f32() * s1 + b1
-        out[y0 + 2] = d02.to_f32() * s2 + b2; out[y0 + 3] = d03.to_f32() * s3 + b3
-        out[y1] = d10.to_f32() * s0 + b0; out[y1 + 1] = d11.to_f32() * s1 + b1
-        out[y1 + 2] = d12.to_f32() * s2 + b2; out[y1 + 3] = d13.to_f32() * s3 + b3
+        let (d00, d01, d02, d03, d10, d11, d12, d13) = dot_2x4_i8(q_x[x0..(x0 + k_dim)], q_x[x1..(x1 + k_dim)], ws0, ws1, ws2, ws3, k_dim)
+        let y0 = t * out_stride + col
+        store_4cols_row(mut out, y0, d00, d01, d02, d03, s0, b0, s1, b1, s2, b2, s3, b3)
+        store_4cols_row(mut out, y0 + out_stride, d10, d11, d12, d13, s0, b0, s1, b1, s2, b2, s3, b3)
         t += 2
     }
     if t < seq_len {
         let x0 = t * k_dim
         let (d0, d1, d2, d3) = dot_1x4_i8(q_x[x0..(x0 + k_dim)], ws0, ws1, ws2, ws3, k_dim)
-        let y0 = t * out_stride + col
-        out[y0] = d0.to_f32() * s0 + b0; out[y0 + 1] = d1.to_f32() * s1 + b1
-        out[y0 + 2] = d2.to_f32() * s2 + b2; out[y0 + 3] = d3.to_f32() * s3 + b3
+        store_4cols_row(mut out, t * out_stride + col, d0, d1, d2, d3, s0, b0, s1, b1, s2, b2, s3, b3)
     }
 }
 
-pub fn linear_i8_simd_range(
+@overflow(wrap)
+pub fn linear_i8_simd_range_w(
     q_x: [i16], s_x: f32, seq_len: u64, buf: [u8], proj: ProjSpans,
-    n_start: u64, n_end: u64, out_base: u64, out_stride: u64, mut out: Vec<f32>,
+    n_start: u64, n_end: u64, out_base: u64, out_stride: u64, mut w_i16: [i16], mut out: Vec<f32>,
 ) {
-    let k_dim = proj.in_dim
-    let n_dim = proj.out_dim
-    let q_need = seq_len * k_dim
-    let o_need = seq_len * out_stride
-    if q_need > q_x.len || o_need > out.len() { return }
-    if n_end < n_start || n_end > n_dim || proj.q_off + n_end * k_dim > buf.len { return }
+    let k_dim = proj.in_dim; let n_dim = proj.out_dim
+    let q_need = seq_len * k_dim; let o_need = seq_len * out_stride
+    if q_need > q_x.len || o_need > out.len() || n_end < n_start || n_end > n_dim { return }
+    let q_bytes = n_end * k_dim; let sb_bytes = n_end * 4
+    if proj.q_off + q_bytes > buf.len || proj.s_off + sb_bytes > buf.len || proj.b_off + sb_bytes > buf.len { return }
     if out_base + (n_end - n_start) > out_stride { return }
     let q_s = q_x[0..q_need]
+    let w_buf = buf[proj.q_off..(proj.q_off + q_bytes)]
+    let s_buf = buf[proj.s_off..(proj.s_off + sb_bytes)]
+    let b_buf = buf[proj.b_off..(proj.b_off + sb_bytes)]
     let out_full = out.view_of_mut()
     let n = n_start
     while n + 3 < n_end {
-        let w0 = proj.q_off + n * k_dim
-        let w1 = w0 + k_dim; let w2 = w1 + k_dim; let w3 = w2 + k_dim
+        let w0 = n * k_dim; let w1 = w0 + k_dim; let w2 = w1 + k_dim; let w3 = w2 + k_dim
         let col = (n - n_start) + out_base
         linear_4cols_i8(
-            q_s,
-            buf[w0..(w0 + k_dim)], buf[w1..(w1 + k_dim)], buf[w2..(w2 + k_dim)], buf[w3..(w3 + k_dim)],
-            s_x * read_f32_le_bytes(buf, proj.s_off + n * 4), read_f32_le_bytes(buf, proj.b_off + n * 4),
-            s_x * read_f32_le_bytes(buf, proj.s_off + (n + 1) * 4), read_f32_le_bytes(buf, proj.b_off + (n + 1) * 4),
-            s_x * read_f32_le_bytes(buf, proj.s_off + (n + 2) * 4), read_f32_le_bytes(buf, proj.b_off + (n + 2) * 4),
-            s_x * read_f32_le_bytes(buf, proj.s_off + (n + 3) * 4), read_f32_le_bytes(buf, proj.b_off + (n + 3) * 4),
+            q_s, w_buf[w0..(w0 + k_dim)], w_buf[w1..(w1 + k_dim)], w_buf[w2..(w2 + k_dim)], w_buf[w3..(w3 + k_dim)], mut w_i16,
+            s_x * read_f32_le_bytes(s_buf, n * 4), read_f32_le_bytes(b_buf, n * 4),
+            s_x * read_f32_le_bytes(s_buf, (n + 1) * 4), read_f32_le_bytes(b_buf, (n + 1) * 4),
+            s_x * read_f32_le_bytes(s_buf, (n + 2) * 4), read_f32_le_bytes(b_buf, (n + 2) * 4),
+            s_x * read_f32_le_bytes(s_buf, (n + 3) * 4), read_f32_le_bytes(b_buf, (n + 3) * 4),
             seq_len, k_dim, col, out_stride, mut out_full,
         )
         n += 4
     }
     while n < n_end {
-        let w0 = proj.q_off + n * k_dim
-        let ws0 = buf[w0..(w0 + k_dim)]
-        let sc = s_x * read_f32_le_bytes(buf, proj.s_off + n * 4)
-        let bi = read_f32_le_bytes(buf, proj.b_off + n * 4)
+        let w0 = n * k_dim; let ws0 = w_buf[w0..(w0 + k_dim)]
+        let sc = s_x * read_f32_le_bytes(s_buf, n * 4); let bi = read_f32_le_bytes(b_buf, n * 4)
         let col = (n - n_start) + out_base
         for t in 0..seq_len {
             let x0 = t * k_dim
@@ -318,84 +414,15 @@ pub fn linear_i8_simd_range(
     }
 }
 
+pub fn linear_i8_simd_w(
+    q_x: [i16], s_x: f32, seq_len: u64, buf: [u8], proj: ProjSpans, mut w_i16: [i16], mut out: Vec<f32>,
+) {
+    linear_i8_simd_range_w(q_x, s_x, seq_len, buf, proj, 0, proj.out_dim, 0, proj.out_dim, mut w_i16, mut out)
+}
+
 pub fn linear_i8_simd(
     q_x: [i16], s_x: f32, seq_len: u64, buf: [u8], proj: ProjSpans, mut out: Vec<f32>,
 ) {
-    linear_i8_simd_range(q_x, s_x, seq_len, buf, proj, 0, proj.out_dim, 0, proj.out_dim, mut out)
-}
-
-/// Branchless AVX2 exact erf-GELU via Abramowitz & Stegun 7.1.28 (|err| <= 3e-7).
-@inline(always)
-priv fn gelu_slice_range(mut x: [f32], start: u64, n: u64)
-    requires start + n <= x.len
-{
-    let end = start + n
-    let zero = std.simd.f32x8.splat(0.0f32)
-    let half = std.simd.f32x8.splat(0.5f32)
-    let one = std.simd.f32x8.splat(1.0f32)
-    let inv_sqrt2 = std.simd.f32x8.splat(INV_SQRT2_F32)
-    let a1 = std.simd.f32x8.splat(0.0705230784f32)
-    let a2 = std.simd.f32x8.splat(0.0422820123f32)
-    let a3 = std.simd.f32x8.splat(0.0092705272f32)
-    let a4 = std.simd.f32x8.splat(0.0001520143f32)
-    let a5 = std.simd.f32x8.splat(0.0002765672f32)
-    let a6 = std.simd.f32x8.splat(0.0000430638f32)
-    let i = start
-    while i + 8 <= end {
-        let v = std.simd.f32x8.load_slice(x, i)
-        let av = std.simd.f32x8.max(v, std.simd.f32x8.sub(zero, v))
-        let z = std.simd.f32x8.clamp(std.simd.f32x8.mul(av, inv_sqrt2), 0.0f32, 6.0f32)
-        let p = std.simd.f32x8.fma(z, a6, a5)
-        p = std.simd.f32x8.fma(p, z, a4)
-        p = std.simd.f32x8.fma(p, z, a3)
-        p = std.simd.f32x8.fma(p, z, a2)
-        p = std.simd.f32x8.fma(p, z, a1)
-        p = std.simd.f32x8.fma(p, z, one)
-        let p2 = std.simd.f32x8.mul(p, p)
-        let p4 = std.simd.f32x8.mul(p2, p2)
-        let p8 = std.simd.f32x8.mul(p4, p4)
-        let p16 = std.simd.f32x8.mul(p8, p8)
-        let pos = std.simd.f32x8.max(v, zero)
-        let y = std.simd.f32x8.sub(pos, std.simd.f32x8.div(std.simd.f32x8.mul(half, av), p16))
-        std.simd.f32x8.store_slice(y, mut x, i)
-        i += 8
-    }
-    while i < end {
-        let v = x[i]
-        let av = if v < 0.0f32 { -v } else { v }
-        let z = av * INV_SQRT2_F32
-        if z > 6.0f32 { z = 6.0f32 }
-        let p = (((((0.0000430638f32 * z + 0.0002765672f32) * z + 0.0001520143f32) * z + 0.0092705272f32) * z + 0.0422820123f32) * z + 0.0705230784f32) * z + 1.0f32
-        let p2 = p * p; let p4 = p2 * p2; let p8 = p4 * p4; let p16 = p8 * p8
-        let pos = if v > 0.0f32 { v } else { 0.0f32 }
-        x[i] = pos - (0.5f32 * av) / p16
-        i += 1
-    }
-}
-
-pub fn gelu_inplace(mut x: Vec<f32>, n: u64) {
-    if n > x.len() { return }
-    let xs = x.view_of_mut()
-    gelu_slice_range(mut xs, 0, n)
-}
-
-@inline(always)
-priv fn add_slice_f32(mut dst: [f32], src: [f32], n: u64)
-    requires dst.len >= n && src.len >= n
-{
-    let i: u64 = 0
-    while i + 8 <= n {
-        std.simd.f32x8.store_slice(
-            std.simd.f32x8.add(std.simd.f32x8.load_slice(dst, i), std.simd.f32x8.load_slice(src, i)),
-            mut dst, i,
-        )
-        i += 8
-    }
-    while i < n { dst[i] = dst[i] + src[i]; i += 1 }
-}
-
-pub fn add_inplace_f32(mut dst: Vec<f32>, src: [f32], n: u64) {
-    if n > dst.len() || n > src.len { return }
-    let ds = dst.view_of_mut()
-    add_slice_f32(mut ds, src, n)
+    let empty_w: Vec<i16> = []
+    linear_i8_simd_range_w(q_x, s_x, seq_len, buf, proj, 0, proj.out_dim, 0, proj.out_dim, mut empty_w.view_of_mut(), mut out)
 }
