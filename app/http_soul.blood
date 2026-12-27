@@ -5,7 +5,7 @@ namespace kura_cli
 pub struct HttpSoulTargetStatus {
     pub agent: str, pub mode: str, pub enabled: bool, pub status: str,
     pub bytes: u64, pub chars: u64, pub est_tokens: u64,
-    pub budget_bytes: Option<u64> = .None, pub budget_chars: Option<u64> = .None,
+    pub budget_chars: Option<u64> = .None,
     pub changed: bool, pub warn: str, pub err: str,
 }
 
@@ -18,13 +18,12 @@ pub struct HttpSoulSyncReport {
 
 priv fn fallback_soul_policy(root: str, br_cfg: SoulBackrunConfig) -> kura_core.SoulBudgetPolicy needs { std.sys.Fs } {
     let p = kura_core.soul_policy_from_limits(kura_core.load_kura_limits_or_default(root).soul)
-    if br_cfg.env_warn_chars is .Some(c) { p.default_chars = c; p.default_bytes = .None }
-    if br_cfg.env_warn_bytes is .Some(b) { p.default_bytes = .Some(b) }
+    if br_cfg.env_warn_chars is .Some(c) { p.default_chars = c }
     p
 }
 
 priv fn load_policy_with_err(root: str, br_cfg: SoulBackrunConfig) -> (kura_core.SoulBudgetPolicy, str) needs { std.sys.Fs } {
-    match load_matching_soul_policy(root, br_cfg.soul_config_path, br_cfg.env_warn_chars, br_cfg.env_warn_bytes, .None, .None) {
+    match load_matching_soul_policy(root, br_cfg.soul_config_path, br_cfg.env_warn_chars, .None) {
         .Ok(p) => (p, ""),
         .Err(msg) => (fallback_soul_policy(root, br_cfg), msg),
     }
@@ -36,7 +35,7 @@ priv fn to_http_soul_report(rep: kura_core.SoulSyncReport) -> HttpSoulSyncReport
         results.push(HttpSoulTargetStatus {
             agent: r.agent.clone(), mode: r.mode.clone(), enabled: r.enabled, status: r.status.clone(),
             bytes: r.bytes, chars: r.chars, est_tokens: r.est_tokens,
-            budget_bytes: r.budget_bytes, budget_chars: r.budget_chars,
+            budget_chars: r.budget_chars,
             changed: r.changed, warn: r.warn.clone(), err: r.err.clone(),
         })
     }
@@ -107,7 +106,7 @@ priv fn handle_api_soul_proposal(root: str, br_cfg: SoulBackrunConfig) -> http.R
         std.Malformed { .. } => return json_err_resp(500u16, "invalid UTF-8 in proposal"),
     }
     let base_sha = parse_proposal_base_sha256(txt)
-    let st = match compute_soul_state(root, br_cfg.soul_config_path, br_cfg.env_warn_chars, br_cfg.env_warn_bytes) {
+    let st = match compute_soul_state(root, br_cfg.soul_config_path, br_cfg.env_warn_chars) {
         .Some((cur_fp, _, _, _)) => if base_sha.len() > 0 && base_sha == cur_fp { "ready" } else { "stale" },
         .None => "unknown",
     }

@@ -9,14 +9,13 @@ pub struct HttpServerConfig {
     pub token: str = "", pub allow_unauthenticated: bool = false,
     pub telemetry_enabled: bool = true, pub max_body_bytes: u64 = DEFAULT_HTTP_MAX_BODY,
     pub embed_gguf: str = "",
-    pub scheduler: SchedulerConfig = SchedulerConfig {},
     pub backrun: SoulBackrunConfig = SoulBackrunConfig {},
 }
 
 @derive(std.Json)
 priv struct HealthPayload {
     ok: bool, service: str, version: str, transport: str, root: str, root_sha256: str,
-    scheduler: SchedulerStatus, soul_backrun: SoulBackrunStatus,
+    soul_backrun: SoulBackrunStatus,
 }
 
 @derive(std.Json)
@@ -303,14 +302,11 @@ priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(.Post, "/api/recall", 25u32)?
     b.add(.Post, "/api/embed/sync", 26u32)?
     b.add(.Get, "/api/stats", 27u32)?
-    b.add(.Get, "/api/scheduler", 28u32)?
     b.add(.Get, "/api/soul/status", 29u32)?
     b.add(.Post, "/api/soul/sync", 30u32)?
     b.add(.Get, "/api/soul/proposal", 31u32)?
     b.add(.Post, "/api/soul/proposal", 32u32, big)?
 }
-
-priv fn default_disabled_status() -> SchedulerStatus { initial_scheduler_status(false, 0u64, false) }
 
 priv fn dispatch_http_route(
     mut req: http.Request,
@@ -318,7 +314,6 @@ priv fn dispatch_http_route(
     token: str,
     tel_on: bool,
     cache: KuraHttpCache,
-    sched_status: SchedulerStatus,
     backrun: SoulBackrunHandle,
     br_status: SoulBackrunStatus,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
@@ -328,17 +323,15 @@ priv fn dispatch_http_route(
         let canon_root = canonical_root_key(root)
         let root_sha = kura_core.sha256_hex(canon_root)
         let auth_on = token.len() > 0
-        let sched_out = clone_scheduler_status(sched_status)
         let br_out = clone_backrun_status(br_status)
         if auth_on {
-            sched_out.last_err = ""
             br_out.proposal_path = ""
             br_out.last_err = ""
         }
         return json_raw_resp(200u16, std.json.encode(HealthPayload {
             ok: true, service: "kura", version: kura_core.version(), transport: "http",
             root: if auth_on { "" } else { canon_root }, root_sha256: root_sha,
-            scheduler: sched_out, soul_backrun: br_out,
+            soul_backrun: br_out,
         }))
     }
     if req.route_id == 5u32 {
@@ -391,7 +384,6 @@ priv fn dispatch_http_route(
         25u32 => handle_api_recall(req, root, cache, tel_on, backrun),
         26u32 => handle_api_embed_sync(req, root, cache),
         27u32 => handle_api_stats(req, root),
-        28u32 => json_raw_resp(200u16, std.json.encode(sched_status)),
         29u32 => handle_api_soul_sync_or_status(root, br_cfg, true),
         30u32 => handle_api_soul_sync_or_status(root, br_cfg, false),
         31u32 => handle_api_soul_proposal(root, br_cfg),
@@ -401,16 +393,6 @@ priv fn dispatch_http_route(
     if is_mcp { attach_localhost_cors(cors_orig, move resp) } else { resp }
 }
 
-priv fn dispatch_with_live_sched(
-    mut req: http.Request, root: str, token: str, tel_on: bool, cache: KuraHttpCache, sched: SchedulerHandle, backrun: SoulBackrunHandle,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
-    let rid = req.route_id
-    let sst = if rid == 1u32 || rid == 28u32 { sched.snapshot() } else { default_disabled_status() }
-    let bst = if rid == 1u32 { backrun.snapshot() } else { initial_backrun_status(false, "") }
-    let resp = dispatch_http_route(mut req, root, token, tel_on, cache, sst, backrun, bst)
-    resp
-}
-
 layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let cache: KuraHttpCache = KuraHttpCache.new(root, true)
     defer release_http_cache(move cache)
@@ -418,7 +400,7 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
     fn handle(mut req: http.Request) -> http.Response {
         let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
         defer br.release()
-        dispatch_http_route(mut req, root, token, true, cache, default_disabled_status(), br, initial_backrun_status(false, ""))
+        dispatch_http_route(mut req, root, token, true, cache, br, initial_backrun_status(false, ""))
     }
 }
 
@@ -429,21 +411,24 @@ layer KuraHttpAppLive(root: str, token: str, telemetry_enabled: bool): http.App 
     fn handle(mut req: http.Request) -> http.Response {
         let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
         defer br.release()
-        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, default_disabled_status(), br, initial_backrun_status(false, ""))
+        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, br, initial_backrun_status(false, ""))
     }
 }
 
-layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: KuraHttpCache, sched: SchedulerHandle, backrun: SoulBackrunHandle): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: KuraHttpCache, backrun: SoulBackrunHandle): http.App needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { dispatch_with_live_sched(mut req, root, token, telemetry_enabled, cache, sched, backrun) }
+    fn handle(mut req: http.Request) -> http.Response {
+        let bst = if req.route_id == 1u32 { backrun.snapshot() } else { initial_backrun_status(false, "") }
+        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, backrun, bst)
+    }
 }
 
 priv fn serve_reactor_shared(
     listener: std.os.Fd, signals: std.sys.SignalWatcher, serve_opts: http.ServeOptions,
-    cfg: HttpServerConfig, cache: KuraHttpCache, sched: SchedulerHandle, backrun: SoulBackrunHandle,
+    cfg: HttpServerConfig, cache: KuraHttpCache, backrun: SoulBackrunHandle,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
     try {
-        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched, backrun) } {
+        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, backrun) } {
             http.serve_on_signals(listener, signals, serve_opts, { _ => http.TickAction.Continue })?
         }
         0u8
@@ -466,11 +451,9 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => { write_stderr("ERROR: failed to register signal watcher"); return 1u8 } }
     defer { signals.close() ?? () }
     let cache = KuraHttpCache.new(cfg.root, cfg.telemetry_enabled)
-    let sched = SchedulerHandle.new(cfg.scheduler)
     let backrun = SoulBackrunHandle.new(cfg.backrun)
-    defer { release_http_cache(move cache); sched.release(); backrun.release() }
+    defer { release_http_cache(move cache); backrun.release() }
     let serve_opts = http.ServeOptions { addr, config: http.Config { max_body: cfg.max_body_bytes }, drain_ms: 2000 }
-    let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
-    sched.request_stop()
+    let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, backrun)
     rc
 }

@@ -223,12 +223,12 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=5.0), 0)
 
-    def test_live_scheduler_runs_maintain_and_soul_sync_and_exits_cleanly(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kura-sched-e2e-") as td:
+    def test_on_demand_maintain_and_soul_sync_without_scheduler(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-nosched-e2e-") as td:
             base = Path(td)
             root = base / "wiki"
             self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(root)]).returncode, 0)
-            (root / "soul.md").write_text("# Soul\nScheduler synced.\n", encoding="utf-8")
+            (root / "soul.md").write_text("# Soul\nOn-demand synced.\n", encoding="utf-8")
             target = base / "CLAUDE.md"
             cfg = base / "soul.json"
             cfg.write_text(json.dumps({
@@ -238,31 +238,21 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
             }), encoding="utf-8")
             proc, base_url = _spawn_http_server([
                 str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0",
-                "--maintain-interval", "1s", "--run-on-start", "--soul-sync", "--soul-config", str(cfg),
+                "--soul-sync", "--soul-config", str(cfg),
             ])
             try:
-                sched = None
-                for _ in range(40):
-                    st, _, raw = _http_req(f"{base_url}/health")
-                    if st == 200:
-                        data = json.loads(raw)
-                        sched = data.get("scheduler", {})
-                        if sched.get("runs", 0) >= 1:
-                            break
-                    import time
-                    time.sleep(0.05)
-                self.assertIsNotNone(sched)
-                assert sched is not None
-                self.assertTrue(sched["enabled"], msg=sched)
-                self.assertGreaterEqual(sched["runs"], 1, msg=sched)
-                self.assertTrue(sched["last_ok"], msg=sched)
-                self.assertEqual(sched["last_soul_errors"], 0, msg=sched)
-                self.assertTrue((root / ".cache" / "kura-maintenance-latest.json").exists())
-                self.assertIn("Scheduler synced.", target.read_text(encoding="utf-8"))
-
-                st_api, _, raw_api = _http_req(f"{base_url}/api/scheduler")
-                self.assertEqual(st_api, 200)
-                self.assertGreaterEqual(json.loads(raw_api)["runs"], 1)
+                st_h, _, raw_h = _http_req(f"{base_url}/health")
+                self.assertEqual(st_h, 200)
+                self.assertNotIn("scheduler", json.loads(raw_h))
+                st_api, _, _ = _http_req(f"{base_url}/api/scheduler")
+                self.assertEqual(st_api, 404)
+                st_m, _, raw_m = _http_req(f"{base_url}/api/maintain", method="POST", body=b"{}")
+                self.assertEqual(st_m, 200)
+                self.assertTrue(json.loads(raw_m)["ok"])
+                st_s, _, raw_s = _http_req(f"{base_url}/api/soul/sync", method="POST")
+                self.assertEqual(st_s, 200)
+                self.assertEqual(json.loads(raw_s)["changed"], 1)
+                self.assertIn("On-demand synced.", target.read_text(encoding="utf-8"))
             finally:
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=3.0), 0)

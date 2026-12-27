@@ -46,7 +46,6 @@ pub struct SoulBackrunConfig {
     pub root: str = "",
     pub soul_config_path: str = "",
     pub env_warn_chars: Option<u64> = .None,
-    pub env_warn_bytes: Option<u64> = .None,
     pub enabled: bool = true,
     pub cooldown_secs: u64 = 600u64,
     pub lease_secs: u64 = 120u64,
@@ -56,7 +55,7 @@ pub struct SoulBackrunConfig {
 pub fn clone_backrun_config(c: SoulBackrunConfig) -> SoulBackrunConfig {
     SoulBackrunConfig {
         root: c.root.clone(), soul_config_path: c.soul_config_path.clone(),
-        env_warn_chars: c.env_warn_chars, env_warn_bytes: c.env_warn_bytes,
+        env_warn_chars: c.env_warn_chars,
         enabled: c.enabled, cooldown_secs: c.cooldown_secs, lease_secs: c.lease_secs,
         allow_http_soul_sync: c.allow_http_soul_sync,
     }
@@ -196,16 +195,16 @@ priv fn trim_nl_end(s: str) -> str {
 }
 
 /// Returns `(base_sha256, overflow, breakdown_oneline, has_overrides)` or `.None` when missing/secret-bearing.
-pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, env_wb: Option<u64>) -> Option<(str, bool, str, bool)> needs { std.sys.Fs } {
+pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>) -> Option<(str, bool, str, bool)> needs { std.sys.Fs } {
     let base_abs = kura_core.join_rel(root, "soul.md")
     if kura_core.has_symlink_component(root, "soul.md") || !kura_core.fs_exists(base_abs) { return .None }
-    let policy = match load_matching_soul_policy(root, soul_cfg_path, env_wc, env_wb, .None, .None) { .Ok(p) => p, .Err(_) => return .None }
+    let policy = match load_matching_soul_policy(root, soul_cfg_path, env_wc, .None) { .Ok(p) => p, .Err(_) => return .None }
     let base_txt = try { std.sys.Fs.read_text(base_abs)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
     let base_clean = trim_nl_end(base_txt)
     let base_bytes = base_clean.len(); let base_chars = kura_core.utf8_char_count(base_clean)
     let fp_buf = std.bytes.Bytes.new()
     fp_buf.push_str("soul.md\n"); fp_buf.push_str(base_txt)
-    fp_buf.push_str("\npolicy=${policy.default_chars}:${policy.default_bytes ?? 999999999u64}:${policy.force_all}\n")
+    fp_buf.push_str("\npolicy=${policy.default_chars}:${policy.force_all}\n")
     let rb = kura_core.rendered_soul_byte_len(base_bytes, 0)
     let rc = kura_core.rendered_soul_char_len(base_chars, 0)
     let rtok = kura_core.estimate_tokens(base_clean)
@@ -232,7 +231,7 @@ pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, en
         let crc = kura_core.rendered_soul_char_len(base_chars, kura_core.utf8_char_count(ov_clean))
         let crtok = rtok + kura_core.estimate_tokens(ov_clean)
         let ev = kura_core.evaluate_soul_budget(kura_core.clone_soul_budget_policy(policy), rel, stem, crb, crc, crtok)
-        fp_buf.push_str("${rel}:${ev.budget_chars ?? 0u64}:${ev.budget_bytes ?? 0u64}\n"); fp_buf.push_str(ov_txt); fp_buf.push_str("\n")
+        fp_buf.push_str("${rel}:${ev.budget_chars ?? 0u64}\n"); fp_buf.push_str(ov_txt); fp_buf.push_str("\n")
         if ev.warn.len() > 0 {
             overflow = true
             has_overrides = true
@@ -243,7 +242,7 @@ pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, en
     for ag in kura_core.policy_override_agents(policy) {
         if seen_agents.contains(ag) { continue }
         let ev = kura_core.evaluate_soul_budget(kura_core.clone_soul_budget_policy(policy), "soul.md (${ag})", ag, rb, rc, rtok)
-        fp_buf.push_str("soul.md(${ag}):${ev.budget_chars ?? 0u64}:${ev.budget_bytes ?? 0u64}\n")
+        fp_buf.push_str("soul.md(${ag}):${ev.budget_chars ?? 0u64}\n")
         if ev.warn.len() > 0 {
             overflow = true
             breakdown.push(ev.warn.clone())
@@ -317,7 +316,7 @@ pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<s
     let next_ok2 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
     if now < next_ok2 { return .None }
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.last_check_ns, |a: std.sync.Atomic<u64>| { a.store(now, std.sync.Ordering.Release) })
-    let .Some((fp, overflow, breakdown, has_overrides)) = compute_soul_state(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars, h.cfg.env_warn_bytes) else { return .None }
+    let .Some((fp, overflow, breakdown, has_overrides)) = compute_soul_state(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars) else { return .None }
     if !overflow {
         std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| {
             st.last_base_sha256 = fp.clone()
@@ -362,7 +361,7 @@ priv fn submit_err(code: u16, base_sha: str, msg: str) -> (u16, SoulProposalSubm
 }
 
 pub fn SoulBackrunHandle.submit_proposal(h: SoulBackrunHandle, base_sha256: str, content: str) -> (u16, SoulProposalSubmitResp) needs { std.sys.Fs, std.sys.Clock } {
-    let .Some((cur_fp, _, _, _)) = compute_soul_state(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars, h.cfg.env_warn_bytes) else {
+    let .Some((cur_fp, _, _, _)) = compute_soul_state(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars) else {
         return submit_err(404u16, "", "soul.md not found or unreadable")
     }
     let want_fp = base_sha256.trim()

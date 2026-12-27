@@ -7,17 +7,17 @@ pub const SOUL_FENCE_END: str = "<!-- kura:soul:end -->"
 @derive(std.Json)
 pub struct SoulTarget {
     pub agent: str, pub path: str, pub mode: str = "fence", pub enabled: bool = true,
-    pub frontmatter: str = "", pub warn_bytes: Option<u64> = .None, pub warn_chars: Option<u64> = .None,
+    pub frontmatter: str = "", pub warn_chars: Option<u64> = .None,
 }
 
 @derive(std.Json)
 pub struct SoulBackrunConfig {
-    pub enabled: bool = true, pub command: Vec<str> = [], pub cooldown_secs: u64 = 600, pub timeout_secs: u64 = 120,
+    pub enabled: bool = true, pub cooldown_secs: u64 = 600, pub timeout_secs: u64 = 120,
 }
 
 @derive(std.Json)
 pub struct SoulConfig {
-    pub version: u64 = 1, pub root: str, pub warn_bytes: Option<u64> = .None, pub warn_chars: Option<u64> = .None,
+    pub version: u64 = 1, pub root: str, pub warn_chars: Option<u64> = .None,
     pub targets: Vec<SoulTarget>, pub backrun: Option<SoulBackrunConfig> = .None,
 }
 
@@ -25,7 +25,7 @@ pub struct SoulConfig {
 pub struct SoulTargetResult {
     pub agent: str, pub path: str, pub mode: str, pub enabled: bool, pub status: str,
     pub bytes: u64, pub chars: u64 = 0, pub est_tokens: u64 = 0,
-    pub budget_bytes: Option<u64> = .None, pub budget_chars: Option<u64> = .None,
+    pub budget_chars: Option<u64> = .None,
     pub changed: bool, pub warn: str, pub diff: str, pub err: str,
 }
 
@@ -313,7 +313,7 @@ priv fn make_target_err_with(t: SoulTarget, msg: str, bytes: u64, chars: u64, es
     SoulTargetResult {
         agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(),
         enabled: t.enabled, status: "error", bytes, chars, est_tokens,
-        budget_bytes: ev.budget_bytes, budget_chars: ev.budget_chars, changed: false,
+        budget_chars: ev.budget_chars, changed: false,
         warn: ev.warn.clone(), diff: "", err: msg.clone(),
     }
 }
@@ -333,7 +333,7 @@ priv fn make_target_res(t: SoulTarget, status: str, bytes: u64, chars: u64, est_
     SoulTargetResult {
         agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(),
         enabled: t.enabled, status: status.clone(), bytes, chars, est_tokens,
-        budget_bytes: ev.budget_bytes, budget_chars: ev.budget_chars, changed,
+        budget_chars: ev.budget_chars, changed,
         warn: ev.warn.clone(), diff: diff_s.clone(), err: err.clone(),
     }
 }
@@ -360,7 +360,6 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
         let rlen = rendered.len(); let rchars = utf8_char_count(rendered); let rtok = estimate_tokens(rendered)
         let tp = clone_soul_budget_policy(base_policy)
         if !tp.force_all {
-            if t.warn_bytes is .Some(b) { tp.target_byte_overrides.push((t.agent.clone(), b)) }
             if t.warn_chars is .Some(c) { tp.target_char_overrides.push((t.agent.clone(), c)) }
         }
         let ev = evaluate_soul_budget(tp, t.agent, t.agent, rlen, rchars, rtok)
@@ -411,7 +410,7 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
         errors += 1
         results.push(SoulTargetResult {
             agent: agent_filter.clone(), path: "", mode: "", enabled: false,
-            status: "error", bytes: 0, chars: 0, est_tokens: 0, budget_bytes: .None, budget_chars: .None,
+            status: "error", bytes: 0, chars: 0, est_tokens: 0, budget_chars: .None,
             changed: false, warn: "", diff: "", err: "soul target '${agent_filter}' not found in config",
         })
     }
@@ -479,11 +478,6 @@ pub fn validate_soul_files_with_policy(root: str, check_secrets: bool, policy: S
             if ev.warn.len() > 0 { warnings.push(ev.warn) }
         }
     }
-}
-
-/// Validate `soul.md` and `soul/*.md` files with a configurable byte budget (`0` disables).
-pub fn validate_soul_files_with_budget(root: str, check_secrets: bool, warn_bytes: u64, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
-    validate_soul_files_with_policy(root, check_secrets, SoulBudgetPolicy { default_bytes: .Some(warn_bytes) }, mut errors, mut warnings)
 }
 
 /// Validate `soul.md` and `soul/*.md` files using `<root>/kura.json` or default char budget.

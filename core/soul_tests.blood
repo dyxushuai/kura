@@ -128,7 +128,7 @@ test "render_soul_for_agent, sync_soul_targets, and validate_soul_files on MemFs
     }
 }
 
-test "configurable soul warn_bytes supports global, per-target, force, and disable" {
+test "configurable soul warn_chars supports global, per-target, force, and disable" {
     provide { std.sys.MemFs } {
         let big = std.bytes.Bytes.new()
         let k: u64 = 0
@@ -138,35 +138,35 @@ test "configurable soul warn_bytes supports global, per-target, force, and disab
 
         let t_def: Vec<SoulTarget> = [
             SoulTarget { agent: "claude", path: "cfg_claude.md", mode: "fence", enabled: true },
-            SoulTarget { agent: "agy", path: "cfg_agy.md", mode: "fence", enabled: true, warn_bytes: .Some(5000u64) },
-            SoulTarget { agent: "codex", path: "cfg_codex.md", mode: "fence", enabled: true, warn_bytes: .Some(0u64) },
+            SoulTarget { agent: "agy", path: "cfg_agy.md", mode: "fence", enabled: true, warn_chars: .Some(5000u64) },
+            SoulTarget { agent: "codex", path: "cfg_codex.md", mode: "fence", enabled: true, warn_chars: .Some(0u64) },
         ]
-        let r1 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_bytes: .Some(4096u64) }) }, "")
+        let r1 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_chars: 4096u64 }) }, "")
         assert r1.warnings.len() == 1
-        assert r1.results[0].budget_bytes == .Some(4096u64) && r1.results[0].warn.contains("4096B")
-        assert r1.results[1].budget_bytes == .Some(5000u64) && r1.results[1].warn == ""
-        assert r1.results[2].budget_bytes == .Some(0u64) && r1.results[2].warn == ""
+        assert r1.results[0].budget_chars == .Some(4096u64) && r1.results[0].warn.contains("4096-char")
+        assert r1.results[1].budget_chars == .Some(5000u64) && r1.results[1].warn == ""
+        assert r1.results[2].budget_chars == .Some(0u64) && r1.results[2].warn == ""
 
-        let r2 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_bytes: .Some(5000u64) }) }, "")
-        assert r2.warnings.len() == 0 && r2.results[0].budget_bytes == .Some(5000u64)
+        let r2 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_chars: 5000u64 }) }, "")
+        assert r2.warnings.len() == 0 && r2.results[0].budget_chars == .Some(5000u64)
 
-        let r3 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_bytes: .Some(0u64) }) }, "")
-        assert r3.warnings.len() == 0 && r3.results[0].budget_bytes == .Some(0u64)
+        let r3 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_chars: 0u64 }) }, "")
+        assert r3.warnings.len() == 0 && r3.results[0].budget_chars == .Some(0u64)
 
-        let r4 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_bytes: .Some(3000u64), force_all: true }) }, "")
-        assert r4.warnings.len() == 3 && r4.results[1].budget_bytes == .Some(3000u64) && r4.results[2].budget_bytes == .Some(3000u64)
+        let r4 = sync_soul_targets("wcfg", t_def, SoulSyncOptions { check_only: true, policy: .Some(SoulBudgetPolicy { default_chars: 3000u64, force_all: true }) }, "")
+        assert r4.warnings.len() == 3 && r4.results[1].budget_chars == .Some(3000u64) && r4.results[2].budget_chars == .Some(3000u64)
 
         let e0: Vec<str> = []; let w0: Vec<str> = []
-        validate_soul_files_with_budget("wcfg", false, 0u64, mut e0, mut w0)
+        validate_soul_files_with_policy("wcfg", false, SoulBudgetPolicy { default_chars: 0u64 }, mut e0, mut w0)
         assert e0.len() == 0 && w0.len() == 0
 
         let e1: Vec<str> = []; let w1: Vec<str> = []
-        validate_soul_files_with_budget("wcfg", false, 5000u64, mut e1, mut w1)
+        validate_soul_files_with_policy("wcfg", false, SoulBudgetPolicy { default_chars: 5000u64 }, mut e1, mut w1)
         assert e1.len() == 0 && w1.len() == 0
 
         let e2: Vec<str> = []; let w2: Vec<str> = []
-        validate_soul_files_with_budget("wcfg", false, 3000u64, mut e2, mut w2)
-        assert e2.len() == 0 && w2.len() == 1 && w2[0].contains("3000B")
+        validate_soul_files_with_policy("wcfg", false, SoulBudgetPolicy { default_chars: 3000u64 }, mut e2, mut w2)
+        assert e2.len() == 0 && w2.len() == 1 && w2[0].contains("3000-char")
     }
 }
 
@@ -184,10 +184,10 @@ test "soul budget exact newline parity, unmasked overrides, and error metadata" 
     assert rendered_soul_byte_len(0u64, 10u64) == 11u64
     assert rendered_soul_byte_len(4096u64, 10u64) == 4109u64
     assert rendered_soul_char_len(100u64, 10u64) == 113u64
-    let ev_ov = evaluate_soul_budget(SoulBudgetPolicy { default_bytes: .Some(3000u64), target_byte_overrides: [("agy", 5000u64)] }, "agy", "agy", 4200u64, 4200u64, 1050u64)
-    assert ev_ov.budget_bytes == .Some(5000u64) && ev_ov.warn == ""
-    let ev_fc = evaluate_soul_budget(SoulBudgetPolicy { default_bytes: .Some(3000u64), force_all: true, target_byte_overrides: [("agy", 5000u64)] }, "agy", "agy", 4200u64, 4200u64, 1050u64)
-    assert ev_fc.budget_bytes == .Some(3000u64) && ev_fc.warn.contains("3000B")
+    let ev_ov = evaluate_soul_budget(SoulBudgetPolicy { default_chars: 3000u64, target_char_overrides: [("agy", 5000u64)] }, "agy", "agy", 4200u64, 4200u64, 1050u64)
+    assert ev_ov.budget_chars == .Some(5000u64) && ev_ov.warn == ""
+    let ev_fc = evaluate_soul_budget(SoulBudgetPolicy { default_chars: 3000u64, force_all: true, target_char_overrides: [("agy", 5000u64)] }, "agy", "agy", 4200u64, 4200u64, 1050u64)
+    assert ev_fc.budget_chars == .Some(3000u64) && ev_fc.warn.contains("3000-char")
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("wpar/soul")?
@@ -195,10 +195,10 @@ test "soul budget exact newline parity, unmasked overrides, and error metadata" 
         let .Ok(r_exact) = render_soul_for_agent("wpar", "") else { assert false }
         assert r_exact.len() == 4097u64
         let e_n: Vec<str> = []; let w_n: Vec<str> = []
-        validate_soul_files_with_budget("wpar", false, 4096u64, mut e_n, mut w_n)
-        assert e_n.len() == 0 && w_n.len() == 1 && w_n[0].contains("4097B")
+        validate_soul_files_with_policy("wpar", false, SoulBudgetPolicy { default_chars: 4096u64 }, mut e_n, mut w_n)
+        assert e_n.len() == 0 && w_n.len() == 1 && w_n[0].contains("4097 chars")
         let e_ok: Vec<str> = []; let w_ok: Vec<str> = []
-        validate_soul_files_with_budget("wpar", false, 4097u64, mut e_ok, mut w_ok)
+        validate_soul_files_with_policy("wpar", false, SoulBudgetPolicy { default_chars: 4097u64 }, mut e_ok, mut w_ok)
         assert e_ok.len() == 0 && w_ok.len() == 0
 
         // Both base and override overflow: neither warning may be masked.
@@ -206,29 +206,29 @@ test "soul budget exact newline parity, unmasked overrides, and error metadata" 
         let .Ok(r_agy) = render_soul_for_agent("wpar", "agy") else { assert false }
         assert r_agy.len() == 4109u64
         let e_both: Vec<str> = []; let w_both: Vec<str> = []
-        validate_soul_files_with_budget("wpar", false, 4096u64, mut e_both, mut w_both)
+        validate_soul_files_with_policy("wpar", false, SoulBudgetPolicy { default_chars: 4096u64 }, mut e_both, mut w_both)
         assert e_both.len() == 0 && w_both.len() == 2
 
         // Per-target override policy: raise agy above 4109, keep base at 4096 -> only base warns.
-        let pol = SoulBudgetPolicy { default_bytes: .Some(4096u64), force_all: false, target_byte_overrides: [("agy", 5000u64)] }
+        let pol = SoulBudgetPolicy { default_chars: 4096u64, force_all: false, target_char_overrides: [("agy", 5000u64)] }
         let e_pol: Vec<str> = []; let w_pol: Vec<str> = []
         validate_soul_files_with_policy("wpar", false, pol, mut e_pol, mut w_pol)
         assert e_pol.len() == 0 && w_pol.len() == 1 && w_pol[0].contains("soul.md:")
 
-        // Disabled target => budget_bytes .None; pre-render error => .None; post-render error => preserves bytes/budget/warn.
+        // Disabled target => budget_chars .None; pre-render error => .None; post-render error => preserves bytes/budget/warn.
         let targets: Vec<SoulTarget> = [
             SoulTarget { agent: "pi", path: "pi.md", mode: "fence", enabled: false },
             SoulTarget { agent: "bad/name", path: "bad.md", mode: "fence", enabled: true },
-            SoulTarget { agent: "agy", path: "agy_err.md", mode: "bogus", enabled: true, warn_bytes: .Some(3000u64) },
+            SoulTarget { agent: "agy", path: "agy_err.md", mode: "bogus", enabled: true, warn_chars: .Some(3000u64) },
         ]
         let rep = sync_soul_targets("wpar", targets, SoulSyncOptions { check_only: true }, "")
         assert !rep.ok && rep.errors == 2 && rep.warnings.len() == 1
-        assert rep.results[0].status == "disabled" && rep.results[0].budget_bytes is .None
-        assert rep.results[1].status == "error" && rep.results[1].budget_bytes is .None
+        assert rep.results[0].status == "disabled" && rep.results[0].budget_chars is .None
+        assert rep.results[1].status == "error" && rep.results[1].budget_chars is .None
         assert rep.results[2].status == "error"
         assert rep.results[2].bytes == 4109u64
-        assert rep.results[2].budget_bytes == .Some(3000u64)
-        assert rep.results[2].warn.contains("3000B")
+        assert rep.results[2].budget_chars == .Some(3000u64)
+        assert rep.results[2].warn.contains("3000-char")
 
         // Per-target override WITHOUT soul/<agent>.md still warns on base soul.md.
         let pol_no_ov = SoulBudgetPolicy { default_chars: 9000u64, target_char_overrides: [("claude", 500u64)] }

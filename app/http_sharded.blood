@@ -57,7 +57,6 @@ priv fn run_secondary_shard(
     serve_opts: http.ServeOptions,
     cfg: HttpServerConfig,
     cache: KuraHttpCache,
-    sched: SchedulerHandle,
     backrun: SoulBackrunHandle,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move emb: ShardEmbedder,
@@ -65,7 +64,7 @@ priv fn run_secondary_shard(
     match move emb {
         .Http { url, model } => {
             provide { StaticEmbedder(url, model) } {
-                provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched, backrun) } {
+                provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, backrun) } {
                     serve_secondary_loop(listener, serve_opts, stop)
                 }
             }
@@ -73,29 +72,9 @@ priv fn run_secondary_shard(
         .Local { handle } => {
             defer release_local_gguf(move handle)
             provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
-                provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, sched, backrun) } {
+                provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, backrun) } {
                     serve_secondary_loop(listener, serve_opts, stop)
                 }
-            }
-        },
-    }
-}
-
-priv fn run_scheduler_with_embedder(
-    cfg: SchedulerConfig,
-    sched: SchedulerHandle,
-    cache: KuraHttpCache,
-    backrun: SoulBackrunHandle,
-    move emb: ShardEmbedder,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
-    match move emb {
-        .Http { url, model } => provide { StaticEmbedder(url, model) } {
-            scheduler_loop(cfg, sched, cache, backrun)
-        },
-        .Local { handle } => {
-            defer release_local_gguf(move handle)
-            provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
-                scheduler_loop(cfg, sched, cache, backrun)
             }
         },
     }
@@ -107,16 +86,15 @@ priv fn serve_primary_with_embedder(
     serve_opts: http.ServeOptions,
     cfg: HttpServerConfig,
     cache: KuraHttpCache,
-    sched: SchedulerHandle,
     backrun: SoulBackrunHandle,
     emb: ShardEmbedder,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     match emb {
         .Http { url, model } => provide { StaticEmbedder(url, model) } {
-            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched, backrun)
+            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, backrun)
         },
         .Local { handle } => provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
-            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, sched, backrun)
+            serve_reactor_shared(primary, signals, serve_opts, cfg, cache, backrun)
         },
     }
 }
@@ -126,7 +104,6 @@ priv fn spawn_extra_shards(
     serve_opts: http.ServeOptions,
     cfg: HttpServerConfig,
     cache: KuraHttpCache,
-    sched: SchedulerHandle,
     backrun: SoulBackrunHandle,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     primary: std.os.Fd,
@@ -135,11 +112,11 @@ priv fn spawn_extra_shards(
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     if extras.len_linear() == 0 {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
-        return serve_primary_with_embedder(primary, signals, serve_opts, cfg, cache, sched, backrun, emb)
+        return serve_primary_with_embedder(primary, signals, serve_opts, cfg, cache, backrun, emb)
     }
     let .Ok(l_fd) = (try extras.pop_linear()) else {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
-        return serve_primary_with_embedder(primary, signals, serve_opts, cfg, cache, sched, backrun, emb)
+        return serve_primary_with_embedder(primary, signals, serve_opts, cfg, cache, backrun, emb)
     }
     let fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1)
     match fd_ch.send(move l_fd) {
@@ -158,18 +135,16 @@ priv fn spawn_extra_shards(
         let s_opts = http.ServeOptions { addr: serve_opts.addr, config: serve_opts.config, drain_ms: serve_opts.drain_ms, tick_ms: .Some(50u64) }
         let job: std.tasks.Task<(), std.tasks.NoError> = fork {
             let s_cache = cache.share()
-            let s_sched = sched.share()
             let s_br = backrun.share()
             let s_stop = std.sync.Shared.share(stop)
             defer {
                 release_http_cache(move s_cache)
-                s_sched.release()
                 s_br.release()
                 std.sync.Shared.release(move s_stop)
             }
             match (fd_ch.try_recv(), emb_ch.try_recv()) {
                 (.Ok(w_fd), .Ok(w_emb)) => {
-                    run_secondary_shard(w_fd, s_opts, cfg, s_cache, s_sched, s_br, s_stop, move w_emb)
+                    run_secondary_shard(w_fd, s_opts, cfg, s_cache, s_br, s_stop, move w_emb)
                     std.sys.Net.close_quiet(move w_fd)
                 },
                 (.Ok(w_fd), .Err(_)) => std.sys.Net.close_quiet(move w_fd),
@@ -177,7 +152,7 @@ priv fn spawn_extra_shards(
                 (.Err(_), .Err(_)) => (),
             }
         }
-        let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, backrun, stop, primary, signals, emb)
+        let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, backrun, stop, primary, signals, emb)
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, { a => a.store(true, std.sync.Ordering.Release) })
         std.tasks.Task.join_ok<()>(move job)
         let rem_fds = std.sync.Channel.into_vec<std.os.Fd>(move fd_ch)
@@ -195,7 +170,6 @@ pub fn serve_http_sharded(
     serve_opts: http.ServeOptions,
     cfg: HttpServerConfig,
     cache: KuraHttpCache,
-    sched: SchedulerHandle,
     backrun: SoulBackrunHandle,
 ) -> (u8, u16, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     let want_shards: u64 = if std.os.target_os() != 2u8 {
@@ -253,41 +227,9 @@ pub fn serve_http_sharded(
     let disc_url = write_serve_discovery(cfg, bound_port)
     let disc_pid = std.sys.Process.pid()
     defer remove_serve_discovery(cfg.root, disc_pid, disc_url)
-    write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, shards=${shard_count}, maintain_interval=${cfg.scheduler.interval_secs}s)")
+    write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, shards=${shard_count})")
     let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
     defer std.sync.Shared.release(move stop)
-    if cfg.scheduler.interval_secs == 0u64 {
-        let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, backrun, stop, primary, signals, emb)
-        return (rc, bound_port, shard_count)
-    }
-    let sched_emb_ch: std.sync.Channel<ShardEmbedder> = std.sync.Channel.new<ShardEmbedder>(1)
-    let s_emb = share_shard_embedder(emb)
-    match sched_emb_ch.send(move s_emb) {
-        .Ok(_) => (),
-        .Err(std.sync.SendError.Full { item: ret_e }) => release_shard_embedder(move ret_e),
-        .Err(std.sync.SendError.Closed { item: ret_e }) => release_shard_embedder(move ret_e),
-    }
-    let rc = scope {
-        let bg_s: std.tasks.Task<(), std.tasks.NoError> = fork {
-            let s_sh = sched.share()
-            let s_c = cache.share()
-            let s_b = backrun.share()
-            defer {
-                s_sh.release()
-                release_http_cache(move s_c)
-                s_b.release()
-            }
-            match sched_emb_ch.try_recv() {
-                .Ok(w_emb) => run_scheduler_with_embedder(clone_scheduler_config(cfg.scheduler), s_sh, s_c, s_b, move w_emb),
-                .Err(_) => (),
-            }
-        }
-        let srv_rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, sched, backrun, stop, primary, signals, emb)
-        sched.request_stop()
-        std.tasks.Task.join_ok<()>(move bg_s)
-        let rem_embs = std.sync.Channel.into_vec<ShardEmbedder>(move sched_emb_ch)
-        for re in move rem_embs { release_shard_embedder(move re) }
-        srv_rc
-    }
+    let rc = spawn_extra_shards(move extras, serve_opts, cfg, cache, backrun, stop, primary, signals, emb)
     (rc, bound_port, shard_count)
 }

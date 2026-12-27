@@ -25,7 +25,6 @@ pub const MAX_SEARCH_TOP: u64 = 1000
 @derive(Copy, std.Json)
 pub struct SoulLimits {
     pub warn_chars: u64 = DEFAULT_SOUL_WARN_CHARS,
-    pub warn_bytes: Option<u64> = .None,
 }
 
 @derive(Copy, std.Json)
@@ -68,15 +67,12 @@ pub struct KuraWorkspaceConfig {
 
 pub struct SoulBudgetPolicy {
     pub default_chars: u64 = DEFAULT_SOUL_WARN_CHARS,
-    pub default_bytes: Option<u64> = .None,
     pub force_all: bool = false,
     pub target_char_overrides: Vec<(str, u64)> = [],
-    pub target_byte_overrides: Vec<(str, u64)> = [],
 }
 
 pub struct SoulBudgetEval {
     pub budget_chars: Option<u64> = .None,
-    pub budget_bytes: Option<u64> = .None,
     pub warn: str = "",
 }
 
@@ -101,17 +97,15 @@ pub fn rendered_soul_char_len(base_chars: u64, override_chars: u64) -> u64 {
 }
 
 pub fn soul_policy_from_limits(sl: SoulLimits) -> SoulBudgetPolicy {
-    SoulBudgetPolicy { default_chars: sl.warn_chars, default_bytes: sl.warn_bytes }
+    SoulBudgetPolicy { default_chars: sl.warn_chars }
 }
 
 pub fn clone_soul_budget_policy(p: SoulBudgetPolicy) -> SoulBudgetPolicy {
     let tc: Vec<(str, u64)> = []
     for pair in p.target_char_overrides { tc.push((pair.0.clone(), pair.1)) }
-    let tb: Vec<(str, u64)> = []
-    for pair in p.target_byte_overrides { tb.push((pair.0.clone(), pair.1)) }
     SoulBudgetPolicy {
-        default_chars: p.default_chars, default_bytes: p.default_bytes, force_all: p.force_all,
-        target_char_overrides: tc, target_byte_overrides: tb,
+        default_chars: p.default_chars, force_all: p.force_all,
+        target_char_overrides: tc,
     }
 }
 
@@ -183,9 +177,6 @@ priv fn lookup_u64_override(list: Vec<(str, u64)>, agent: str) -> Option<u64> {
 pub fn policy_override_agents(policy: SoulBudgetPolicy) -> Vec<str> {
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
-    for pair in policy.target_byte_overrides {
-        if is_valid_soul_agent(pair.0) && seen.insert(pair.0.clone()) { out.push(pair.0.clone()) }
-    }
     for pair in policy.target_char_overrides {
         if is_valid_soul_agent(pair.0) && seen.insert(pair.0.clone()) { out.push(pair.0.clone()) }
     }
@@ -196,44 +187,15 @@ pub fn policy_override_agents(policy: SoulBudgetPolicy) -> Vec<str> {
 pub fn evaluate_soul_budget(
     policy: SoulBudgetPolicy, label: str, agent: str, rbytes: u64, rchars: u64, rtok: u64,
 ) -> SoulBudgetEval {
-    if policy.force_all {
-        if policy.default_bytes is .Some(b) {
-            let warn = if b > 0 && rbytes > b {
-                "${label}: ${rchars} chars (~${rtok} tok, ${rbytes}B) exceeds ${b}B L0 budget"
-            } else { "" }
-            return SoulBudgetEval { budget_chars: .None, budget_bytes: .Some(b), warn }
-        }
-        let c = policy.default_chars
-        let warn = if c > 0 && rchars > c {
-            "${label}: ${rchars} chars (~${rtok} tok, ${rbytes}B) exceeds ${c}-char L0 budget"
-        } else { "" }
-        return SoulBudgetEval { budget_chars: .Some(c), budget_bytes: .None, warn }
+    let c = if !policy.force_all && agent.len() > 0 {
+        lookup_u64_override(policy.target_char_overrides, agent) ?? policy.default_chars
+    } else {
+        policy.default_chars
     }
-    if agent.len() > 0 {
-        if lookup_u64_override(policy.target_byte_overrides, agent) is .Some(b) {
-            let warn = if b > 0 && rbytes > b {
-                "${label}: ${rchars} chars (~${rtok} tok, ${rbytes}B) exceeds ${b}B L0 budget"
-            } else { "" }
-            return SoulBudgetEval { budget_chars: .None, budget_bytes: .Some(b), warn }
-        }
-        if lookup_u64_override(policy.target_char_overrides, agent) is .Some(c) {
-            let warn = if c > 0 && rchars > c {
-                "${label}: ${rchars} chars (~${rtok} tok, ${rbytes}B) exceeds ${c}-char L0 budget"
-            } else { "" }
-            return SoulBudgetEval { budget_chars: .Some(c), budget_bytes: .None, warn }
-        }
-    }
-    if policy.default_bytes is .Some(b) {
-        let warn = if b > 0 && rbytes > b {
-            "${label}: ${rchars} chars (~${rtok} tok, ${rbytes}B) exceeds ${b}B L0 budget"
-        } else { "" }
-        return SoulBudgetEval { budget_chars: .None, budget_bytes: .Some(b), warn }
-    }
-    let c = policy.default_chars
     let warn = if c > 0 && rchars > c {
         "${label}: ${rchars} chars (~${rtok} tok, ${rbytes}B) exceeds ${c}-char L0 budget"
     } else { "" }
-    SoulBudgetEval { budget_chars: .Some(c), budget_bytes: .None, warn }
+    SoulBudgetEval { budget_chars: .Some(c), warn }
 }
 
 pub fn validate_memory_limits(

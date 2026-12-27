@@ -51,17 +51,16 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  read <id-or-path> [--root DIR] [--json]\n")
     out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--no-telemetry] [--root DIR]\n")
     out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n")
-    out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--soul-warn-chars N] [--soul-warn-bytes N] [--json]\n")
+    out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--soul-warn-chars N] [--json]\n")
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
-    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--soul-warn-chars N] [--soul-warn-bytes N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
-    out.push_str("  timer render [--root DIR] [--name SLUG] [--bin PATH] [--on-calendar SPEC] [--delay SPEC] [--stale-days N] [--inbox-warn-days N] [--no-optimize] [--out-dir DIR]\n")
+    out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--soul-warn-chars N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
     out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
     out.push_str("  soul <init|add|rm|enable|disable|set-budget|status|diff|render|sync|presets> [options]\n")
     out.push_str("  embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--embed-gguf PATH] [--json]\n")
     out.push_str("  embed local --gguf PATH [--tokenize] [--bench N] [--threads N] [--stdin-json] [--json] TEXT...\n")
     out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--mode strict|recall] [--embed-url URL] [--no-telemetry] [--json]\n")
     out.push_str("  stats [--root DIR] [--days N] [--json]\n")
-    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--maintain-interval DUR] [--maintain-stale-days N] [--maintain-inbox-days N] [--no-maintain-optimize] [--soul-sync] [--soul-config PATH] [--no-soul-prompt] [--soul-backrun-cooldown DUR] [--soul-backrun-timeout DUR] [--embed-gguf PATH] [--run-on-start] [--no-telemetry]\n")
+    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--soul-sync] [--soul-config PATH] [--no-soul-prompt] [--soul-backrun-cooldown DUR] [--soul-backrun-timeout DUR] [--embed-gguf PATH] [--no-telemetry]\n")
     out.push_str("  bench-engine\n")
     let _ = write_stdout(out.to_str() ?? "")
 }
@@ -309,22 +308,18 @@ priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { 
 }
 
 priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
-    let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days", "--soul-warn-bytes", "--soul-warn-chars"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
+    let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days", "--soul-warn-chars"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
-    let env_wb = match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
     let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
-    let has_cli_swb = f.has("--soul-warn-bytes")
     let has_cli_swc = f.has("--soul-warn-chars")
-    if has_cli_swb && has_cli_swc { write_stderr("ERROR: cannot specify both --soul-warn-chars and --soul-warn-bytes"); return 2u8 }
-    let cli_wb: Option<u64> = if has_cli_swb { let .Some(v) = f.get_u64("--soul-warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let cli_wc: Option<u64> = if has_cli_swc { let .Some(v) = f.get_u64("--soul-warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let strict = f.flag_wins("--strict-graph", "--no-strict-graph", true)
-    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None && !has_env_soul_config() {
+    if !has_cli_swc && env_wc is .None && !has_env_soul_config() {
         if try_daemon_validate(root, allow_daemon, strict, stale_days, f.has("--json")) is .Some(rc) { return rc }
     }
-    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wc, env_wb, cli_wc, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
-    let rep = kura_core.validate_wiki_at_policy(root, kura_core.ValidateOptions { strict_graph: strict, stale_days, soul_warn_bytes: cli_wb, soul_warn_chars: cli_wc }, policy, kura_core.today_utc_date())
+    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wc, cli_wc) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+    let rep = kura_core.validate_wiki_at_policy(root, kura_core.ValidateOptions { strict_graph: strict, stale_days, soul_warn_chars: cli_wc }, policy, kura_core.today_utc_date())
     if f.has("--json") {
         let _ = write_stdout("${std.json.encode(rep)}\n")
     } else {
@@ -375,31 +370,27 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
 
 priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let spec = FlagSpec {
-        val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--soul-warn-bytes", "--soul-warn-chars", "--max-bundle-bytes"],
+        val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--soul-warn-chars", "--max-bundle-bytes"],
         bool_flags: ["--optimize", "--rebuild", "--no-cache", "--write-report", "--lint-bundle", "--json"],
     }
     let .Some(f) = parse_cli_flags(args, 1, "maintain", spec) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
     let .Some(inbox_days) = f.get_i64("--inbox-warn-days", 7) else { return 2u8 }
-    let env_wb = match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
     let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
-    let has_cli_swb = f.has("--soul-warn-bytes")
     let has_cli_swc = f.has("--soul-warn-chars")
-    if has_cli_swb && has_cli_swc { write_stderr("ERROR: cannot specify both --soul-warn-chars and --soul-warn-bytes"); return 2u8 }
-    let cli_wb: Option<u64> = if has_cli_swb { let .Some(v) = f.get_u64("--soul-warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let cli_wc: Option<u64> = if has_cli_swc { let .Some(v) = f.get_u64("--soul-warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let .Some(max_bundle_bytes) = f.get_u64("--max-bundle-bytes", 48000) else { return 2u8 }
-    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None && !has_env_soul_config() && !f.has("--write-report") && !f.has("--lint-bundle") {
+    if !has_cli_swc && env_wc is .None && !has_env_soul_config() && !f.has("--write-report") && !f.has("--lint-bundle") {
         if try_daemon_maintain(root, allow_daemon, DaemonMaintainParams {
             stale_days, inbox_warn_days: inbox_days, optimize: f.has("--optimize"),
             rebuild: f.has("--rebuild"), no_cache: f.has("--no-cache"),
         }, f.has("--json")) is .Some(rc) { return rc }
     }
-    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wc, env_wb, cli_wc, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wc, cli_wc) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
     let rep = kura_core.run_maintain_with_policy(root, kura_core.MaintainOptions {
         stale_days, inbox_warn_days: inbox_days, optimize: f.has("--optimize"),
-        rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), soul_warn_bytes: cli_wb, soul_warn_chars: cli_wc,
+        rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), soul_warn_chars: cli_wc,
     }, policy)
     if f.has("--write-report") {
         if kura_core.write_maintain_reports(root, rep) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
@@ -455,7 +446,6 @@ pub fn main() -> u8 {
                 "validate" => cmd_validate(args, root, allow_daemon),
                 "sync-index" => cmd_sync_index(args, root),
                 "maintain" => cmd_maintain(args, root, allow_daemon),
-                "timer" => cmd_timer(args, root),
                 "memory" => cmd_memory(args, root, tel_on, allow_daemon),
                 "soul" => cmd_soul(args, root),
                 "embed" => cmd_embed(args, root),

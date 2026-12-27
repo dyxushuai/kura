@@ -133,7 +133,7 @@ class KuraDaemonHardeningE2ETests(unittest.TestCase):
             (root / "soul.md").write_text("# Huge\n" + ("a" * 5000) + "\n", encoding="utf-8")
             cfg = base / "soul.json"
             cfg.write_text(json.dumps({
-                "version": 1, "root": str(root), "warn_bytes": 100,
+                "version": 1, "root": str(root), "warn_chars": 100,
                 "targets": [{"agent": "claude", "path": str(base / "CLAUDE.md"), "mode": "fence", "enabled": True}],
             }), encoding="utf-8")
             proc, base_url = _spawn_http_server([
@@ -178,16 +178,14 @@ class KuraDaemonHardeningE2ETests(unittest.TestCase):
 
             cfg = base / "soul.json"
             self.assertEqual(run_cmd([str(self.bin), "soul", "init", "--root", str(root), "--config", str(cfg)], env=env).returncode, 0)
-            # Adding conflicting flags exits 2.
-            r_both = run_cmd([str(self.bin), "soul", "add", "claude", "--warn-bytes", "500", "--warn-chars", "50", "--config", str(cfg)], env=env)
-            self.assertEqual(r_both.returncode, 2)
-            # Switching bytes -> chars clears warn_bytes.
-            self.assertEqual(run_cmd([str(self.bin), "soul", "add", "claude", "--warn-bytes", "100", "--config", str(cfg)], env=env).returncode, 0)
+            # Removed --warn-bytes flag exits 2; --warn-chars persists cleanly.
+            r_old = run_cmd([str(self.bin), "soul", "add", "claude", "--warn-bytes", "500", "--config", str(cfg)], env=env)
+            self.assertEqual(r_old.returncode, 2)
             r_sw = run_cmd([str(self.bin), "soul", "add", "claude", "--warn-chars", "50", "--config", str(cfg), "--json"], env=env)
             self.assertEqual(r_sw.returncode, 0, r_sw.stderr)
             ct = next(t for t in json.loads(r_sw.stdout)["targets"] if t["agent"] == "claude")
             self.assertEqual(ct["warn_chars"], 50)
-            self.assertIsNone(ct.get("warn_bytes"))
+            self.assertNotIn("warn_bytes", ct)
 
             # Daemon running with default soul config must be bypassed when caller sets KURA_SOUL_CONFIG.
             proc, base_url = _spawn_http_server([

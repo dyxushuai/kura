@@ -322,20 +322,6 @@ test "prop_1de0a38_catalog_markers_preserve_surrounding_prose" {
     }
 }
 
-// da43d54: systemd WorkingDirectory stays unquoted and control/quote/$/% chars are rejected.
-test "prop_da43d54_timer_working_dir_unquoted_and_safe" {
-    verify.property(verify.TrialOptions { seed: 113u64, trials: 150u64, name: "timer_units" }, { mut t =>
-        let seg = prop_ascii_word(mut t, 1, 8)
-        let root = "/opt/kura/${seg}"
-        let r = render_timer_units(TimerConfig { root, name: seg.clone() })
-        r.ok && r.service_content.contains("WorkingDirectory=/opt/kura/${seg}\n")
-    })
-    assert !render_timer_units(TimerConfig { root: "/tmp/bad\"path" }).ok
-    assert !render_timer_units(TimerConfig { root: "/tmp/bad$$path" }).ok
-    assert !render_timer_units(TimerConfig { root: "/tmp/bad%path" }).ok
-    assert !render_timer_units(TimerConfig { root: "/tmp/bad\npath" }).ok
-}
-
 // c3d325e + 24c2a0f: quantize_l2_i8 preserves bounds and pack_recall_response respects budget.
 test "prop_c3d325e_24c2a0f_quant_bounds_and_recall_budget" {
     verify.property(verify.TrialOptions { seed: 114u64, trials: 200u64, name: "quant_i8_bounds" }, { mut t =>

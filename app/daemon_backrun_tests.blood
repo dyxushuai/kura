@@ -13,7 +13,7 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
         std.sys.write_text(kura_core.join_rel(root, "soul.md"), "# Big\n${xs}\n")?
         let scfg_path = kura_core.join_rel(root, "soul.json")
         let scfg = kura_core.SoulConfig {
-            version: 1, root: root.clone(), warn_bytes: .Some(10u64),
+            version: 1, root: root.clone(), warn_chars: .Some(10u64),
             targets: [kura_core.SoulTarget { agent: "claude", path: kura_core.join_rel(root, "CLAUDE.md"), mode: "fence", enabled: true }],
         }
         assert save_soul_config(scfg_path, scfg) is .Ok
@@ -24,7 +24,7 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
         }
         let bh = SoulBackrunHandle.new(bcfg)
         defer bh.release()
-        let .Some((fp, ovf, _, _)) = compute_soul_state(root, scfg_path, .None, .None) else { assert false; return }
+        let .Some((fp, ovf, _, _)) = compute_soul_state(root, scfg_path, .None) else { assert false; return }
         assert ovf
 
         // First claim returns prompt with base_sha256; active cooldown blocks duplicate claim.
@@ -61,9 +61,8 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
         let _ = validate_and_write_proposal(root, "fakefp", "# Old Proposal\n")
         std.sys.Fs.remove(kura_core.join_rel(root, "soul.md"))?
         let cache = KuraHttpCache.new(root, false)
-        let sched = SchedulerHandle.new(SchedulerConfig { root: root.clone() })
-        defer { release_http_cache(move cache); sched.release() }
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, sched, bh) } {
+        defer { release_http_cache(move cache) }
+        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, bh) } {
             let rp = http.call_req(http.TestReq.get("/api/soul/proposal").bearer("tok"))
             assert rp.status == 200u16
             let body = rp.body_text()?
@@ -127,9 +126,8 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
         let bcfg_off = SoulBackrunConfig { root: root.clone(), soul_config_path: scfg_path.clone(), allow_http_soul_sync: false }
         let bh_off = SoulBackrunHandle.new(bcfg_off)
         let cache = KuraHttpCache.new(root, false)
-        let sched = SchedulerHandle.new(SchedulerConfig { root: root.clone() })
-        defer { bh_off.release(); release_http_cache(move cache); sched.release() }
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, sched, bh_off) } {
+        defer { bh_off.release(); release_http_cache(move cache) }
+        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, bh_off) } {
             let rs = http.call_req(http.TestReq.get("/api/soul/status").bearer("tok"))
             assert rs.status == 200u16
             let sb = rs.body_text()?
@@ -140,7 +138,7 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
 
         // Corrupt soul.json surfaces ok:false in /api/validate and /api/maintain.
         std.sys.write_text(scfg_path, "{broken-json")?
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, sched, bh_off) } {
+        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, bh_off) } {
             let rv = http.call_req(http.TestReq.get("/api/validate?strict_graph=false").bearer("tok"))
             assert rv.status == 200u16
             let vb = rv.body_text()?

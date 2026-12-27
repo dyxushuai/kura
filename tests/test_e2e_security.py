@@ -134,27 +134,10 @@ class KuraSecurityE2ETests(unittest.TestCase):
             self.assertIn("http_bearer_token", joined2)
             self.assertNotIn("safe.txt", joined2)
 
-    def test_v5_timer_and_migrate_symlinks_rejected(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kura-tmr-sym-") as td:
+    def test_v5_migrate_symlinks_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-mig-sym-") as td:
             base = Path(td)
             wiki = seed_synthetic_wiki(base / "w")
-            outside_dir = base / "outside"
-            outside_dir.mkdir()
-            sym_dir = base / "sym-units"
-            sym_dir.symlink_to(outside_dir)
-            r_dir = run_cmd([str(self.bin), "timer", "render", "--root", str(wiki), "--out-dir", str(sym_dir)])
-            self.assertEqual(r_dir.returncode, 1)
-            self.assertFalse((outside_dir / "kura-maintain.service").exists())
-
-            real_dir = base / "units"
-            real_dir.mkdir()
-            decoy_svc = base / "decoy.service"
-            decoy_svc.write_text("KEEP_DECOY\n", encoding="utf-8")
-            (real_dir / "kura-maintain.service").symlink_to(decoy_svc)
-            r_file = run_cmd([str(self.bin), "timer", "render", "--root", str(wiki), "--out-dir", str(real_dir)])
-            self.assertEqual(r_file.returncode, 1)
-            self.assertEqual(decoy_svc.read_text(encoding="utf-8"), "KEEP_DECOY\n")
-
             mig_script = REPO_ROOT / "scripts" / "migrate_magpie_memory.py"
             mag_sym = base / "magpie-sym"
             outside_mag = base / "outside-mag"
@@ -224,20 +207,11 @@ class KuraSecurityE2ETests(unittest.TestCase):
             for field in ("secret_hits", "stale_warnings", "inbound_connected", "manifests_ok"):
                 self.assertIn(field, val)
 
-    def test_v8_timer_and_installer_validation(self) -> None:
-        script = REPO_ROOT / "scripts" / "install_timer.sh"
-        self.assertEqual(run_cmd(["bash", str(script), "--root"]).returncode, 2)
-        self.assertEqual(run_cmd(["bash", str(script), "--name", "../bad", "--uninstall"]).returncode, 2)
-        self.assertEqual(run_cmd([str(self.bin), "timer", "render", "--root", "."]).returncode, 1)
-        self.assertEqual(run_cmd([str(self.bin), "timer", "render", "--root", "/tmp/w%u"]).returncode, 1)
-        self.assertEqual(run_cmd([str(self.bin), "timer", "render", "--root", "/tmp/$VAR"]).returncode, 1)
+    def test_v8_mcp_initialize_version(self) -> None:
         with McpHttpClient(self.bin, REPO_ROOT) as client:
             init = client.request("initialize", {})
             self.assertEqual(init["result"]["serverInfo"]["name"], "kura")
             self.assertTrue(len(init["result"]["serverInfo"]["version"]) > 0)
-        # Keep os imported check clean: verify syntax of install_timer.sh.
-        env = dict(os.environ)
-        self.assertEqual(subprocess.run(["bash", "-n", str(script)], env=env, check=False).returncode, 0)
 
     def test_v9_mcp_interior_cr_and_stray_catalog_end_marker(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-edge-") as td:

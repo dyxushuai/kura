@@ -19,7 +19,7 @@ pub struct MaintainOptions {
     pub stale_days: i64 = 90, pub inbox_warn_days: i64 = 7, pub optimize: bool = false,
     pub rebuild: bool = false, pub in_memory: bool = false,
     pub max_lines: Option<u64> = .None, pub max_bytes: Option<u64> = .None,
-    pub soul_warn_bytes: Option<u64> = .None, pub soul_warn_chars: Option<u64> = .None,
+    pub soul_warn_chars: Option<u64> = .None,
 }
 
 priv fn scan_inbox_items(root: str, as_of_days: i64, warn_days: i64) -> Vec<InboxItem> needs { std.sys.Fs } {
@@ -228,7 +228,7 @@ pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudg
         hard_max_bytes: opts.max_bytes ?? base_lim.wiki.hard_max_bytes,
         hard_max_lines: base_lim.wiki.hard_max_lines,
     }
-    let val = validate_wiki_at_policy(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, soul_warn_bytes: opts.soul_warn_bytes, soul_warn_chars: opts.soul_warn_chars, as_of: .Some(as_of_date) }, policy, as_of_date)
+    let val = validate_wiki_at_policy(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, soul_warn_chars: opts.soul_warn_chars, as_of: .Some(as_of_date) }, policy, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let hard_errors = val.errors
     if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "index error" }}") }
@@ -255,9 +255,7 @@ pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudg
 }
 
 pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
-    let pol = if opts.soul_warn_bytes is .Some(b) {
-        SoulBudgetPolicy { default_bytes: .Some(b), force_all: true }
-    } else if opts.soul_warn_chars is .Some(c) {
+    let pol = if opts.soul_warn_chars is .Some(c) {
         SoulBudgetPolicy { default_chars: c, force_all: true }
     } else {
         soul_policy_from_limits(load_kura_limits_or_default(root).soul)

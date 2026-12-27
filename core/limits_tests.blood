@@ -89,16 +89,15 @@ test "L2 wiki soft warn passes on write_page_cas while hard byte cap rejects" {
     }
 }
 
-test "evaluate_soul_budget enforces precedence across force, byte, and char overrides" {
+test "evaluate_soul_budget enforces precedence across force and char overrides" {
     let p = SoulBudgetPolicy {
-        default_chars: 8192u64, default_bytes: .None, force_all: false,
+        default_chars: 8192u64, force_all: false,
         target_char_overrides: [("claude", 1000u64)],
-        target_byte_overrides: [("agy", 2000u64)],
     }
     let e_def = evaluate_soul_budget(clone_soul_budget_policy(p), "codex", "codex", 9000u64, 3000u64, 3000u64)
-    assert e_def.budget_chars == .Some(8192u64) && e_def.budget_bytes is .None && e_def.warn == ""
+    assert e_def.budget_chars == .Some(8192u64) && e_def.warn == ""
     let e_c = evaluate_soul_budget(clone_soul_budget_policy(p), "claude", "claude", 1500u64, 1500u64, 375u64)
-    assert e_c.budget_chars == .Some(1000u64) && e_c.warn.contains("L0 budget")
-    let e_b = evaluate_soul_budget(clone_soul_budget_policy(p), "agy", "agy", 2500u64, 900u64, 900u64)
-    assert e_b.budget_bytes == .Some(2000u64) && e_b.warn.contains("2000B")
+    assert e_c.budget_chars == .Some(1000u64) && e_c.warn.contains("1000-char L0 budget")
+    let e_f = evaluate_soul_budget(SoulBudgetPolicy { default_chars: 500u64, force_all: true, target_char_overrides: [("claude", 2000u64)] }, "claude", "claude", 600u64, 600u64, 150u64)
+    assert e_f.budget_chars == .Some(500u64) && e_f.warn.contains("500-char")
 }

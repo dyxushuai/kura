@@ -6,7 +6,6 @@ pub struct ValidateOptions {
     pub max_lines: Option<u64> = .None,
     pub max_bytes: Option<u64> = .None,
     pub stale_days: i64 = 90,
-    pub soul_warn_bytes: Option<u64> = .None,
     pub soul_warn_chars: Option<u64> = .None,
     pub as_of: Option<IsoDate> = .None,
 }
@@ -454,9 +453,7 @@ pub fn validate_wiki_at_policy(root: str, opts: ValidateOptions, policy: SoulBud
 }
 
 pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -> ValidateReport needs { std.sys.Fs } {
-    let pol = if opts.soul_warn_bytes is .Some(b) {
-        SoulBudgetPolicy { default_bytes: .Some(b), force_all: true }
-    } else if opts.soul_warn_chars is .Some(c) {
+    let pol = if opts.soul_warn_chars is .Some(c) {
         SoulBudgetPolicy { default_chars: c, force_all: true }
     } else {
         soul_policy_from_limits(load_kura_limits_or_default(root).soul)
