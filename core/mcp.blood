@@ -1,4 +1,4 @@
-/// Stdio MCP (JSON-RPC 2.0) dispatcher reusing pkg/jsonrpc and typed std.Json payloads.
+/// Streamable HTTP MCP (JSON-RPC 2.0) dispatcher reusing pkg/jsonrpc and typed std.Json payloads.
 namespace kura_core
 
 @derive(std.Json)
@@ -241,24 +241,6 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
     }
 }
 
-priv fn dispatch_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
-    let t0 = if c.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-    if name == "wiki_search" {
-        let (q, opts, idx_opts) = mcp_parse_wiki_search(args_json)?
-        let q_str = q.clone()
-        let resp = c.search_wiki_vec(q, opts, idx_opts, query_vec)
-        if c.telemetry_enabled { record_wiki_search_telemetry(c.root, "mcp", q_str, resp, t0) }
-        return .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
-    }
-    if name == "memory_search" || name == "kura_recall" {
-        return dispatch_memory_tool_call_cached(mut c, name, args_json, query_vec)
-    }
-    let (raw, inv_l2, inv_l1) = exec_tool_stateless(c.root, c.telemetry_enabled, name, args_json, t0)?
-    if inv_l2 { c.invalidate_wiki() }
-    if inv_l1 { c.invalidate_memory() }
-    .Ok(raw)
-}
-
 priv fn encode_resp_ok(id: jsonrpc.Id, raw_json: str) -> str {
     let out = std.bytes.Bytes.new()
     if (try jsonrpc.encode_result_raw_into(id, raw_json, mut out)) is .Err(_) {
@@ -362,20 +344,6 @@ priv fn handle_non_tool_request(root: str, req: jsonrpc.Request) -> str needs { 
     }
 }
 
-priv fn handle_request_cached(mut c: KuraSessionCache, req: jsonrpc.Request, query_vec: [f64]) -> str needs { std.sys.Fs, std.sys.Clock } {
-    if req.method != "tools/call" { return handle_non_tool_request(c.root, req) }
-    let params_json = req.params ?? ""
-    let .Some(tname) = json_str_field(params_json, "name") else {
-        return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
-    }
-    let raw_args = json_raw_field(params_json, "arguments") ?? "{}"
-    let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
-    match timed_mcp_tool_call_cached(mut c, tname, args_json, query_vec) {
-        .Ok(raw) => encode_resp_ok(req.id, raw),
-        .Err(e) => encode_resp_err(req.id, e),
-    }
-}
-
 priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
     let trimmed = trim_ascii_ws(raw)
     if trimmed.len == 0 { return .Err(.Accepted) }
@@ -394,18 +362,6 @@ priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
         },
         .Batch { .. } => .Err(.BadRequest(encode_resp_err(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request_msg("batch requests are not supported")))),
     }
-}
-
-pub fn mcp_extract_search_query(raw: [u8]) -> Option<(str, str)> {
-    let .Ok(request) = parse_mcp_request(raw) else { return .None }
-    if request.method != "tools/call" { return .None }
-    let pj = request.params ?? ""
-    let .Some(tname) = json_str_field(pj, "name") else { return .None }
-    if tname != "wiki_search" && tname != "memory_search" && tname != "kura_recall" { return .None }
-    let aj = json_raw_field(pj, "arguments") ?? "{}"
-    let .Some(q) = json_str_field(aj, "query") else { return .None }
-    if q.trim().len() == 0 { return .None }
-    .Some((tname, q))
 }
 
 pub enum HttpMcpDispatch {
@@ -455,12 +411,5 @@ pub fn mcp_handle_http(root: str, telemetry_enabled: bool, raw: [u8]) -> HttpMcp
                 .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
             }
         },
-    }
-}
-
-pub fn handle_mcp_outcome_cached(mut c: KuraSessionCache, raw: [u8], query_vec: [f64]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
-    match parse_mcp_request(raw) {
-        .Ok(request) => .Reply(handle_request_cached(mut c, request, query_vec)),
-        .Err(out) => out,
     }
 }

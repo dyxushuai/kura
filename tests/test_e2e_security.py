@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from e2e_helpers import (
-    McpStdioClient,
+    McpHttpClient,
     REPO_ROOT,
     TODAY,
     YESTERDAY,
@@ -186,40 +186,27 @@ class KuraSecurityE2ETests(unittest.TestCase):
     def test_v6_mcp_invalid_utf8_batch_and_escaped_keys(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-mcp-sec-") as td:
             root = seed_synthetic_wiki(Path(td) / "w")
-            proc = subprocess.Popen(
-                [str(self.bin), "mcp", "--root", str(root)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-            try:
-                proc.stdin.write(b"{\xff}\n")
-                proc.stdin.flush()
-                line1 = proc.stdout.readline()
-                self.assertEqual(json.loads(line1)["error"]["code"], -32700)
+            with McpHttpClient(self.bin, root) as client:
+                st1, r1 = client.send_raw_bytes(b"{\xff}")
+                self.assertEqual(st1, 400)
+                self.assertEqual(r1["error"]["code"], -32700)
 
-                proc.stdin.write(b"[]\n")
-                proc.stdin.flush()
-                line2 = proc.stdout.readline()
-                self.assertEqual(json.loads(line2)["error"]["code"], -32600)
+                st2, r2 = client.send_raw_bytes(b"[]")
+                self.assertEqual(st2, 400)
+                self.assertEqual(r2["error"]["code"], -32600)
 
-                esc = b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"\\u006eame":"wiki_read","\\u0061rguments":{"target":"alpha-trader"}}}\n'
-                proc.stdin.write(esc)
-                proc.stdin.flush()
-                line3 = proc.stdout.readline()
-                resp3 = json.loads(line3)
+                esc = b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"\\u006eame":"wiki_read","\\u0061rguments":{"target":"alpha-trader"}}}'
+                st3, resp3 = client.send_raw_bytes(esc)
+                self.assertEqual(st3, 200)
                 self.assertFalse(resp3["result"]["isError"])
                 self.assertIn("Alpha Trader", resp3["result"]["content"][0]["text"])
-            finally:
-                proc.stdin.close()
-                proc.wait(timeout=5.0)
 
     def test_v7_cli_flags_sync_index_and_json_parity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-cli-") as td:
             root = seed_synthetic_wiki(Path(td) / "w")
-            # Missing value on mcp --root and bad numeric flag exit 2.
-            self.assertEqual(run_cmd([str(self.bin), "mcp", "--root"]).returncode, 2)
+            # Missing value on serve --root and bad numeric flag exit 2; removed mcp subcommand exits 2.
+            self.assertEqual(run_cmd([str(self.bin), "serve", "--root"]).returncode, 2)
+            self.assertEqual(run_cmd([str(self.bin), "mcp", "--root", str(root)]).returncode, 2)
             self.assertEqual(run_cmd([str(self.bin), "search", "alpha", "--top", "nope", "--root", str(root)]).returncode, 2)
             self.assertEqual(run_cmd([str(self.bin), "validate", "--bogus", "--root", str(root)]).returncode, 2)
 
@@ -244,7 +231,7 @@ class KuraSecurityE2ETests(unittest.TestCase):
         self.assertEqual(run_cmd([str(self.bin), "timer", "render", "--root", "."]).returncode, 1)
         self.assertEqual(run_cmd([str(self.bin), "timer", "render", "--root", "/tmp/w%u"]).returncode, 1)
         self.assertEqual(run_cmd([str(self.bin), "timer", "render", "--root", "/tmp/$VAR"]).returncode, 1)
-        with McpStdioClient(self.bin, REPO_ROOT) as client:
+        with McpHttpClient(self.bin, REPO_ROOT) as client:
             init = client.request("initialize", {})
             self.assertEqual(init["result"]["serverInfo"]["name"], "kura")
             self.assertTrue(len(init["result"]["serverInfo"]["version"]) > 0)
@@ -255,23 +242,12 @@ class KuraSecurityE2ETests(unittest.TestCase):
     def test_v9_mcp_interior_cr_and_stray_catalog_end_marker(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-edge-") as td:
             root = seed_synthetic_wiki(Path(td) / "w")
-            # Interior \r inside a JSON string is preserved (not stripped by framing); \r\n ends the frame.
-            proc = subprocess.Popen(
-                [str(self.bin), "mcp", "--root", str(root)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-            try:
-                frame = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wiki_search","arguments":{"query":"alpha\rtrader"}}}\r\n'
-                proc.stdin.write(frame)
-                proc.stdin.flush()
-                resp = json.loads(proc.stdout.readline())
+            # Interior \r inside a JSON string is rejected as invalid JSON over HTTP POST /mcp.
+            with McpHttpClient(self.bin, root) as client:
+                frame = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wiki_search","arguments":{"query":"alpha\rtrader"}}}'
+                st, resp = client.send_raw_bytes(frame)
+                self.assertEqual(st, 400)
                 self.assertEqual(resp["error"]["code"], -32700)
-            finally:
-                proc.stdin.close()
-                proc.wait(timeout=5.0)
 
             # A stray catalog:end before catalog:start must not corrupt index.md.
             idx = root / "index.md"

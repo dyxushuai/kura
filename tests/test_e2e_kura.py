@@ -1,4 +1,4 @@
-"""End-to-end tests for kura CLI, stdio MCP server, concurrency, and optional parity."""
+"""End-to-end tests for kura CLI, Streamable HTTP MCP server, concurrency, and optional parity."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from e2e_helpers import (  # noqa: E402
-    McpStdioClient,
+    McpHttpClient,
     TODAY,
     YESTERDAY,
     make_entity_md,
@@ -59,7 +59,7 @@ class TestKuraE2E(unittest.TestCase):
     def test_mcp_protocol_negotiation_framing_and_error_recovery(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-e2e-proto-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
-            with McpStdioClient(self.kura_bin, root) as client:
+            with McpHttpClient(self.kura_bin, root) as client:
                 for ver in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
                     r = client.request("initialize", {"protocolVersion": ver, "capabilities": {}})
                     self.assertEqual(r["result"]["protocolVersion"], ver)
@@ -100,7 +100,7 @@ class TestKuraE2E(unittest.TestCase):
     def test_two_agent_concurrent_cas_conflict_and_merge_flow(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-e2e-cas-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
-            with McpStdioClient(self.kura_bin, root) as agent_a, McpStdioClient(self.kura_bin, root) as agent_b:
+            with McpHttpClient(self.kura_bin, root) as agent_a, McpHttpClient(self.kura_bin, root) as agent_b:
                 doc_v1 = make_note_md("e2e-shared", "Shared v1", "Initial line from Agent A.\n")
                 _, w1, err1 = agent_a.call_tool("wiki_write", {"path": "notes/e2e-shared.md", "content": doc_v1})
                 self.assertFalse(err1, msg=w1)
@@ -159,7 +159,7 @@ class TestKuraE2E(unittest.TestCase):
     def test_mcp_prepublish_guardrails_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-e2e-guard-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
-            with McpStdioClient(self.kura_bin, root) as client:
+            with McpHttpClient(self.kura_bin, root) as client:
                 for bad_path in ("../escape.md", "/etc/passwd", "scripts/pwn.py"):
                     _, pw, ew = client.call_tool("wiki_write", {"path": bad_path, "content": "x\n"})
                     self.assertTrue(ew, msg=bad_path)
@@ -383,7 +383,7 @@ class TestKuraE2E(unittest.TestCase):
                 f"- [Sample Case](markets/cases/{YESTERDAY}-sample-case.md)\n"
             )
             (root / "index.md").write_text(curated, encoding="utf-8")
-            with McpStdioClient(self.kura_bin, root) as client:
+            with McpHttpClient(self.kura_bin, root) as client:
                 doc = make_note_md("curated-check", "Curated Check", "Preserves index.\n")
                 _, w, w_err = client.call_tool("wiki_write", {"path": "notes/curated-check.md", "content": doc})
                 self.assertFalse(w_err, msg=w)
@@ -397,10 +397,10 @@ class TestKuraE2E(unittest.TestCase):
                 self.assertIn("notes/curated-check.md", sy["index_md_diff"])
                 self.assertEqual((root / "index.md").read_text(encoding="utf-8"), curated)
 
-    def test_mcp_stdio_session_cache_reuse(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kura-e2e-stdio-cache-") as td:
+    def test_mcp_http_session_cache_reuse(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-http-cache-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
-            with McpStdioClient(self.kura_bin, root) as client:
+            with McpHttpClient(self.kura_bin, root) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
                 _, r1, e1 = client.call_tool("wiki_search", {"query": "松风"})

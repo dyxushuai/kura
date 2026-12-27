@@ -279,41 +279,6 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
     }
 }
 
-pub fn dispatch_memory_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
-    let t0 = if c.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-    match name {
-        "memory_search" => {
-            let (q, opts, proj) = mcp_parse_mem_search(args_json)?
-            let q_str = q.clone()
-            let resp = c.search_memory_vec(q, opts, query_vec)
-            if c.telemetry_enabled {
-                record_memory_search_telemetry(c.root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, resp)
-            }
-            .Ok(tool_json(std.json.encode(resp), resp.index.mode == "error"))
-        },
-        "kura_recall" => {
-            let req = mcp_parse_recall(args_json)?
-            let proj = req.project.clone()
-            let q_str = req.query.clone()
-            let res = c.recall_vec(req, query_vec)
-            if c.telemetry_enabled {
-                record_recall_telemetry(c.root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res)
-            }
-            .Ok(tool_json(std.json.encode(res), !res.ok))
-        },
-        _ => {
-            let (raw, inv_l2, inv_l1) = exec_memory_tool_stateless(c.root, c.telemetry_enabled, name, args_json, t0)?
-            if inv_l2 { c.invalidate_wiki() }
-            if inv_l1 { c.invalidate_memory() }
-            .Ok(raw)
-        },
-    }
-}
-
-pub fn timed_mcp_tool_call_cached(mut c: KuraSessionCache, name: str, args_json: str, query_vec: [f64]) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
-    dispatch_tool_call_cached(mut c, name, args_json, query_vec)
-}
-
 pub fn render_memories_resource(root: str) -> str needs { std.sys.Fs } {
     let res = list_memories(root, MemoryListOptions {})
     let out = std.bytes.Bytes.new()

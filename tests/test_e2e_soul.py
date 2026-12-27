@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from e2e_helpers import (
-    McpStdioClient,
+    McpHttpClient,
     make_synthetic_pat_secret,
     resolve_kura_bin,
     run_cmd,
@@ -135,7 +135,7 @@ class KuraSoulE2ETest(unittest.TestCase):
             seed_synthetic_wiki(wiki)
 
             # Without soul.md, kura://soul is NOT listed
-            with McpStdioClient(self.kura_bin, wiki) as client:
+            with McpHttpClient(self.kura_bin, wiki) as client:
                 rlist = client.request("resources/list", {})
                 uris = {r["uri"] for r in rlist["result"]["resources"]}
                 self.assertNotIn("kura://soul", uris)
@@ -149,7 +149,7 @@ class KuraSoulE2ETest(unittest.TestCase):
             self.assertEqual(v.returncode, 0, v.stderr + v.stdout)
 
             # MCP exposes kura://soul and kura://soul/<agent>
-            with McpStdioClient(self.kura_bin, wiki) as client:
+            with McpHttpClient(self.kura_bin, wiki) as client:
                 rlist = client.request("resources/list", {})
                 uris = {r["uri"] for r in rlist["result"]["resources"]}
                 self.assertIn("kura://soul", uris)

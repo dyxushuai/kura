@@ -8,7 +8,6 @@ import http.server
 import json
 import math
 import os
-import queue
 import signal
 import socket
 import sqlite3
@@ -22,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 from e2e_helpers import (
+    McpHttpClient,
     TODAY,
     make_note_md,
     resolve_kura_bin,
@@ -255,7 +255,7 @@ class TestKuraHybridVectorRetrieval(unittest.TestCase):
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=5.0), 0)
 
-    def test_write_time_embed_hooks_vector_gc_and_stdio_mcp_hybrid(self) -> None:
+    def test_write_time_embed_hooks_vector_gc_and_http_mcp_hybrid(self) -> None:
         def _vec_ids(root: Path, kind: str) -> set[str]:
             db_path = root / ".cache" / "kura-vectors.sqlite"
             if not db_path.exists():
@@ -263,29 +263,6 @@ class TestKuraHybridVectorRetrieval(unittest.TestCase):
             with sqlite3.connect(str(db_path)) as conn:
                 rows = conn.execute("SELECT item_id FROM vec_items WHERE kind = ?", (kind,)).fetchall()
             return {str(r[0]) for r in rows}
-
-        def _spawn_mcp(root: Path, env: dict[str, str]) -> tuple[subprocess.Popen[str], queue.Queue[str | None]]:
-            proc = subprocess.Popen(
-                [str(self.kura_bin), "mcp", "--root", str(root)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", bufsize=1, env=env,
-            )
-            q: queue.Queue[str | None] = queue.Queue()
-            def _pump() -> None:
-                assert proc.stdout is not None
-                for ln in proc.stdout:
-                    q.put(ln)
-                q.put(None)
-            threading.Thread(target=_pump, daemon=True).start()
-            return proc, q
-
-        def _mcp_req(proc: subprocess.Popen[str], q: queue.Queue[str | None], rid: int, method: str, params: dict) -> dict:
-            assert proc.stdin is not None
-            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
-            proc.stdin.flush()
-            ln = q.get(timeout=10.0)
-            assert ln is not None
-            return json.loads(ln)
 
         with _MockEmbedServer() as embed, tempfile.TemporaryDirectory(prefix="kura-e2e-hyb-hooks-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
@@ -345,73 +322,67 @@ class TestKuraHybridVectorRetrieval(unittest.TestCase):
             self.assertEqual(mnt_r.returncode, 0, mnt_r.stderr + mnt_r.stdout)
             self.assertNotIn("cli-mesh", _vec_ids(root, "doc"))
 
-            # 3. Stdio MCP session: dry_run skips embed, real mutations embed, and stdio hybrid search works.
-            proc, q = _spawn_mcp(root, env_vec)
-            try:
-                assert proc.stdin is not None
-                _mcp_req(proc, q, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-                proc.stdin.flush()
+            # 3. Streamable HTTP MCP session: dry_run skips embed, real mutations embed, and HTTP hybrid search works.
+            with McpHttpClient(self.kura_bin, root, env=env_vec) as client:
+                client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+                client.notify("notifications/initialized")
 
                 c0 = len(embed.calls)
-                _mcp_req(proc, q, 2, "tools/call", {"name": "wiki_write", "arguments": {
+                client.call_tool("wiki_write", {
                     "path": "notes/mcp-dry.md", "content": make_note_md("mcp-dry", "MCP Dry", "Overlay mesh.\n"), "dry_run": True,
-                }})
-                _mcp_req(proc, q, 3, "tools/call", {"name": "memory_save", "arguments": {
+                })
+                client.call_tool("memory_save", {
                     "scope": "global", "kind": "fact", "text": "Dry NVMe memory.", "dry_run": True,
-                }})
+                })
                 self.assertEqual(len(embed.calls), c0)
 
-                _mcp_req(proc, q, 4, "tools/call", {"name": "wiki_write", "arguments": {
+                client.call_tool("wiki_write", {
                     "path": "notes/mcp-mesh.md", "content": make_note_md("mcp-mesh", "MCP Mesh", "Overlay mesh routing.\n", tags=["mesh"]),
-                }})
+                })
                 self.assertIn("mcp-mesh", _vec_ids(root, "doc"))
 
-                r_ms = _mcp_req(proc, q, 5, "tools/call", {"name": "memory_save", "arguments": {
-                    "scope": "global", "kind": "fact", "force": True, "text": "Stdio MCP keeps NVMe shard replicas.",
-                }})
-                mcp_mid = json.loads(r_ms["result"]["content"][0]["text"])["id"]
+                _, ms_saved, ms_err = client.call_tool("memory_save", {
+                    "scope": "global", "kind": "fact", "force": True, "text": "HTTP MCP keeps NVMe shard replicas.",
+                })
+                self.assertFalse(ms_err, ms_saved)
+                mcp_mid = ms_saved["id"]
                 self.assertIn(mcp_mid, _vec_ids(root, "mem"))
 
-                r_mp = _mcp_req(proc, q, 6, "tools/call", {"name": "memory_promote", "arguments": {
+                client.call_tool("memory_promote", {
                     "memory_id": mcp_mid, "wiki_path": "notes/mcp-promoted.md",
                     "wiki_content": make_note_md("mcp-promoted", "MCP Promoted", "Mesh routing promoted.\n", tags=["mesh"]),
                     "pointer_summary": "NVMe shard pointer promoted.", "dry_run": True,
-                }})
+                })
                 self.assertFalse(_vec_ids(root, "doc").__contains__("mcp-promoted"))
 
-                _mcp_req(proc, q, 7, "tools/call", {"name": "memory_promote", "arguments": {
+                client.call_tool("memory_promote", {
                     "memory_id": mcp_mid, "wiki_path": "notes/mcp-promoted.md",
                     "wiki_content": make_note_md("mcp-promoted", "MCP Promoted", "Mesh routing promoted.\n", tags=["mesh"]),
                     "pointer_summary": "NVMe shard pointer promoted.",
-                }})
+                })
                 self.assertIn("mcp-promoted", _vec_ids(root, "doc"))
                 self.assertIn(mcp_mid, _vec_ids(root, "mem"))
 
-                # Hybrid vector search over stdio MCP (zero lexical overlap).
-                r_ws = _mcp_req(proc, q, 8, "tools/call", {"name": "wiki_search", "arguments": {
+                # Hybrid vector search over Streamable HTTP MCP (zero lexical overlap).
+                _, ws_pay, ws_err = client.call_tool("wiki_search", {
                     "query": "packet forwarding", "domain": "notes", "active_only": True,
-                }})
-                ws_pay = json.loads(r_ws["result"]["content"][0]["text"])
+                })
+                self.assertFalse(ws_err, ws_pay)
                 ws_ids = [h["id"] for h in ws_pay["results"]]
                 self.assertIn("mcp-mesh", ws_ids)
                 self.assertIn("vec-rrf", ws_pay["results"][0]["reasons"])
 
-                r_ms_q = _mcp_req(proc, q, 9, "tools/call", {"name": "memory_search", "arguments": {
+                _, ms_pay, ms_q_err = client.call_tool("memory_search", {
                     "query": "disk persistence tier", "top": 5,
-                }})
-                ms_pay = json.loads(r_ms_q["result"]["content"][0]["text"])
+                })
+                self.assertFalse(ms_q_err, ms_pay)
                 self.assertIn(mcp_mid, [h["id"] for h in ms_pay["results"]])
 
-                r_rec = _mcp_req(proc, q, 10, "tools/call", {"name": "kura_recall", "arguments": {
+                _, rec_pay, rec_err = client.call_tool("kura_recall", {
                     "query": "disk persistence tier", "budget_bytes": 4096,
-                }})
-                rec_pay = json.loads(r_rec["result"]["content"][0]["text"])
+                })
+                self.assertFalse(rec_err, rec_pay)
                 self.assertIn(mcp_mid, [h["id"] for h in rec_pay["memories"]])
-            finally:
-                if proc.stdin:
-                    proc.stdin.close()
-                self.assertEqual(proc.wait(timeout=5.0), 0)
 
             (root / "notes/mcp-mesh.md").unlink()
             self.assertIn("mcp-mesh", _vec_ids(root, "doc"))

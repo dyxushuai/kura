@@ -1,7 +1,36 @@
 namespace kura_core
 
-priv fn test_mcp_line(mut c: KuraSessionCache, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    match handle_mcp_outcome_cached(mut c, line, []) {
+priv fn test_mcp_outcome(root: str, tel_on: bool, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
+    match mcp_handle_http(root, tel_on, raw) {
+        .Done(out) => out,
+        .Mutated { outcome, .. } => outcome,
+        .WikiSearch { id, query, opts, idx_opts } => {
+            let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+            let q_str = query.clone()
+            let resp = search_wiki_hybrid(root, query, opts, idx_opts, [])
+            if tel_on { record_wiki_search_telemetry(root, "mcp", q_str, resp, t0) }
+            mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
+        },
+        .MemSearch { id, query, opts, scope_log } => {
+            let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+            let q_str = query.clone()
+            let resp = search_memories_hybrid(root, query, opts, IndexOptions {}, [])
+            if tel_on { record_memory_search_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: scope_log, start_ns: t0 }, resp) }
+            mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
+        },
+        .Recall { id, req } => {
+            let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+            let q_str = req.query.clone()
+            let proj = req.project.clone()
+            let res = recall_context(root, req)
+            if tel_on { record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res) }
+            mcp_reply_json(id, std.json.encode(res), !res.ok)
+        },
+    }
+}
+
+priv fn test_mcp_line(root: str, tel_on: bool, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    match test_mcp_outcome(root, tel_on, line) {
         .Reply(s) => .Some(s),
         .BadRequest(s) => .Some(s),
         .Accepted => .None,
@@ -13,64 +42,63 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         let tmp = std.r#test.TempDir.with_prefix("kura-mcp-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
-        let cache = KuraSessionCache.new(root)
 
         // 1. initialize (default and negotiated older protocol version)
-        let .Some(r_init) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") else { assert false }
+        let .Some(r_init) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") else { assert false }
         assert r_init.contains("\"protocolVersion\":\"2025-06-18\"") && r_init.contains("kura")
-        let .Some(r_init_old) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}") else { assert false }
+        let .Some(r_init_old) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}") else { assert false }
         assert r_init_old.contains("\"protocolVersion\":\"2024-11-05\"")
 
         // 2. notification emits no response
-        assert test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
 
         // 3. tools/list lists all core tools
-        let .Some(r_list) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else { assert false }
+        let .Some(r_list) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else { assert false }
         assert r_list.contains("wiki_search") && r_list.contains("wiki_read") && r_list.contains("wiki_write")
         assert r_list.contains("wiki_inbox_drop") && r_list.contains("wiki_validate") && r_list.contains("wiki_sync_index") && r_list.contains("wiki_maintain")
         assert r_list.contains("github.com/owner/repo") && r_list.contains("project:dir:<abs>")
 
         // 4. wiki_write create -> wiki_read -> wiki_write stale conflict
         let doc_v1 = "---\\nid: demo-note\\ntitle: Demo v1\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [demo]\\n---\\n\\nHello wiki.\\n"
-        let .Some(r_w1) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/demo-note.md\",\"content\":\"${doc_v1}\"}}}") else { assert false }
+        let .Some(r_w1) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/demo-note.md\",\"content\":\"${doc_v1}\"}}}") else { assert false }
         assert r_w1.contains("\\\"status\\\":\\\"ok\\\"") && r_w1.contains("\"isError\":false")
 
-        let .Some(r_rd) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_read\",\"arguments\":{\"target\":\"demo-note\"}}}") else { assert false }
+        let .Some(r_rd) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_read\",\"arguments\":{\"target\":\"demo-note\"}}}") else { assert false }
         assert r_rd.contains("Demo v1") && r_rd.contains("sha256")
 
         let doc_stale = "---\\nid: demo-note\\ntitle: Demo stale\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [demo]\\n---\\n\\nConflict.\\n"
-        let .Some(r_conf) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/demo-note.md\",\"content\":\"${doc_stale}\",\"expected_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}") else { assert false }
+        let .Some(r_conf) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/demo-note.md\",\"content\":\"${doc_stale}\",\"expected_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}") else { assert false }
         assert r_conf.contains("\\\"status\\\":\\\"conflict\\\"") && r_conf.contains("\"isError\":true") && r_conf.contains("-title: Demo v1")
 
         // 5. wiki_inbox_drop
-        let .Some(r_in) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_inbox_drop\",\"arguments\":{\"slug\":\"test-drop\",\"content\":\"raw link\",\"agent\":\"cli\"}}}") else { assert false }
+        let .Some(r_in) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_inbox_drop\",\"arguments\":{\"slug\":\"test-drop\",\"content\":\"raw link\",\"agent\":\"cli\"}}}") else { assert false }
         assert r_in.contains("\\\"ok\\\":true") && r_in.contains("inbox/")
 
-        // 6. wiki_sync_index & wiki_search (including session cache reuse on 2nd search)
-        let .Some(r_sy) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_sync_index\",\"arguments\":{\"optimize\":true}}}") else { assert false }
+        // 6. wiki_sync_index & wiki_search (including unchanged-disk skip on 2nd search)
+        let .Some(r_sy) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_sync_index\",\"arguments\":{\"optimize\":true}}}") else { assert false }
         assert r_sy.contains("\"isError\":false")
-        let .Some(r_q1) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}") else { assert false }
+        let .Some(r_q1) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}") else { assert false }
         assert r_q1.contains("demo-note")
-        let .Some(r_q2) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}") else { assert false }
+        let .Some(r_q2) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}") else { assert false }
         assert r_q2.contains("demo-note") && r_q2.contains("\\\"mode\\\":\\\"disk\\\"") && r_q2.contains("\\\"indexed\\\":0")
 
         // 6b. tools/call with null arguments normalizes to {}
-        let .Some(r_null) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\",\"arguments\":null}}") else { assert false }
+        let .Some(r_null) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\",\"arguments\":null}}") else { assert false }
         assert r_null.contains("\"result\"") && r_null.contains("domain_pages")
 
         // 7. malformed JSON returns -32700 Parse error, empty batch returns -32600 Invalid Request
-        let .Some(r_bad) = test_mcp_line(mut cache, "{bad json") else { assert false }
+        let .Some(r_bad) = test_mcp_line(root, true, "{bad json") else { assert false }
         assert r_bad.contains("-32700")
-        let .Some(r_batch) = test_mcp_line(mut cache, "[]") else { assert false }
+        let .Some(r_batch) = test_mcp_line(root, true, "[]") else { assert false }
         assert r_batch.contains("-32600")
 
         // 8. invalid UTF-8 bytes return -32700 instead of dropping silently
         let bad_utf8: Vec<u8> = [123u8, 255u8, 125u8]
-        let .BadRequest(r_u8) = handle_mcp_outcome_cached(mut cache, bad_utf8.view_of(), []) else { assert false }
+        let .BadRequest(r_u8) = test_mcp_outcome(root, true, bad_utf8.view_of()) else { assert false }
         assert r_u8.contains("-32700")
 
         // 9. unicode-escaped parameter keys decode properly
-        let .Some(r_esc) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"\\u006eame\":\"wiki_read\",\"\\u0061rguments\":{\"target\":\"demo-note\"}}}") else { assert false }
+        let .Some(r_esc) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"\\u006eame\":\"wiki_read\",\"\\u0061rguments\":{\"target\":\"demo-note\"}}}") else { assert false }
         assert r_esc.contains("Demo v1") && r_esc.contains("\"isError\":false")
 
         // 10. initialize reports kura version() and resources capability
@@ -78,37 +106,35 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         assert r_init.contains("\"resources\":{}")
 
         // 11. wiki_list and wiki_log_append tools
-        let .Some(r_wl) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_list\",\"arguments\":{\"domain\":\"notes\"}}}") else { assert false }
+        let .Some(r_wl) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_list\",\"arguments\":{\"domain\":\"notes\"}}}") else { assert false }
         assert r_wl.contains("demo-note") && r_wl.contains("\"isError\":false")
-        let .Some(r_log) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_log_append\",\"arguments\":{\"verb\":\"lint\",\"summary\":\"mcp log entry\",\"details\":[\"ok\"]}}}") else { assert false }
+        let .Some(r_log) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_log_append\",\"arguments\":{\"verb\":\"lint\",\"summary\":\"mcp log entry\",\"details\":[\"ok\"]}}}") else { assert false }
         assert r_log.contains("\\\"ok\\\":true") && r_log.contains("\"isError\":false")
 
         // 12. resources/list and resources/read
-        let .Some(r_rl) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"resources/list\"}") else { assert false }
+        let .Some(r_rl) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"resources/list\"}") else { assert false }
         assert r_rl.contains("kura://index") && r_rl.contains("kura://log") && r_rl.contains("kura://page/demo-note")
-        let .Some(r_rr) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/demo-note\"}}") else { assert false }
+        let .Some(r_rr) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/demo-note\"}}") else { assert false }
         assert r_rr.contains("Demo v1") && r_rr.contains("text/markdown")
-        let .Some(r_ridx) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://index\"}}") else { assert false }
+        let .Some(r_ridx) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://index\"}}") else { assert false }
         assert r_ridx.contains("demo-note")
-        let .Some(r_rlog) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://log\"}}") else { assert false }
+        let .Some(r_rlog) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://log\"}}") else { assert false }
         assert r_rlog.contains("mcp log entry")
-        let .Some(r_rmiss) = test_mcp_line(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/missing\"}}") else { assert false }
+        let .Some(r_rmiss) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/missing\"}}") else { assert false }
         assert r_rmiss.contains("-32002")
 
-        // 13. handle_mcp_outcome_cached classifies Reply, Accepted, and BadRequest
-        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", [])) is .Accepted
-        assert (handle_mcp_outcome_cached(mut cache, "[]", [])) is .BadRequest
-        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"ping\"}", [])) is .Reply
+        // 13. mcp_handle_http classifies Reply, Accepted, and BadRequest
+        assert (test_mcp_outcome(root, true, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) is .Accepted
+        assert (test_mcp_outcome(root, true, "[]")) is .BadRequest
+        assert (test_mcp_outcome(root, true, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"ping\"}")) is .Reply
 
-        // 14. Default telemetry_enabled=true emitted telemetry; new_with_telemetry(root2, false) writes no telemetry file
+        // 14. Default telemetry_enabled=true emitted telemetry; telemetry_enabled=false writes no telemetry file
         assert fs_exists(join_rel(root, TELEMETRY_REL))
         let tmp2 = std.r#test.TempDir.with_prefix("kura-mcp-notel-")?
         defer std.r#test.TempDir.close_quiet(move tmp2)
         let root2 = tmp2.path()
-        let cache_off = KuraSessionCache.new_with_telemetry(root2, false)
-        assert !cache_off.telemetry_enabled
-        let _ = test_mcp_line(mut cache_off, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/demo-note.md\",\"content\":\"${doc_v1}\"}}}")
-        let _ = test_mcp_line(mut cache_off, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}")
+        let _ = test_mcp_line(root2, false, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/demo-note.md\",\"content\":\"${doc_v1}\"}}}")
+        let _ = test_mcp_line(root2, false, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}")
         assert !fs_exists(join_rel(root2, TELEMETRY_REL))
     }
 }
