@@ -4,6 +4,12 @@ namespace kura_cli
 pub const DEFAULT_FRESHNESS_NS: u64 = 5_000_000_000u64
 pub const LARGE_CORPUS_STAT_COALESCE_NS: u64 = 200_000_000u64
 pub const SMALL_CORPUS_STRICT_STAT: u64 = 256
+pub const QVEC_LRU_MAX: u64 = 256
+
+pub struct QVecLruEntry {
+    pub key: str,
+    pub vec: Vec<f64>,
+}
 
 pub struct L1SnapSlot {
     pub snap: Option<std.sync.Shared<L1ReadSnap>>,
@@ -38,6 +44,7 @@ pub struct KuraHttpCache {
     pub l2_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
     pub l1_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
     pub embed_open_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub qvec_lru: std.sync.Shared<std.sync.Mutex<Vec<QVecLruEntry>>>,
 }
 
 pub fn KuraHttpCache.new(root: str, telemetry_enabled: bool) -> KuraHttpCache {
@@ -48,6 +55,7 @@ pub fn KuraHttpCache.new(root: str, telemetry_enabled: bool) -> KuraHttpCache {
         l2_sync_lock: std.sync.Shared.new_mutex<()>(()),
         l1_sync_lock: std.sync.Shared.new_mutex<()>(()),
         embed_open_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
+        qvec_lru: std.sync.Shared.new_mutex<Vec<QVecLruEntry>>([]),
     }
 }
 
@@ -57,11 +65,12 @@ pub fn KuraHttpCache.share(c: KuraHttpCache) -> KuraHttpCache {
         l2: std.sync.Shared.share(c.l2), l1: std.sync.Shared.share(c.l1),
         l2_sync_lock: std.sync.Shared.share(c.l2_sync_lock), l1_sync_lock: std.sync.Shared.share(c.l1_sync_lock),
         embed_open_until_ns: std.sync.Shared.share(c.embed_open_until_ns),
+        qvec_lru: std.sync.Shared.share(c.qvec_lru),
     }
 }
 
 pub fn release_http_cache(move c: KuraHttpCache) {
-    let KuraHttpCache { root: _, telemetry_enabled: _, freshness_ns: _, l2, l1, l2_sync_lock, l1_sync_lock, embed_open_until_ns } = move c
+    let KuraHttpCache { root: _, telemetry_enabled: _, freshness_ns: _, l2, l1, l2_sync_lock, l1_sync_lock, embed_open_until_ns, qvec_lru } = move c
     std.sync.Shared.release_mutex_with<L2SnapSlot>(move l2, { move slot =>
         let L2SnapSlot { snap, .. } = move slot
         match move snap { .Some(s) => std.sync.Shared.release(move s), .None => () }
@@ -73,6 +82,96 @@ pub fn release_http_cache(move c: KuraHttpCache) {
     std.sync.Shared.release_mutex(move l2_sync_lock)
     std.sync.Shared.release_mutex(move l1_sync_lock)
     std.sync.Shared.release_atomic(move embed_open_until_ns)
+    std.sync.Shared.release_mutex(move qvec_lru)
+}
+
+priv fn qvec_lru_key(space_hash: str, query: str) -> str {
+    let nq = kura_core.norm_text(query.trim())
+    if space_hash.len() == 0 || nq.len() == 0 { return "" }
+    "${space_hash}\n${nq}"
+}
+
+pub fn KuraHttpCache.lookup_qvec(c: KuraHttpCache, space_hash: str, query: str) -> Option<Vec<f64>> {
+    let key = qvec_lru_key(space_hash, query)
+    if key.len() == 0 { return .None }
+    std.sync.Shared.with_mutex<Vec<QVecLruEntry>, Option<Vec<f64>>>(c.qvec_lru, { mut entries =>
+        let n = entries.len()
+        for i in 0..n {
+            if entries[i].key == key {
+                let v = entries[i].vec.clone()
+                if i + 1 < n {
+                    let ent = QVecLruEntry { key: entries[i].key.clone(), vec: v.clone() }
+                    let _ = try entries.remove(i)
+                    entries.push(move ent)
+                }
+                return .Some(v)
+            }
+        }
+        .None
+    })
+}
+
+pub fn KuraHttpCache.put_qvec(c: KuraHttpCache, space_hash: str, query: str, vec: Vec<f64>) {
+    let key = qvec_lru_key(space_hash, query)
+    if key.len() == 0 || vec.len() == 0 { return }
+    std.sync.Shared.with_mutex<Vec<QVecLruEntry>, ()>(c.qvec_lru, { mut entries =>
+        let n = entries.len()
+        for i in 0..n {
+            if entries[i].key == key {
+                let _ = try entries.remove(i)
+                entries.push(QVecLruEntry { key, vec: vec.clone() })
+                return
+            }
+        }
+        entries.push(QVecLruEntry { key, vec: vec.clone() })
+        if entries.len() > QVEC_LRU_MAX { let _ = try entries.remove(0) }
+    })
+}
+
+priv fn snap_vec_ready(root: str, loaded: bool, n_vecs: u64, vsk: str, vdb: kura_core.DbStatSig, vwal: kura_core.DbStatSig, space_hash: str) -> Option<bool> needs { std.sys.Fs } {
+    if !loaded { return .None }
+    if n_vecs > 0 && vsk == space_hash { return .Some(true) }
+    let (cur_vdb, cur_vwal, v_safe) = vec_sigs_stat(root)
+    if !v_safe { return .Some(false) }
+    if !kura_core.sig_changed(cur_vdb, vdb) && !kura_core.sig_changed(cur_vwal, vwal) { .Some(false) } else { .None }
+}
+
+pub fn KuraHttpCache.has_cached_vectors_for_space(c: KuraHttpCache, kind: str, space_hash: str) -> Option<bool> needs { std.sys.Fs } {
+    if space_hash.len() == 0 { return .Some(false) }
+    let chk_mem = kind == "mem" || kind == "all"
+    let chk_doc = kind == "doc" || kind == "all"
+    let mem_r: Option<bool> = if chk_mem {
+        match share_l1_snap(c.l1) {
+            .Some(snap) => {
+                let (ld, nv, vsk, vdb, vwal) = std.sync.Shared.with<L1ReadSnap, (bool, u64, str, kura_core.DbStatSig, kura_core.DbStatSig)>(snap, { s =>
+                    (s.vecs_loaded, s.vec_idx.n_vecs, s.vec_space_key.clone(), s.vec_db_sig, s.vec_wal_sig)
+                })
+                std.sync.Shared.release(move snap)
+                snap_vec_ready(c.root, ld, nv, vsk, vdb, vwal, space_hash)
+            },
+            .None => .None,
+        }
+    } else { .None }
+    if kind == "mem" { return mem_r }
+    let doc_r: Option<bool> = if chk_doc {
+        let s_opt = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(c.l2, { slot =>
+            if slot.snap is .Some(s) { .Some(std.sync.Shared.share(s)) } else { .None }
+        })
+        match move s_opt {
+            .Some(snap) => {
+                let (ld, nv, vsk, vdb, vwal) = std.sync.Shared.with<L2ReadSnap, (bool, u64, str, kura_core.DbStatSig, kura_core.DbStatSig)>(snap, { s =>
+                    (s.vecs_loaded, s.vec_idx.n_vecs, s.vec_space_key.clone(), s.vec_db_sig, s.vec_wal_sig)
+                })
+                std.sync.Shared.release(move snap)
+                snap_vec_ready(c.root, ld, nv, vsk, vdb, vwal, space_hash)
+            },
+            .None => .None,
+        }
+    } else { .None }
+    if kind == "doc" { return doc_r }
+    if mem_r == .Some(true) || doc_r == .Some(true) { .Some(true) }
+    else if mem_r == .Some(false) && doc_r == .Some(false) { .Some(false) }
+    else { .None }
 }
 
 pub const EMBED_CIRCUIT_COOLDOWN_NS: u64 = 30_000_000_000u64

@@ -61,7 +61,7 @@ pub layer LiveEmbedder: KuraEmbedder needs { std.sys.Env, std.sys.Net, std.sys.C
     }
 }
 
-priv fn embed_space_key(url: str) -> str needs { KuraEmbedder } {
+pub fn embed_space_key(url: str) -> str needs { KuraEmbedder } {
     let u = url.trim()
     let m = KuraEmbedder.resolve_model().trim()
     if m.len() > 0 { "${u}#${m}" } else { u.clone() }
@@ -114,6 +114,17 @@ pub struct EmbedQueryReq {
     pub kind: str,
     pub query: str,
     pub url_override: str = "",
+}
+
+pub fn embed_single_query_warn(query: str, url_override: str) -> (Vec<f64>, Option<str>)
+    needs { KuraEmbedder }
+{
+    let url = KuraEmbedder.resolve_url(url_override)
+    if url.len() == 0 || query.trim().len() == 0 { return ([], .None) }
+    match KuraEmbedder.embed_batch(url, [query.clone()]) {
+        .Ok(vecs) => if vecs.len() == 1 { (vecs[0].clone(), .None) } else { ([], .Some("embedding fallback to lexical: empty vector response")) },
+        .Err(msg) => ([], .Some("embedding fallback to lexical: ${msg}")),
+    }
 }
 
 pub fn embed_query_if_ready_warn(req: EmbedQueryReq) -> (Vec<f64>, Option<str>)

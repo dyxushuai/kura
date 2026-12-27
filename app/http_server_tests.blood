@@ -414,3 +414,41 @@ test "KuraHttpCache embed circuit breaker trips for 30s and resets cleanly" {
     assert !cache.embed_circuit_open(t0 + 1_000_000_000u64)
     release_http_cache(move cache)
 }
+
+test "KuraHttpCache query vector LRU normalizes keys, isolates spaces, and evicts oldest" {
+    let cache = KuraHttpCache.new("qvec-lru-test", false)
+    cache.put_qvec("sha256:a", "  Alpha  ", [1.0, 0.0])
+    assert cache.lookup_qvec("sha256:a", "alpha") is .Some(v) && v[0] == 1.0
+    assert cache.lookup_qvec("sha256:b", "alpha") is .None
+    for i in 0..QVEC_LRU_MAX {
+        cache.put_qvec("sha256:a", "q${i}", [i.to_f64(), 1.0])
+    }
+    assert cache.lookup_qvec("sha256:a", "alpha") is .None
+    assert cache.lookup_qvec("sha256:a", "q${QVEC_LRU_MAX - 1}") is .Some(_)
+    release_http_cache(move cache)
+}
+
+test "KuraHttpCache has_cached_vectors_for_space reuses loaded L2 snapshot metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let cache = KuraHttpCache.new("vec-snap-test", false)
+        assert cache.has_cached_vectors_for_space("doc", "sha256:sp1") is .None
+        let l2_idx = kura_core.build_l2_from_docs([])
+        let vmap: Map<str, Vec<u8>> = Map.new()
+        vmap.insert("d_1", kura_core.quantize_l2_i8([1.0, 0.0]))
+        let vidx = kura_core.build_flat_vec_index_from_map(1, ["d_1"], [0u16], [1u8], vmap)
+        let snap = std.sync.Shared.new(L2ReadSnap {
+            user_ver: 0i64,
+            stats: kura_core.IndexSyncStats { mode: "disk", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0 },
+            mem_idx: move l2_idx, vecs_loaded: true, vec_space_key: "sha256:sp1",
+            vec_db_sig: kura_core.empty_stat_sig(), vec_wal_sig: kura_core.empty_stat_sig(), vec_idx: move vidx,
+        })
+        let old = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(cache.l2, { mut slot =>
+            std.mem.replace(mut slot.snap, .Some(move snap))
+        })
+        match old { .Some(s) => std.sync.Shared.release(move s), .None => () }
+        assert cache.has_cached_vectors_for_space("doc", "sha256:sp1") is .Some(true)
+        assert cache.has_cached_vectors_for_space("doc", "sha256:other") is .Some(false)
+        assert cache.has_cached_vectors_for_space("all", "sha256:sp1") is .Some(true)
+        release_http_cache(move cache)
+    }
+}

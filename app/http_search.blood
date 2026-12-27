@@ -51,20 +51,35 @@ priv fn resolve_cached_query_vec_warn(
     needs { std.sys.Fs, KuraEmbedder }
 {
     if caller_vec.len() > 0 { return (caller_vec.clone(), "", .None) }
-    if query.trim().len() == 0 || KuraEmbedder.resolve_url("").len() == 0 { return ([], "", .None) }
+    let url = KuraEmbedder.resolve_url("")
+    if query.trim().len() == 0 || url.len() == 0 { return ([], "", .None) }
+    let space_hash = current_embed_space_hash("")
+    let check_kind = if is_recall { "all" } else { kind }
+    let ready = match cache.has_cached_vectors_for_space(check_kind, space_hash) {
+        .Some(b) => b,
+        .None => {
+            let sk = embed_space_key(url)
+            if is_recall { kura_core.has_vectors_for_space(root, "mem", sk) || kura_core.has_vectors_for_space(root, "doc", sk) }
+            else { kura_core.has_vectors_for_space(root, kind, sk) }
+        },
+    }
+    if !ready { return ([], "", .None) }
+    if cache.lookup_qvec(space_hash, query) is .Some(cv) {
+        return (cv, space_hash, .None)
+    }
     let now_ns = std.perf.now_ns()
     if cache.embed_circuit_open(now_ns) {
         return ([], "", .Some("embedding circuit open; fallback to lexical"))
     }
-    let (qvec, warn) = if is_recall { embed_query_for_recall_warn(root, query, "") }
-        else { embed_query_if_ready_warn(EmbedQueryReq { root: root.clone(), kind: kind.clone(), query: query.clone(), url_override: "" }) }
+    let (qvec, warn) = embed_single_query_warn(query, "")
     if warn is .Some(_) {
         cache.trip_embed_circuit(now_ns)
         return ([], "", warn)
     }
     if qvec.len() > 0 {
         cache.reset_embed_circuit()
-        return (qvec, current_embed_space_hash(""), .None)
+        cache.put_qvec(space_hash, query, qvec.clone())
+        return (qvec, space_hash, .None)
     }
     ([], "", .None)
 }
