@@ -29,7 +29,7 @@ Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
 ## Reference and operations
 
 - [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI command and flag, all 16 MCP tools, `kura://` resource URIs, and REST endpoints.
-- [Operations guide](docs/operations.md): Running `kura serve` with built-in maintenance and `soul sync`, bearer authentication, local hybrid vectors, telemetry, `systemd --user` timers, E2E tests, and Magpie migration.
+- [Operations guide](docs/operations.md): Running `kura serve`, on-demand maintenance and `soul sync`, bearer authentication, local hybrid vectors, telemetry, E2E tests, and Magpie migration.
 - [Security policy](SECURITY.md): Network and HTTP boundaries, single-user threat model, symlink and ancestor checks, secret scanning coverage, and private vulnerability reporting.
 
 ## Benchmarks and full context

@@ -55,7 +55,7 @@ In five steps you will build `kura`, initialize a directory, save and recall a m
 curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
 ```
 
-	Pass `--version v0.5.0`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
+	Pass `--version v0.5.1`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
 
 	Or build from source with Blood `0.0.25`:
 
@@ -66,7 +66,7 @@ blood build kura_cli.main -o ./kura
 install -m 0755 ./kura ~/.local/bin/kura
 ```
 
-	Verify the binary with `kura --version`. You should see `kura 0.5.0`.
+	Verify the binary with `kura --version`. You should see `kura 0.5.1`.
 
 2. Initialize a knowledge directory:
 
@@ -147,8 +147,8 @@ Measured on `2026-12-26` (head-to-head, BEIR, MAB, and LongMemEval suites; pre-W
 | Scale 25K (25,000 docs) | Lex / Vec / Hybrid `p50` | `0.090` / `0.211` / `0.439 ms` | Update `0.80 ms`; vec `R@10` `0.9700` (vs `0.4190` Lucene, `0.2043` LanceDB); idle `c8` lex `56,365 QPS`; `108.1 MB` RSS |
 | BEIR SciFact / NFCorpus | Hybrid `nDCG@10` (HTTP) | `0.7023` / `0.3502` | `2.1 ms` / `2.2 ms` HTTP `p50` (vs `0.688` / `0.350` ref) |
 | MemoryAgentBench `sh_6k` / `sh_32k` | Top-1 accuracy | `0.9900` / `0.9500` | `0` stale-fact leaks (`1.0000` with `forget_save`) |
-| LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0`) | `0.9104` | `0.8667` abstention rate at default `0.5` |
-| Tier 3 (1,000 docs, HTTP-only) | Warm REST / HTTP MCP `p50` | `0.374` / `0.389 ms` | `sync-index` rebuild `54.198 ms`; peak RSS `14.930 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
+| LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0` / default `0.5`) | `0.9104` / `0.2743` | `0.8667` abstention rate at default `0.5` |
+| Tier 3 (1,000 docs, `v0.4.1`/`37a1f32`, HTTP-only) | Warm REST / HTTP MCP `p50` | `0.124` / `0.162 ms` | `sync-index` rebuild `26.391 ms`; peak RSS `17.477 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
 | Pure-Blood GGUF (Wave 5, `pmm-l12-i8`) | `seq=10` / `seq=70` `p50` | `4.17` / `24.48 ms` | `77/77` exact tok; avg cosine `0.997907` vs ORT; `2.63x` faster than `38687d1` at `seq=98` (`39.99 ms`) |
 
 ## How kura compares
@@ -171,7 +171,7 @@ Read the full engineering breakdown and when not to use `kura` in [How kura comp
 - [Frequently asked questions](docs/faq.md): Concise answers on setup, concurrency, abstention, privacy, and benchmarks.
 - [Architecture and design](docs/architecture.md): Three-layer model, CSR in-memory indexing (Block-Max WAND), BM25+ ranking, pure-Blood GGUF inference, and vector space isolation.
 - [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI flag, 16 MCP tools, `kura://` URIs, and REST routes.
-- [Operations guide](docs/operations.md): Running `kura serve`, bearer auth, embeddings, telemetry, timers, and tests.
+- [Operations guide](docs/operations.md): Running `kura serve`, bearer auth, embeddings, telemetry, on-demand maintenance, and tests.
 - [Benchmarks](bench/README.md): Public external suites and scaling and contention checks.
 - [Contributing](CONTRIBUTING.md), [Security](SECURITY.md), and [CITATION.cff](CITATION.cff).
 

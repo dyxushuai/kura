@@ -12,7 +12,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-from e2e_helpers import find_kura_binary
+from e2e_helpers import resolve_kura_bin
 
 
 def _pick_free_port() -> int:
@@ -26,7 +26,7 @@ class TestInstallerScript(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.repo_root = Path(__file__).resolve().parent.parent
         cls.script = cls.repo_root / "scripts" / "install.sh"
-        cls.bin = find_kura_binary()
+        cls.bin = resolve_kura_bin()
 
     def test_install_sh_syntax_dry_run_and_execstart_boots(self) -> None:
         chk = subprocess.run(["sh", "-n", str(self.script)], capture_output=True, text=True, check=False)

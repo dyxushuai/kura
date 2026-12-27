@@ -12,7 +12,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 - `GET /api/search` is read-only. Requests that pass `rebuild=true` or `no_cache=true` receive HTTP `400` and are directed to `POST /api/maintain`.
 - `POST /api/embed/sync` rejects caller-supplied `embed_url` overrides over HTTP to prevent server-side request forgery. Configure `KURA_EMBED_URL` or zero-network `KURA_EMBED_GGUF` / `--embed-gguf` on the server process instead.
 - `KURA_EMBED_URL` allows loopback and private-network HTTP endpoints so local embedding servers work without extra flags. Set `KURA_EMBED_URL` only in trusted server environments.
-- `GET /health` is unauthenticated and reports version, `root_sha256`, and scheduler counters. When token auth is enabled, `/health` omits `root`, `proposal_path`, and `last_err`. Restrict network exposure or place a reverse proxy in front when binding beyond `127.0.0.1`.
+- `GET /health` is unauthenticated and reports version, `root_sha256`, and `soul_backrun` lease status. When token auth is enabled, `/health` omits `root`, `proposal_path`, and `last_err`. Restrict network exposure or place a reverse proxy in front when binding beyond `127.0.0.1`.
 - `GET /api/soul/status` and `POST /api/soul/sync` return sanitized metadata without raw target diffs or local file paths. `POST /api/soul/sync` requires opting in via `--soul-sync` (HTTP `403` otherwise).
 
 ## Filesystem and data boundaries
@@ -30,7 +30,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 
 ## Supported versions
 
-Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.5.0`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
+Security fixes land on the `main` branch and are shipped in tagged GitHub releases (currently `v0.5.1`) built by `.github/workflows/release.yml` and installed via `scripts/install.sh`. Build from the latest commit on `main` or upgrade to the latest release tag when updating an installation.
 
 ## Reporting a vulnerability
 

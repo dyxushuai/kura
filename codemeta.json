@@ -3,7 +3,7 @@
   "@type": "SoftwareSourceCode",
   "name": "kura",
   "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF or HTTP i8 hybrid vectors, Streamable HTTP MCP (/mcp), local REST API, and daemon-first CLI.",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "dateModified": "2026-12-27",
   "license": "https://spdx.org/licenses/MIT.html",
   "codeRepository": "https://github.com/dyxushuai/kura",
@@ -32,7 +32,7 @@
     "16 MCP tools and kura:// resources over Streamable HTTP (/mcp), local REST API, and daemon-first CLI with --local fallback",
     "Config-driven kura soul sync for 9 coding agent presets including Claude Code, Codex, and Cursor",
     "Exclusive flock and expected_sha256 compare-and-swap writes with unified diff conflict responses",
-    "Built-in periodic maintenance scheduler, unified L0 soul budget policy, optional singleflight soul trim proposal backrun, and secret scanning before writes"
+    "On-demand deterministic maintenance, unified L0 soul budget policy, caller-driven singleflight recall leases, and secret scanning before writes"
   ],
   "keywords": [
     "mcp",

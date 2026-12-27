@@ -30,13 +30,15 @@ pub fn svc_mem_save(
     scope_log: str,
     req: kura_core.SaveMemoryRequest,
 ) -> kura_core.SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
-    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let dry_run = req.dry_run
+    let t0 = if !dry_run && cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let out = kura_core.save_memory(root, req)
-    if cache.telemetry_enabled { kura_core.record_mem_save_telemetry(root, transport, scope_log, out, t0) }
-    if out is .Saved { id: saved_id, .. } {
-        cache.invalidate_l1()
-        if !dry_run { embed_saved_memory_if_enabled(root, saved_id) }
+    if !dry_run && cache.telemetry_enabled { kura_core.record_mem_save_telemetry(root, transport, scope_log, out, t0) }
+    if !dry_run {
+        if out is .Saved { id: saved_id, .. } {
+            cache.invalidate_l1()
+            embed_saved_memory_if_enabled(root, saved_id)
+        }
     }
     out
 }
@@ -62,18 +64,34 @@ pub fn svc_mem_promote(
     req: kura_core.PromoteMemoryRequest,
 ) -> kura_core.PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let dry_run = req.dry_run
-    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let t0 = if !dry_run && cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let res = kura_core.promote_memory(root, req)
-    if cache.telemetry_enabled { kura_core.record_mem_promote_telemetry(root, transport, res.ok, t0) }
-    if res.ok {
+    if !dry_run && cache.telemetry_enabled { kura_core.record_mem_promote_telemetry(root, transport, res.ok, t0) }
+    if res.ok && !dry_run {
         cache.invalidate_l2()
         cache.invalidate_l1()
-        if !dry_run {
-            embed_saved_memory_if_enabled(root, res.memory_id)
-            embed_written_page_if_enabled(root, res.wiki_page_id)
-        }
+        embed_saved_memory_if_enabled(root, res.memory_id)
+        embed_written_page_if_enabled(root, res.wiki_page_id)
     }
     res
+}
+
+pub fn svc_wiki_write(
+    root: str,
+    cache: KuraHttpCache,
+    transport: str,
+    req: kura_core.WriteRequest,
+) -> kura_core.WriteOutcome needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let dry_run = req.dry_run
+    let t0 = if !dry_run && cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let out = cache.write_page_cas_fast(req)
+    if !dry_run && cache.telemetry_enabled { kura_core.record_write_telemetry(root, transport, out, t0) }
+    if !dry_run {
+        if out is .Ok { path, .. } {
+            embed_written_page_if_enabled(root, path)
+        }
+    }
+    out
 }
 
 pub fn svc_recall(

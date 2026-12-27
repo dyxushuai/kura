@@ -8,9 +8,7 @@ priv struct VsState {
     has_rows: bool,
     cur_space: u8, // 0 = none/unkeyed, 1 = s1, 2 = s2
     cur_dim: u8,   // 0 = none, 1 = d1, 2 = d2
-    mixed: bool,
     wiped_on_upsert: bool,
-    bad_query_hit: bool,
 }
 
 @derive(Copy, std.Eq)
@@ -37,8 +35,8 @@ impl verify.Named<VsAct> for VsModel {
 
 impl verify.Model<VsState, VsAct> for VsModel {
     fn init(_m: Self, mut out: Vec<VsState>) {
-        out.push(VsState { has_rows: false, cur_space: 0u8, cur_dim: 0u8, mixed: false, wiped_on_upsert: false, bad_query_hit: false })
-        out.push(VsState { has_rows: true, cur_space: 0u8, cur_dim: 1u8, mixed: false, wiped_on_upsert: false, bad_query_hit: false })
+        out.push(VsState { has_rows: false, cur_space: 0u8, cur_dim: 0u8, wiped_on_upsert: false })
+        out.push(VsState { has_rows: true, cur_space: 0u8, cur_dim: 1u8, wiped_on_upsert: false })
     }
     fn actions(_m: Self, _s: VsState, mut out: Vec<VsAct>) {
         for sp in 1u8..3u8 {
@@ -56,40 +54,22 @@ impl verify.Model<VsState, VsAct> for VsModel {
                 let key_chg = s.cur_space != 0u8 && s.cur_space != sp
                 let dim_chg = s.cur_dim != 0u8 && s.cur_dim != dim
                 let next_rows = if unkeyed || key_chg || dim_chg { false } else { s.has_rows }
-                .Some(VsState {
-                    has_rows: next_rows, cur_space: sp, cur_dim: dim,
-                    mixed: s.mixed, wiped_on_upsert: s.wiped_on_upsert, bad_query_hit: s.bad_query_hit,
-                })
+                .Some(VsState { has_rows: next_rows, cur_space: sp, cur_dim: dim, wiped_on_upsert: s.wiped_on_upsert })
             },
             .Upsert { sp, dim } => {
                 if s.has_rows && (s.cur_space == 0u8 || s.cur_space != sp || s.cur_dim != dim) {
                     if m.wipe_mutant {
-                        return .Some(VsState {
-                            has_rows: true, cur_space: sp, cur_dim: dim,
-                            mixed: false, wiped_on_upsert: true, bad_query_hit: s.bad_query_hit,
-                        })
+                        return .Some(VsState { has_rows: true, cur_space: sp, cur_dim: dim, wiped_on_upsert: true })
                     }
                     return .Some(s) // Fail closed without wiping existing vectors.
                 }
-                .Some(VsState {
-                    has_rows: true, cur_space: sp, cur_dim: dim,
-                    mixed: s.mixed, wiped_on_upsert: s.wiped_on_upsert, bad_query_hit: s.bad_query_hit,
-                })
+                .Some(VsState { has_rows: true, cur_space: sp, cur_dim: dim, wiped_on_upsert: s.wiped_on_upsert })
             },
-            .Query { sp } => {
-                let hit = s.has_rows && s.cur_space != 0u8 && s.cur_space == sp
-                let bad = hit && s.cur_space != sp
-                .Some(VsState {
-                    has_rows: s.has_rows, cur_space: s.cur_space, cur_dim: s.cur_dim,
-                    mixed: s.mixed, wiped_on_upsert: s.wiped_on_upsert, bad_query_hit: s.bad_query_hit || bad,
-                })
-            },
+            .Query { .. } => .Some(s),
         }
     }
     fn check(_m: Self, s: VsState, mut broken: Vec<verify.FailureId>) {
-        if s.mixed { broken.push(verify.FailureId.invariant("no_mixed_spaces", .Custom("mixed"))) }
         if s.wiped_on_upsert { broken.push(verify.FailureId.invariant("upsert_never_wipes", .Custom("wipe"))) }
-        if s.bad_query_hit { broken.push(verify.FailureId.invariant("query_space_isolated", .Custom("leak"))) }
     }
 }
 

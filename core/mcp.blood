@@ -195,6 +195,23 @@ priv fn mcp_parse_wiki_search(args_json: str) -> Result<(str, SearchOptions, Ind
     .Ok((args.query, opts, idx_opts))
 }
 
+pub fn mcp_parse_wiki_write(args_json: str) -> Result<WriteRequest, jsonrpc.RpcError> {
+    let .Ok(args) = (try { std.json.decode<WriteArgs>(args_json)? }) else {
+        return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_write arguments"))
+    }
+    .Ok(WriteRequest { path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "", dry_run: args.dry_run ?? false, sync_index: args.sync_index ?? true })
+}
+
+pub fn encode_write_outcome_mcp(move out: WriteOutcome) -> (str, bool) {
+    match move out {
+        .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => (std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings }), false),
+        .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => (std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
+        .Invalid { path, errors } => (std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true),
+        .NotFound { path, message } => (std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true),
+        .IoError { path, message } => (std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true),
+    }
+}
+
 priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, t0: u64) -> Result<(str, bool, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
     match name {
         "wiki_read" => {
@@ -202,19 +219,13 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
             let r = read_page(root, args.target); .Ok((tool_json(std.json.encode(r), !r.ok), false, false))
         },
         "wiki_write" => {
-            let .Ok(args) = (try { std.json.decode<WriteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_write arguments")) }
-            let is_dry = args.dry_run ?? false
-            let out = write_page_cas(root, WriteRequest { path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "", dry_run: is_dry, sync_index: args.sync_index ?? true })
-            if tel_on { record_write_telemetry(root, "mcp", out, t0) }
+            let req = mcp_parse_wiki_write(args_json)?
+            let is_dry = req.dry_run
+            let out = write_page_cas(root, req)
+            if tel_on && !is_dry { record_write_telemetry(root, "mcp", out, t0) }
             let mutated = (out is .Ok { .. }) && !is_dry
-            let payload = match out {
-                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings }), false),
-                .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
-                .Invalid { path, errors } => tool_json(std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true),
-                .NotFound { path, message } => tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true),
-                .IoError { path, message } => tool_json(std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true),
-            }
-            .Ok((payload, mutated, false))
+            let (raw, is_err) = encode_write_outcome_mcp(out)
+            .Ok((tool_json(raw, is_err), mutated, false))
         },
         "wiki_inbox_drop" => {
             let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
@@ -376,6 +387,10 @@ pub enum HttpMcpDispatch {
     WikiSearch { id: jsonrpc.Id, query: str, opts: SearchOptions, idx_opts: IndexOptions },
     MemSearch { id: jsonrpc.Id, query: str, opts: MemorySearchOptions, scope_log: str },
     Recall { id: jsonrpc.Id, req: RecallRequest },
+    WikiWrite { id: jsonrpc.Id, req: WriteRequest },
+    MemSave { id: jsonrpc.Id, scope_log: str, req: SaveMemoryRequest },
+    MemForget { id: jsonrpc.Id, mem_id: str, expected_sha256: str },
+    MemPromote { id: jsonrpc.Id, req: PromoteMemoryRequest },
     SoulProposeTrim { id: jsonrpc.Id, base_sha256: str, content: str },
     Mutated { outcome: McpOutcome, inv_l2: bool, inv_l1: bool },
 }
@@ -407,6 +422,22 @@ pub fn mcp_handle_http(root: str, telemetry_enabled: bool, raw: [u8]) -> HttpMcp
         },
         "kura_recall" => match mcp_parse_recall(root, args_json) {
             .Ok(r) => .Recall { id: req.id, req: r },
+            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        },
+        "wiki_write" => match mcp_parse_wiki_write(args_json) {
+            .Ok(wr) => .WikiWrite { id: req.id, req: wr },
+            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        },
+        "memory_save" => match mcp_parse_mem_save(args_json) {
+            .Ok((scope_log, mr)) => .MemSave { id: req.id, scope_log, req: mr },
+            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        },
+        "memory_forget" => match mcp_parse_mem_forget(args_json) {
+            .Ok((mid, exp)) => .MemForget { id: req.id, mem_id: mid, expected_sha256: exp },
+            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        },
+        "memory_promote" => match mcp_parse_mem_promote(args_json) {
+            .Ok(pr) => .MemPromote { id: req.id, req: pr },
             .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
         },
         "soul_propose_trim" => {

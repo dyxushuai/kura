@@ -116,7 +116,7 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         include_candidates: args.include_candidates ?? false,
         include_archived: args.include_archived ?? false,
         all_scopes: args.all_scopes ?? false,
-        top: args.top ?? 8,
+        top: std.num.min(args.top ?? 8, kura_core.MAX_SEARCH_TOP),
         min_score,
         mode: mode_raw,
     }, qvec.view_of())

@@ -182,7 +182,6 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
         .Mutated { outcome: out, inv_l2, inv_l1 } => {
             if inv_l2 { cache.invalidate_l2() }
             if inv_l1 { cache.invalidate_l1() }
-            if out is .Reply(body) { post_mcp_embed_hook(root, raw_body, body) }
             out
         },
         .WikiSearch { id, query, opts, idx_opts } => {
@@ -203,6 +202,24 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
             let res = svc_recall(root, cache, backrun, "mcp", rreq, qvec.view_of())
             kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
         },
+        .WikiWrite { id, req: wreq } => {
+            let out = svc_wiki_write(root, cache, "mcp", wreq)
+            let (raw, is_err) = kura_core.encode_write_outcome_mcp(out)
+            kura_core.mcp_reply_json(id, raw, is_err)
+        },
+        .MemSave { id, scope_log, req: mreq } => {
+            let out = svc_mem_save(root, cache, "mcp", scope_log, mreq)
+            let (payload, is_err) = kura_core.encode_save_memory_outcome(out)
+            kura_core.mcp_reply_json(id, payload, is_err)
+        },
+        .MemForget { id, mem_id, expected_sha256 } => {
+            let res = svc_mem_forget(root, cache, "mcp", mem_id, expected_sha256)
+            kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
+        },
+        .MemPromote { id, req: preq } => {
+            let res = svc_mem_promote(root, cache, "mcp", preq)
+            kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
+        },
         .SoulProposeTrim { id, base_sha256, content } => {
             let (st, resp) = backrun.submit_proposal(base_sha256, content)
             kura_core.mcp_reply_json(id, std.json.encode(resp), st >= 400u16)
@@ -211,23 +228,20 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
     format_mcp_http_resp(move outcome, wants_sse)
 }
 
-priv fn handle_api_write(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> (http.Response, Option<str>) needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+priv fn handle_api_write(req: http.Request, root: str, cache: KuraHttpCache) -> (http.Response, Option<str>) needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let .Ok(args) = (try { std.json.decode<WriteApiArgs>(raw)? }) else {
         return (json_err_resp(400u16, "invalid write JSON body"), .None)
     }
     let dry_run = args.dry_run ?? false
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let out = cache.write_page_cas_fast(kura_core.WriteRequest {
+    let out = svc_wiki_write(root, cache, "http", kura_core.WriteRequest {
         path: args.path, content: args.content,
         expected_sha256: args.expected_sha256 ?? "",
         dry_run,
         sync_index: args.sync_index ?? true,
     })
-    if tel_on { kura_core.record_write_telemetry(root, "http", out, t0) }
     match out {
         .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => {
-            if !dry_run { embed_written_page_if_enabled(root, path) }
             let patched: Option<str> = if !dry_run && kura_core.is_domain_rel(path) { .Some(path.clone()) } else { .None }
             (json_raw_resp(200u16, std.json.encode(WriteOkJson { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings })), patched)
         },
@@ -349,7 +363,7 @@ priv fn dispatch_http_route(
             json_raw_resp(if r.ok { 200u16 } else { 404u16 }, std.json.encode(r))
         },
         13u32 => {
-            let (res, _) = handle_api_write(req, root, cache, tel_on)
+            let (res, _) = handle_api_write(req, root, cache)
             res
         },
         14u32 => handle_api_inbox(req, root),

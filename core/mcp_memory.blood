@@ -199,41 +199,71 @@ pub fn mcp_parse_recall(root: str, args_json: str) -> Result<RecallRequest, json
     })
 }
 
+pub fn mcp_parse_mem_save(args_json: str) -> Result<(str, SaveMemoryRequest), jsonrpc.RpcError> {
+    let .Ok(args) = (try { std.json.decode<MemSaveArgs>(args_json)? }) else {
+        return .Err(jsonrpc.RpcError.invalid_params("invalid memory_save arguments"))
+    }
+    let mask = MemoryUpdateMask {
+        partial: true,
+        set_scope: args.scope is .Some(_),
+        set_kind: args.kind is .Some(_),
+        set_why: args.why is .Some(_),
+        set_tags: args.tags is .Some(_),
+        set_wiki_target: args.wiki_target is .Some(_),
+        set_origin: args.origin is .Some(_),
+        set_candidate: args.candidate is .Some(_),
+        set_source_agent: args.source_agent is .Some(_),
+        set_source_session: args.source_session is .Some(_),
+    }
+    let scope_str = args.scope ?? "global"
+    .Ok((scope_str.clone(), SaveMemoryRequest {
+        id: args.id ?? "",
+        scope: scope_str,
+        kind: args.kind ?? "fact",
+        text: args.text,
+        why: args.why ?? "",
+        tags: args.tags ?? [],
+        wiki_target: args.wiki_target ?? "",
+        origin: args.origin ?? "agent",
+        candidate: args.candidate ?? false,
+        source_agent: args.source_agent ?? "",
+        source_session: args.source_session ?? "",
+        expected_sha256: args.expected_sha256 ?? "",
+        force: args.force ?? false,
+        dry_run: args.dry_run ?? false,
+        update_mask: mask,
+    }))
+}
+
+pub fn mcp_parse_mem_forget(args_json: str) -> Result<(str, str), jsonrpc.RpcError> {
+    let .Ok(args) = (try { std.json.decode<MemForgetArgs>(args_json)? }) else {
+        return .Err(jsonrpc.RpcError.invalid_params("invalid memory_forget arguments"))
+    }
+    .Ok((args.id, args.expected_sha256 ?? ""))
+}
+
+pub fn mcp_parse_mem_promote(args_json: str) -> Result<PromoteMemoryRequest, jsonrpc.RpcError> {
+    let .Ok(args) = (try { std.json.decode<MemPromoteArgs>(args_json)? }) else {
+        return .Err(jsonrpc.RpcError.invalid_params("invalid memory_promote arguments"))
+    }
+    .Ok(PromoteMemoryRequest {
+        memory_id: args.memory_id,
+        wiki_path: args.wiki_path,
+        wiki_content: args.wiki_content,
+        pointer_summary: args.pointer_summary ?? "",
+        wiki_expected_sha256: args.wiki_expected_sha256 ?? "",
+        memory_expected_sha256: args.memory_expected_sha256 ?? "",
+        dry_run: args.dry_run ?? false,
+        sync_index: args.sync_index ?? true,
+    })
+}
+
 pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str, args_json: str, t0: u64) -> Result<(str, bool, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
     match name {
         "memory_save" => {
-            let .Ok(args) = (try { std.json.decode<MemSaveArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_save arguments")) }
-            let mask = MemoryUpdateMask {
-                partial: true,
-                set_scope: args.scope is .Some(_),
-                set_kind: args.kind is .Some(_),
-                set_why: args.why is .Some(_),
-                set_tags: args.tags is .Some(_),
-                set_wiki_target: args.wiki_target is .Some(_),
-                set_origin: args.origin is .Some(_),
-                set_candidate: args.candidate is .Some(_),
-                set_source_agent: args.source_agent is .Some(_),
-                set_source_session: args.source_session is .Some(_),
-            }
-            let scope_str = args.scope ?? "global"
-            let is_dry = args.dry_run ?? false
-            let out = save_memory(root, SaveMemoryRequest {
-                id: args.id ?? "",
-                scope: scope_str.clone(),
-                kind: args.kind ?? "fact",
-                text: args.text,
-                why: args.why ?? "",
-                tags: args.tags ?? [],
-                wiki_target: args.wiki_target ?? "",
-                origin: args.origin ?? "agent",
-                candidate: args.candidate ?? false,
-                source_agent: args.source_agent ?? "",
-                source_session: args.source_session ?? "",
-                expected_sha256: args.expected_sha256 ?? "",
-                force: args.force ?? false,
-                dry_run: is_dry,
-                update_mask: mask,
-            })
+            let (scope_str, req) = mcp_parse_mem_save(args_json)?
+            let is_dry = req.dry_run
+            let out = save_memory(root, req)
             if telemetry_enabled && !is_dry {
                 record_mem_save_telemetry(root, "mcp", scope_str, out, t0)
             }
@@ -241,8 +271,8 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
             .Ok((tool_json(payload, is_err), false, !is_err && !is_dry))
         },
         "memory_forget" => {
-            let .Ok(args) = (try { std.json.decode<MemForgetArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_forget arguments")) }
-            let res = forget_memory(root, args.id, args.expected_sha256 ?? "")
+            let (mid, exp) = mcp_parse_mem_forget(args_json)?
+            let res = forget_memory(root, mid, exp)
             if telemetry_enabled {
                 record_mem_forget_telemetry(root, "mcp", res.ok, t0)
             }
@@ -261,21 +291,13 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
             .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
         "memory_promote" => {
-            let .Ok(args) = (try { std.json.decode<MemPromoteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_promote arguments")) }
-            let res = promote_memory(root, PromoteMemoryRequest {
-                memory_id: args.memory_id,
-                wiki_path: args.wiki_path,
-                wiki_content: args.wiki_content,
-                pointer_summary: args.pointer_summary ?? "",
-                wiki_expected_sha256: args.wiki_expected_sha256 ?? "",
-                memory_expected_sha256: args.memory_expected_sha256 ?? "",
-                dry_run: args.dry_run ?? false,
-                sync_index: args.sync_index ?? true,
-            })
-            if telemetry_enabled {
+            let req = mcp_parse_mem_promote(args_json)?
+            let is_dry = req.dry_run
+            let res = promote_memory(root, req)
+            if telemetry_enabled && !is_dry {
                 record_mem_promote_telemetry(root, "mcp", res.ok, t0)
             }
-            .Ok((tool_json(std.json.encode(res), !res.ok), true, true))
+            .Ok((tool_json(std.json.encode(res), !res.ok), res.ok && !is_dry, res.ok && !is_dry))
         },
         _ => .Err(jsonrpc.RpcError.method_not_found_name(name)),
     }

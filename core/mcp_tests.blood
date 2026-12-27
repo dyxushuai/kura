@@ -26,6 +26,35 @@ priv fn test_mcp_outcome(root: str, tel_on: bool, raw: [u8]) -> McpOutcome needs
             if tel_on { record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res) }
             mcp_reply_json(id, std.json.encode(res), !res.ok)
         },
+        .WikiWrite { id, req } => {
+            let is_dry = req.dry_run
+            let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+            let out = write_page_cas(root, req)
+            if tel_on && !is_dry { record_write_telemetry(root, "mcp", out, t0) }
+            let (raw_out, is_err) = encode_write_outcome_mcp(move out)
+            mcp_reply_json(id, raw_out, is_err)
+        },
+        .MemSave { id, scope_log, req } => {
+            let is_dry = req.dry_run
+            let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+            let out = save_memory(root, req)
+            if tel_on && !is_dry { record_mem_save_telemetry(root, "mcp", scope_log, out, t0) }
+            let (payload, is_err) = encode_save_memory_outcome(out)
+            mcp_reply_json(id, payload, is_err)
+        },
+        .MemForget { id, mem_id, expected_sha256 } => {
+            let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+            let res = forget_memory(root, mem_id, expected_sha256)
+            if tel_on { record_mem_forget_telemetry(root, "mcp", res.ok, t0) }
+            mcp_reply_json(id, std.json.encode(res), !res.ok)
+        },
+        .MemPromote { id, req } => {
+            let is_dry = req.dry_run
+            let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+            let res = promote_memory(root, req)
+            if tel_on && !is_dry { record_mem_promote_telemetry(root, "mcp", res.ok, t0) }
+            mcp_reply_json(id, std.json.encode(res), !res.ok)
+        },
         .SoulProposeTrim { id, .. } => mcp_reply_json(id, "{\"ok\":false,\"err\":\"requires http daemon\"}", true),
     }
 }
