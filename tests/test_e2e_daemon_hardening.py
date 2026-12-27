@@ -68,7 +68,7 @@ class KuraDaemonHardeningE2ETests(unittest.TestCase):
             draft = base / "draft.md"
             draft.write_text(make_note_md("blocked-note", "Blocked Note", "Must not write locally.\n"), encoding="utf-8")
 
-            proc, _ = _spawn_http_server([
+            proc, base_url = _spawn_http_server([
                 str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0", "--token", tok,
             ])
             try:
@@ -100,6 +100,13 @@ class KuraDaemonHardeningE2ETests(unittest.TestCase):
                         self.assertIn("auth", (r.stdout + r.stderr).lower(), msg=f"{label} {cmd}: {r.stderr}")
 
                 # Zero local mutations occurred.
+                st_prop, _ = _http_req(
+                    f"{base_url}/api/soul/proposal",
+                    method="POST",
+                    body=json.dumps({"base_sha256": "x", "content": "# Trimmed\n"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st_prop, 401)
                 self.assertFalse((root / "notes" / "blocked-note.md").exists())
                 self.assertFalse((root / "notes" / "blocked-promo.md").exists())
                 inbox_files = list((root / "inbox").glob("*.md")) if (root / "inbox").exists() else []
