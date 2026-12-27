@@ -6,7 +6,7 @@ Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
 
 ## Key facts for agents
 
-- Three layers: L0 soul (`soul.md`, `soul/<agent>.md`, 4 KB budget per agent), L1 memories (`memories/`, 800 B cap, 512 B `why` cap, or 240 B for `wiki_pointer`), L2 wiki (`markets/`, `systems/`, `ops/`, `notes/`, 350 lines and 16 KB cap).
+- Three layers: L0 soul (`soul.md`, `soul/<agent>.md`, `8,192` chars soft budget), L1 memories (`memories/`, `2,000` chars soft / `16 KB` hard, `1,000` chars `why` soft, `500` chars `wiki_pointer` soft), L2 wiki (`markets/`, `systems/`, `ops/`, `notes/`, `32,768` chars and `800` lines soft / `256 KB` hard). All limits are configurable in `<root>/kura.json`.
 - Scopes: `global`, `project:<host/owner/repo>` (short repo names are rejected), `project:dir:<abs>`, and `agent:<name>`.
 - Retrieval: `strict` mode (default) applies concept-coverage abstention; `recall` mode returns low-confidence candidates.
 - Concurrency: advisory `flock` opened with `O_NOFOLLOW` plus `expected_sha256` compare-and-swap returning unified diff on conflict (`HTTP 409`).

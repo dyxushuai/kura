@@ -13,9 +13,9 @@ All facts stay in plain UTF-8 Markdown files under a directory you choose. Dispo
 flowchart LR
     A["Coding Agents (Claude, Codex, Cursor, +6)"] --> B["Streamable HTTP /mcp / REST /api/* / Daemon-First CLI"]
     B --> C["kura native binary (Blood 0.0.23)"]
-    C --> D["L0 Soul (soul.md, 4 KB)"]
-    C --> E["L1 Memories (memories/, 800 B / 240 B ptr)"]
-    C --> F["L2 Wiki (Markdown, 16 KB)"]
+    C --> D["L0 Soul (soul.md, 8K chars soft)"]
+    C --> E["L1 Memories (memories/, 2K chars soft)"]
+    C --> F["L2 Wiki (Markdown, 32K chars soft)"]
     C --> G["SQLite caches + CSR indexes + GGUF/i8 vectors (.cache/)"]
 ```
 
@@ -25,9 +25,11 @@ Organize agent context by how often it is read and how large it can grow.
 
 | Layer | Directory or files | Size limit | Purpose |
 | --- | --- | --- | --- |
-| L0 soul | `soul.md`, `soul/<agent>.md` | 4 KB per agent | Rules loaded into every session for each coding agent. |
-| L1 memories | `memories/` | 800 B (`240 B` for `wiki_pointer`) | Short facts, rules, preferences, and procedures scoped to global, project, or agent. |
-| L2 wiki | `markets/`, `systems/`, `ops/`, `notes/` | 350 lines and 16 KB per page | Full compiled reference pages linked from `index.md` and `log.md`. |
+| L0 soul | `soul.md`, `soul/<agent>.md` | `8,192` chars soft (configurable) | Rules loaded into every session for each coding agent. |
+| L1 memories | `memories/` | `2,000` chars soft (`500` ptr, `1,000` why); `16 KB` hard | Short facts, rules, preferences, and procedures scoped to global, project, or agent. |
+| L2 wiki | `markets/`, `systems/`, `ops/`, `notes/` | `32,768` chars / `800` lines soft; `256 KB` hard | Full compiled reference pages linked from `index.md` and `log.md`. |
+
+All soft budgets (CJK-fair Unicode characters) and hard DoS byte ceilings are centralized in optional `<root>/kura.json` (plus `soul.json`, env, and CLI overrides).
 
 ## Quickstart
 

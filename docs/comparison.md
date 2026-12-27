@@ -34,7 +34,7 @@ Five interleaved rounds against tuned Apache Lucene 10.1.0 (JDK 21 Panama Vector
 
 Static prompt files work well for short, always-on rules, but growing them into project handbooks wastes tokens in every session. Pure vector memory stores handle recall at scale, but they hide facts behind opaque database rows that engineers cannot review in a Git diff.
 
-`kura` separates always-on instructions (`soul.md`, 4 KB budget), short scoped memories (`memories/`, 800 B cap), and compiled reference pages (`markets/`, `systems/`, `ops/`, `notes/`, 16 KB cap). Agents read short memories first and promote durable material into linked Markdown wiki pages.
+`kura` separates always-on instructions (`soul.md`, `8,192` chars soft budget), short scoped memories (`memories/`, `2,000` chars soft / `16 KB` hard), and compiled reference pages (`markets/`, `systems/`, `ops/`, `notes/`, `32,768` chars soft / `256 KB` hard), all configurable in `<root>/kura.json`. Agents read short memories first and promote durable material into linked Markdown wiki pages.
 
 ## When not to use kura
 

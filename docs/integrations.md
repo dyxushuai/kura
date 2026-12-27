@@ -66,7 +66,7 @@ Run `kura soul presets` to list all nine built-in targets relative to `$HOME`:
 | `droid` | `~/.factory/AGENTS.md` | `fence` |
 | `goose` | `~/.config/goose/.goosehints` | `fence` |
 
-Add custom targets with `kura soul add <agent> [path] --mode fence|replace` (also supports `--frontmatter`, `--warn-bytes N`, and `--enabled`/`--disabled`; omitting flags on an existing target preserves its stored fields). Configure the soft L0 size warning globally with `soul.json` `warn_bytes` (default `4096`, `0` disables), per target with `targets[].warn_bytes` or `kura soul set-budget <agent|default> <N|inherit>`, or at runtime with `--warn-bytes N` / `KURA_SOUL_WARN_BYTES`. Run `kura soul status --check` to detect drift in CI or local scripts. It exits `0` when all enabled targets match `soul.md` and `1` on drift or errors.
+Add custom targets with `kura soul add <agent> [path] --mode fence|replace` (also supports `--frontmatter`, `--warn-chars N`, `--warn-bytes N`, and `--enabled`/`--disabled`; omitting flags on an existing target preserves its stored fields). Configure the soft L0 size warning in `<root>/kura.json` (`limits.soul.warn_chars`, default `8192`, `0` disables), in `soul.json` (`warn_chars`/`warn_bytes` or per-target overrides via `kura soul set-budget <agent|default> <N|inherit> [--unit chars|bytes]`), or at runtime with `--warn-chars N` / `--warn-bytes N` / `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`. Run `kura soul status --check` to detect drift in CI or local scripts. It exits `0` when all enabled targets match `soul.md` and `1` on drift or errors.
 
 ## Scoping tip for multi-repo workspaces
 

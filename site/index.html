@@ -45,7 +45,7 @@
         },
         "featureList": [
           "L0 soul instruction sync across 9 coding agent presets",
-          "L1 scoped memories with 800-byte cap, 512-byte why field, and wiki promotion",
+          "L1 scoped memories with soft char budgets, hard DoS byte caps (kura.json), why field, and wiki promotion",
           "L2 linked Markdown wiki pages with Git-friendly diffs",
           "Unified CSR in-memory search (Block-Max WAND for L2) backed by WAL-mode SQLite metadata caches with BM25+ and strict abstention",
           "Optional quantized i8 hybrid vector search via in-process pure-Blood GGUF BERT/XLM-R (KURA_EMBED_GGUF / --embed-gguf), HTTP KURA_EMBED_URL, BBQ, and IVF-Flat",
@@ -266,16 +266,16 @@
       <h2 id="layers-heading">Three layers of Markdown knowledge</h2>
       <div class="grid">
         <article class="card">
-          <h3>L0 soul (4 KB)</h3>
-          <p>Shared standing rules in <code>soul.md</code> and <code>soul/&lt;agent&gt;.md</code> synced across nine coding agent presets with drift detection.</p>
+          <h3>L0 soul (8K chars soft)</h3>
+          <p>Shared standing rules in <code>soul.md</code> and <code>soul/&lt;agent&gt;.md</code> synced across nine coding agent presets with CJK-fair budgets and drift detection.</p>
         </article>
         <article class="card">
-          <h3>L1 memories (800 B)</h3>
-          <p>Short typed records scoped to <code>global</code>, <code>project:&lt;host/owner/repo&gt;</code>, or <code>agent:&lt;name&gt;</code>, with <code>512 B</code> <code>why</code> notes and <code>240 B</code> pointers into L2 pages.</p>
+          <h3>L1 memories (2K chars soft)</h3>
+          <p>Short typed records scoped to <code>global</code>, <code>project:&lt;host/owner/repo&gt;</code>, or <code>agent:&lt;name&gt;</code>, with <code>1K</code> char <code>why</code> notes, <code>500</code> char pointers, and <code>16 KB</code> hard DoS cap.</p>
         </article>
         <article class="card">
-          <h3>L2 wiki (16 KB)</h3>
-          <p>Compiled reference pages (at most 350 lines) linked through <code>index.md</code> and audited in <code>log.md</code>. Plain UTF-8 Markdown tracked in Git.</p>
+          <h3>L2 wiki (32K chars soft)</h3>
+          <p>Compiled reference pages (<code>800</code> lines soft, <code>256 KB</code> hard DoS cap) linked through <code>index.md</code> and audited in <code>log.md</code>. Configurable via <code>kura.json</code>.</p>
         </article>
       </div>
     </section>
