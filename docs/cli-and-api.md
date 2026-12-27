@@ -66,7 +66,7 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 - **Framing guards.** Rejects invalid UTF-8 with `-32700`, rejects batch arrays `[]` with `-32600`, caps request body size at `4 MiB` on Streamable HTTP (`POST /mcp`), and normalizes omitted or `null` tool arguments to `{}`.
 - **Project filter format.** Pass `project` as `host/owner/repo` from `git remote` (for example `github.com/owner/repo`). Omit `project` for global-only recall, org or multi-repo directories, or when unsure. Only pass `dir:/abs/path` for memories saved under that path.
 
-### Tools (15)
+### Tools (16)
 
 | Layer | Tool | Purpose |
 | --- | --- | --- |
@@ -85,6 +85,7 @@ Global flags (placed **before** the subcommand): `--no-telemetry` disables telem
 | L1 memory | `memory_list` | List L1 memories filtered by scope, project, agent, kind, or state. |
 | L1 memory | `memory_promote` | Move an L1 memory into an L2 page and leave a `wiki_pointer`. |
 | Unified | `kura_recall` | Return budgeted L1 memories first, then L2 wiki hits. |
+| L0 soul | `soul_propose_trim` | Submit a compressed L0 soul proposal to `.cache/soul-trim-proposal.md` with `base_sha256` CAS and secret scan (never overwrites `soul.md`). |
 
 ### Resources
 
@@ -119,7 +120,7 @@ All routes except `/health` and `OPTIONS /mcp` enforce bearer authentication whe
 | `POST` | `/api/memory/save` | Create or update an L1 memory (`400` invalid/bad JSON, `409` similarity or CAS conflict, `500` I/O error). |
 | `POST` | `/api/memory/forget` | Soft-archive an L1 memory (`400` on error). |
 | `POST` | `/api/memory/promote` | Promote an L1 memory to an L2 page (`memory_id`, `wiki_path`, `wiki_content`, `pointer_summary`, `wiki_expected_sha256`, `memory_expected_sha256`, `dry_run`, `sync_index`; returns `warnings` on soft limit/auto-truncation; `400` on error). |
-| `POST` | `/api/recall` | Budgeted unified L1 and L2 recall (`query`, `project`, `agent`, `budget_bytes=24576` or `kura.json`; `0` disables truncation, `top_memories=6`, `top_wiki=4`, `include_candidates`, `active_only_wiki`, `mode`, `query_vec`; `400`/`500` on error). |
+| `POST` | `/api/recall` | Budgeted unified L1 and L2 recall (`query`, `project`, `agent`, `budget_bytes=24576` or `kura.json`; `0` disables truncation, `top_memories=6`, `top_wiki=4`, `include_candidates`, `active_only_wiki`, `mode`, `query_vec`; `400`/`500` on error). When L0 exceeds budget without a matching proposal, `warnings` appends one singleflight `[kura:soul_trim_requested base_sha256=...]` hint. |
 | `POST` | `/api/embed/sync` | Sync embeddings using server `--embed-gguf` / `KURA_EMBED_GGUF` or `KURA_EMBED_URL`. Rejects caller `embed_url` overrides with HTTP `400`. |
 | `GET` | `/api/stats` | Return telemetry rollup (`days`). |
 | `GET` | `/api/scheduler` | Return built-in maintenance and soul-sync scheduler state. |

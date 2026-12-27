@@ -267,7 +267,7 @@
       <div class="grid">
         <article class="card">
           <h3>L0 soul (8K chars soft)</h3>
-          <p>Shared standing rules in <code>soul.md</code> and <code>soul/&lt;agent&gt;.md</code> synced across nine coding agent presets with CJK-fair budgets and drift detection.</p>
+          <p>Shared standing rules in <code>soul.md</code> and <code>soul/&lt;agent&gt;.md</code> synced across nine coding agent presets with CJK-fair budgets, drift detection, and caller-driven <code>singleflight</code> trim proposals (<code>soul_propose_trim</code>).</p>
         </article>
         <article class="card">
           <h3>L1 memories (2K chars soft)</h3>
@@ -282,10 +282,11 @@
 
     <section aria-labelledby="quickstart-heading">
       <h2 id="quickstart-heading">Quickstart</h2>
-      <pre><code>export PATH="$HOME/.blood/bin:$PATH"
-blood pkg fetch
-blood build kura_cli.main --release --opt 3 --lto thin -o ./kura
-install -m 0755 ./kura ~/.local/bin/kura
+      <pre><code>curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
+# Or build from source with Blood 0.0.25:
+# export PATH="$HOME/.blood/bin:$PATH"
+# blood pkg fetch && blood build kura_cli.main --release --opt 3 --lto thin -o ./kura
+# install -m 0755 ./kura ~/.local/bin/kura
 
 kura init --root ~/my-wiki --title "Engineering Wiki"
 kura memory save --root ~/my-wiki --scope global --kind rule --text "Run unit tests before opening a pull request."
@@ -318,7 +319,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
     <section aria-labelledby="bench-heading">
       <h2 id="bench-heading">Verified benchmarks (0 errors)</h2>
-      <p>Head-to-head, BEIR, MAB, and LongMemEval rows measured 2026-12-26 (5 interleaved rounds, pre-Wave 5); Tier 3 and pure-Blood GGUF rows refreshed 2026-12-27 (Wave 5, commit <code>594164b</code>).</p>
+      <p>Head-to-head, BEIR, MAB, and LongMemEval rows measured 2026-12-26 (5 interleaved rounds, pre-Wave 5); pure-Blood GGUF row measured 2026-12-27 (Wave 5, commit <code>594164b</code>); Tier 3 refreshed 2026-12-27 (<code>v0.4.1</code>, commit <code>37a1f32</code>, Blood <code>0.0.25</code>).</p>
       <table>
         <thead>
           <tr><th>Suite</th><th>Metric</th><th>kura result</th><th>Reference or note</th></tr>
@@ -330,7 +331,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
           <tr><td>BEIR SciFact / NFCorpus</td><td>Hybrid nDCG@10 (HTTP)</td><td>0.7023 / 0.3502</td><td>2.1 ms / 2.2 ms HTTP p50 (0.688 / 0.350 ref)</td></tr>
           <tr><td>MemoryAgentBench sh_6k / sh_32k</td><td>Top-1 accuracy</td><td>0.9900 / 0.9500</td><td>0 stale leaks; forget_save 1.0000</td></tr>
           <tr><td>LongMemEval-S (500 instances)</td><td>Recall@5 (min_score=0.0)</td><td>0.9104</td><td>0.8667 abstention rate at default 0.5</td></tr>
-          <tr><td>Tier 3 (1,000 docs, HTTP-only)</td><td>Serve / HTTP MCP p50</td><td>0.374 / 0.389 ms</td><td>sync-index rebuild 54.198 ms; 14.930 MB peak RSS; 12/12 CI gates</td></tr>
+          <tr><td>Tier 3 (1,000 docs, HTTP-only)</td><td>Serve / HTTP MCP p50</td><td>0.124 / 0.162 ms</td><td>sync-index rebuild 26.391 ms; 17.477 MB peak RSS; 12/12 CI gates</td></tr>
           <tr><td>Pure-Blood GGUF (Wave 5)</td><td>seq=10 / seq=70 p50</td><td>4.17 / 24.48 ms</td><td>77/77 exact tok; avg cosine 0.997907 vs ORT; 2.63x faster at seq=98</td></tr>
         </tbody>
       </table>

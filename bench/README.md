@@ -6,7 +6,7 @@ All downloaded datasets, embedding caches, and JSON reports live under `.cache/b
 
 ## Latest measured results
 
-Head-to-head, BEIR, MAB, LongMemEval, and `100K` tables below were measured on `2026-12-26` (pre-`67575f0`/Wave 5) on Linux (16 cores, AVX2) with `./kura` built via `blood build kura_cli.main --release --opt 3 --lto thin -o ./kura`. Tier 3 and pure-Blood GGUF tables were refreshed on `2026-12-27` (Wave 5, commit `594164b`). Hybrid engine runs use local cached `all-MiniLM-L6-v2` (`model_quint8_avx2.onnx`) quantized to `i8` inside `.cache/kura-vectors.sqlite`.
+Head-to-head, BEIR, MAB, LongMemEval, and `100K` tables below were measured on `2026-12-26` (pre-`67575f0`/Wave 5) on Linux (16 cores, AVX2) with `./kura` built via `blood build kura_cli.main --release --opt 3 --lto thin -o ./kura`. Pure-Blood GGUF numbers were measured on `2026-12-27` (Wave 5, commit `594164b`), and Tier 3 was refreshed on `2026-12-27` (`v0.4.1`, commit `37a1f32`, Blood `0.0.25`). Hybrid engine runs use local cached `all-MiniLM-L6-v2` (`model_quint8_avx2.onnx`) quantized to `i8` inside `.cache/kura-vectors.sqlite`.
 
 ### Pure-Blood GGUF BERT/XLM-R verification (`2026-12-27`, Wave 5)
 
@@ -106,12 +106,12 @@ Evaluated across all 500 instances (470 positive, 30 `_abs` abstention, 417,355 
 - `Recall@5 (min_score=0.0)`: `0.9104`
 - `Recall@5 (default=0.5)`: `0.2743` (`Abstention rate`: `0.8667`, 26 of 30 `_abs` abstained).
 
-### Tier 3: Scaling and 8-process CAS contention (`2026-12-27`, HTTP-only MCP)
+### Tier 3: Scaling and 8-process CAS contention (`2026-12-27`, `v0.4.1` / `37a1f32`, HTTP-only MCP)
 
 | Scale | Serve `p50` / `p95` | HTTP MCP `p50` / `p95` | Cold CLI `p50` | `sync-index` rebuild `p50` | `maintain` rebuild `p50` | Peak RSS |
 | --- | --- | --- | --- | --- | --- | --- |
-| `100` | `0.482` / `1.113 ms` | `0.701` / `2.064 ms` | `5.811 ms` | `11.649 ms` | `106.858 ms` | `13.121 MB` |
-| `1,000` | `0.374` / `1.923 ms` | `0.389` / `0.802 ms` | `24.717 ms` | `54.198 ms` | `874.790 ms` | `14.930 MB` |
+| `100` | `0.202` / `0.315 ms` | `0.211` / `0.289 ms` | `5.400 ms` | `10.862 ms` | `21.266 ms` | `13.484 MB` |
+| `1,000` | `0.124` / `0.511 ms` | `0.162` / `0.310 ms` | `10.704 ms` | `26.391 ms` | `588.149 ms` | `17.477 MB` |
 
 8-process CAS races (`wiki_race`, `mem_race`, `storm`) passed with zero corruption, and all 12 CI gates passed at the `1,000`-document scale (`http_mcp_p50_le_15ms`, `http_mcp_p95_le_35ms`, `http_mcp_zero_errors`).
 
