@@ -45,6 +45,35 @@ test "telemetry_scrub_and_rollup" {
     }
 }
 
+priv fn tel_mcp_call(root: str, raw: str) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
+    match mcp_handle_http(root, true, raw) {
+        .Done(out) => out,
+        .Mutated { outcome, .. } => outcome,
+        .WikiSearch { id, query, opts, idx_opts } => {
+            let t0 = std.sys.Clock.now()
+            let q_str = query.clone()
+            let resp = search_wiki_hybrid(root, query, opts, idx_opts, [])
+            record_wiki_search_telemetry(root, "mcp", q_str, resp, t0)
+            mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
+        },
+        .MemSearch { id, query, opts, scope_log } => {
+            let t0 = std.sys.Clock.now()
+            let q_str = query.clone()
+            let resp = search_memories_hybrid(root, query, opts, IndexOptions {}, [])
+            record_memory_search_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: scope_log, start_ns: t0 }, resp)
+            mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
+        },
+        .Recall { id, req } => {
+            let t0 = std.sys.Clock.now()
+            let q_str = req.query.clone()
+            let proj = req.project.clone()
+            let res = recall_context(root, req)
+            record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res)
+            mcp_reply_json(id, std.json.encode(res), !res.ok)
+        },
+    }
+}
+
 test "telemetry_locked_rotation_and_direct_mcp_emission" {
     provide { std.sys.Host } {
         assert TELEMETRY_MAX_BYTES == 5_000_000
@@ -80,16 +109,14 @@ test "telemetry_locked_rotation_and_direct_mcp_emission" {
         let _ = init_wiki(mroot, "Direct MCP Telemetry")
         let _ = save_memory(mroot, SaveMemoryRequest { scope: "project:github.com/acme/demo", kind: "fact", text: "Beta unrelated baseline note", force: true })
         let _ = save_memory(mroot, SaveMemoryRequest { scope: "project:github.com/acme/demo", kind: "fact", text: "Gamma unrelated baseline note", force: true })
-        let cache = KuraSessionCache.new(mroot)
-
         let doc = "---\\nid: direct-note\\ntitle: Direct Note\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [direct]\\n---\\n\\nTelemetry direct body.\\n"
-        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/direct-note.md\",\"content\":\"${doc}\"}}}", [])) is .Reply
-        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Direct Note\"}}}", [])) is .Reply
-        let .Reply(ms_rep) = handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Alpha direct memory rule\",\"scope\":\"project:github.com/acme/demo\",\"kind\":\"fact\",\"force\":true}}}", []) else { assert false; return }
+        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/direct-note.md\",\"content\":\"${doc}\"}}}") is .Reply)
+        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Direct Note\"}}}") is .Reply)
+        let .Reply(ms_rep) = tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Alpha direct memory rule\",\"scope\":\"project:github.com/acme/demo\",\"kind\":\"fact\",\"force\":true}}}") else { assert false; return }
         assert ms_rep.contains("\\\"status\\\":\\\"ok\\\"")
-        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}", [])) is .Reply
-        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kura_recall\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}", [])) is .Reply
-        assert (handle_mcp_outcome_cached(mut cache, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_forget\",\"arguments\":{\"id\":\"m_nonexistent\"}}}", [])) is .Reply
+        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}") is .Reply)
+        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kura_recall\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}") is .Reply)
+        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_forget\",\"arguments\":{\"id\":\"m_nonexistent\"}}}") is .Reply)
 
         let mcp_st = compute_telemetry_stats(mroot, 7i64)
         assert mcp_st.total_events == 6

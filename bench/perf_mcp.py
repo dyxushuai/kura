@@ -1,9 +1,12 @@
-"""Stdio MCP cached session benchmark helper for kura Tier 3 perf."""
+"""Streamable HTTP MCP session benchmark helper for kura Tier 3 perf."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -12,25 +15,28 @@ from typing import Any
 import perf_corpus as pc
 
 
-def _rpc_call(proc: subprocess.Popen[str], req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
-    assert proc.stdin is not None and proc.stdout is not None
-    msg = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-    proc.stdin.write(msg + "\n")
-    proc.stdin.flush()
-    line = proc.stdout.readline()
-    if not line:
-        stderr = proc.stderr.read() if proc.stderr else ""
-        raise RuntimeError(f"unexpected EOF from kura mcp (stderr={stderr!r})")
-    return json.loads(line)
+def _http_mcp_post(conn: http.client.HTTPConnection, body_obj: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    conn.request("POST", "/mcp", body=json.dumps(body_obj).encode("utf-8"), headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read().decode("utf-8")
+    return resp.status, json.loads(raw) if raw else {}
 
 
-def _rpc_notify(proc: subprocess.Popen[str], method: str, params: dict[str, Any] | None = None) -> None:
-    assert proc.stdin is not None
+def _rpc_call(conn: http.client.HTTPConnection, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    st, data = _http_mcp_post(conn, {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+    if st != 200:
+        raise RuntimeError(f"http mcp {method} failed with status {st}: {data!r}")
+    return data
+
+
+def _rpc_notify(conn: http.client.HTTPConnection, method: str, params: dict[str, Any] | None = None) -> None:
     msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
     if params is not None:
         msg["params"] = params
-    proc.stdin.write(json.dumps(msg) + "\n")
-    proc.stdin.flush()
+    st, data = _http_mcp_post(conn, msg)
+    if st != 202:
+        raise RuntimeError(f"http mcp notify {method} failed with status {st}: {data!r}")
 
 
 def _parse_tool_payload(resp: dict[str, Any]) -> dict[str, Any] | None:
@@ -43,20 +49,29 @@ def _parse_tool_payload(resp: dict[str, Any]) -> dict[str, Any] | None:
     return json.loads(content[0]["text"])
 
 
-def measure_stdio_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: int) -> dict[str, Any]:
+def measure_http_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: int) -> dict[str, Any]:
     env = os.environ.copy()
     env.setdefault("KURA_NO_TELEMETRY", "1")
     proc = subprocess.Popen(
-        [bin_path, "mcp", "--root", str(root)],
-        stdin=subprocess.PIPE,
+        [bin_path, "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        bufsize=1,
         env=env,
     )
+    assert proc.stderr is not None
+    bound_line = proc.stderr.readline()
+    m = re.search(r"http://([^:\s]+):(\d+)/mcp", bound_line)
+    if not m:
+        rest = proc.stderr.read()
+        proc.kill()
+        proc.wait(timeout=5)
+        raise RuntimeError(f"failed to start kura serve for http mcp: {bound_line!r} {rest!r}")
+
+    host, port = m.group(1), int(m.group(2))
     idle_rss_kb, idle_hwm_kb = pc.read_proc_mem_kb(proc.pid)
+    conn = http.client.HTTPConnection(host, port, timeout=60.0)
     n_iter = 30 if scale <= 1000 else 15
     pqs, mqs = meta["page_queries"], meta["mem_queries"]
     tools: dict[str, list[float]] = {"wiki_search": [], "memory_search": [], "kura_recall": []}
@@ -64,11 +79,11 @@ def measure_stdio_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: in
     rid = 1
 
     try:
-        init_r = _rpc_call(proc, rid, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+        init_r = _rpc_call(conn, rid, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
         rid += 1
         if "result" not in init_r:
-            raise RuntimeError(f"stdio mcp initialize failed: {init_r}")
-        _rpc_notify(proc, "notifications/initialized")
+            raise RuntimeError(f"http mcp initialize failed: {init_r}")
+        _rpc_notify(conn, "notifications/initialized")
 
         # 6 warmup calls across wiki_search, memory_search, and kura_recall.
         for wi in range(2):
@@ -79,10 +94,10 @@ def measure_stdio_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: in
                 ("kura_recall", {"query": f"{pq['query']} {mq['query']}", "budget_bytes": 4096}),
             ]
             for name, args in warm_calls:
-                r = _rpc_call(proc, rid, "tools/call", {"name": name, "arguments": args})
+                r = _rpc_call(conn, rid, "tools/call", {"name": name, "arguments": args})
                 rid += 1
                 if _parse_tool_payload(r) is None:
-                    raise RuntimeError(f"stdio mcp warmup {name} failed: {r}")
+                    raise RuntimeError(f"http mcp warmup {name} failed: {r}")
 
         for idx in range(n_iter):
             pq, mq = pqs[idx % len(pqs)], mqs[idx % len(mqs)]
@@ -93,7 +108,12 @@ def measure_stdio_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: in
             ]
             for name, args in calls:
                 t0 = time.perf_counter()
-                resp = _rpc_call(proc, rid, "tools/call", {"name": name, "arguments": args})
+                try:
+                    resp = _rpc_call(conn, rid, "tools/call", {"name": name, "arguments": args})
+                except RuntimeError:
+                    rid += 1
+                    errs[name] += 1
+                    continue
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 rid += 1
                 pay = _parse_tool_payload(resp)
@@ -116,13 +136,9 @@ def measure_stdio_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: in
 
         post_rss_kb, post_hwm_kb = pc.read_proc_mem_kb(proc.pid)
     finally:
-        if proc.stdin:
-            proc.stdin.close()
-        try:
-            rc = proc.wait(timeout=10.0)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            rc = proc.wait(timeout=5.0)
+        conn.close()
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10.0)
 
     return {
         "exit_code": rc,

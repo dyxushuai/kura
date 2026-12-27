@@ -265,78 +265,49 @@ test "gc_vectors cleans orphaned and stale doc vectors while keeping live and un
     }
 }
 
-test "KuraSessionCache caches vectors, invalidates cleanly, and single-scan syncs wiki" {
+test "L2MemIndex and L1MemIndex build vector indices and single-scan sync wiki" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-vec-cache-")?
         defer { let _ = try tmp.close() }
         let root = tmp.path()
         let _ = init_wiki(root, "Cache Wiki")
-
         let p_a = "---\nid: alpha-node\ntitle: Alpha Node\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [alpha]\n---\n\nAlpha mesh routing details.\n"
         assert (write_page_cas(root, WriteRequest { path: "systems/alpha-node.md", content: p_a.clone(), sync_index: false })) is .Ok
         let .Saved { id: m1, new_sha256: m1_sha, .. } = save_memory(root, SaveMemoryRequest {
-            scope: "global", kind: "fact",
-            text: "Alpha node serves cached reads.",
+            scope: "global", kind: "fact", text: "Alpha node serves cached reads.",
         }) else { assert false; return }
 
-        let cache = KuraSessionCache.new(root)
-        let r1 = cache.search_wiki("Alpha", SearchOptions { top: 5 }, IndexOptions {})
+        let r1 = search_wiki_hybrid(root, "Alpha", SearchOptions { top: 5 }, IndexOptions {}, [])
         assert r1.index.total == 1 && r1.index.indexed == 1 && r1.results.len() == 1
-
-        let r2 = cache.search_wiki("Alpha", SearchOptions { top: 5 }, IndexOptions {})
+        let r2 = search_wiki_hybrid(root, "Alpha", SearchOptions { top: 5 }, IndexOptions {}, [])
         assert r2.index.total == 1 && r2.index.indexed == 0 && r2.index.skipped == 1
 
         let p_b = "---\nid: beta-node\ntitle: Beta Node\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [beta]\n---\n\nBeta overlay tunnel.\n"
         assert (write_page_cas(root, WriteRequest { path: "systems/beta-node.md", content: p_b, sync_index: false })) is .Ok
-        let r3 = cache.search_wiki("Beta", SearchOptions { top: 5 }, IndexOptions {})
+        let r3 = search_wiki_hybrid(root, "Beta", SearchOptions { top: 5 }, IndexOptions {}, [])
         assert r3.index.total == 2 && r3.index.indexed == 1 && r3.index.skipped == 1
-        let _ = cache.search_memory("Alpha", MemorySearchOptions { top: 5 })
-
-        cache.ensure_l2_vecs()
-        cache.ensure_l1_vecs()
-        assert cache.l2_vec_valid && cache.l2_vec_idx.n_vecs == 0
-        assert cache.l1_vec_valid && cache.l1_vec_idx.n_vecs == 0
+        let _ = sync_memory_index(root, IndexOptions {})
 
         let .Some(afm) = parse_frontmatter(p_a).fm else { assert false; return }
         let (abv, abu) = split_verified_body(strip_md_link_targets_keep_label(strip_fenced_code(afm.body)))
         let alpha_sha = compute_doc_vec_sha("Alpha Node", abv, abu)
-        assert (upsert_vector_batch(root, "doc", [
-            VectorUpsertEntry { item_id: "alpha-node", content_sha: alpha_sha, vec: [1.0, 0.0, 0.0, 0.0] },
-        ])) is .Ok(1)
-        assert (upsert_vector_batch(root, "mem", [
-            VectorUpsertEntry { item_id: m1.clone(), content_sha: m1_sha, vec: [0.0, 1.0, 0.0, 0.0] },
-        ])) is .Ok(1)
+        assert (upsert_vector_batch(root, "doc", [VectorUpsertEntry { item_id: "alpha-node", content_sha: alpha_sha, vec: [1.0, 0.0, 0.0, 0.0] }])) is .Ok(1)
+        assert (upsert_vector_batch(root, "mem", [VectorUpsertEntry { item_id: m1.clone(), content_sha: m1_sha, vec: [0.0, 1.0, 0.0, 0.0] }])) is .Ok(1)
 
-        cache.ensure_l2_vecs()
-        cache.ensure_l1_vecs()
-        assert cache.l2_vec_idx.n_vecs == 1
-        assert cache.l1_vec_idx.n_vecs == 1
+        let wdb = bsqlite.Database.open(join_rel(root, ".cache/kura.sqlite"))?
+        let l2n = try { let l2 = build_l2_mem_index(mut wdb)?; l2.build_vec_index(load_vectors_for_kind(root, "doc")).n_vecs }
+        bsqlite.Database.close(move wdb)
+        assert l2n? == 1
+        let mdb = bsqlite.Database.open(join_rel(root, ".cache/kura-memory.sqlite"))?
+        let l1n = try { let l1 = build_l1_mem_index(mut mdb)?; l1.build_vec_index(load_vectors_for_kind(root, "mem")).n_vecs }
+        bsqlite.Database.close(move mdb)
+        assert l1n? == 1
 
-        // Warm cache hit must NOT reload from SQLite.
-        cache.l2_vec_idx.inv_norms.push(0.5f32)
-        cache.l1_vec_idx.inv_norms.push(0.5f32)
-        cache.ensure_l2_vecs()
-        cache.ensure_l1_vecs()
-        assert cache.l2_vec_idx.inv_norms.len() == 2 && cache.l1_vec_idx.inv_norms.len() == 2
-
-        // Invalidation forces reload on next ensure.
-        cache.invalidate_wiki()
-        cache.invalidate_memory()
-        assert !cache.l2_vec_valid && !cache.l1_vec_valid
-        cache.ensure_l2_vecs()
-        cache.ensure_l1_vecs()
-        assert cache.l2_vec_idx.inv_norms.len() == 1 && cache.l2_vec_idx.n_vecs == 1
-        assert cache.l1_vec_idx.inv_norms.len() == 1 && cache.l1_vec_idx.n_vecs == 1
-
-        // Removing the vector DB clears cached maps.
         let vdb = join_rel(join_rel(root, ".cache"), "kura-vectors.sqlite")
         let _ = try std.sys.Fs.remove(vdb)
         let _ = try std.sys.Fs.remove("${vdb}-wal")
         let _ = try std.sys.Fs.remove("${vdb}-shm")
-        cache.ensure_l2_vecs()
-        cache.ensure_l1_vecs()
-        assert cache.l2_vec_valid && cache.l2_vec_idx.n_vecs == 0 && !cache.l2_vec_db_sig.exists
-        assert cache.l1_vec_valid && cache.l1_vec_idx.n_vecs == 0 && !cache.l1_vec_db_sig.exists
+        assert load_vectors_for_kind(root, "doc").len() == 0 && load_vectors_for_kind(root, "mem").len() == 0
     }
 }
 
@@ -433,7 +404,7 @@ test "load_vectors_for_kind filters stale mem SHA and pack_recall_response track
     assert tight.truncated && tight.memories.len() == 1 && tight.wiki_hits.len() == 0
 }
 
-test "session_cache drops stale vectors after external edit without touching vector db" {
+test "hybrid search drops stale vectors after external edit without touching vector db" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-cache-vec-order-")?
         defer { let _ = try tmp.close() }
@@ -448,23 +419,22 @@ test "session_cache drops stale vectors after external edit without touching vec
             VectorUpsertEntry { item_id: miss[0].item_id.clone(), content_sha: miss[0].content_sha.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
         ])) is .Ok(1)
 
-        let cache = KuraSessionCache.new(root)
-        let r1 = cache.search_wiki_vec("unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
+        let r1 = search_wiki_hybrid(root, "unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
         assert r1.results.len() == 1 && r1.results[0].id == "order-page"
 
         // Externally edit page without touching kura-vectors.sqlite: next search must drop stale vector.
         let p_v2 = "---\nid: order-page\ntitle: Order Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-26\ntags: [vec]\n---\n\nEdited order content.\n"
         assert (write_page_cas(root, WriteRequest { path: "systems/order-page.md", content: p_v2, expected_sha256: p_sha, sync_index: false })) is .Ok
-        let r2 = cache.search_wiki_vec("unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
+        let r2 = search_wiki_hybrid(root, "unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
         assert r2.results.len() == 0
 
-        // Upsert matching vector for edited content: cache picks it up immediately.
+        // Upsert matching vector for edited content: next search picks it up immediately.
         let miss2 = list_missing_vector_items(root, "doc")
         assert miss2.len() == 1
         assert (upsert_vector_batch(root, "doc", [
             VectorUpsertEntry { item_id: miss2[0].item_id.clone(), content_sha: miss2[0].content_sha.clone(), vec: [1.0, 0.0, 0.0, 0.0] },
         ])) is .Ok(1)
-        let r3 = cache.search_wiki_vec("unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
+        let r3 = search_wiki_hybrid(root, "unrelated vector query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0])
         assert r3.results.len() == 1 && r3.results[0].id == "order-page"
     }
 }

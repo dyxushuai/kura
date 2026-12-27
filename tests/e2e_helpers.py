@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
-import queue
+import re
+import signal
 import subprocess
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -195,8 +196,8 @@ def seed_synthetic_wiki(dest: Path) -> Path:
     return dest
 
 
-class McpStdioClient:
-    """Line-delimited JSON-RPC 2.0 client over stdio for kura."""
+class McpHttpClient:
+    """Streamable HTTP JSON-RPC 2.0 client over POST /mcp backed by kura serve."""
 
     def __init__(
         self,
@@ -213,49 +214,49 @@ class McpStdioClient:
         self.extra_args = list(extra_args or [])
         self.env = env
         self._next_id = 1
-        self._lines: queue.Queue[str | None] = queue.Queue()
         self.proc: subprocess.Popen[str] | None = None
+        self.conn: http.client.HTTPConnection | None = None
+        self.base_url = ""
         self._closed = False
 
-    def __enter__(self) -> McpStdioClient:
+    def __enter__(self) -> McpHttpClient:
         self.proc = subprocess.Popen(
-            [str(self.bin_path), "mcp", "--root", str(self.root), *self.extra_args],
-            stdin=subprocess.PIPE,
+            [str(self.bin_path), "serve", "--root", str(self.root), "--host", "127.0.0.1", "--port", "0", *self.extra_args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
-            bufsize=1,
             env=self.env,
         )
-
-        def _pump() -> None:
-            assert self.proc is not None and self.proc.stdout is not None
-            for line in self.proc.stdout:
-                self._lines.put(line)
-            self._lines.put(None)
-
-        threading.Thread(target=_pump, daemon=True).start()
+        assert self.proc.stderr is not None
+        line = self.proc.stderr.readline()
+        m = re.search(r"http://([^:\s]+):(\d+)/mcp", line)
+        if not m:
+            rest = self.proc.stderr.read()
+            self.proc.kill()
+            self.proc.wait(timeout=5.0)
+            raise RuntimeError(f"failed to start kura serve (line={line!r}, stderr={rest!r})")
+        host, port = m.group(1), int(m.group(2))
+        self.base_url = f"http://{host}:{port}"
+        self.conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
         return self
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def _read_json_line(self) -> dict[str, Any]:
-        try:
-            line = self._lines.get(timeout=self.timeout)
-        except queue.Empty as exc:
-            raise TimeoutError(f"timed out waiting for MCP response after {self.timeout}s") from exc
-        if line is None:
-            stderr = self.proc.stderr.read() if self.proc and self.proc.stderr else ""
-            raise EOFError(f"unexpected EOF from kura (stderr={stderr!r})")
-        return json.loads(line)
+    def send_raw_bytes(self, data: bytes, *, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+        assert self.conn is not None
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        self.conn.request("POST", "/mcp", body=data, headers=hdrs)
+        resp = self.conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        return resp.status, (json.loads(raw) if raw.strip() else {})
 
     def send_raw_line(self, line: str) -> dict[str, Any]:
-        assert self.proc is not None and self.proc.stdin is not None
-        self.proc.stdin.write(line.rstrip("\n") + "\n")
-        self.proc.stdin.flush()
-        return self._read_json_line()
+        _, parsed = self.send_raw_bytes(line.rstrip("\r\n").encode("utf-8"))
+        return parsed
 
     def request(self, method: str, params: dict[str, Any] | None = None, req_id: int | None = None) -> dict[str, Any]:
         rid = self._next_id if req_id is None else req_id
@@ -266,12 +267,12 @@ class McpStdioClient:
         return self.send_raw_line(json.dumps(msg))
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        assert self.proc is not None and self.proc.stdin is not None
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             msg["params"] = params
-        self.proc.stdin.write(json.dumps(msg) + "\n")
-        self.proc.stdin.flush()
+        st, _ = self.send_raw_bytes(json.dumps(msg).encode("utf-8"))
+        if st != 202:
+            raise AssertionError(f"expected HTTP 202 for notification {method}, got {st}")
 
     def call_tool(
         self,
@@ -293,8 +294,9 @@ class McpStdioClient:
         if self._closed or self.proc is None:
             return 0
         self._closed = True
-        if self.proc.stdin:
-            self.proc.stdin.close()
+        if self.conn is not None:
+            self.conn.close()
+        self.proc.send_signal(signal.SIGTERM)
         try:
             return self.proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:

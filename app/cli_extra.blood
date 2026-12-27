@@ -1,4 +1,4 @@
-/// Secondary CLI commands: init, list, log, timer, serve, and mcp dispatch.
+/// Secondary CLI commands: init, list, log, timer, and serve dispatch.
 namespace kura_cli
 
 priv fn cmd_init(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -66,23 +66,12 @@ priv fn cmd_timer(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
     0u8
 }
 
-priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
+priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
     let bool_flags: Vec<str> = ["--allow-unauthenticated", "--no-maintain-optimize", "--soul-sync", "--run-on-start", "--no-telemetry"]
-    if allow_http_flag { bool_flags.push("--http") }
-    let http_only_val: Vec<str> = ["--host", "--port", "--token", "--maintain-interval", "--maintain-stale-days", "--maintain-inbox-days", "--soul-config", "--embed-gguf"]
-    let val_flags: Vec<str> = ["--root"]
-    for h in http_only_val { val_flags.push(h.clone()) }
-    let cmd_label = if allow_http_flag { "mcp" } else { "serve" }
-    let .Some(f) = parse_cli_flags(args, 1, cmd_label, FlagSpec { val_flags, bool_flags }) else { return 2u8 }
+    let val_flags: Vec<str> = ["--root", "--host", "--port", "--token", "--maintain-interval", "--maintain-stale-days", "--maintain-inbox-days", "--soul-config", "--embed-gguf"]
+    let .Some(f) = parse_cli_flags(args, 1, "serve", FlagSpec { val_flags, bool_flags }) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let tel_on = tel0 && !f.has("--no-telemetry")
-    let use_http = !allow_http_flag || f.has("--http")
-    let saw_http_only = f.has("--allow-unauthenticated") || f.has("--no-maintain-optimize") || f.has("--soul-sync") || f.has("--run-on-start")
-    for h in http_only_val { if f.has(h) { saw_http_only = true } }
-    if !use_http {
-        if saw_http_only { write_stderr("ERROR: HTTP/scheduler options require --http"); return 2u8 }
-        return run_mcp_stdio(root, tel_on)
-    }
     let .Some(port_u64) = f.get_u64("--port", DEFAULT_HTTP_PORT.to_u64()) else { return 2u8 }
     if port_u64 > 65535 { write_stderr("ERROR: --port must be in 0..65535"); return 2u8 }
     let maintain_interval: u64 = 0u64
@@ -118,11 +107,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, allow_http_flag: bool, te
 }
 
 priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
-    parse_and_run_http(args, root0, false, tel0)
-}
-
-priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
-    parse_and_run_http(args, root0, true, tel0)
+    parse_and_run_http(args, root0, tel0)
 }
 
 priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {

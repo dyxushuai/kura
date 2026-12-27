@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from e2e_helpers import (
-    McpStdioClient,
+    McpHttpClient,
     make_entity_md,
     make_note_md,
     resolve_kura_bin,
@@ -339,8 +339,8 @@ class TestKuraRankingAndFreshness(unittest.TestCase):
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=5.0), 0)
 
-            # MCP stdio: strict vs recall + -32602 on invalid mode.
-            with McpStdioClient(self.kura_bin, root) as client:
+            # Streamable HTTP MCP: strict vs recall + -32602 on invalid mode.
+            with McpHttpClient(self.kura_bin, root) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
                 for tool, k in (("wiki_search", "results"), ("memory_search", "results"), ("kura_recall", "memories")):

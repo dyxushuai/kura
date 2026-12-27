@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 from e2e_helpers import (
-    McpStdioClient,
+    McpHttpClient,
     make_note_md,
     make_synthetic_pat_secret,
     resolve_kura_bin,
@@ -50,7 +50,7 @@ class TestKuraObservabilityE2E(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.kura_bin = resolve_kura_bin()
 
-    def test_cli_mcp_http_telemetry_redaction_and_maintain_fingerprint(self) -> None:
+    def test_cli_http_mcp_telemetry_redaction_and_maintain_fingerprint(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-e2e-obs-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
 
@@ -99,8 +99,8 @@ class TestKuraObservabilityE2E(unittest.TestCase):
             r_sec_q = run_cmd([str(self.kura_bin), "search", f"token {secret}", "--root", str(root), "--json"])
             self.assertEqual(r_sec_q.returncode, 0, r_sec_q.stderr)
 
-            # MCP stdio call also records telemetry.
-            with McpStdioClient(self.kura_bin, root) as client:
+            # Streamable HTTP MCP call also records telemetry.
+            with McpHttpClient(self.kura_bin, root) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
                 _, _, rc_err = client.call_tool("kura_recall", {"query": "runbook checklist", "budget_bytes": 120})
@@ -186,7 +186,7 @@ class TestKuraObservabilityE2E(unittest.TestCase):
                 res = run_cmd(argv, env=env_off)
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-            with McpStdioClient(self.kura_bin, root_env, env=env_off) as client:
+            with McpHttpClient(self.kura_bin, root_env, env=env_off) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
                 self.assertFalse(client.call_tool("wiki_search", {"query": "alpha"})[2])
@@ -225,7 +225,7 @@ class TestKuraObservabilityE2E(unittest.TestCase):
                 res = run_cmd(argv)
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-            with McpStdioClient(self.kura_bin, root_flag, extra_args=["--no-telemetry"]) as client:
+            with McpHttpClient(self.kura_bin, root_flag, extra_args=["--no-telemetry"]) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
                 self.assertFalse(client.call_tool("wiki_search", {"query": "alpha"})[2])

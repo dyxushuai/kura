@@ -19,7 +19,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf_corpus as pc  # noqa: E402
-from perf_mcp import measure_stdio_mcp  # noqa: E402
+from perf_mcp import measure_http_mcp  # noqa: E402
 
 os.environ.setdefault("KURA_NO_TELEMETRY", "1")
 GATES_1K = {"warm_persistent_p50_ms": 15.0, "warm_persistent_p95_ms": 35.0, "incremental_sync_p50_ms": 50.0, "cold_rebuild_p50_ms": 1500.0, "peak_rss_mb": 32.0}
@@ -335,11 +335,11 @@ def identify_bottlenecks(results_by_scale: dict[str, Any]) -> list[dict[str, Any
         slow_ep, slow_ep_val = max(eps.items(), key=lambda kv: kv[1].get("p50_ms", 0.0))
         sr_10k = _scale_ratio(pers, s10k["persistent_serve"]["aggregate"] if s10k else None)
         ep_loc = {
-            "get_api_search": "core/index_cache.blood, core/mem_index_l2.blood, core/mem_index_l2_query.blood, core/rank_scoring.blood",
+            "get_api_search": "app/http_cache.blood, core/mem_index_l2.blood, core/mem_index_l2_query.blood, core/rank_scoring.blood",
             "post_api_memory_search": "core/memory_index.blood, core/mem_index_l1.blood",
-            "post_api_recall": "core/memory_bridge.blood, core/index_cache.blood, core/memory_index.blood",
+            "post_api_recall": "core/memory_bridge.blood, app/http_cache.blood, core/memory_index.blood",
             "post_mcp_tools_call": "app/http_server.blood, core/mcp.blood, core/mem_index_l2_query.blood",
-        }.get(slow_ep, "core/index_cache.blood, core/mem_index_l2.blood, core/mem_index_l2_query.blood")
+        }.get(slow_ep, "app/http_cache.blood, core/mem_index_l2.blood, core/mem_index_l2_query.blood")
         gate_r = max(p50_s / GATES_1K["warm_persistent_p50_ms"], p95_s / GATES_1K["warm_persistent_p95_ms"])
         findings.append({
             "stage": "persistent_serve_query",
@@ -422,7 +422,7 @@ def evaluate_gates_1k(s1k: dict[str, Any] | None, cas: dict[str, Any]) -> dict[s
     if not s1k:
         return {"evaluated": False}
     pers, inc, reb_m = s1k["persistent_serve"]["aggregate"], s1k["incremental_sync"], s1k["cold_rebuild"]["maintain_rebuild"]
-    mcp = s1k["stdio_mcp"]["aggregate"]
+    mcp = s1k["http_mcp"]["aggregate"]
     peak_rss = max(reb_m.get("peak_rss_mb", 0.0), s1k["persistent_serve"]["rss"]["peak_hwm_mb"])
     cas_ok = cas["test_a_wiki_write_race"]["passed"] and cas["test_a_memory_cas_race"]["passed"] and cas["test_b_multi_writer_storm"]["passed"]
     checks = {
@@ -435,9 +435,9 @@ def evaluate_gates_1k(s1k: dict[str, Any] | None, cas: dict[str, Any]) -> dict[s
         "cold_rebuild_maintain_le_1500ms": (not reb_m.get("timed_out", False)) and reb_m.get("p50_ms", 999999.0) <= GATES_1K["cold_rebuild_p50_ms"],
         "peak_rss_le_32mb": peak_rss <= GATES_1K["peak_rss_mb"],
         "cas_8proc_zero_corruption": cas_ok,
-        "stdio_mcp_p50_le_15ms": mcp.get("p50_ms", 9999.0) <= GATES_1K["warm_persistent_p50_ms"],
-        "stdio_mcp_p95_le_35ms": mcp.get("p95_ms", 9999.0) <= GATES_1K["warm_persistent_p95_ms"],
-        "stdio_mcp_zero_errors": mcp.get("errors", 1) == 0,
+        "http_mcp_p50_le_15ms": mcp.get("p50_ms", 9999.0) <= GATES_1K["warm_persistent_p50_ms"],
+        "http_mcp_p95_le_35ms": mcp.get("p95_ms", 9999.0) <= GATES_1K["warm_persistent_p95_ms"],
+        "http_mcp_zero_errors": mcp.get("errors", 1) == 0,
     }
     return {"evaluated": True, "all_passed": all(checks.values()), "checks": checks}
 
@@ -455,7 +455,7 @@ def benchmark_scale(bin_path: str, scale: int, timeout_s: float) -> dict[str, An
             "scale": scale, "corpus_gen_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "cold_rebuild": measure_cold_rebuilds(bin_path, root, timeout_s, runs=3),
             "persistent_serve": measure_persistent_serve(bin_path, root, meta, scale),
-            "stdio_mcp": measure_stdio_mcp(bin_path, root, meta, scale),
+            "http_mcp": measure_http_mcp(bin_path, root, meta, scale),
             "cli_cold": measure_cli_cold(bin_path, root, meta, scale, timeout_s),
             "incremental_sync": measure_incremental_sync(bin_path, root, meta, timeout_s, runs=5),
         }
@@ -486,7 +486,7 @@ def main() -> int:
         print(encoded)
     else:
         for sc_key, res in results_by_scale.items():
-            p, m_mcp, c = res["persistent_serve"]["aggregate"], res["stdio_mcp"]["aggregate"], res["cli_cold"]["aggregate"]
+            p, m_mcp, c = res["persistent_serve"]["aggregate"], res["http_mcp"]["aggregate"], res["cli_cold"]["aggregate"]
             m, s = res["cold_rebuild"]["maintain_rebuild"], res["cold_rebuild"]["sync_index_rebuild"]
             print(f"[scale={sc_key}] serve p50={p.get('p50_ms')}ms p95={p.get('p95_ms')}ms | mcp p50={m_mcp.get('p50_ms')}ms p95={m_mcp.get('p95_ms')}ms | cli p50={c.get('p50_ms')}ms | sync_reb={s.get('p50_ms')}ms | maint_reb={m.get('p50_ms')}ms rss={m.get('peak_rss_mb')}MB")
         print(f"[cas_8proc] wiki_race={cas['test_a_wiki_write_race']['passed']} mem_race={cas['test_a_memory_cas_race']['passed']} storm={cas['test_b_multi_writer_storm']['passed']}")

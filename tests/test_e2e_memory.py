@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from e2e_helpers import (
-    McpStdioClient,
+    McpHttpClient,
     make_note_md,
     make_synthetic_pat_secret,
     resolve_kura_bin,
@@ -238,10 +238,10 @@ class TestKuraMemoryE2E(unittest.TestCase):
             cats = {a["category"] for a in json.loads(r_mnt.stdout)["action_items"]}
             self.assertIn("broken_memory_pointer", cats)
 
-    def test_mcp_stdio_and_http_rest_memory_endpoints(self) -> None:
+    def test_mcp_http_and_rest_memory_endpoints(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-e2e-mem-ipc-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
-            with McpStdioClient(self.kura_bin, root) as client:
+            with McpHttpClient(self.kura_bin, root) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
 
@@ -351,7 +351,7 @@ class TestKuraMemoryE2E(unittest.TestCase):
             self.assertEqual(w_ex.returncode, 0, w_ex.stderr)
             idx_with_ex = (root / "index.md").read_text(encoding="utf-8")
 
-            with McpStdioClient(self.kura_bin, root) as client:
+            with McpHttpClient(self.kura_bin, root) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
 
@@ -402,7 +402,7 @@ class TestKuraMemoryE2E(unittest.TestCase):
             self.assertEqual(mem_after["memory"]["kind"], "wiki_pointer")
             self.assertEqual(mem_after["memory"]["wiki_target"], "crash-resume")
 
-            with McpStdioClient(self.kura_bin, root) as client:
+            with McpHttpClient(self.kura_bin, root) as client:
                 client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
                 client.notify("notifications/initialized")
 

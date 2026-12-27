@@ -89,6 +89,7 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
             self.assertEqual(r1.returncode, 2)
             r2 = run_cmd([str(self.bin), "mcp", "--root", td, "--port", "9999"])
             self.assertEqual(r2.returncode, 2)
+            self.assertIn("unknown command: mcp", r2.stderr)
 
     def test_live_serve_streamable_http_mcp_auth_and_rest_api(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-http-") as td:
@@ -197,12 +198,12 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
                 rc = proc.wait(timeout=5.0)
                 self.assertEqual(rc, 0)
 
-    def test_live_mcp_http_mode_origin_guard(self) -> None:
+    def test_live_serve_http_mode_origin_guard(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kura-mcph-") as td:
             root = Path(td) / "wiki"
             self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(root)]).returncode, 0)
             proc, base = _spawn_http_server([
-                str(self.bin), "mcp", "--http", "--root", str(root), "--port", "0",
+                str(self.bin), "serve", "--root", str(root), "--port", "0",
             ])
             try:
                 st, _, _ = _http_req(
