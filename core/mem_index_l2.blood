@@ -5,6 +5,7 @@ pub const BMW_BLOCK_SIZE: u64 = 32
 
 pub struct L2MemIndex {
     pub n_docs: u64,
+    pub corpus_n_docs: u64,
     pub avg_t: f32,
     pub avg_m: f32,
     pub avg_b: f32,
@@ -137,7 +138,12 @@ pub fn pack_tf_score_upper(
 }
 
 pub fn build_l2_from_docs(docs: Vec<DocRecord>) -> L2MemIndex {
+    build_l2_from_docs_with_n(docs, 0)
+}
+
+pub fn build_l2_from_docs_with_n(docs: Vec<DocRecord>, n_docs_hint: u64) -> L2MemIndex {
     let n_docs = docs.len()
+    let corpus_n_docs = std.num.max(n_docs, n_docs_hint)
     let doc_ids: Vec<str> = Vec.with_capacity(n_docs)
     let doc_ids_low: Vec<str> = Vec.with_capacity(n_docs)
     let paths: Vec<str> = Vec.with_capacity(n_docs)
@@ -298,9 +304,9 @@ pub fn build_l2_from_docs(docs: Vec<DocRecord>) -> L2MemIndex {
     let blk_max_doc: Vec<u32> = []; let blk_max_impact: Vec<f32> = []
     for ti in 0..n_terms {
         let dlist = term_docs[ti]; let tflist = term_tfs[ti]; let df_u64 = dlist.len()
-        let idf = lucene_idf(n_docs, df_u64).to_f32()
-        let df_c = if df_u64 > n_docs { n_docs } else { df_u64 }
-        let ratio = ((n_docs - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)
+        let idf = lucene_idf(corpus_n_docs, df_u64).to_f32()
+        let df_c = if df_u64 > corpus_n_docs { corpus_n_docs } else { df_u64 }
+        let ratio = ((corpus_n_docs - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)
         let ok_idf = (if ratio > 1.0 { std.f64.ln(ratio) } else { 0.000001 }).to_f32()
         let p_start = post_doc.len().to_u32(); let b_start = blk_max_doc.len().to_u32()
         let tmax: f32 = 0.0f32; let b_cnt: u32 = 0u32; let off: u64 = 0
@@ -326,7 +332,7 @@ pub fn build_l2_from_docs(docs: Vec<DocRecord>) -> L2MemIndex {
         term_blk_start.push(b_start); term_blk_count.push(b_cnt); term_max_impact.push(tmax)
     }
     L2MemIndex {
-        n_docs, avg_t, avg_m, avg_b, avg_u, avgdl, bodies_in_ram, has_entities,
+        n_docs, corpus_n_docs, avg_t, avg_m, avg_b, avg_u, avgdl, bodies_in_ram, has_entities,
         max_doc_mult: if max_doc_mult > 0.0f32 { max_doc_mult } else { 1.0f32 },
         doc_ids, doc_ids_low, paths, titles, domains, kinds, statuses, confidences,
         event_dates, observed_ats, body_ver, body_unver, doc_has_num_norm,

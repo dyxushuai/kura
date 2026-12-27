@@ -282,6 +282,121 @@ class KuraSoulE2ETest(unittest.TestCase):
             self.assertEqual(pv0.returncode, 0, pv0.stderr)
             self.assertFalse(any("L0 budget" in w for w in json.loads(pv0.stdout)["warnings"]))
 
+            # Invalid KURA_SOUL_WARN_BYTES fails closed with exit 2
+            bad_env = os.environ.copy()
+            bad_env["HOME"] = str(home)
+            bad_env["KURA_NO_TELEMETRY"] = "1"
+            bad_env["KURA_SOUL_WARN_BYTES"] = "5k"
+            pb = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph"], env=bad_env)
+            self.assertEqual(pb.returncode, 2, pb.stdout + pb.stderr)
+
+            # set-budget default|agent|inherit and non-destructive soul add
+            self.assertEqual(self._run_with_home(["soul", "set-budget", "default", "4800"], home).returncode, 0)
+            self.assertEqual(self._run_with_home(["soul", "add", "cursor", str(home / ".custom" / "rules.md"), "--mode", "fence", "--disabled"], home).returncode, 0)
+            p_upd = self._run_with_home(["soul", "add", "cursor", "--warn-bytes", "7000", "--json"], home)
+            self.assertEqual(p_upd.returncode, 0, p_upd.stderr)
+            cur_t = next(t for t in json.loads(p_upd.stdout)["targets"] if t["agent"] == "cursor")
+            self.assertEqual(cur_t["path"], str(home / ".custom" / "rules.md"))
+            self.assertEqual(cur_t["mode"], "fence")
+            self.assertFalse(cur_t["enabled"])
+            self.assertEqual(cur_t["warn_bytes"], 7000)
+            p_inh = self._run_with_home(["soul", "set-budget", "cursor", "inherit", "--json"], home)
+            self.assertEqual(p_inh.returncode, 0, p_inh.stderr)
+            cur_t2 = next(t for t in json.loads(p_inh.stdout)["targets"] if t["agent"] == "cursor")
+            self.assertIsNone(cur_t2.get("warn_bytes"))
+
+            # maintain --soul-warn-bytes emits soul_budget action item
+            pm = run_cmd([str(self.kura_bin), "maintain", "--root", str(wiki), "--soul-warn-bytes", "4096", "--json"])
+            self.assertEqual(pm.returncode, 0, pm.stderr)
+            mdata = json.loads(pm.stdout)
+            self.assertTrue(any(a["category"] == "soul_budget" for a in mdata["action_items"]), msg=mdata["action_items"])
+
+            # Exact N vs N+1 rendered byte boundary (base body + trailing newline)
+            exact_4096 = "x" * 4095
+            (wiki / "soul.md").write_text(exact_4096 + "\n", encoding="utf-8")
+            ve = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--soul-warn-bytes", "4096", "--strict-graph", "--json"])
+            self.assertFalse(any("L0 budget" in w for w in json.loads(ve.stdout)["warnings"]))
+            (wiki / "soul.md").write_text(exact_4096 + "y\n", encoding="utf-8")
+            vo = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--soul-warn-bytes", "4096", "--strict-graph", "--json"])
+            self.assertTrue(any("4097" in w for w in json.loads(vo.stdout)["warnings"]))
+
+    def test_in_service_soul_backrun_singleflight_and_sigterm(self) -> None:
+        import signal
+        import time
+        import urllib.request
+
+        def _req(url: str, body: dict | None = None) -> tuple[int, dict]:
+            data = json.dumps(body).encode() if body is not None else None
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+            r = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
+            with urllib.request.urlopen(r, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode())
+
+        with tempfile.TemporaryDirectory(prefix="kura-backrun-e2e-") as td:
+            base = Path(td)
+            wiki = base / "wiki"
+            seed_synthetic_wiki(wiki)
+            (wiki / "soul.md").write_text("# Big\n" + ("a" * 4200) + "\n", encoding="utf-8")
+            log_file = base / "invocations.log"
+            script = base / "fake_agent.py"
+            script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "inp = sys.stdin.read()\n"
+                f"Path({str(log_file)!r}).open('a').write(inp + '\\n---END---\\n')\n"
+                "print('# Proposed Soul Trim\\nTrimmed cleanly.')\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            cfg = base / "soul.json"
+            cfg.write_text(json.dumps({
+                "version": 1, "root": str(wiki), "warn_bytes": 4096,
+                "targets": [{"agent": "claude", "path": str(base / "CLAUDE.md"), "mode": "fence", "enabled": True}],
+                "backrun": {"enabled": True, "command": [str(script)], "cooldown_secs": 60, "timeout_secs": 10},
+            }), encoding="utf-8")
+            proc = __import__("subprocess").Popen(
+                [str(self.kura_bin), "serve", "--root", str(wiki), "--host", "127.0.0.1", "--port", "0", "--soul-config", str(cfg)],
+                stdout=__import__("subprocess").PIPE, stderr=__import__("subprocess").PIPE, text=True,
+            )
+            try:
+                disc = wiki / ".cache" / "kura-serve.json"
+                url = ""
+                for _ in range(60):
+                    if disc.exists():
+                        url = json.loads(disc.read_text(encoding="utf-8"))["url"]
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(url)
+                # Trigger via POST /api/recall with sentinel query that MUST NOT leak to stdin
+                secret_q = "UNIQUE_QUERY_SENTINEL_9911"
+                _req(f"{url}/api/recall", {"query": secret_q, "mode": "strict"})
+                _req(f"{url}/api/recall", {"query": secret_q, "mode": "strict"})
+                sb = {}
+                for _ in range(60):
+                    _, h = _req(f"{url}/health")
+                    sb = h.get("soul_backrun", {})
+                    if sb.get("proposal_ready"):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(sb.get("proposal_ready"), msg=sb)
+                self.assertEqual(sb.get("runs"), 1)
+                self.assertNotIn(secret_q, log_file.read_text(encoding="utf-8"))
+                _, prop = _req(f"{url}/api/soul/proposal")
+                self.assertTrue(prop["exists"])
+                self.assertTrue(prop["base_sha256"])
+                self.assertIn("Proposed Soul Trim", prop["content"])
+                # soul.md must remain untouched
+                self.assertIn("# Big", (wiki / "soul.md").read_text(encoding="utf-8"))
+                # GET /api/soul/status returns live report
+                st_s, srep = _req(f"{url}/api/soul/status")
+                self.assertEqual(st_s, 200)
+                self.assertEqual(srep["results"][0]["budget_bytes"], 4096)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=5.0), 0)
+            self.assertFalse(disc.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

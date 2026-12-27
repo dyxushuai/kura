@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import signal
 import subprocess
@@ -265,6 +266,65 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
             finally:
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=3.0), 0)
+
+    def test_daemon_first_cli_discovery_forwarding_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-daemon-e2e-") as td:
+            base = Path(td)
+            root = base / "wiki"
+            other = base / "other"
+            self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(root)]).returncode, 0)
+            self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(other)]).returncode, 0)
+            seed_page = base / "page.md"
+            seed_page.write_text(
+                "---\nid: daemon-note\ntitle: Daemon Note\ndomain: notes\nkind: note\n"
+                "status: active\nconfidence: high\nupdated: 2026-12-27\nsummary: Daemon test\ntags: [daemon]\n---\n\n# Daemon Note\n\nAlpha daemon marker.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(run_cmd([str(self.bin), "write", "notes/daemon-note.md", "--file", str(seed_page), "--root", str(root)]).returncode, 0)
+            proc, base_url = _spawn_http_server([
+                str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0", "--token", "secret-tok",
+            ])
+            disc = root / ".cache" / "kura-serve.json"
+            try:
+                import time
+                for _ in range(40):
+                    if disc.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(disc.exists())
+                disc_data = json.loads(disc.read_text(encoding="utf-8"))
+                self.assertTrue(disc_data["auth_required"])
+                self.assertNotIn("secret-tok", disc.read_text(encoding="utf-8"))
+                self.assertEqual(disc_data["url"], base_url)
+
+                # With KURA_TOKEN set, CLI search/recall/stats forward transparently to daemon
+                env_tok = os.environ.copy()
+                env_tok["KURA_TOKEN"] = "secret-tok"
+                rs = run_cmd([str(self.bin), "search", "Alpha daemon marker", "--root", str(root), "--json"], env=env_tok)
+                self.assertEqual(rs.returncode, 0, rs.stderr)
+                self.assertGreaterEqual(len(json.loads(rs.stdout)["results"]), 1)
+                rr = run_cmd([str(self.bin), "recall", "Alpha daemon marker", "--root", str(root), "--json"], env=env_tok)
+                self.assertEqual(rr.returncode, 0, rr.stderr)
+                self.assertTrue(json.loads(rr.stdout)["ok"])
+                rst = run_cmd([str(self.bin), "stats", "--root", str(root), "--json"], env=env_tok)
+                self.assertEqual(rst.returncode, 0, rst.stderr)
+                self.assertGreaterEqual(json.loads(rst.stdout)["search_calls"], 1)
+
+                # --local bypasses daemon even with KURA_SERVER_URL pointing to it
+                env_loc = env_tok.copy()
+                env_loc["KURA_SERVER_URL"] = base_url
+                rl = run_cmd([str(self.bin), "--local", "search", "Alpha daemon marker", "--root", str(root), "--json"], env=env_loc)
+                self.assertEqual(rl.returncode, 0, rl.stderr)
+                self.assertGreaterEqual(len(json.loads(rl.stdout)["results"]), 1)
+
+                # Different --root never forwards to mismatched daemon
+                ro = run_cmd([str(self.bin), "search", "Alpha daemon marker", "--root", str(other), "--json"], env=env_loc)
+                self.assertEqual(ro.returncode, 0, ro.stderr)
+                self.assertEqual(len(json.loads(ro.stdout)["results"]), 0)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=5.0), 0)
+            self.assertFalse(disc.exists())
 
 
 if __name__ == "__main__":

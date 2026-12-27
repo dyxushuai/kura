@@ -374,3 +374,35 @@ test "Two-stage 1b-Hamming -> 4b-BBQ matches exact VPMADDWD Recall@10 >= 0.95 at
     }
     assert hits_tot >= 95
 }
+
+test "L2DeltaOverlay single-doc insert preserves corpus IDF in strict mode" {
+    let base_docs: Vec<DocRecord> = []
+    for i in 0..6 {
+        base_docs.push(DocRecord {
+            doc_id: "base-${i}", path: "notes/base-${i}.md", title: "Base Note ${i}",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["base", "note"], meta_toks: ["notes"],
+            body_toks: ["routine", "background", "entry"], unverified_toks: [],
+            body_verified: "routine background entry", body_unverified: "",
+        })
+    }
+    let base = build_l2_from_docs(base_docs)
+    let vec_idx = base.build_vec_index(Map.new())
+    let fresh = ParsedDoc {
+        rel: "notes/sub/sub-fresh.md", mtime_ns: 0i64, ctime_ns: 0i64, inode: 0i64, size_bytes: 0i64,
+        doc_id: "sub-fresh", title: "Sub Fresh", kind: "note", domain: "notes",
+        status: "active", confidence: "high", event_date: "", observed_at: "2026-12-27", updated: "2026-12-27",
+        tags: [], aliases: [], wallets: [],
+        t_toks: ["sub", "fresh"], m_toks: ["notes"],
+        b_toks: ["subfresh", "marker", "delta"], u_toks: [],
+        body_ver: "subfresh marker delta", body_unver: "",
+    }
+    let .Some(delta) = L2DeltaOverlay.with_patched(L2DeltaOverlay.empty(), base, fresh) else {
+        assert false
+        return
+    }
+    let opts = SearchOptions { domain: "", top: 5, min_score: 0.5, active_only: false, mode: "strict" }
+    let hits = base.search_hybrid_with_delta(delta, vec_idx, "subfresh marker", opts, [])
+    assert hits.len() == 1 && hits[0].id == "sub-fresh" && hits[0].score >= 0.5
+}

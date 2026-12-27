@@ -213,7 +213,7 @@ pub fn L2MemIndex.search_ranked_ids(
                     if bit != 0u64 { term_cmask.insert(tid, (term_cmask.get(tid) ?? 0u64) | bit) }
                     idx.term_idf[tid.to_u64()]
                 },
-                .None => lucene_idf(idx.n_docs, 0).to_f32(),
+                .None => lucene_idf(idx.corpus_n_docs, 0).to_f32(),
             }
             if iv > cmax { cmax = iv }
         }
@@ -246,7 +246,7 @@ pub fn L2MemIndex.search_ranked_ids(
     let q_tag_ws: Vec<f32> = []
     for hq in high_q {
         if idx.tag_to_id.lookup(hq) is .Some(tg_id) {
-            let iv = match idx.term_to_id.lookup(hq) { .Some(tid) => idx.term_idf[tid.to_u64()], .None => lucene_idf(idx.n_docs, 0).to_f32() }
+            let iv = match idx.term_to_id.lookup(hq) { .Some(tid) => idx.term_idf[tid.to_u64()], .None => lucene_idf(idx.corpus_n_docs, 0).to_f32() }
             q_tag_ids.push(tg_id); q_tag_ws.push(2.2f32 * iv)
         }
     }
@@ -279,7 +279,7 @@ pub fn L2MemIndex.search_ranked_ids(
             cur_doc: idx.post_doc[p_start], blk_max: idx.blk_max_impact[b_start] * qw,
             blk_last: idx.blk_max_doc[b_start], max_imp: idx.term_max_impact[ti] * qw,
             c_mask: cm, c_cov_ub: c_ub * cov_scale, q_bit,
-            is_spec: (idx.term_df[ti].to_u64() * 5) < idx.n_docs,
+            is_spec: (idx.term_df[ti].to_u64() * 5) < idx.corpus_n_docs,
         })
     }
 

@@ -30,7 +30,6 @@ pub fn clone_backrun_config(c: SoulBackrunConfig) -> SoulBackrunConfig {
 pub fn clone_backrun_status(s: SoulBackrunStatus) -> SoulBackrunStatus {
     SoulBackrunStatus { enabled: s.enabled, running: s.running, runs: s.runs, last_run_at: s.last_run_at.clone(), last_ok: s.last_ok, last_elapsed_ms: s.last_elapsed_ms, last_base_sha256: s.last_base_sha256.clone(), proposal_ready: s.proposal_ready, proposal_path: s.proposal_path.clone(), last_err: s.last_err.clone() }
 }
-pub fn default_backrun_handle(root: str) -> SoulBackrunHandle { SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone() }) }
 pub fn initial_backrun_status(enabled: bool, prop_path: str) -> SoulBackrunStatus {
     SoulBackrunStatus { enabled, running: false, runs: 0u64, last_run_at: "", last_ok: true, last_elapsed_ms: 0u64, last_base_sha256: "", proposal_ready: false, proposal_path: prop_path.clone(), last_err: "" }
 }

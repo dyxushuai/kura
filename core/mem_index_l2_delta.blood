@@ -79,7 +79,8 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
     let merged: Vec<SearchHit> = Vec.with_capacity(over_top)
     for h in base_hits { if !tomb_ids.contains(h.id) { merged.push(h.clone()) } }
     if delta.docs.len() > 0 && query.trim().len() > 0 {
-        for dh in build_l2_from_docs(delta.docs).search(query, opts) { merged.push(dh.clone()) }
+        let eff_n = idx.n_docs + delta.docs.len() - std.num.min(idx.n_docs, delta.tombstones.len())
+        for dh in build_l2_from_docs_with_n(delta.docs, eff_n).search(query, opts) { merged.push(dh.clone()) }
     }
     merged.sort_by { a, b =>
         if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.id.cmp(b.id) }

@@ -60,10 +60,6 @@ pub fn parse_env_soul_warn_bytes() -> Result<Option<u64>, str> needs { std.sys.E
     .Ok(.None)
 }
 
-pub fn env_soul_warn_bytes() -> Option<u64> needs { std.sys.Env } {
-    match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(_) => .None }
-}
-
 priv fn canonical_root_key(p: str) -> str needs { std.sys.Fs } {
     let raw = try { std.path.resolve(p)? } catch { std.sys.IoError { .. } => std.path.normalize(p) }
     if raw.len() > 1 && raw.ends_with("/") { raw[0..(raw.len() - 1)].clone() } else { raw }
