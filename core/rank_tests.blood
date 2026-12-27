@@ -198,3 +198,53 @@ test "fuse_rrf_rank_mode and recall_context_with_mode enforce explicit mode" {
         assert rc_recall.memories.len() >= 1 && rc_recall.wiki_hits.len() >= 1
     }
 }
+
+test "BMW low-signal query terms match exhaustive ranking across multiple blocks" {
+    let docs: Vec<DocRecord> = []
+    for i in 0..48u64 {
+        let id = if i < 10 { "d0${i}" } else { "d${i}" }
+        let extra = if i == 42 { "x x x x x 中 中 中 中 路由" } else if (i % 3) == 0 { "x 路由" } else { "普通" }
+        docs.push(DocRecord {
+            doc_id: id.clone(), path: "notes/${id}.md", title: "Page ${id}", kind: "note", domain: "notes",
+            status: "active", confidence: "high", event_date: "", observed_at: "2026-12-25",
+            tags: [], aliases: [], wallets: [],
+            title_toks: tokenize("Page ${id}"), meta_toks: [],
+            body_toks: tokenize("record ${i} ${extra} alpha beta"), unverified_toks: [],
+            body_verified: "record ${i} ${extra} alpha beta", body_unverified: "",
+        })
+    }
+    let idx = build_l2_from_docs(docs)
+    let opts = SearchOptions { top: 5, min_score: 0.0, mode: "recall" }
+    let empty_e: Map<str, f32> = Map.new()
+    let (bmw, _, _) = idx.search_ranked_ids_ext("x 中 路由", opts, false, empty_e)
+    let (exh, _, _) = idx.search_ranked_ids_ext("x 中 路由", SearchOptions { top: 48, min_score: 0.0, mode: "recall" }, true, empty_e)
+    assert bmw.len() == 5 && exh.len() >= 5
+    for i in 0..5u64 {
+        assert bmw[i].rec.doc_idx == exh[i].rec.doc_idx
+        assert std.f64.abs(bmw[i].score - exh[i].score) < 0.001
+    }
+}
+
+test "search_topk_bbq handles wide 3072-dim vectors without i16 overflow" {
+    let dim: u64 = 3072
+    let n: u64 = 64
+    let ids: Vec<str> = []
+    let doms: Vec<u16> = []
+    let act: Vec<u8> = []
+    let vec_map: Map<str, Vec<u8>> = Map.new()
+    let q_pos: Vec<f64> = Vec.filled(dim, 1.0)
+    let q_neg: Vec<f64> = Vec.filled(dim, -1.0)
+    let q_p = quantize_l2_i8(q_pos.view_of())
+    let q_n = quantize_l2_i8(q_neg.view_of())
+    for i in 0..n {
+        let id = "w${i}"
+        ids.push(id.clone())
+        doms.push(0u16)
+        act.push(1u8)
+        vec_map.insert(id, if i == 37 { q_p.clone() } else { q_n.clone() })
+    }
+    let vidx = build_bbq_index_min(build_flat_vec_index_from_map(n, ids, doms, act, vec_map), 0)
+    let q_i16: Vec<i16> = Vec.filled(dim, 127i16)
+    let hits = search_topk_bbq(vidx, q_i16.view_of(), 1.0f32, 3u64, .None, .None)
+    assert hits.len() == 3 && hits[0].0 == 37u32
+}

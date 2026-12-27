@@ -154,6 +154,7 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
     let optimize = r_opts.optimize
     let write_idx = r_opts.write_idx
     let n = cur_sigs.len()
+    let orig_sigs = kura_core.clone_file_sigs(cur_sigs)
     let workers = std.num.min(8, std.num.max(1, std.tasks.Tasks.width()))
     let chunk = (n + workers - 1) / workers
     let sig_shared = std.sync.Shared.new(move cur_sigs)
@@ -175,13 +176,21 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
     let parsed: Vec<Option<kura_core.ParsedDoc>> = Vec.with_capacity(n)
     for b in batches { for opt in b { parsed.push(opt.clone()) } }
     let idx_action = if write_idx { kura_core.IndexSyncAction.Write } else if r_opts.check_idx { kura_core.IndexSyncAction.Check } else { kura_core.IndexSyncAction.CheckNoDiff }
-    let idx_md = kura_core.sync_index_from_parsed(root, parsed.view_of(), idx_action)
     let opts = kura_core.IndexOptions { rebuild: true, in_memory: no_cache, optimize }
     let db_path = if no_cache { ":memory:" } else { kura_core.join_rel(root, ".cache/kura.sqlite") }
     if !no_cache {
         if (try std.sys.Fs.make_dir_all(kura_core.join_rel(root, ".cache"))) is .Err(_) {
-            return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to create .cache" }, idx_md)
+            let im = kura_core.sync_index_from_parsed(root, parsed.view_of(), idx_action)
+            return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to create .cache" }, im)
         }
+    }
+    let lock_opt: Option<std.os.Fd> = if write_idx || !no_cache { match kura_core.open_write_lock(root) { .Ok(fd) => .Some(move fd), .Err(_) => .None } } else { .None }
+    let fresh_sigs = kura_core.scan_domain_sigs(root)
+    let stale = !kura_core.file_sigs_equal(fresh_sigs, orig_sigs)
+    let idx_md = if stale {
+        kura_core.sync_index_unlocked(root, !write_idx)
+    } else {
+        kura_core.sync_index_from_parsed_unlocked(root, parsed.view_of(), idx_action)
     }
     let db_res: Result<bsqlite.Database, str> = if no_cache {
         match (try { bsqlite.Database.open_memory_rw()? }) {
@@ -190,12 +199,18 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
         }
     } else { kura_core.open_kura_db_path_rw(db_path) }
     let .Ok(db) = db_res else {
+        if (move lock_opt) is .Some(lfd) { let _ = kura_core.close_lock_fd(move lfd) }
         return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to open sqlite" }, idx_md)
     }
     let run_res = try {
-        kura_core.sync_parsed_into_with_sigs(mut db, parsed.view_of(), n, opts, !no_cache)?
+        if stale {
+            kura_core.sync_into_with_sigs(mut db, root, fresh_sigs.view_of(), opts, !no_cache)?
+        } else {
+            kura_core.sync_parsed_into_with_sigs(mut db, parsed.view_of(), n, opts, !no_cache)?
+        }
     }
     bsqlite.Database.close(move db)
+    if (move lock_opt) is .Some(lfd) { let _ = kura_core.close_lock_fd(move lfd) }
     let st = match run_res {
         .Ok(tuple) => kura_core.IndexSyncStats {
             mode: if no_cache { "memory" } else { "disk" }, db_path: db_path.clone(),

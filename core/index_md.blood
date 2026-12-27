@@ -118,8 +118,20 @@ priv fn find_missing_curated_entries(current: str, entries: Vec<CatalogEntry>) -
     missing
 }
 
+priv fn has_standalone_marker_line(text: str, marker: str, max_lines: u64) -> bool {
+    let in_fence = false; let ln_no: u64 = 0
+    for raw in text.lines() {
+        let tr = raw.trim()
+        if tr.starts_with("```") || tr.starts_with("~~~") { in_fence = !in_fence; ln_no += 1; continue }
+        if !in_fence && (max_lines == 0 || ln_no < max_lines) && tr == marker { return true }
+        ln_no += 1
+        if max_lines > 0 && ln_no >= max_lines { return false }
+    }
+    false
+}
+
 priv fn is_generated_index(exists: bool, current: str) -> bool {
-    !exists || current.contains(GENERATED_INDEX_MARKER) || current.contains(LEGACY_GENERATED_HINT)
+    !exists || has_standalone_marker_line(current, GENERATED_INDEX_MARKER, 0) || has_standalone_marker_line(current, LEGACY_GENERATED_HINT, 25)
 }
 
 priv fn sync_curated_with_entries(abs: str, current: str, entries: Vec<CatalogEntry>, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs } {
@@ -167,7 +179,7 @@ pub fn sync_index(root: str, check_only: bool) -> SyncIndexResult needs { std.sy
     }
 }
 
-pub fn sync_index_from_parsed(root: str, parsed: [Option<ParsedDoc>], action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn sync_index_from_parsed_unlocked(root: str, parsed: [Option<ParsedDoc>], action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
     let entries: Vec<CatalogEntry> = Vec.with_capacity(parsed.len); let max_updated = ""
     for opt in parsed {
         let .Some(pd) = opt else { continue }
@@ -179,10 +191,14 @@ pub fn sync_index_from_parsed(root: str, parsed: [Option<ParsedDoc>], action: In
     }
     sort_catalog_entries(mut entries)
     let upd = if max_updated.len() == 10 { max_updated } else { today_utc_date().format() }
-    if action != .Write { return sync_index_entries_unlocked(root, entries, upd, action) }
+    sync_index_entries_unlocked(root, entries, upd, action)
+}
+
+pub fn sync_index_from_parsed(root: str, parsed: [Option<ParsedDoc>], action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
+    if action != .Write { return sync_index_from_parsed_unlocked(root, parsed, action) }
     match open_write_lock(root) {
         .Ok(lock_fd) => {
-            let res = sync_index_entries_unlocked(root, entries, upd, .Write)
+            let res = sync_index_from_parsed_unlocked(root, parsed, .Write)
             let _ = close_lock_fd(move lock_fd)
             res
         },

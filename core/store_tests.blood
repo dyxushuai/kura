@@ -150,3 +150,16 @@ test "sync_index preserves curated index.md and updates only bounded catalog mar
         assert after.contains("markets/entities/alpha-trader.md") && !after.contains("\nold\n")
     }
 }
+
+test "sync_index preserves curated index.md quoting generated markers in prose or fences" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let w = "0x5555555555555555555555555555555555555555"
+        let doc = sample_entity_md("Beta", w)
+        let _ = write_page_cas("c3", WriteRequest { path: "markets/entities/alpha-trader.md", content: doc, sync_index: false })
+        let curated = "---\nid: index\ntitle: Notes\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n\n# Hand Curated\n\nQuoted hint: ${LEGACY_GENERATED_HINT}\n\n```\n${GENERATED_INDEX_MARKER}\n```\n"
+        std.sys.write_text("c3/index.md", curated)?
+        let res = sync_index("c3", false)
+        assert res.ok && !res.in_sync
+        assert (std.sys.Fs.read_text("c3/index.md")?) == curated
+    }
+}

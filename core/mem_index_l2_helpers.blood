@@ -131,7 +131,7 @@ pub fn l2_term_score(tfp: u32, qw: f32, idf: f32, ok_idf: f32, nt: f32, nm: f32,
     let hb: u8 = if fb > 0.0f32 { s += 1.0f32 * qw * idf * (((fb * 2.2f32) / (fb + nb)) + 0.25f32); 1u8 } else { 0u8 }
     let hu: u8 = if fu > 0.0f32 { s += 0.15f32 * qw * idf * ((fu * 2.2f32) / (fu + nu)); 1u8 } else { 0u8 }
     let wf = 2.5f32 * ft + 2.2f32 * fm + 1.0f32 * fb + 0.15f32 * fu
-    if wf > 0.0f32 && ok_n > 0.0f32 { s += 0.15f32 * ok_idf * ((wf * 2.2f32) / (wf + ok_n)) }
+    if wf > 0.0f32 && ok_n > 0.0f32 { s += 0.15f32 * qw * ok_idf * ((wf * 2.2f32) / (wf + ok_n)) }
     (s, ht, hm, hb, hu)
 }
 

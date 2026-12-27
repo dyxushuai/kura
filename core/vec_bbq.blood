@@ -196,18 +196,18 @@ priv fn rerank_bbq_cands(
 priv fn bbq_scan_all_scores(
     bits_s: [u64], pop15_s: [i32], qb0: [u64], qb1: [u64], qb2: [u64], qb3: [u64],
     n: u64, words: u64, off_s: i32, sh: i32, mut hist: [u32],
-) -> Vec<i16>
+) -> Vec<i32>
     requires bits_s.len >= n * words && pop15_s.len >= n
     requires qb0.len >= words && qb1.len >= words && qb2.len >= words && qb3.len >= words
     requires hist.len >= BBQ_HIST_BINS
 {
-    let scores: Vec<i16> = Vec.with_capacity(n)
+    let scores: Vec<i32> = Vec.with_capacity(n)
     let max_bin = (BBQ_HIST_BINS - 1).to_i32()
     if words == 6 && qb0.len >= 6 && qb1.len >= 6 && qb2.len >= 6 && qb3.len >= 6 {
         let b_off: u64 = 0
         for r in 0..n {
             let sc = bbq_row6_dot(bits_s, b_off, qb0, qb1, qb2, qb3).to_i32() - pop15_s[r]
-            b_off += 6; scores.push(sc.to_i16())
+            b_off += 6; scores.push(sc)
             bump_hist_clamped(mut hist, sc, off_s, sh, max_bin)
         }
     } else {
@@ -221,7 +221,7 @@ priv fn bbq_scan_all_scores(
             }
             b_off += words
             let sc = ((p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) << 1).to_i32() - pop15_s[r]
-            scores.push(sc.to_i16())
+            scores.push(sc)
             bump_hist_clamped(mut hist, sc, off_s, sh, max_bin)
         }
     }
@@ -256,10 +256,10 @@ pub fn search_topk_bbq(
     let sc_s = scores.view_of()
     let cands: Vec<u64> = Vec.with_capacity(cand_k + 64)
     if unfiltered {
-        for r in 0..n { if r < sc_s.len && sc_s[r].to_i32() >= thr { cands.push(r) } }
+        for r in 0..n { if r < sc_s.len && sc_s[r] >= thr { cands.push(r) } }
     } else {
         for r in 0..n {
-            if r >= sc_s.len || sc_s[r].to_i32() < thr { continue }
+            if r >= sc_s.len || sc_s[r] < thr { continue }
             if want_domain_opt is .Some(wd) { if idx.tag_domain[r] != wd { continue } }
             if want_flag_opt is .Some(wf) { if (idx.tag_flag[r] & wf) != wf { continue } }
             cands.push(r)

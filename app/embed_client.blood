@@ -132,13 +132,14 @@ pub fn embed_query_for_recall(root: str, query: str, url_override: str) -> Vec<f
     }
 }
 
-priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<u64, str>
+priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<(u64, bool), str>
     needs { std.sys.Fs, KuraEmbedder }
 {
     let sk = embed_space_key(url)
+    let any_cleared = false
     for attempt in 0..2u64 {
         let items = kura_core.list_missing_vector_items(root, kind)
-        if items.len() == 0 { return .Ok(0) }
+        if items.len() == 0 { return .Ok((0, any_cleared)) }
         let synced: u64 = 0
         let batch_size: u64 = 64
         let i: u64 = 0
@@ -150,6 +151,7 @@ priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<u64, str>
             let embs = KuraEmbedder.embed_batch(url, texts)?
             if i == 0 && embs.len() > 0 && embs[0].len() > 0 {
                 let cleared = kura_core.reset_vector_space_for_sync(root, sk, embs[0].len())?
+                if cleared { any_cleared = true }
                 if cleared && attempt == 0 {
                     restart = true
                     break
@@ -168,7 +170,7 @@ priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<u64, str>
             synced += n
             i = end
         }
-        if !restart { return .Ok(synced) }
+        if !restart { return .Ok((synced, any_cleared)) }
     }
     .Err("vector sync aborted after repeated space reset")
 }
@@ -194,7 +196,7 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     let doc_n: u64 = 0
     if norm_kind == "all" || norm_kind == "mem" {
         match sync_one_kind(root, "mem", url) {
-            .Ok(n) => {
+            .Ok((n, _)) => {
                 mem_n = n
                 let _ = kura_core.gc_vectors(root, "mem")
             },
@@ -206,9 +208,18 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     }
     if norm_kind == "all" || norm_kind == "doc" {
         match sync_one_kind(root, "doc", url) {
-            .Ok(n) => {
+            .Ok((n, cleared)) => {
                 doc_n = n
                 let _ = kura_core.gc_vectors(root, "doc")
+                if cleared && norm_kind == "all" {
+                    match sync_one_kind(root, "mem", url) {
+                        .Ok((rn, _)) => { mem_n = rn; let _ = kura_core.gc_vectors(root, "mem") },
+                        .Err(m) => {
+                            let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+                            return EmbedSyncResult { ok: false, kind: norm_kind, synced: mem_n + doc_n, mem_synced: mem_n, doc_synced: doc_n, elapsed_ms: dt, err: m }
+                        },
+                    }
+                }
             },
             .Err(m) => {
                 let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0

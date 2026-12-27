@@ -111,25 +111,38 @@ run_setup() {
     unit_dir="${HOME}/.config/systemd/user"
     unit_file="${unit_dir}/kura-serve.service"
     if [ "${NO_SERVICE}" -eq 1 ] || ! command -v systemctl >/dev/null 2>&1; then
-        printf 'Start daemon manually:\n  %s serve --root %s --host 127.0.0.1 --port %s --maintain-interval 4h --soul-sync --run-on-start\n' \
+        printf 'Start daemon manually:\n  %s serve --root %s --host 127.0.0.1 --port %s --soul-sync\n' \
             "${kura_bin}" "${ROOT}" "${PORT}"
         print_agent_snippets
         return 0
     fi
     if [ -f "${unit_file}" ]; then
         printf 'Keeping existing %s\n' "${unit_file}"
-        systemctl --user is-active --quiet kura-serve.service && systemctl --user restart kura-serve.service || systemctl --user start kura-serve.service || true
+        if grep -qE -- '--maintain-interval|--maintain-stale-days|--maintain-inbox-days|--no-maintain-optimize|--run-on-start' "${unit_file}"; then
+            printf 'Migrating legacy scheduler flags in %s\n' "${unit_file}"
+            tmp_unit="${unit_file}.new.$$"
+            sed -E \
+                -e '/^ExecStart=/s/[[:space:]]+--maintain-interval[[:space:]]+[^[:space:]]+//g' \
+                -e '/^ExecStart=/s/[[:space:]]+--maintain-stale-days[[:space:]]+[^[:space:]]+//g' \
+                -e '/^ExecStart=/s/[[:space:]]+--maintain-inbox-days[[:space:]]+[^[:space:]]+//g' \
+                -e '/^ExecStart=/s/[[:space:]]+--no-maintain-optimize//g' \
+                -e '/^ExecStart=/s/[[:space:]]+--run-on-start//g' \
+                "${unit_file}" > "${tmp_unit}"
+            mv -f "${tmp_unit}" "${unit_file}"
+            systemctl --user daemon-reload
+        fi
+        systemctl --user is-active --quiet kura-serve.service && systemctl --user restart kura-serve.service || systemctl --user start kura-serve.service
     else
         mkdir -p "${unit_dir}"
         cat > "${unit_file}" <<EOF
 [Unit]
-Description=Kura local HTTP/MCP server and scheduler
+Description=Kura local HTTP/MCP server
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=${ROOT}
-ExecStart=${kura_bin} serve --root ${ROOT} --host 127.0.0.1 --port ${PORT} --maintain-interval 4h --maintain-stale-days 90 --maintain-inbox-days 7 --soul-sync --run-on-start
+ExecStart=${kura_bin} serve --root ${ROOT} --host 127.0.0.1 --port ${PORT} --soul-sync
 Restart=on-failure
 RestartSec=2
 
@@ -139,9 +152,23 @@ EOF
         systemctl --user daemon-reload
         systemctl --user enable --now kura-serve.service
     fi
-    sleep 1
     if command -v curl >/dev/null 2>&1; then
-        curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1 && printf 'Health OK: http://127.0.0.1:%s/health\n' "${PORT}" || printf 'WARN: /health not ready yet at http://127.0.0.1:%s/health\n' "${PORT}" >&2
+        healthy=0
+        i=0
+        while [ "${i}" -lt 20 ]; do
+            if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+                healthy=1
+                break
+            fi
+            sleep 0.25
+            i=$((i + 1))
+        done
+        if [ "${healthy}" -eq 1 ]; then
+            printf 'Health OK: http://127.0.0.1:%s/health\n' "${PORT}"
+        else
+            printf 'error: /health did not become ready at http://127.0.0.1:%s/health\n' "${PORT}" >&2
+            exit 1
+        fi
     fi
     print_agent_snippets
 }

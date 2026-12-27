@@ -23,20 +23,7 @@ pub linear struct LocalGgufHandle {
 
 priv fn gguf_content_fingerprint(path: str) -> str needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "0" }
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("${raw.len()}:")
-    let sample_cap: u64 = 65536u64
-    let v = raw.view_of()
-    if v.len <= sample_cap * 2u64 {
-        let i: u64 = 0u64
-        while i < v.len { buf.push_byte(v[i]); i += 1u64 }
-    } else {
-        let i: u64 = 0u64
-        while i < sample_cap { buf.push_byte(v[i]); i += 1u64 }
-        let j: u64 = v.len - sample_cap
-        while j < v.len { buf.push_byte(v[j]); j += 1u64 }
-    }
-    let hex = kura_core.sha256_hex(buf.view_of())
+    let hex = kura_core.sha256_hex(raw.view_of())
     if hex.len() >= 16 { hex[0..16].clone() } else { hex }
 }
 
