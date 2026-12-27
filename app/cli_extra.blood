@@ -128,7 +128,7 @@ priv fn cmd_mcp(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.En
 priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
     if args.len() >= 2 && args[1] == "local" { return cmd_embed_local(args, root0) }
     if args.len() < 2 || args[1] != "sync" {
-        write_stderr("usage: kura embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--embed-gguf PATH] [--json] | kura embed local --gguf PATH [--tokenize] [--bench N] [--stdin-json] [--json] TEXT...")
+        write_stderr("usage: kura embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--embed-gguf PATH] [--json] | kura embed local --gguf PATH [--tokenize] [--bench N] [--threads N] [--stdin-json] [--json] TEXT... (or KURA_EMBED_GGUF)")
         return 2u8
     }
     let .Some(f) = parse_cli_flags(args, 2, "embed sync", FlagSpec { val_flags: ["--root", "--kind", "--embed-url", "--embed-gguf"], bool_flags: ["--json"] }) else { return 2u8 }

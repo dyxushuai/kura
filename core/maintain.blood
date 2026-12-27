@@ -218,7 +218,7 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
     let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, as_of: .Some(as_of_date) }, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let hard_errors = val.errors
-    if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "fts5 index error" }}") }
+    if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "index error" }}") }
     let dom_pages = list_domain_md_rel(root); let fp = compute_wiki_fingerprint(root, dom_pages); let actions: Vec<ActionItem> = []
     scan_hygiene_actions(root, dom_pages, opts, as_of_date.to_epoch_days(), val.warnings, mut actions)
     if fs_exists(join_rel(root, "memories")) {
@@ -250,7 +250,7 @@ pub fn render_maintain_markdown(rep: MaintainReport) -> str {
     out.push_str("# Wiki maintenance report (${rep.as_of})\n\n- Status: **${if rep.ok { "PASS" } else { "FAIL" }}**\n- Fingerprint: `${rep.fingerprint}`\n")
     out.push_str("- Pages: ${rep.pages} total (${rep.domain_pages} domain), ${rep.links} links, ${rep.manifests_ok} manifest(s), ${rep.inbound_connected}/${rep.domain_pages} content-linked\n")
     let err_part = if rep.index_sync.err.len() > 0 { ", err=`${rep.index_sync.err}`" } else { "" }
-    out.push_str("- FTS5 index (bsqlite): mode=`${rep.index_sync.mode}`, total=${rep.index_sync.total}, indexed=${rep.index_sync.indexed}, skipped=${rep.index_sync.skipped}, deleted=${rep.index_sync.deleted}, optimized=${rep.index_sync.optimized}, db_bytes=${rep.index_sync.db_bytes}${err_part}\n")
+    out.push_str("- Search index (SQLite + CSR): mode=`${rep.index_sync.mode}`, total=${rep.index_sync.total}, indexed=${rep.index_sync.indexed}, skipped=${rep.index_sync.skipped}, deleted=${rep.index_sync.deleted}, optimized=${rep.index_sync.optimized}, db_bytes=${rep.index_sync.db_bytes}${err_part}\n")
     out.push_str("- Scaling: index.md ${rep.index_chars}/4000 chars, domain pages ${rep.domain_pages}/100\n\n## Hard errors (${rep.hard_errors.len()})\n\n")
     if rep.hard_errors.len() == 0 { out.push_str("- None.\n") } else { for e in rep.hard_errors { out.push_str("- ${e}\n") } }
     out.push_str("\n## Action items (${rep.action_items.len()})\n\n")

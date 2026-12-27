@@ -177,7 +177,7 @@ def _gen_scale_vocab() -> list[str]:
 
 
 def prepare_scale_workload(n_docs: int, n_queries: int, work_dir: Path, seed: int = 42) -> dict[str, Any]:
-    """Generate deterministic 25K Markdown corpus + clustered 384-dim unit vectors."""
+    """Generate deterministic N-doc Markdown corpus + clustered 384-dim unit vectors."""
     wdir = work_dir / f"scale_{n_docs}"
     wdir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)

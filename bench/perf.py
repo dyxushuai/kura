@@ -335,11 +335,11 @@ def identify_bottlenecks(results_by_scale: dict[str, Any]) -> list[dict[str, Any
         slow_ep, slow_ep_val = max(eps.items(), key=lambda kv: kv[1].get("p50_ms", 0.0))
         sr_10k = _scale_ratio(pers, s10k["persistent_serve"]["aggregate"] if s10k else None)
         ep_loc = {
-            "get_api_search": "core/index_cache.blood, core/index_query.blood, core/rank.blood",
-            "post_api_memory_search": "core/memory_index.blood, core/memory_rank.blood",
+            "get_api_search": "core/index_cache.blood, core/mem_index_l2.blood, core/mem_index_l2_query.blood, core/rank_scoring.blood",
+            "post_api_memory_search": "core/memory_index.blood, core/mem_index_l1.blood",
             "post_api_recall": "core/memory_bridge.blood, core/index_cache.blood, core/memory_index.blood",
-            "post_mcp_tools_call": "app/http_server.blood, core/mcp.blood, core/index_query.blood",
-        }.get(slow_ep, "core/index_cache.blood, core/index_query.blood")
+            "post_mcp_tools_call": "app/http_server.blood, core/mcp.blood, core/mem_index_l2_query.blood",
+        }.get(slow_ep, "core/index_cache.blood, core/mem_index_l2.blood, core/mem_index_l2_query.blood")
         gate_r = max(p50_s / GATES_1K["warm_persistent_p50_ms"], p95_s / GATES_1K["warm_persistent_p95_ms"])
         findings.append({
             "stage": "persistent_serve_query",
@@ -359,7 +359,7 @@ def identify_bottlenecks(results_by_scale: dict[str, Any]) -> list[dict[str, Any
             "stage": "cli_cold_startup_delta",
             "status": "within_gate" if delta < 15.0 else "near_gate",
             "impact_score": round(max(0.0, delta) / 25.0 + (0.5 if share >= 0.45 else 0.0), 3),
-            "location": "app/main.blood, core/index_query.blood, core/memory_index.blood",
+            "location": "app/main.blood, core/mem_index_l2_query.blood, core/memory_index.blood",
             "observed": f"cli_p50={cli_p50}ms vs serve_p50={p50_s}ms (startup_delta={delta}ms, {round(share * 100, 1)}% of CLI)",
             "cause": "Subprocess launch and per-invocation SQLite open/WAL setup dominate CLI latency." if share >= 0.45 else "Query/index work dominates over subprocess startup.",
         })
@@ -387,11 +387,11 @@ def identify_bottlenecks(results_by_scale: dict[str, Any]) -> list[dict[str, Any
     m_10k = _scale_ratio(reb_m, s10k["cold_rebuild"]["maintain_rebuild"] if s10k else None)
     s_10k = _scale_ratio(reb_s, s10k["cold_rebuild"]["sync_index_rebuild"] if s10k else None)
     if m_timed_out or (m_p50 is not None and (m_p50 - s_p50) > s_p50):
-        reb_loc, reb_cause = "core/maintain.blood, core/maintain_mentions.blood, core/validate.blood, core/memory_bridge.blood", "Maintain validation/hygiene overhead exceeds FTS5 index rebuild."
+        reb_loc, reb_cause = "core/maintain.blood, core/maintain_mentions.blood, core/validate.blood, core/memory_bridge.blood", "Maintain validation/hygiene overhead exceeds SQLite doc store / CSR index rebuild."
     elif (m_10k or 0.0) > 15.0 or (s_10k or 0.0) > 15.0:
         reb_loc, reb_cause = "core/index.blood, core/index_batch.blood, core/maintain.blood", f"Super-linear 1k->10k rebuild scaling (maintain={m_10k}x, sync_index={s_10k}x)."
     else:
-        reb_loc, reb_cause = "core/index.blood, core/index_batch.blood", "FTS5 rebuild dominates cold rebuild time; scaling remains bounded."
+        reb_loc, reb_cause = "core/index.blood, core/index_batch.blood", "SQLite doc store / CSR index rebuild dominates cold rebuild time; scaling remains bounded."
     findings.append({
         "stage": "cold_rebuild",
         "status": "over_gate" if m_timed_out else _status(m_gate_r),

@@ -133,7 +133,7 @@ def _check_embed_client_funs(rel: str, text: str, today: dt.date, errors: list[s
 BLOOD_TRAPS = (
     ("i8x32.sdot", "core_or_app", "std.simd.i8x32.sdot is not a hardware intrinsic in Blood 0.0.23; use std.simd.i16x16.madd + i16x16.widen_i8 in core/vec_simd.blood"),
     ("PRAGMA temp_store", "core_nontest", "bsqlite rejects PRAGMA temp_store at runtime"),
-    ("VALUES('rebuild')", "core_nontest", "bsqlite rejects FTS5 rebuild command at runtime"),
+    ("VALUES('rebuild')", "core_nontest", "bsqlite rejects FTS5 rebuild command at runtime (legacy FTS5 removed in 67575f0)"),
     ("SELECT COUNT(*) FROM docs", "core_nontest", "full-table COUNT(*) scans docs; read meta('doc_count') in core/index.blood"),
     ("std.tasks.", "core_nontest", "kura_core keeps caps [.Clock, .Fs, .Stdio] with zero std.tasks"),
     ("std.sys.Net", "core_nontest", "kura_core keeps caps [.Clock, .Fs, .Stdio] with zero network access"),

@@ -77,6 +77,12 @@ jobs:
       - name: Test
         run: blood test
 
+      - name: Fuzz tests
+        run: blood test --fuzz 3s -k fuzz_
+
+      - name: GGUF helper syntax
+        run: python3 -m py_compile scripts/export_bert_gguf.py scripts/verify_embedded_gguf.py
+
       - name: Build
         run: blood build kura_cli.main --release --opt 3 --lto thin -o kura
 
