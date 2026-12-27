@@ -29,7 +29,7 @@ pub struct RecallRequest {
     pub query: str,
     pub project: str = "",
     pub agent: str = "",
-    pub budget_bytes: u64 = 8192,
+    pub budget_bytes: u64 = DEFAULT_RECALL_BUDGET_BYTES,
     pub top_memories: u64 = 6,
     pub top_wiki: u64 = 4,
     pub include_candidates: bool = false,
@@ -137,14 +137,6 @@ pub fn finalize_recall_response(res: RecallResponse, mem_idx: IndexSyncStats, wi
     }
 }
 
-priv fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
-    let t = s.trim()
-    if t.len() <= max_bytes { return t.clone() }
-    let limit = if max_bytes > 3 { max_bytes - 3 } else { max_bytes }
-    let end = t.floor_char_boundary(limit)
-    "${t[0..end]}..."
-}
-
 priv fn promote_err(id: str, path: str, dry_run: bool, msg: str) -> PromoteMemoryResult {
     PromoteMemoryResult {
         ok: false, memory_id: id.clone(), wiki_path: path.clone(), wiki_page_id: "",
@@ -161,31 +153,25 @@ priv fn format_rollback_status(w_path: str, w_rb: Result<(), str>, i_rb: Result<
     }
 }
 
-priv fn compute_pointer_text(rec_text: str, summary_override: str) -> str {
+priv fn compute_pointer_text(rec_text: str, summary_override: str, mem_limits: MemoryLimits) -> str {
     let summary_src = if summary_override.trim().len() > 0 {
         summary_override.trim()
     } else {
         let first_line = rec_text.lines()
         if first_line.len() > 0 { first_line[0].clone() } else { rec_text.clone() }
     }
-    truncate_utf8_bytes(summary_src, MAX_POINTER_BYTES)
+    truncate_utf8_chars_and_bytes(summary_src, mem_limits.pointer_warn_chars, mem_limits.pointer_hard_max_bytes)
 }
 
-priv fn validate_promote_pointer(pointer_text: str, why: str, page_id: str) -> Vec<str> {
-    let errs: Vec<str> = []
+priv fn validate_promote_pointer(pointer_text: str, why: str, page_id: str, mem_limits: MemoryLimits) -> Vec<str> {
+    let errs: Vec<str> = []; let warns: Vec<str> = []
     let body = pointer_text.trim()
     if body.len() == 0 {
         errs.push("pointer summary cannot be empty")
     }
-    if body.len() > MAX_POINTER_BYTES {
-        errs.push("memory text exceeds ${MAX_POINTER_BYTES}-byte limit (${body.len()} bytes)")
-    }
+    validate_memory_limits(mem_limits, true, body, why, "", mut errs, mut warns)
     for sk in scan_secrets_in_text(body) {
         errs.push("potential secret detected in memory text (${sk})")
-    }
-    let why_t = why.trim()
-    if why_t.len() > MAX_WHY_BYTES {
-        errs.push("memory why exceeds ${MAX_WHY_BYTES}-byte limit (${why_t.len()} bytes)")
     }
     for sk in scan_secrets_in_text(why) {
         errs.push("potential secret detected in memory why (${sk})")
@@ -235,8 +221,12 @@ priv fn promote_memory_inner(
         return promote_err(rec.id, wiki_rel, req.dry_run, "memory is already a wiki_pointer (${rec.wiki_target})")
     }
 
-    let pointer_text = compute_pointer_text(rec.text, req.pointer_summary)
-    let ptr_errs = validate_promote_pointer(pointer_text, rec.why, page_id)
+    let limits = match load_kura_limits(root) {
+        .Ok(l) => l,
+        .Err(msg) => return promote_err(rec.id, wiki_rel, req.dry_run, "config invalid: ${msg}"),
+    }
+    let pointer_text = compute_pointer_text(rec.text, req.pointer_summary, limits.memory)
+    let ptr_errs = validate_promote_pointer(pointer_text, rec.why, page_id, limits.memory)
     if ptr_errs.len() > 0 {
         return promote_err(rec.id, wiki_rel, req.dry_run, "memory invalid: ${std.text.join(ptr_errs, "; ")}")
     }
@@ -407,6 +397,7 @@ pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut acti
     let mems = load_all_memories(root)
     if mems.len() == 0 { return }
     let wiki_status = load_wiki_status_by_id(root)
+    let p_warn = load_kura_limits_or_default(root).memory.promote_warn_chars
     for i in 0..mems.len() {
         let m = mems[i]
         if m.state != "active" && m.state != "candidate" { continue }
@@ -425,10 +416,11 @@ pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut acti
                     }
                 },
             }
-        } else if m.state == "active" && m.text.len() > PROMOTE_WARN_BYTES {
+        } else if m.state == "active" && p_warn > 0 && utf8_char_count(m.text) > p_warn {
+            let mc = utf8_char_count(m.text)
             actions.push(ActionItem {
                 severity: "low", category: "memory_promote_candidate", path: m.rel_path.clone(),
-                message: "active memory length ${m.text.len()}B exceeds promote hint ${PROMOTE_WARN_BYTES}B",
+                message: "active memory length ${mc} chars (${m.text.len()}B) exceeds promote hint ${p_warn} chars",
             })
         }
         if m.state == "active" && (m.kind == "fact" || m.kind == "episode") {

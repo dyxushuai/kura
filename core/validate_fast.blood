@@ -207,28 +207,29 @@ pub fn populate_collision_maps_from_l2(
     }
 }
 
-/// Validate a single candidate file using warm `L2MemIndex` + `L2DeltaOverlay` for O(1) collision checks.
-pub fn validate_single_page_candidate_with_l2(
-    root: str,
-    rel: str,
-    content: str,
-    as_of_date: IsoDate,
-    base: L2MemIndex,
-    delta: L2DeltaOverlay,
-) -> Vec<str> needs { std.sys.Fs } {
-    let errs: Vec<str> = []
-    let .Some((fm, is_index, max_days)) = parse_single_page_candidate_prelude(rel, content, as_of_date, mut errs) else {
-        return errs
+pub fn validate_single_page_candidate_detailed_with_l2(
+    root: str, rel: str, content: str, as_of_date: IsoDate, base: L2MemIndex, delta: L2DeltaOverlay,
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let errs: Vec<str> = []; let warns: Vec<str> = []
+    let wiki_limits = match load_kura_limits(root) {
+        .Ok(l) => l.wiki,
+        .Err(msg) => { errs.push(msg); return (errs, warns) },
+    }
+    let .Some((fm, is_index, max_days)) = parse_single_page_candidate_prelude(rel, content, as_of_date, wiki_limits, mut errs, mut warns) else {
+        return (errs, warns)
     }
     let id_to_rel: Map<str, str> = Map.new()
     let alias_owner: Map<str, str> = Map.new()
     let active_wallets: Map<str, str> = Map.new()
     populate_collision_maps_from_l2(base, delta, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets)
     finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs)
-    errs
+    (errs, warns)
 }
 
-priv fn parse_single_page_candidate_prelude(rel: str, content: str, as_of_date: IsoDate, mut errs: Vec<str>) -> Option<(Frontmatter, bool, i64)> {
+priv fn parse_single_page_candidate_prelude(
+    rel: str, content: str, as_of_date: IsoDate, wiki_limits: WikiLimits,
+    mut errs: Vec<str>, mut warns: Vec<str>,
+) -> Option<(Frontmatter, bool, i64)> {
     for sk in scan_secrets_in_text(content) {
         errs.push("${rel}: potential secret detected (${sk})")
     }
@@ -242,8 +243,7 @@ priv fn parse_single_page_candidate_prelude(rel: str, content: str, as_of_date: 
         return .None
     }
     if !is_index {
-        if count_lines(content) > 350 { errs.push("${rel}: exceeds atomic line limit (350)") }
-        if content.len() > 16384 { errs.push("${rel}: exceeds atomic byte limit (16384)") }
+        validate_wiki_page_limits(wiki_limits, rel, content.len(), content, mut errs, mut warns)
     }
     let parsed = parse_frontmatter(content)
     let .Some(fm) = parsed.fm else {
@@ -277,11 +277,14 @@ priv fn finalize_single_page_candidate(
     }
 }
 
-/// Validate a single candidate file before `wiki_write`, matching `validate_wiki` rules.
-pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_date: IsoDate) -> Vec<str> needs { std.sys.Fs } {
-    let errs: Vec<str> = []
-    let .Some((fm, is_index, max_days)) = parse_single_page_candidate_prelude(rel, content, as_of_date, mut errs) else {
-        return errs
+pub fn validate_single_page_candidate_detailed(root: str, rel: str, content: str, as_of_date: IsoDate) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let errs: Vec<str> = []; let warns: Vec<str> = []
+    let wiki_limits = match load_kura_limits(root) {
+        .Ok(l) => l.wiki,
+        .Err(msg) => { errs.push(msg); return (errs, warns) },
+    }
+    let .Some((fm, is_index, max_days)) = parse_single_page_candidate_prelude(rel, content, as_of_date, wiki_limits, mut errs, mut warns) else {
+        return (errs, warns)
     }
     let id_to_rel: Map<str, str> = Map.new()
     let alias_owner: Map<str, str> = Map.new()
@@ -313,5 +316,11 @@ pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_d
         }
     }
     finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs)
+    (errs, warns)
+}
+
+/// Validate a single candidate file before `wiki_write`, matching `validate_wiki` rules.
+pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_date: IsoDate) -> Vec<str> needs { std.sys.Fs } {
+    let (errs, _) = validate_single_page_candidate_detailed(root, rel, content, as_of_date)
     errs
 }

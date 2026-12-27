@@ -13,7 +13,7 @@ priv struct DcSearchReq { query: str, domain: str, top: u64, min_score: f64, act
 @derive(std.Json)
 priv struct DcWriteReq { path: str, content: str, expected_sha256: Option<str> = .None, dry_run: bool, sync_index: bool }
 @derive(std.Json)
-priv struct DcWriteOk { path: str, new_sha256: str, bytes_written: u64, index_synced: bool }
+priv struct DcWriteOk { path: str, new_sha256: str, bytes_written: u64, index_synced: bool, warnings: Vec<str> = [] }
 @derive(std.Json)
 priv struct DcWriteConflict { path: str, current_sha256: str, message: str, diff: str }
 @derive(std.Json)
@@ -40,7 +40,7 @@ priv struct DcMemForgetReq { id: str, expected_sha256: Option<str> = .None }
 @derive(std.Json)
 pub struct DaemonMemPromoteReq { pub memory_id: str, pub wiki_path: str, pub wiki_content: str, pub pointer_summary: str, pub memory_expected_sha256: Option<str> = .None, pub dry_run: bool = false }
 @derive(std.Json)
-pub struct DaemonRecallReq { pub query: str, pub project: str, pub agent: str, pub budget_bytes: u64, pub mode: str }
+pub struct DaemonRecallReq { pub query: str, pub project: str, pub agent: str, pub budget_bytes: Option<u64> = .None, pub mode: str }
 
 pub struct DaemonSearchParams { pub query: str, pub domain: str, pub top: u64, pub min_score: f64, pub active_only: bool, pub mode: str, pub rebuild: bool, pub no_cache: bool, pub embed_url: str, pub tel_on: bool }
 pub struct DaemonWriteParams { pub path: str, pub content: str, pub expected_sha256: str, pub dry_run: bool, pub sync_index: bool, pub tel_on: bool }
@@ -189,6 +189,7 @@ priv fn try_daemon_write(root: str, allow_daemon: bool, p: DaemonWriteParams) ->
     }
     if st == 200u16 {
         let .Ok(w) = (try { std.json.decode<DcWriteOk>(body)? }) else { write_stderr("ERROR: invalid daemon write response"); return .Some(1u8) }
+        for warn in w.warnings { write_stderr("WARN: ${warn}") }
         let _ = write_stdout("OK: ${w.path} sha256=${w.new_sha256} bytes=${w.bytes_written} index_synced=${w.index_synced}\n")
         return .Some(0u8)
     }

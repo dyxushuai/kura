@@ -54,8 +54,8 @@ class TestKuraObservabilityE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kura-e2e-obs-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
 
-            # Seed one long active memory (>600B promote candidate) and one cold memory.
-            long_text = "Durable engineering runbook checklist. " + ("verification " * 50)
+            # Seed one long active memory (>1500 chars promote candidate) and one cold memory.
+            long_text = "Durable engineering runbook checklist. " + ("verification " * 130)
             r_hot = run_cmd([
                 str(self.kura_bin), "memory", "save", "--root", str(root),
                 "--scope", "global", "--kind", "procedure",

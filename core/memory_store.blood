@@ -71,7 +71,7 @@ pub struct SaveMemoryRequest {
 }
 
 pub enum SaveMemoryOutcome {
-    Saved { id: str, path: str, old_sha256: str, new_sha256: str, created: bool, diff: str },
+    Saved { id: str, path: str, old_sha256: str, new_sha256: str, created: bool, diff: str, warnings: Vec<str> },
     SimilarExists { candidates: Vec<SimilarCandidate>, message: str },
     Conflict { id: str, expected_sha256: str, current_sha256: str, diff: str, message: str },
     Invalid { errors: Vec<str> },
@@ -231,20 +231,13 @@ priv fn normalize_tags(raw_tags: Vec<str>) -> Result<Vec<str>, str> {
     .Ok(out)
 }
 
-priv fn validate_memory_payload(root: str, kind_val: MemoryKind, text: str, why: str, wiki_target: str) -> Vec<str> needs { std.sys.Fs } {
-    let errs: Vec<str> = []
+priv fn validate_memory_payload(root: str, limits: MemoryLimits, kind_val: MemoryKind, text: str, why: str, wiki_target: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let errs: Vec<str> = []; let warns: Vec<str> = []
     let body = text.trim()
     if body.len() == 0 { errs.push("memory text cannot be empty") }
-    let cap = if kind_val == .WikiPointer { MAX_POINTER_BYTES } else { MAX_MEMORY_BYTES }
-    if body.len() > cap {
-        errs.push("memory text exceeds ${cap}-byte limit (${body.len()} bytes)")
-    }
+    validate_memory_limits(limits, kind_val == .WikiPointer, body, why, "", mut errs, mut warns)
     for sk in scan_secrets_in_text(body) {
         errs.push("potential secret detected in memory text (${sk})")
-    }
-    let why_t = why.trim()
-    if why_t.len() > MAX_WHY_BYTES {
-        errs.push("memory why exceeds ${MAX_WHY_BYTES}-byte limit (${why_t.len()} bytes)")
     }
     for sk in scan_secrets_in_text(why) {
         errs.push("potential secret detected in memory why (${sk})")
@@ -259,7 +252,7 @@ priv fn validate_memory_payload(root: str, kind_val: MemoryKind, text: str, why:
     } else if wiki_target.trim().len() > 0 && !is_valid_page_id(wiki_target.trim()) {
         errs.push("invalid wiki_target '${wiki_target}'")
     }
-    errs
+    (errs, warns)
 }
 
 priv fn write_memory_file_atomic(root: str, rel: str, md: str) -> Result<(), str> needs { std.sys.Fs } {
@@ -367,7 +360,11 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
     if origin != "agent" && origin != "inferred" {
         return SaveMemoryOutcome.Invalid { errors: ["invalid origin '${eff_origin_in}'"] }
     }
-    let errs = validate_memory_payload(root, kind_val, req.text, eff_why, eff_wiki_target)
+    let limits = match load_kura_limits(root) {
+        .Ok(l) => l,
+        .Err(msg) => return SaveMemoryOutcome.Invalid { errors: [msg] },
+    }
+    let (errs, warns) = validate_memory_payload(root, limits.memory, kind_val, req.text, eff_why, eff_wiki_target)
     for sk in scan_secrets_in_text(eff_source_agent) {
         errs.push("potential secret detected in memory source_agent (${sk})")
     }
@@ -423,7 +420,7 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
             .Err(msg) => return SaveMemoryOutcome.IoError { message: msg },
         }
     }
-    SaveMemoryOutcome.Saved { id: final_id, path: final_rel, old_sha256: old_sha, new_sha256: new_sha, created: is_create, diff: udiff }
+    SaveMemoryOutcome.Saved { id: final_id, path: final_rel, old_sha256: old_sha, new_sha256: new_sha, created: is_create, diff: udiff, warnings: warns }
 }
 
 pub fn save_memory(root: str, req: SaveMemoryRequest) -> SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock } {

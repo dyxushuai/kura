@@ -204,12 +204,12 @@ class KuraSoulE2ETest(unittest.TestCase):
             self.assertIn("symlink ancestor rejected", init_bad.stdout + init_bad.stderr)
             self.assertFalse((outside_cfg_dir / "soul.json").exists())
 
-            # Oversized soul warns in validate
-            (wiki / "soul.md").write_text("# Big\n" + ("x" * 4200) + "\n", encoding="utf-8")
+            # Oversized soul warns in validate (>8192 chars default)
+            (wiki / "soul.md").write_text("# Big\n" + ("x" * 8300) + "\n", encoding="utf-8")
             vw = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph", "--json"])
             self.assertEqual(vw.returncode, 0, vw.stderr)
             wdata = json.loads(vw.stdout)
-            self.assertTrue(any("4096B" in w for w in wdata["warnings"]))
+            self.assertTrue(any("8192-char" in w for w in wdata["warnings"]))
 
             # Secret in soul.md rejected by render and validate
             (wiki / "soul.md").write_text(f"# Leak\n{make_synthetic_pat_secret()}\n", encoding="utf-8")
@@ -226,7 +226,8 @@ class KuraSoulE2ETest(unittest.TestCase):
             (home / ".claude").mkdir(parents=True)
             (wiki / "soul.md").write_text("# Big\n" + ("x" * 4200) + "\n", encoding="utf-8")
 
-            # Legacy soul.json without warn_bytes defaults to 4096
+            # soul.json without warn_bytes/warn_chars defaults to 8192 Unicode chars (CJK-fair: 3000 CJK = 9000B passes!)
+            (wiki / "soul.md").write_text("中" * 3000 + "\n", encoding="utf-8")
             legacy_cfg = home / ".config" / "kura" / "legacy.json"
             legacy_cfg.parent.mkdir(parents=True)
             legacy_cfg.write_text(json.dumps({
@@ -237,8 +238,24 @@ class KuraSoulE2ETest(unittest.TestCase):
             pl = self._run_with_home(["soul", "status", "--json"], home, cfg=legacy_cfg)
             self.assertEqual(pl.returncode, 0, pl.stderr)
             ld = json.loads(pl.stdout)
-            self.assertEqual(ld["results"][0]["budget_bytes"], 4096)
-            self.assertEqual(len(ld["warnings"]), 1)
+            self.assertEqual(ld["results"][0]["budget_chars"], 8192)
+            self.assertIsNone(ld["results"][0].get("budget_bytes"))
+            self.assertEqual(len(ld["warnings"]), 0)
+
+            # Legacy soul.json WITH explicit warn_bytes still honors byte mode
+            legacy_bytes_cfg = home / ".config" / "kura" / "legacy-bytes.json"
+            legacy_bytes_cfg.write_text(json.dumps({
+                "version": 1, "root": str(wiki), "warn_bytes": 4096,
+                "targets": [{"agent": "claude", "path": str(home / ".claude" / "CLAUDE.md"), "mode": "fence", "enabled": True}],
+            }), encoding="utf-8")
+            plb = self._run_with_home(["soul", "status", "--json"], home, cfg=legacy_bytes_cfg)
+            self.assertEqual(plb.returncode, 0, plb.stderr)
+            ldb = json.loads(plb.stdout)
+            self.assertEqual(ldb["results"][0]["budget_bytes"], 4096)
+            self.assertEqual(len(ldb["warnings"]), 1)
+
+            # Switch back to ASCII > 4096B for byte-mode override tests
+            (wiki / "soul.md").write_text("# Big\n" + ("x" * 4200) + "\n", encoding="utf-8")
 
             # init --warn-bytes 5000 stores global limit; add preserves it and sets per-target limit
             p = self._run_with_home(["soul", "init", "--root", str(wiki), "--warn-bytes", "5000", "--json"], home)
@@ -270,7 +287,7 @@ class KuraSoulE2ETest(unittest.TestCase):
             self.assertEqual(d0["warnings"], [])
             self.assertEqual(d0["results"][0]["budget_bytes"], 0)
 
-            # KURA_SOUL_WARN_BYTES env overrides config default for validate and soul status
+            # KURA_SOUL_WARN_BYTES and KURA_SOUL_WARN_CHARS env overrides and exit 2 on invalid values
             env = os.environ.copy()
             env["HOME"] = str(home)
             env["KURA_NO_TELEMETRY"] = "1"
@@ -278,20 +295,31 @@ class KuraSoulE2ETest(unittest.TestCase):
             pv = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph", "--json"], env=env)
             self.assertEqual(pv.returncode, 0, pv.stderr)
             self.assertFalse(any("L0 budget" in w for w in json.loads(pv.stdout)["warnings"]))
+            env_c = os.environ.copy()
+            env_c["HOME"] = str(home)
+            env_c["KURA_NO_TELEMETRY"] = "1"
+            env_c["KURA_SOUL_WARN_CHARS"] = "100"
+            pvc = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph", "--json"], env=env_c)
+            self.assertEqual(pvc.returncode, 0, pvc.stderr)
+            self.assertTrue(any("100-char L0 budget" in w for w in json.loads(pvc.stdout)["warnings"]))
             pv0 = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--soul-warn-bytes", "0", "--strict-graph", "--json"])
             self.assertEqual(pv0.returncode, 0, pv0.stderr)
             self.assertFalse(any("L0 budget" in w for w in json.loads(pv0.stdout)["warnings"]))
 
-            # Invalid KURA_SOUL_WARN_BYTES fails closed with exit 2
-            bad_env = os.environ.copy()
-            bad_env["HOME"] = str(home)
-            bad_env["KURA_NO_TELEMETRY"] = "1"
-            bad_env["KURA_SOUL_WARN_BYTES"] = "5k"
-            pb = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph"], env=bad_env)
-            self.assertEqual(pb.returncode, 2, pb.stdout + pb.stderr)
+            for bad_key in ("KURA_SOUL_WARN_BYTES", "KURA_SOUL_WARN_CHARS"):
+                bad_env = os.environ.copy()
+                bad_env["HOME"] = str(home)
+                bad_env["KURA_NO_TELEMETRY"] = "1"
+                bad_env[bad_key] = "5k"
+                pb = run_cmd([str(self.kura_bin), "validate", "--root", str(wiki), "--strict-graph"], env=bad_env)
+                self.assertEqual(pb.returncode, 2, pb.stdout + pb.stderr)
 
-            # set-budget default|agent|inherit and non-destructive soul add
-            self.assertEqual(self._run_with_home(["soul", "set-budget", "default", "4800"], home).returncode, 0)
+            # set-budget default (chars default), --unit bytes, inherit, and non-destructive soul add
+            p_defc = self._run_with_home(["soul", "set-budget", "default", "4800", "--json"], home)
+            self.assertEqual(p_defc.returncode, 0, p_defc.stderr)
+            defc = json.loads(p_defc.stdout)
+            self.assertEqual(defc["warn_chars"], 4800)
+            self.assertIsNone(defc.get("warn_bytes"))
             self.assertEqual(self._run_with_home(["soul", "add", "cursor", str(home / ".custom" / "rules.md"), "--mode", "fence", "--disabled"], home).returncode, 0)
             p_upd = self._run_with_home(["soul", "add", "cursor", "--warn-bytes", "7000", "--json"], home)
             self.assertEqual(p_upd.returncode, 0, p_upd.stderr)
@@ -300,10 +328,16 @@ class KuraSoulE2ETest(unittest.TestCase):
             self.assertEqual(cur_t["mode"], "fence")
             self.assertFalse(cur_t["enabled"])
             self.assertEqual(cur_t["warn_bytes"], 7000)
+            p_ub = self._run_with_home(["soul", "set-budget", "cursor", "6500", "--unit", "bytes", "--json"], home)
+            self.assertEqual(p_ub.returncode, 0, p_ub.stderr)
+            cur_tb = next(t for t in json.loads(p_ub.stdout)["targets"] if t["agent"] == "cursor")
+            self.assertEqual(cur_tb["warn_bytes"], 6500)
+            self.assertIsNone(cur_tb.get("warn_chars"))
             p_inh = self._run_with_home(["soul", "set-budget", "cursor", "inherit", "--json"], home)
             self.assertEqual(p_inh.returncode, 0, p_inh.stderr)
             cur_t2 = next(t for t in json.loads(p_inh.stdout)["targets"] if t["agent"] == "cursor")
             self.assertIsNone(cur_t2.get("warn_bytes"))
+            self.assertIsNone(cur_t2.get("warn_chars"))
 
             # maintain --soul-warn-bytes emits soul_budget action item
             pm = run_cmd([str(self.kura_bin), "maintain", "--root", str(wiki), "--soul-warn-bytes", "4096", "--json"])

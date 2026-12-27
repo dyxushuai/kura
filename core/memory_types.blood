@@ -1,11 +1,6 @@
 /// Typed L1 memory domain model, scope normalization, state machine, and markdown codec.
 namespace kura_core
 
-pub const MAX_MEMORY_BYTES: u64 = 800
-pub const MAX_POINTER_BYTES: u64 = 240
-pub const MAX_WHY_BYTES: u64 = 512
-pub const PROMOTE_WARN_BYTES: u64 = 600
-
 pub enum Scope {
     Global,
     Project(str),

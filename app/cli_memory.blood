@@ -235,11 +235,12 @@ priv fn cmd_recall(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -
     let agent = f.get_or("--agent", "")
     let embed_url = f.get_or("--embed-url", "")
     let mode_raw = f.get_or("--mode", "")
-    let .Some(budget) = f.get_u64("--budget", 8192) else { return 2u8 }
+    let budget_opt: Option<u64> = if f.has("--budget") { let .Some(v) = f.get_u64("--budget", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     if kura_core.parse_search_mode(mode_raw) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 2u8 }
     if try_daemon_recall(root, allow_daemon, DaemonRecallReq {
-        query: query.clone(), project: project.clone(), agent: agent.clone(), budget_bytes: budget, mode: mode_raw.clone(),
+        query: query.clone(), project: project.clone(), agent: agent.clone(), budget_bytes: budget_opt, mode: mode_raw.clone(),
     }, embed_url, tel_on, f.has("--json")) is .Some(rc) { return rc }
+    let budget = budget_opt ?? kura_core.load_kura_limits_or_default(root).recall.default_budget_bytes
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let qvec = embed_query_for_recall(root, query, embed_url)
     let q_log = query.clone()

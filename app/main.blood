@@ -266,8 +266,9 @@ priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) ->
     })
     if tel_on { kura_core.record_write_telemetry(root, "cli", w_out, t0) }
     match w_out {
-        .Ok { path: p, new_sha256, bytes_written, index_synced, .. } => {
+        .Ok { path: p, new_sha256, bytes_written, index_synced, warnings, .. } => {
             if !dry_run { embed_written_page_if_enabled(root, p) }
+            for w in warnings { write_stderr("WARN: ${w}") }
             let _ = write_stdout("OK: ${p} sha256=${new_sha256} bytes=${bytes_written} index_synced=${index_synced}\n")
             0u8
         },
@@ -304,18 +305,21 @@ priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { 
 }
 
 priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
-    let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days", "--soul-warn-bytes"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
+    let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days", "--soul-warn-bytes", "--soul-warn-chars"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
     let env_wb = match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
+    let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
     let has_cli_swb = f.has("--soul-warn-bytes")
+    let has_cli_swc = f.has("--soul-warn-chars")
     let cli_wb: Option<u64> = if has_cli_swb { let .Some(v) = f.get_u64("--soul-warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
+    let cli_wc: Option<u64> = if has_cli_swc { let .Some(v) = f.get_u64("--soul-warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let strict = f.flag_wins("--strict-graph", "--no-strict-graph", true)
-    if !has_cli_swb && env_wb is .None {
+    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None {
         if try_daemon_validate(root, allow_daemon, strict, stale_days, f.has("--json")) is .Some(rc) { return rc }
     }
-    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wb, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
-    let rep = kura_core.validate_wiki_at_policy(root, kura_core.ValidateOptions { strict_graph: strict, stale_days, soul_warn_bytes: policy.default_bytes }, policy, kura_core.today_utc_date())
+    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wc, env_wb, cli_wc, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+    let rep = kura_core.validate_wiki_at_policy(root, kura_core.ValidateOptions { strict_graph: strict, stale_days, soul_warn_bytes: cli_wb, soul_warn_chars: cli_wc }, policy, kura_core.today_utc_date())
     if f.has("--json") {
         let _ = write_stdout("${std.json.encode(rep)}\n")
     } else {
@@ -366,7 +370,7 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
 
 priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
     let spec = FlagSpec {
-        val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--soul-warn-bytes", "--max-bundle-bytes"],
+        val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--soul-warn-bytes", "--soul-warn-chars", "--max-bundle-bytes"],
         bool_flags: ["--optimize", "--rebuild", "--no-cache", "--write-report", "--lint-bundle", "--json"],
     }
     let .Some(f) = parse_cli_flags(args, 1, "maintain", spec) else { return 2u8 }
@@ -374,19 +378,22 @@ priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
     let .Some(inbox_days) = f.get_i64("--inbox-warn-days", 7) else { return 2u8 }
     let env_wb = match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
+    let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
     let has_cli_swb = f.has("--soul-warn-bytes")
+    let has_cli_swc = f.has("--soul-warn-chars")
     let cli_wb: Option<u64> = if has_cli_swb { let .Some(v) = f.get_u64("--soul-warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
+    let cli_wc: Option<u64> = if has_cli_swc { let .Some(v) = f.get_u64("--soul-warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let .Some(max_bundle_bytes) = f.get_u64("--max-bundle-bytes", 48000) else { return 2u8 }
-    if !has_cli_swb && env_wb is .None && !f.has("--write-report") && !f.has("--lint-bundle") {
+    if !has_cli_swb && !has_cli_swc && env_wb is .None && env_wc is .None && !f.has("--write-report") && !f.has("--lint-bundle") {
         if try_daemon_maintain(root, allow_daemon, DaemonMaintainParams {
             stale_days, inbox_warn_days: inbox_days, optimize: f.has("--optimize"),
             rebuild: f.has("--rebuild"), no_cache: f.has("--no-cache"),
         }, f.has("--json")) is .Some(rc) { return rc }
     }
-    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wb, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+    let policy = match load_matching_soul_policy(root, default_soul_config_path(), env_wc, env_wb, cli_wc, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
     let rep = kura_core.run_maintain_with_policy(root, kura_core.MaintainOptions {
         stale_days, inbox_warn_days: inbox_days, optimize: f.has("--optimize"),
-        rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), soul_warn_bytes: policy.default_bytes,
+        rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), soul_warn_bytes: cli_wb, soul_warn_chars: cli_wc,
     }, policy)
     if f.has("--write-report") {
         if kura_core.write_maintain_reports(root, rep) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }

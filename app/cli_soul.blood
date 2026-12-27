@@ -28,7 +28,7 @@ priv fn lookup_preset(agent: str) -> Option<SoulPreset> {
 }
 
 priv fn clone_target(t: kura_core.SoulTarget) -> kura_core.SoulTarget {
-    kura_core.SoulTarget { agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(), enabled: t.enabled, frontmatter: t.frontmatter.clone(), warn_bytes: t.warn_bytes }
+    kura_core.SoulTarget { agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(), enabled: t.enabled, frontmatter: t.frontmatter.clone(), warn_bytes: t.warn_bytes, warn_chars: t.warn_chars }
 }
 
 priv fn clone_backrun(b: Option<kura_core.SoulBackrunConfig>) -> Option<kura_core.SoulBackrunConfig> {
@@ -43,21 +43,29 @@ priv fn clone_backrun(b: Option<kura_core.SoulBackrunConfig>) -> Option<kura_cor
 }
 
 priv fn with_targets(cfg: kura_core.SoulConfig, move targets: Vec<kura_core.SoulTarget>) -> kura_core.SoulConfig {
-    kura_core.SoulConfig { version: cfg.version, root: cfg.root.clone(), warn_bytes: cfg.warn_bytes, targets: move targets, backrun: clone_backrun(cfg.backrun) }
+    kura_core.SoulConfig { version: cfg.version, root: cfg.root.clone(), warn_bytes: cfg.warn_bytes, warn_chars: cfg.warn_chars, targets: move targets, backrun: clone_backrun(cfg.backrun) }
 }
 
-pub fn parse_env_soul_warn_bytes() -> Result<Option<u64>, str> needs { std.sys.Env } {
-    if std.sys.Env.var("KURA_SOUL_WARN_BYTES") is .Some(v) {
+priv fn parse_env_u64(var_name: str) -> Result<Option<u64>, str> needs { std.sys.Env } {
+    if std.sys.Env.var(var_name) is .Some(v) {
         let s = v.trim()
         if s.len() > 0 {
             let parsed: Option<u64> = try { std.num.parse_u64(s)? }
             return match parsed {
                 .Some(n) => .Ok(.Some(n)),
-                .None => .Err("invalid KURA_SOUL_WARN_BYTES: '${s}' (expected non-negative integer)"),
+                .None => .Err("invalid ${var_name}: '${s}' (expected non-negative integer)"),
             }
         }
     }
     .Ok(.None)
+}
+
+pub fn parse_env_soul_warn_bytes() -> Result<Option<u64>, str> needs { std.sys.Env } {
+    parse_env_u64("KURA_SOUL_WARN_BYTES")
+}
+
+pub fn parse_env_soul_warn_chars() -> Result<Option<u64>, str> needs { std.sys.Env } {
+    parse_env_u64("KURA_SOUL_WARN_CHARS")
 }
 
 priv fn canonical_root_key(p: str) -> str needs { std.sys.Fs } {
@@ -65,23 +73,32 @@ priv fn canonical_root_key(p: str) -> str needs { std.sys.Fs } {
     if raw.len() > 1 && raw.ends_with("/") { raw[0..(raw.len() - 1)].clone() } else { raw }
 }
 
-pub fn load_matching_soul_policy(root: str, cfg_path: str, env_override: Option<u64>, cli_override: Option<u64>) -> Result<kura_core.SoulBudgetPolicy, str> needs { std.sys.Fs } {
-    if cli_override is .Some(n) {
-        return .Ok(kura_core.SoulBudgetPolicy { default_bytes: n, force_all: true, target_overrides: [] })
+pub fn load_matching_soul_policy(
+    root: str, cfg_path: str, env_chars: Option<u64>, env_bytes: Option<u64>,
+    cli_chars: Option<u64>, cli_bytes: Option<u64>,
+) -> Result<kura_core.SoulBudgetPolicy, str> needs { std.sys.Fs } {
+    if cli_bytes is .Some(b) {
+        return .Ok(kura_core.SoulBudgetPolicy { default_bytes: .Some(b), force_all: true })
     }
-    let fallback_def = env_override ?? kura_core.SOUL_WARN_BYTES
-    if !kura_core.fs_exists(cfg_path) {
-        return .Ok(kura_core.SoulBudgetPolicy { default_bytes: fallback_def, force_all: false, target_overrides: [] })
+    if cli_chars is .Some(c) {
+        return .Ok(kura_core.SoulBudgetPolicy { default_chars: c, default_bytes: .None, force_all: true })
     }
-    let cfg = load_soul_config(cfg_path)?
-    if canonical_root_key(root) != canonical_root_key(cfg.root) {
-        return .Ok(kura_core.SoulBudgetPolicy { default_bytes: fallback_def, force_all: false, target_overrides: [] })
+    let ws_soul = kura_core.load_kura_limits_or_default(root).soul
+    let pol = kura_core.soul_policy_from_limits(ws_soul)
+    if kura_core.fs_exists(cfg_path) {
+        let cfg = load_soul_config(cfg_path)?
+        if canonical_root_key(root) == canonical_root_key(cfg.root) {
+            if cfg.warn_chars is .Some(c) { pol.default_chars = c; pol.default_bytes = .None }
+            if cfg.warn_bytes is .Some(b) { pol.default_bytes = .Some(b) }
+            for t in cfg.targets {
+                if t.warn_chars is .Some(c) { pol.target_char_overrides.push((t.agent.clone(), c)) }
+                if t.warn_bytes is .Some(b) { pol.target_byte_overrides.push((t.agent.clone(), b)) }
+            }
+        }
     }
-    let overrides: Vec<(str, u64)> = []
-    for t in cfg.targets {
-        if t.warn_bytes is .Some(v) { overrides.push((t.agent.clone(), v)) }
-    }
-    .Ok(kura_core.SoulBudgetPolicy { default_bytes: env_override ?? cfg.warn_bytes, force_all: false, target_overrides: overrides })
+    if env_chars is .Some(c) { pol.default_chars = c; pol.default_bytes = .None }
+    if env_bytes is .Some(b) { pol.default_bytes = .Some(b) }
+    .Ok(pol)
 }
 
 priv fn home_dir() -> str needs { std.sys.Env } {
@@ -135,7 +152,7 @@ priv fn save_soul_config(cfg_path: str, cfg: kura_core.SoulConfig) -> Result<(),
 }
 
 priv fn soul_usage() needs { std.sys.Stdio } {
-    let _ = write_stdout("Usage: kura soul <subcommand> [options]\n\nSubcommands:\n  init [--root DIR] [--config PATH] [--warn-bytes N] [--force] [--json]\n  add <agent> [path] [--mode fence|replace] [--frontmatter STR] [--warn-bytes N] [--enabled|--disabled] [--config PATH] [--json]\n  rm <agent> [--clean] [--config PATH] [--json]\n  enable|disable <agent> [--config PATH]\n  set-budget <agent|default> <N|inherit> [--config PATH] [--json]\n  status [--check] [--warn-bytes N] [--json] [--config PATH]\n  diff [agent] [--warn-bytes N] [--config PATH]\n  render [agent] [--root DIR] [--config PATH]\n  sync [agent] [--dry-run] [--check] [--warn-bytes N] [--quiet] [--json] [--config PATH]\n  presets [--json]\n")
+    let _ = write_stdout("Usage: kura soul <subcommand> [options]\n\nSubcommands:\n  init [--root DIR] [--config PATH] [--warn-chars N] [--warn-bytes N] [--force] [--json]\n  add <agent> [path] [--mode fence|replace] [--frontmatter STR] [--warn-chars N] [--warn-bytes N] [--enabled|--disabled] [--config PATH] [--json]\n  rm <agent> [--clean] [--config PATH] [--json]\n  enable|disable <agent> [--config PATH]\n  set-budget <agent|default> <N|inherit> [--unit chars|bytes] [--config PATH] [--json]\n  status [--check] [--warn-chars N] [--warn-bytes N] [--json] [--config PATH]\n  diff [agent] [--warn-chars N] [--warn-bytes N] [--config PATH]\n  render [agent] [--root DIR] [--config PATH]\n  sync [agent] [--dry-run] [--check] [--warn-chars N] [--warn-bytes N] [--quiet] [--json] [--config PATH]\n  presets [--json]\n")
 }
 
 priv fn cfg_path_from(f: CliFlags) -> str needs { std.sys.Env } {
@@ -156,10 +173,9 @@ priv fn cmd_soul_presets(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
 }
 
 priv fn cmd_soul_init(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(f) = parse_cli_flags(args, 2, "soul init", FlagSpec { val_flags: ["--root", "--config", "--warn-bytes"], bool_flags: ["--force", "--json"] }) else { return 2u8 }
-    let env_wb = match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
-    let def_wb = env_wb ?? kura_core.SOUL_WARN_BYTES
-    let .Some(warn_bytes) = f.get_u64("--warn-bytes", def_wb) else { return 2u8 }
+    let .Some(f) = parse_cli_flags(args, 2, "soul init", FlagSpec { val_flags: ["--root", "--config", "--warn-bytes", "--warn-chars"], bool_flags: ["--force", "--json"] }) else { return 2u8 }
+    let warn_bytes: Option<u64> = if f.has("--warn-bytes") { let .Some(v) = f.get_u64("--warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
+    let warn_chars: Option<u64> = if f.has("--warn-chars") { let .Some(v) = f.get_u64("--warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let root = match f.get("--root") { .Some(v) => expand_home(v), .None => root0.clone() }
     let cfg_path = cfg_path_from(f)
     if kura_core.fs_exists(cfg_path) && !f.has("--force") {
@@ -175,7 +191,7 @@ priv fn cmd_soul_init(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std
             targets.push(kura_core.SoulTarget { agent: p.agent, path: full, mode: p.mode, enabled: true, frontmatter: p.frontmatter })
         }
     }
-    let cfg = kura_core.SoulConfig { version: 1, root: root.clone(), warn_bytes, targets, backrun: .None }
+    let cfg = kura_core.SoulConfig { version: 1, root: root.clone(), warn_bytes, warn_chars, targets, backrun: .None }
     if save_soul_config(cfg_path, cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
     if f.has("--json") { let _ = write_stdout("${std.json.encode(cfg)}\n") } else {
         let _ = write_stdout("OK: wrote ${cfg_path} (root=${root}, detected=${cfg.targets.len()} target(s))\n")
@@ -186,10 +202,12 @@ priv fn cmd_soul_init(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std
 }
 
 priv fn cmd_soul_add(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let spec = FlagSpec { val_flags: ["--config", "--mode", "--frontmatter", "--warn-bytes"], bool_flags: ["--enabled", "--disabled", "--json"], max_pos: 2 }
+    let spec = FlagSpec { val_flags: ["--config", "--mode", "--frontmatter", "--warn-bytes", "--warn-chars"], bool_flags: ["--enabled", "--disabled", "--json"], max_pos: 2 }
     let .Some(f) = parse_cli_flags(args, 2, "soul add", spec) else { return 2u8 }
     let has_wb = f.get("--warn-bytes") is .Some(_)
     let .Some(wb_val) = f.get_u64("--warn-bytes", 0u64) else { return 2u8 }
+    let has_wc = f.get("--warn-chars") is .Some(_)
+    let .Some(wc_val) = f.get_u64("--warn-chars", 0u64) else { return 2u8 }
     let has_mode = f.has("--mode"); let has_fm = f.has("--frontmatter")
     let has_en = f.has("--enabled") || f.has("--disabled")
     let en_flag = f.flag_wins("--enabled", "--disabled", true)
@@ -211,8 +229,9 @@ priv fn cmd_soul_add(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
             let nf = if has_fm { f.get_or("--frontmatter", "") } else { t.frontmatter.clone() }
             let ne = if has_en { en_flag } else { t.enabled }
             let twb: Option<u64> = if has_wb { .Some(wb_val) } else { t.warn_bytes }
+            let twc: Option<u64> = if has_wc { .Some(wc_val) } else { t.warn_chars }
             out_path = np.clone(); out_mode = nm.clone()
-            next_targets.push(kura_core.SoulTarget { agent: agent.clone(), path: np, mode: nm, enabled: ne, frontmatter: nf, warn_bytes: twb })
+            next_targets.push(kura_core.SoulTarget { agent: agent.clone(), path: np, mode: nm, enabled: ne, frontmatter: nf, warn_bytes: twb, warn_chars: twc })
             replaced = true
         } else { next_targets.push(clone_target(t)) }
     }
@@ -231,8 +250,9 @@ priv fn cmd_soul_add(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         }
         if nm.len() == 0 { nm = "fence" }
         let twb: Option<u64> = if has_wb { .Some(wb_val) } else { .None }
+        let twc: Option<u64> = if has_wc { .Some(wc_val) } else { .None }
         out_path = np.clone(); out_mode = nm.clone()
-        next_targets.push(kura_core.SoulTarget { agent: agent.clone(), path: np, mode: nm, enabled: !f.has("--disabled"), frontmatter: nf, warn_bytes: twb })
+        next_targets.push(kura_core.SoulTarget { agent: agent.clone(), path: np, mode: nm, enabled: !f.has("--disabled"), frontmatter: nf, warn_bytes: twb, warn_chars: twc })
     }
     let next_cfg = with_targets(cfg, move next_targets)
     if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
@@ -291,7 +311,7 @@ priv fn cmd_soul_toggle(args: Vec<str>, target_enabled: bool) -> u8 needs { std.
     for t in cfg.targets {
         if t.agent == agent {
             found = true
-            next_targets.push(kura_core.SoulTarget { agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(), enabled: target_enabled, frontmatter: t.frontmatter.clone(), warn_bytes: t.warn_bytes })
+            next_targets.push(kura_core.SoulTarget { agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(), enabled: target_enabled, frontmatter: t.frontmatter.clone(), warn_bytes: t.warn_bytes, warn_chars: t.warn_chars })
         } else { next_targets.push(clone_target(t)) }
     }
     if !found { write_stderr("ERROR: soul target '${agent}' not found"); return 1u8 }
@@ -301,37 +321,40 @@ priv fn cmd_soul_toggle(args: Vec<str>, target_enabled: bool) -> u8 needs { std.
 }
 
 priv fn cmd_soul_set_budget(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(f) = parse_cli_flags(args, 2, "soul set-budget", FlagSpec { val_flags: ["--config"], bool_flags: ["--json"], max_pos: 2 }) else { return 2u8 }
+    let .Some(f) = parse_cli_flags(args, 2, "soul set-budget", FlagSpec { val_flags: ["--config", "--unit"], bool_flags: ["--json"], max_pos: 2 }) else { return 2u8 }
     if f.pos.len() != 2 { write_stderr("ERROR: soul set-budget requires <agent|default> <N|inherit>"); return 2u8 }
+    let unit = f.get_or("--unit", "chars")
+    if unit != "chars" && unit != "bytes" { write_stderr("ERROR: invalid --unit '${unit}' (expected 'chars' or 'bytes')"); return 2u8 }
     let target = f.pos[0].clone(); let raw_val = f.pos[1].trim()
     let cfg_path = cfg_path_from(f)
-    if target == "default" {
-        if raw_val == "inherit" { write_stderr("ERROR: 'default' budget cannot be set to 'inherit'"); return 2u8 }
-        let parsed: Option<u64> = try { std.num.parse_u64(raw_val)? }
-        let .Some(n) = parsed else { write_stderr("ERROR: invalid budget '${raw_val}' (expected non-negative integer)"); return 2u8 }
-        let cfg = match load_soul_config(cfg_path) { .Ok(c) => c, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
-        let next_cfg = kura_core.SoulConfig { version: cfg.version, root: cfg.root.clone(), warn_bytes: n, targets: cfg.targets, backrun: clone_backrun(cfg.backrun) }
-        if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
-        if f.has("--json") { let _ = write_stdout("${std.json.encode(next_cfg)}\n") } else { let _ = write_stdout("OK: default warn_bytes=${n}\n") }
-        return 0u8
-    }
-    if !kura_core.is_valid_soul_agent(target) { write_stderr("ERROR: invalid agent name '${target}'"); return 2u8 }
-    let new_wb: Option<u64> = if raw_val == "inherit" { .None } else {
+    let is_inh = raw_val == "inherit"
+    let val_opt: Option<u64> = if is_inh { .None } else {
         let parsed: Option<u64> = try { std.num.parse_u64(raw_val)? }
         match parsed { .Some(n) => .Some(n), .None => { write_stderr("ERROR: invalid budget '${raw_val}' (expected non-negative integer or 'inherit')"); return 2u8 } }
     }
     let cfg = match load_soul_config(cfg_path) { .Ok(c) => c, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+    if target == "default" {
+        let nb: Option<u64> = if !is_inh && unit == "bytes" { val_opt } else { .None }
+        let nc: Option<u64> = if !is_inh && unit == "chars" { val_opt } else { .None }
+        let next_cfg = kura_core.SoulConfig { version: cfg.version, root: cfg.root.clone(), warn_bytes: nb, warn_chars: nc, targets: cfg.targets, backrun: clone_backrun(cfg.backrun) }
+        if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
+        if f.has("--json") { let _ = write_stdout("${std.json.encode(next_cfg)}\n") } else { let _ = write_stdout("OK: default budget=${raw_val} (${unit})\n") }
+        return 0u8
+    }
+    if !kura_core.is_valid_soul_agent(target) { write_stderr("ERROR: invalid agent name '${target}'"); return 2u8 }
     let next_targets: Vec<kura_core.SoulTarget> = []; let found = false
     for t in cfg.targets {
         if t.agent == target {
             found = true
-            next_targets.push(kura_core.SoulTarget { agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(), enabled: t.enabled, frontmatter: t.frontmatter.clone(), warn_bytes: new_wb })
+            let nb: Option<u64> = if !is_inh && unit == "bytes" { val_opt } else { .None }
+            let nc: Option<u64> = if !is_inh && unit == "chars" { val_opt } else { .None }
+            next_targets.push(kura_core.SoulTarget { agent: t.agent.clone(), path: t.path.clone(), mode: t.mode.clone(), enabled: t.enabled, frontmatter: t.frontmatter.clone(), warn_bytes: nb, warn_chars: nc })
         } else { next_targets.push(clone_target(t)) }
     }
     if !found { write_stderr("ERROR: soul target '${target}' not found"); return 1u8 }
     let next_cfg = with_targets(cfg, move next_targets)
     if save_soul_config(cfg_path, next_cfg) is .Err(msg) { write_stderr("ERROR: ${msg}"); return 1u8 }
-    if f.has("--json") { let _ = write_stdout("${std.json.encode(next_cfg)}\n") } else { let _ = write_stdout("OK: ${target} warn_bytes=${raw_val}\n") }
+    if f.has("--json") { let _ = write_stdout("${std.json.encode(next_cfg)}\n") } else { let _ = write_stdout("OK: ${target} budget=${raw_val} (${unit})\n") }
     0u8
 }
 
@@ -352,16 +375,17 @@ priv fn cmd_soul_render(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, s
 }
 
 priv fn cmd_soul_report(args: Vec<str>, kind: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(f) = parse_cli_flags(args, 2, "soul ${kind}", FlagSpec { val_flags: ["--config", "--warn-bytes"], bool_flags: ["--dry-run", "--check", "--quiet", "--json"], max_pos: 1 }) else { return 2u8 }
-    let has_wb = f.get("--warn-bytes") is .Some(_)
-    let .Some(wb_arg) = f.get_u64("--warn-bytes", 0u64) else { return 2u8 }
+    let .Some(f) = parse_cli_flags(args, 2, "soul ${kind}", FlagSpec { val_flags: ["--config", "--warn-bytes", "--warn-chars"], bool_flags: ["--dry-run", "--check", "--quiet", "--json"], max_pos: 1 }) else { return 2u8 }
+    let cli_wb: Option<u64> = if f.get("--warn-bytes") is .Some(_) { let .Some(v) = f.get_u64("--warn-bytes", 0u64) else { return 2u8 }; .Some(v) } else { .None }
+    let cli_wc: Option<u64> = if f.get("--warn-chars") is .Some(_) { let .Some(v) = f.get_u64("--warn-chars", 0u64) else { return 2u8 }; .Some(v) } else { .None }
     let cfg_path = cfg_path_from(f)
     let agent_filter = if f.pos.len() >= 1 { f.pos[0].clone() } else { "" }
     let check_flag = f.has("--check")
     let cfg = match load_soul_config(cfg_path) { .Ok(c) => c, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
     let env_wb = match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
-    let eff_wb = if has_wb { wb_arg } else { env_wb ?? cfg.warn_bytes }
-    let rep = kura_core.sync_soul_targets(cfg.root, cfg.targets, kura_core.SoulSyncOptions { dry_run: f.has("--dry-run"), check_only: kind == "status" || kind == "diff" || check_flag, warn_bytes: eff_wb, force_warn_bytes: has_wb }, agent_filter)
+    let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
+    let policy = match load_matching_soul_policy(cfg.root, cfg_path, env_wc, env_wb, cli_wc, cli_wb) { .Ok(p) => p, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 1u8 } }
+    let rep = kura_core.sync_soul_targets(cfg.root, cfg.targets, kura_core.SoulSyncOptions { dry_run: f.has("--dry-run"), check_only: kind == "status" || kind == "diff" || check_flag, policy: .Some(policy) }, agent_filter)
     if f.has("--json") { let _ = write_stdout("${std.json.encode(rep)}\n") }
     else if kind == "diff" {
         for r in rep.results {

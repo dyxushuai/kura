@@ -172,11 +172,32 @@ class TestKuraMemoryE2E(unittest.TestCase):
             self.assertNotEqual(r_sec.returncode, 0)
             self.assertEqual(json.loads(r_sec.stdout)["status"], "invalid")
 
-            # Byte caps: >800 B fact and >240 B wiki_pointer.
+            # Soft char warnings succeed; hard byte caps (>16,384 B fact / >4,096 B pointer) reject.
+            r_soft = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "fact",
+                "--text", "x" * 2100, "--json",
+            ])
+            self.assertEqual(r_soft.returncode, 0, r_soft.stdout + r_soft.stderr)
+            d_soft = json.loads(r_soft.stdout)
+            self.assertEqual(d_soft["status"], "ok")
+            self.assertTrue(any("L1 budget" in w for w in d_soft.get("warnings", [])), msg=d_soft)
+
+            r_psoft = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "wiki_pointer",
+                "--wiki-target", "order-queue",
+                "--text", "p" * 550, "--json",
+            ])
+            self.assertEqual(r_psoft.returncode, 0, r_psoft.stdout + r_psoft.stderr)
+            d_psoft = json.loads(r_psoft.stdout)
+            self.assertEqual(d_psoft["status"], "ok")
+            self.assertTrue(any("L1 budget" in w for w in d_psoft.get("warnings", [])), msg=d_psoft)
+
             r_cap = run_cmd([
                 str(self.kura_bin), "memory", "save", "--root", str(root),
                 "--scope", "global", "--kind", "fact",
-                "--text", "x" * 801, "--json",
+                "--text", "x" * 16385, "--json",
             ])
             self.assertNotEqual(r_cap.returncode, 0)
             self.assertEqual(json.loads(r_cap.stdout)["status"], "invalid")
@@ -185,7 +206,7 @@ class TestKuraMemoryE2E(unittest.TestCase):
                 str(self.kura_bin), "memory", "save", "--root", str(root),
                 "--scope", "global", "--kind", "wiki_pointer",
                 "--wiki-target", "order-queue",
-                "--text", "p" * 241, "--json",
+                "--text", "p" * 4097, "--json",
             ])
             self.assertNotEqual(r_pcap.returncode, 0)
             self.assertEqual(json.loads(r_pcap.stdout)["status"], "invalid")

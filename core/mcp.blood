@@ -87,6 +87,7 @@ priv struct WriteOkPayload {
     bytes_written: u64,
     index_synced: bool,
     diff: str,
+    warnings: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -201,7 +202,7 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
             let out = write_page_cas(root, WriteRequest { path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "", dry_run: args.dry_run ?? false, sync_index: args.sync_index ?? true })
             if tel_on { record_write_telemetry(root, "mcp", out, t0) }
             let payload = match out {
-                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff } => tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff }), false),
+                .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings }), false),
                 .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
                 .Invalid { path, errors } => tool_json(std.json.encode(WriteErrPayload { status: "invalid", path, errors }), true),
                 .NotFound { path, message } => tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true),
@@ -397,7 +398,7 @@ pub fn mcp_handle_http(root: str, telemetry_enabled: bool, raw: [u8]) -> HttpMcp
             .Ok((query, opts, scope_log)) => .MemSearch { id: req.id, query, opts, scope_log },
             .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
         },
-        "kura_recall" => match mcp_parse_recall(args_json) {
+        "kura_recall" => match mcp_parse_recall(root, args_json) {
             .Ok(r) => .Recall { id: req.id, req: r },
             .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
         },

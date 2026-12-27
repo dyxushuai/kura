@@ -342,7 +342,7 @@ test "parse_duration_secs and run_scheduler_cycle maintain + soul sync" {
 
         // Oversized soul with tight budget sets last_soul_warnings > 0; warn_bytes=0 clears it.
         let big_cfg = kura_core.SoulConfig {
-            version: 1, root: root.clone(), warn_bytes: 5u64,
+            version: 1, root: root.clone(), warn_bytes: .Some(5u64),
             targets: [kura_core.SoulTarget { agent: "claude", path: target_md.clone(), mode: "fence", enabled: true }],
         }
         assert save_soul_config(scfg.soul_config_path, big_cfg) is .Ok
@@ -350,7 +350,7 @@ test "parse_duration_secs and run_scheduler_cycle maintain + soul sync" {
         assert h.snapshot().last_soul_warnings > 0u64
 
         let zero_cfg = kura_core.SoulConfig {
-            version: 1, root: root.clone(), warn_bytes: 0u64,
+            version: 1, root: root.clone(), warn_bytes: .Some(0u64),
             targets: [kura_core.SoulTarget { agent: "claude", path: target_md.clone(), mode: "fence", enabled: true }],
         }
         assert save_soul_config(scfg.soul_config_path, zero_cfg) is .Ok
@@ -374,15 +374,15 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         let target_md = kura_core.join_rel(root, "claude-target.md")
         let scfg_path = kura_core.join_rel(root, "soul.json")
         let scfg = kura_core.SoulConfig {
-            version: 1, root: root.clone(), warn_bytes: 10u64,
+            version: 1, root: root.clone(), warn_bytes: .Some(10u64),
             targets: [kura_core.SoulTarget { agent: "claude", path: target_md.clone(), mode: "fence", enabled: true }],
         }
         assert save_soul_config(scfg_path, scfg) is .Ok
 
         // Fingerprint + overflow bundle.
-        let .Some((fp1, bundle1)) = compute_soul_fingerprint_and_overflow(root, scfg_path, .None) else { assert false; return }
+        let .Some((fp1, bundle1)) = compute_soul_fingerprint_and_overflow(root, scfg_path, .None, .None) else { assert false; return }
         assert bundle1.contains("base_sha256=${fp1}") && bundle1.contains("Rule alpha")
-        assert compute_soul_fingerprint_and_overflow(root, scfg_path, .Some(0u64)) is .None
+        assert compute_soul_fingerprint_and_overflow(root, scfg_path, .None, .Some(0u64)) is .None
 
         // Secret rejection does not write proposal.
         let tok_pfx = "ghp_"

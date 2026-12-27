@@ -75,6 +75,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     let .Some(port_u64) = f.get_u64("--port", DEFAULT_HTTP_PORT.to_u64()) else { return 2u8 }
     if port_u64 > 65535 { write_stderr("ERROR: --port must be in 0..65535"); return 2u8 }
     let env_wb = match parse_env_soul_warn_bytes() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
+    let env_wc = match parse_env_soul_warn_chars() { .Ok(v) => v, .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 } }
     let maintain_interval: u64 = 0u64
     if f.get("--maintain-interval") is .Some(v) {
         let .Some(secs) = parse_duration_secs(v) else { write_stderr("ERROR: invalid --maintain-interval: ${v}"); return 2u8 }
@@ -119,10 +120,10 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     let scheduler = SchedulerConfig {
         root: root.clone(), interval_secs: maintain_interval, stale_days, inbox_warn_days: inbox_days,
         optimize: !f.has("--no-maintain-optimize"), soul_sync, soul_config_path: resolved_soul_cfg.clone(),
-        env_soul_warn_bytes: env_wb, run_on_start,
+        env_soul_warn_chars: env_wc, env_soul_warn_bytes: env_wb, run_on_start,
     }
     let backrun = SoulBackrunConfig {
-        root: root.clone(), soul_config_path: resolved_soul_cfg, env_warn_bytes: env_wb,
+        root: root.clone(), soul_config_path: resolved_soul_cfg, env_warn_chars: env_wc, env_warn_bytes: env_wb,
         command: br_cmd, cooldown_secs: br_cool_f, timeout_secs: br_timeout_f,
     }
     run_http_server(HttpServerConfig {

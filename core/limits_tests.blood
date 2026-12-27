@@ -1,0 +1,104 @@
+/// Unit tests for unified workspace limits (<root>/kura.json), UTF-8 char/token metrics, and soft/hard checks.
+namespace kura_core
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..n { b.push_str(s) }
+    b.to_str() ?? ""
+}
+
+test "utf8_char_count and estimate_tokens treat CJK fairly without byte penalty" {
+    assert utf8_char_count("abc") == 3u64
+    assert estimate_tokens("abcd") == 1u64
+    let cjk = repeat_str("中", 1000u64)
+    assert cjk.len() == 3000u64
+    assert utf8_char_count(cjk) == 1000u64
+    assert estimate_tokens(cjk) == 1000u64
+    let mixed = "ok中🚀"
+    assert utf8_char_count(mixed) == 4u64
+    assert estimate_tokens(mixed) == 3u64
+}
+
+test "load_kura_limits handles missing, partial, invalid, version mismatch, and symlink" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("lim_ok")?
+        let def = match load_kura_limits("lim_ok") { .Ok(l) => l, .Err(_) => { assert false; return } }
+        assert def.soul.warn_chars == DEFAULT_SOUL_WARN_CHARS
+        assert def.memory.warn_chars == DEFAULT_MEMORY_WARN_CHARS
+        assert def.memory.hard_max_bytes == DEFAULT_MEMORY_HARD_MAX_BYTES
+        assert def.wiki.warn_chars == DEFAULT_WIKI_WARN_CHARS
+        assert def.wiki.hard_max_bytes == DEFAULT_WIKI_HARD_MAX_BYTES
+        assert def.recall.default_budget_bytes == DEFAULT_RECALL_BUDGET_BYTES
+
+        std.sys.write_text("lim_ok/kura.json", "{\"version\":1,\"limits\":{\"soul\":{\"warn_chars\":12000},\"recall\":{\"default_budget_bytes\":32768}}}")?
+        let part = match load_kura_limits("lim_ok") { .Ok(l) => l, .Err(_) => { assert false; return } }
+        assert part.soul.warn_chars == 12000u64
+        assert part.memory.warn_chars == DEFAULT_MEMORY_WARN_CHARS
+        assert part.recall.default_budget_bytes == 32768u64
+
+        std.sys.write_text("lim_ok/kura.json", "{bad json")?
+        assert load_kura_limits("lim_ok") is .Err(_)
+
+        std.sys.write_text("lim_ok/kura.json", "{\"version\":2,\"limits\":{}}")?
+        assert load_kura_limits("lim_ok") is .Err(_)
+    }
+}
+
+test "L1 memory soft warn passes while hard byte cap rejects and kura.json overrides" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("lim_m/notes")?
+        std.sys.write_text("lim_m/index.md", "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-27\n---\n")?
+        std.sys.write_text("lim_m/log.md", "# Log\n\n## [2026-12-27] lint | init\n\n- Ok.\n")?
+
+        let soft_cjk = repeat_str("记", 2100u64)
+        assert soft_cjk.len() == 6300u64
+        let out_soft = save_memory("lim_m", SaveMemoryRequest { scope: "global", kind: "fact", text: soft_cjk })
+        if out_soft is .Saved { warnings: ws, .. } { assert ws.len() == 1 && ws[0].contains("L1 budget") }
+        else { assert false }
+
+        let hard_txt = repeat_str("x", 16500u64)
+        assert save_memory("lim_m", SaveMemoryRequest { scope: "global", kind: "fact", text: hard_txt }) is .Invalid { .. }
+
+        let rep = validate_wiki_at("lim_m", ValidateOptions {}, IsoDate { year: 2026, month: 12, day: 27 })
+        assert rep.ok
+        let saw_l1 = false
+        for w in rep.warnings { if w.contains("L1 budget") { saw_l1 = true } }
+        assert saw_l1
+
+        std.sys.write_text("lim_m/kura.json", "{\"version\":1,\"limits\":{\"memory\":{\"warn_chars\":0,\"hard_max_bytes\":20000}}}")?
+        let out_ov = save_memory("lim_m", SaveMemoryRequest { scope: "global", kind: "rule", text: repeat_str("y", 17000u64) })
+        if out_ov is .Saved { warnings: ws2, .. } { assert ws2.len() == 0 }
+        else { assert false }
+    }
+}
+
+test "L2 wiki soft warn passes on write_page_cas while hard byte cap rejects" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("lim_w/notes")?
+        std.sys.write_text("lim_w/index.md", "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-27\n---\n")?
+        std.sys.write_text("lim_w/log.md", "# Log\n\n## [2026-12-27] lint | init\n\n- Ok.\n")?
+
+        let head = "---\nid: long-note\ntitle: Long Note\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-27\ntags: [demo]\n---\n\n"
+        let big_soft = "${head}${repeat_str("line\n", 850u64)}${repeat_str("a", 33000u64)}\n"
+        let w_soft = write_page_cas("lim_w", WriteRequest { path: "notes/long-note.md", content: big_soft, sync_index: false })
+        if w_soft is .Ok { warnings: ws, .. } { assert ws.len() == 2 && ws[0].contains("L2 budget") }
+        else { assert false }
+
+        let too_big = "${head}${repeat_str("z", 263000u64)}\n"
+        assert write_page_cas("lim_w", WriteRequest { path: "notes/huge-note.md", content: too_big, sync_index: false }) is .Invalid { .. }
+    }
+}
+
+test "evaluate_soul_budget enforces precedence across force, byte, and char overrides" {
+    let p = SoulBudgetPolicy {
+        default_chars: 8192u64, default_bytes: .None, force_all: false,
+        target_char_overrides: [("claude", 1000u64)],
+        target_byte_overrides: [("agy", 2000u64)],
+    }
+    let e_def = evaluate_soul_budget(clone_soul_budget_policy(p), "codex", "codex", 9000u64, 3000u64, 3000u64)
+    assert e_def.budget_chars == .Some(8192u64) && e_def.budget_bytes is .None && e_def.warn == ""
+    let e_c = evaluate_soul_budget(clone_soul_budget_policy(p), "claude", "claude", 1500u64, 1500u64, 375u64)
+    assert e_c.budget_chars == .Some(1000u64) && e_c.warn.contains("L0 budget")
+    let e_b = evaluate_soul_budget(clone_soul_budget_policy(p), "agy", "agy", 2500u64, 900u64, 900u64)
+    assert e_b.budget_bytes == .Some(2000u64) && e_b.warn.contains("2000B")
+}

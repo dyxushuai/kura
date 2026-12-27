@@ -5,6 +5,7 @@ pub fn validate_memories_at(
     root: str,
     max_days: i64,
     wiki_status_by_id: Map<str, str>,
+    mem_limits: MemoryLimits,
     mut errors: Vec<str>,
     mut warnings: Vec<str>,
 ) -> u64 needs { std.sys.Fs } {
@@ -71,14 +72,7 @@ pub fn validate_memories_at(
                 errors.push("${rel}: non-canonical bucket path (expected '${exp_rel}')")
             }
         }
-        let cap = if rec.kind == "wiki_pointer" { MAX_POINTER_BYTES } else { MAX_MEMORY_BYTES }
-        if rec.text.len() > cap {
-            errors.push("${rel}: memory text exceeds ${cap}-byte limit (${rec.text.len()} bytes)")
-        }
-        let why_t = rec.why.trim()
-        if why_t.len() > MAX_WHY_BYTES {
-            errors.push("${rel}: memory why exceeds ${MAX_WHY_BYTES}-byte limit (${why_t.len()} bytes)")
-        }
+        validate_memory_limits(mem_limits, rec.kind == "wiki_pointer", rec.text, rec.why, "${rel}: ", mut errors, mut warnings)
         if validate_iso_date(rec.observed_at) is .Some(od) {
             if od.to_epoch_days() > max_days {
                 errors.push("${rel}: observed_at date '${rec.observed_at}' is in the future")

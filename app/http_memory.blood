@@ -243,11 +243,12 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, te
     let proj_str = args.project ?? ""
     let q_log = args.query.clone()
     let qvec = resolve_search_query_vec(root, "mem", args.query, args.query_vec ?? [], true)
+    let def_budget = kura_core.load_kura_limits_or_default(root).recall.default_budget_bytes
     let res = cache.recall(kura_core.RecallRequest {
         query: args.query,
         project: proj_str.clone(),
         agent: args.agent ?? "",
-        budget_bytes: args.budget_bytes ?? 8192,
+        budget_bytes: args.budget_bytes ?? def_budget,
         top_memories: args.top_memories ?? 6,
         top_wiki: args.top_wiki ?? 4,
         include_candidates: args.include_candidates ?? false,

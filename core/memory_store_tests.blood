@@ -45,9 +45,13 @@ test "memory_store_save_dedup_cas_forget" {
         })
         assert sec is .Invalid { .. }
 
-        // Byte cap rejection (>800 bytes).
+        // Soft char warning (>2000 chars) succeeds; hard byte cap (>16384 bytes) rejects.
+        let soft = std.bytes.Bytes.new()
+        for _ in 0..2100u64 { soft.push_byte(97u8) }
+        let soft_res = save_memory(root, SaveMemoryRequest { scope: "global", kind: "fact", text: soft.to_str() ?? "", dry_run: true })
+        assert soft_res is .Saved { .. }
         let big = std.bytes.Bytes.new()
-        for _ in 0..820u64 { big.push_byte(97u8) }
+        for _ in 0..16500u64 { big.push_byte(97u8) }
         let cap_err = save_memory(root, SaveMemoryRequest {
             scope: "global",
             kind: "fact",

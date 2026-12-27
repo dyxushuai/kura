@@ -84,7 +84,7 @@ test "run_maintain_at emits stale, inbox, oversize, superseded_link, unlinked_me
         m_write(join_rel(root, "log.md"), "# Log\n\n## [2026-12-25] lint | check\n\n- Ok.\n")?
 
         let .Some(as_of) = validate_iso_date("2026-12-25") else { assert false }
-        let rep = run_maintain_at(root, MaintainOptions { max_lines: 100, stale_days: 90 }, as_of)
+        let rep = run_maintain_at(root, MaintainOptions { max_lines: .Some(100u64), stale_days: 90 }, as_of)
         assert has_action_cat(rep, "stale_entity")
         assert has_action_cat(rep, "inbox")
         assert has_action_cat(rep, "approaching_oversize")
@@ -188,7 +188,7 @@ test "run_maintain_at emits soul_budget action items and respects zero and polic
         m_write(join_rel(root, "log.md"), "# Log\n\n## [2026-12-25] lint | check\n\n- Ok.\n")?
         let big = std.bytes.Bytes.new()
         let i: u64 = 0
-        while i < 4200u64 { big.push_byte(97u8); i += 1 }
+        while i < 8300u64 { big.push_byte(97u8); i += 1 }
         m_write(join_rel(root, "soul.md"), big.to_str() ?? "")?
         m_write(join_rel(root, "soul/claude.md"), "extra\n")?
 
@@ -204,17 +204,17 @@ test "run_maintain_at emits soul_budget action items and respects zero and polic
         }
         assert soul_hits == 2u64
 
-        let r_zero = run_maintain_at(root, MaintainOptions { soul_warn_bytes: 0u64 }, as_of)
+        let r_zero = run_maintain_at(root, MaintainOptions { soul_warn_chars: .Some(0u64) }, as_of)
         assert r_zero.ok
         assert !has_action_cat(r_zero, "soul_budget")
 
-        let pol = SoulBudgetPolicy { default_bytes: 5000u64, force_all: false, target_overrides: [("claude", 100u64)] }
+        let pol = SoulBudgetPolicy { default_chars: 9000u64, force_all: false, target_char_overrides: [("claude", 100u64)] }
         let r_pol = run_maintain_at_policy(root, MaintainOptions {}, pol, as_of)
         assert r_pol.ok
         let claude_hits: u64 = 0
         for a in r_pol.action_items {
             if a.category == "soul_budget" {
-                assert a.path == "soul/claude.md"
+                assert a.path.starts_with("soul/claude.md")
                 claude_hits += 1
             }
         }

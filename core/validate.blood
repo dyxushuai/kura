@@ -1,13 +1,13 @@
 /// Full wiki schema, bi-temporal, active-wallet uniqueness, manifest, link, and secret validator.
 namespace kura_core
 
-@derive(Copy)
 pub struct ValidateOptions {
     pub strict_graph: bool = true,
-    pub max_lines: u64 = 350,
-    pub max_bytes: u64 = 16384,
+    pub max_lines: Option<u64> = .None,
+    pub max_bytes: Option<u64> = .None,
     pub stale_days: i64 = 90,
-    pub soul_warn_bytes: u64 = SOUL_WARN_BYTES,
+    pub soul_warn_bytes: Option<u64> = .None,
+    pub soul_warn_chars: Option<u64> = .None,
     pub as_of: Option<IsoDate> = .None,
 }
 
@@ -273,6 +273,16 @@ pub fn validate_wiki_at_policy(root: str, opts: ValidateOptions, policy: SoulBud
     let max_days = as_of_days + 1i64
     let errors: Vec<str> = []
     let warnings: Vec<str> = []
+    let limits = match load_kura_limits(root) {
+        .Ok(l) => l,
+        .Err(msg) => { errors.push(msg); KuraLimits {} },
+    }
+    let eff_wiki = WikiLimits {
+        warn_chars: limits.wiki.warn_chars,
+        warn_lines: opts.max_lines ?? limits.wiki.warn_lines,
+        hard_max_bytes: opts.max_bytes ?? limits.wiki.hard_max_bytes,
+        hard_max_lines: limits.wiki.hard_max_lines,
+    }
     let pages: Vec<str> = []
     let domain_pages: Vec<str> = []
 
@@ -302,9 +312,7 @@ pub fn validate_wiki_at_policy(root: str, opts: ValidateOptions, policy: SoulBud
         }
         let is_index = rel == "index.md"
         if !is_index {
-            let lcount = count_lines(text)
-            if lcount > opts.max_lines { errors.push("${rel}: exceeds atomic line limit (${lcount} > ${opts.max_lines})") }
-            if raw.len() > opts.max_bytes { errors.push("${rel}: exceeds atomic byte limit (${raw.len()} > ${opts.max_bytes})") }
+            validate_wiki_page_limits(eff_wiki, rel, raw.len(), text, mut errors, mut warnings)
         }
         let parsed = parse_frontmatter(text)
         let .Some(fm) = parsed.fm else {
@@ -335,7 +343,7 @@ pub fn validate_wiki_at_policy(root: str, opts: ValidateOptions, policy: SoulBud
     let manifests_ok = validate_sources(root, mut errors)
     let log_entries = validate_log(root, max_days, mut errors)
     let memory_pages: u64 = if fs_exists(join_rel(root, "memories")) {
-        validate_memories_at(root, max_days, wiki_status_by_id, mut errors, mut warnings)
+        validate_memories_at(root, max_days, wiki_status_by_id, limits.memory, mut errors, mut warnings)
     } else {
         0
     }
@@ -446,7 +454,14 @@ pub fn validate_wiki_at_policy(root: str, opts: ValidateOptions, policy: SoulBud
 }
 
 pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -> ValidateReport needs { std.sys.Fs } {
-    validate_wiki_at_policy(root, opts, SoulBudgetPolicy { default_bytes: opts.soul_warn_bytes }, as_of_date)
+    let pol = if opts.soul_warn_bytes is .Some(b) {
+        SoulBudgetPolicy { default_bytes: .Some(b), force_all: true }
+    } else if opts.soul_warn_chars is .Some(c) {
+        SoulBudgetPolicy { default_chars: c, force_all: true }
+    } else {
+        soul_policy_from_limits(load_kura_limits_or_default(root).soul)
+    }
+    validate_wiki_at_policy(root, opts, pol, as_of_date)
 }
 
 pub fn validate_wiki(root: str, opts: ValidateOptions) -> ValidateReport needs { std.sys.Fs, std.sys.Clock } {

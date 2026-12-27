@@ -15,11 +15,11 @@ pub struct MaintainReport {
     pub telemetry_7d: TelemetryStats,
 }
 
-@derive(Copy)
 pub struct MaintainOptions {
     pub stale_days: i64 = 90, pub inbox_warn_days: i64 = 7, pub optimize: bool = false,
-    pub rebuild: bool = false, pub in_memory: bool = false, pub max_lines: u64 = 350, pub max_bytes: u64 = 16384,
-    pub soul_warn_bytes: u64 = SOUL_WARN_BYTES,
+    pub rebuild: bool = false, pub in_memory: bool = false,
+    pub max_lines: Option<u64> = .None, pub max_bytes: Option<u64> = .None,
+    pub soul_warn_bytes: Option<u64> = .None, pub soul_warn_chars: Option<u64> = .None,
 }
 
 priv fn scan_inbox_items(root: str, as_of_days: i64, warn_days: i64) -> Vec<InboxItem> needs { std.sys.Fs } {
@@ -63,7 +63,7 @@ priv fn strip_urls_and_link_targets(body: str) -> str {
     ver
 }
 
-priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptions, as_of_days: i64, val_warnings: Vec<str>, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
+priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptions, wiki_lim: WikiLimits, as_of_days: i64, val_warnings: Vec<str>, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
     for w in val_warnings {
         if w.contains("stale active entity") {
             let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
@@ -71,6 +71,12 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
         } else if w.contains("L0 budget") {
             let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
             actions.push(ActionItem { severity: "medium", category: "soul_budget", path: p, message: w.clone() })
+        } else if w.contains("L1 budget") {
+            let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
+            actions.push(ActionItem { severity: "low", category: "memory_oversize", path: p, message: w.clone() })
+        } else if w.contains("L2 budget") {
+            let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
+            actions.push(ActionItem { severity: "low", category: "wiki_oversize", path: p, message: w.clone() })
         }
     }
     for item in scan_inbox_items(root, as_of_days, opts.inbox_warn_days) {
@@ -81,15 +87,17 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
     let outbound_by_rel: Map<str, Set<str>> = Map.new(); let ver_text_by_rel: Map<str, str> = Map.new()
     let cited_slugs: Set<str> = Set.new(); let dom_set: Set<str> = Set.new()
     let raw_links_by_rel: Map<str, (Vec<str>, Vec<str>)> = Map.new()
-    let line_warn = (opts.max_lines * 8) / 10; let byte_warn = (opts.max_bytes * 8) / 10
+    let line_warn = (wiki_lim.warn_lines * 8) / 10; let char_warn = (wiki_lim.warn_chars * 8) / 10
     for rel in dom_pages { dom_set.insert(rel.clone()) }
     for rel in dom_pages {
         if has_symlink_component(root, rel) { continue }
         let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue }
         let txt = std.text.from_utf8_slice(raw.view_of()) ?? ""
-        let lcount = count_lines(txt)
-        if (lcount >= line_warn && lcount <= opts.max_lines) || (raw.len() >= byte_warn && raw.len() <= opts.max_bytes) {
-            actions.push(ActionItem { severity: "low", category: "approaching_oversize", path: rel.clone(), message: "approaching atomic limit (${lcount}/${opts.max_lines}L, ${raw.len()}/${opts.max_bytes}B)" })
+        let lcount = count_lines(txt); let ccount = utf8_char_count(txt)
+        let near_l = wiki_lim.warn_lines > 0 && lcount >= line_warn && lcount <= wiki_lim.warn_lines
+        let near_c = wiki_lim.warn_chars > 0 && ccount >= char_warn && ccount <= wiki_lim.warn_chars
+        if near_l || near_c {
+            actions.push(ActionItem { severity: "low", category: "approaching_oversize", path: rel.clone(), message: "approaching soft L2 limit (${lcount}/${wiki_lim.warn_lines}L, ${ccount}/${wiki_lim.warn_chars} chars)" })
         }
         let .Some(fm) = parse_frontmatter(txt).fm else { continue }
         let pid = fm.get_str("id") ?? file_stem_md(rel)
@@ -212,19 +220,20 @@ pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str
     .Ok(latest_md)
 }
 
-pub fn utf8_char_count(s: str) -> u64 {
-    let b: [u8] = s; let n: u64 = 0
-    for ch in b { if (ch & 0xc0u8) != 0x80u8 { n += 1 } }
-    n
-}
-
 pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudgetPolicy, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
-    let val = validate_wiki_at_policy(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, soul_warn_bytes: policy.default_bytes, as_of: .Some(as_of_date) }, policy, as_of_date)
+    let base_lim = load_kura_limits_or_default(root)
+    let eff_wiki = WikiLimits {
+        warn_chars: base_lim.wiki.warn_chars,
+        warn_lines: opts.max_lines ?? base_lim.wiki.warn_lines,
+        hard_max_bytes: opts.max_bytes ?? base_lim.wiki.hard_max_bytes,
+        hard_max_lines: base_lim.wiki.hard_max_lines,
+    }
+    let val = validate_wiki_at_policy(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, soul_warn_bytes: opts.soul_warn_bytes, soul_warn_chars: opts.soul_warn_chars, as_of: .Some(as_of_date) }, policy, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let hard_errors = val.errors
     if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "index error" }}") }
     let dom_pages = list_domain_md_rel(root); let fp = compute_wiki_fingerprint(root, dom_pages); let actions: Vec<ActionItem> = []
-    scan_hygiene_actions(root, dom_pages, opts, as_of_date.to_epoch_days(), val.warnings, mut actions)
+    scan_hygiene_actions(root, dom_pages, opts, eff_wiki, as_of_date.to_epoch_days(), val.warnings, mut actions)
     if fs_exists(join_rel(root, "memories")) {
         let _ = sync_memory_index(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
         scan_memory_hygiene(root, as_of_date.to_epoch_days(), opts.stale_days, mut actions)
@@ -246,7 +255,14 @@ pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudg
 }
 
 pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
-    run_maintain_at_policy(root, opts, SoulBudgetPolicy { default_bytes: opts.soul_warn_bytes }, as_of_date)
+    let pol = if opts.soul_warn_bytes is .Some(b) {
+        SoulBudgetPolicy { default_bytes: .Some(b), force_all: true }
+    } else if opts.soul_warn_chars is .Some(c) {
+        SoulBudgetPolicy { default_chars: c, force_all: true }
+    } else {
+        soul_policy_from_limits(load_kura_limits_or_default(root).soul)
+    }
+    run_maintain_at_policy(root, opts, pol, as_of_date)
 }
 
 pub fn run_maintain_with_policy(root: str, opts: MaintainOptions, policy: SoulBudgetPolicy) -> MaintainReport needs { std.sys.Fs, std.sys.Clock } {

@@ -15,10 +15,10 @@ test "telemetry_scrub_and_rollup" {
         let root = tmp.path()
         let _ = init_wiki(root, "Telemetry Test")
 
-        // Seed 2 memories: one hot (>600B promote candidate), one cold.
+        // Seed 2 memories: one hot (>1500 chars promote candidate), one cold.
         let long_buf = std.bytes.Bytes.new()
         long_buf.push_str("Long durable engineering procedure ")
-        for _ in 0..600u64 { long_buf.push_byte(97u8) }
+        for _ in 0..1500u64 { long_buf.push_byte(97u8) }
         let .Saved { id: hot_id, .. } = save_memory(root, SaveMemoryRequest {
             scope: "global", kind: "procedure", text: long_buf.to_str() ?? "", tags: ["ops"], force: true,
         }) else { assert false; return }

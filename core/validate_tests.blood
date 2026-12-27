@@ -264,12 +264,12 @@ test "validate_memories_at rejects hidden files, non-md, bad bucket, duplicate i
         )?
         assert has_err(validate_wiki_at("me3", test_opts(), test_as_of()), "duplicate memory id 'm_dup1'")
 
-        // Oversized body (>800B) and oversized pointer (>240B)
+        // Hard caps (>16384B body and >4096B pointer) error
         seed_clean_wiki("me4")?
         let big_body = std.bytes.Bytes.new()
-        for _ in 0..810 { big_body.push_str("a") }
+        for _ in 0..16400 { big_body.push_str("a") }
         let big_ptr = std.bytes.Bytes.new()
-        for _ in 0..250 { big_ptr.push_str("p") }
+        for _ in 0..4100 { big_ptr.push_str("p") }
         write_fixture_file(
             "me4/memories/global/m_big1.md",
             mem_doc("m_big1", "global", "fact", "active", "", "", "2026-12-25", "2026-12-25", big_body.to_str() ?? ""),
@@ -279,8 +279,8 @@ test "validate_memories_at rejects hidden files, non-md, bad bucket, duplicate i
             mem_doc("m_bigp", "global", "wiki_pointer", "active", "sample-entity", "", "2026-12-25", "2026-12-25", big_ptr.to_str() ?? ""),
         )?
         let r4 = validate_wiki_at("me4", test_opts(), test_as_of())
-        assert has_err(r4, "800-byte limit")
-        assert has_err(r4, "240-byte limit")
+        assert has_err(r4, "hard 16384-byte limit")
+        assert has_err(r4, "hard 4096-byte limit")
 
         // Active pointer missing wiki_target errors; superseded target warns; missing superseded_by errors; future date errors
         seed_clean_wiki("me5")?
@@ -385,12 +385,21 @@ test "build_semantic_lint_bundle enforces max_bytes, keeps last 5 log entries, t
     }
 }
 
-test "save_memory and validate_memories_at enforce MAX_WHY_BYTES (512B)" {
+test "save_memory and validate_memories_at warn on soft why chars and reject hard why bytes" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         seed_clean_wiki("mw1")?
-        let big_why = std.bytes.Bytes.new()
-        for _ in 0..520u64 { big_why.push_str("w") }
-        let why_str = big_why.to_str() ?? ""
+        let soft_buf = std.bytes.Bytes.new()
+        for _ in 0..1050u64 { soft_buf.push_str("w") }
+        let soft_why = soft_buf.to_str() ?? ""
+        let saved_soft = save_memory("mw1", SaveMemoryRequest {
+            scope: "global", kind: "fact", text: "Valid short memory.", why: soft_why.clone(),
+        })
+        assert saved_soft is .Saved { .. }
+        if saved_soft is .Saved { warnings: ws, .. } { assert ws.len() == 1 && ws[0].contains("L1 budget") }
+
+        let hard_buf = std.bytes.Bytes.new()
+        for _ in 0..8300u64 { hard_buf.push_str("w") }
+        let why_str = hard_buf.to_str() ?? ""
         let saved = save_memory("mw1", SaveMemoryRequest {
             scope: "global", kind: "fact", text: "Valid short memory.", why: why_str.clone(),
         })
@@ -399,7 +408,7 @@ test "save_memory and validate_memories_at enforce MAX_WHY_BYTES (512B)" {
         let bad_mem = "---\nid: m_bigwhy\nscope: global\nkind: fact\nstate: active\norigin: agent\nobserved_at: 2026-12-25\nupdated: 2026-12-25\nwhy: \"${why_str}\"\n---\n\nValid short body.\n"
         write_fixture_file("mw1/memories/global/m_bigwhy.md", bad_mem)?
         let rep = validate_wiki_at("mw1", test_opts(), test_as_of())
-        assert !rep.ok && has_err(rep, "512-byte limit")
+        assert !rep.ok && has_err(rep, "hard 8192-byte limit")
     }
 }
 

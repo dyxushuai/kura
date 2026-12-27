@@ -326,6 +326,65 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
                 self.assertEqual(proc.wait(timeout=5.0), 0)
             self.assertFalse(disc.exists())
 
+    def test_kura_json_unified_soft_hard_limits_and_recall_budget(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-limits-e2e-") as td:
+            base = Path(td)
+            root = base / "wiki"
+            self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(root)]).returncode, 0)
+
+            # Default recall budget is 24576 without kura.json
+            rd0 = run_cmd([str(self.bin), "recall", "anything", "--root", str(root), "--json"])
+            self.assertEqual(rd0.returncode, 0, rd0.stderr)
+            self.assertEqual(json.loads(rd0.stdout)["budget_bytes"], 24576)
+
+            # L2 soft warning (>800 lines, >32768 chars) succeeds on write and validate
+            head = (
+                "---\nid: long-guide\ntitle: Long Guide\ndomain: notes\nkind: note\n"
+                "status: active\nconfidence: high\nupdated: 2026-12-27\ntags: [limits]\n---\n\n"
+            )
+            soft_page = base / "long-guide.md"
+            soft_page.write_text(head + ("line\n" * 820) + ("a" * 33000) + "\n", encoding="utf-8")
+            ws = run_cmd([str(self.bin), "write", "notes/long-guide.md", "--file", str(soft_page), "--root", str(root)])
+            self.assertEqual(ws.returncode, 0, ws.stderr)
+            self.assertIn("WARN:", ws.stderr)
+            self.assertIn("L2 budget", ws.stderr)
+            vv = run_cmd([str(self.bin), "validate", "--root", str(root), "--no-strict-graph", "--json"])
+            self.assertEqual(vv.returncode, 0, vv.stderr)
+            vdata = json.loads(vv.stdout)
+            self.assertTrue(vdata["ok"])
+            self.assertTrue(any("L2 budget" in w for w in vdata["warnings"]))
+
+            # L2 hard byte cap (>262144 B) is rejected
+            huge_page = base / "huge.md"
+            huge_page.write_text(head.replace("long-guide", "huge") + ("z" * 263000) + "\n", encoding="utf-8")
+            wh = run_cmd([str(self.bin), "write", "notes/huge.md", "--file", str(huge_page), "--root", str(root)])
+            self.assertNotEqual(wh.returncode, 0)
+            self.assertIn("exceeds hard byte limit", wh.stderr)
+
+            # Custom kura.json overrides recall budget, soul warn_chars, and wiki hard_max_bytes
+            (root / "kura.json").write_text(json.dumps({
+                "version": 1,
+                "limits": {
+                    "soul": {"warn_chars": 50},
+                    "wiki": {"hard_max_bytes": 500},
+                    "recall": {"default_budget_bytes": 12345},
+                },
+            }), encoding="utf-8")
+            (root / "soul.md").write_text("s" * 80 + "\n", encoding="utf-8")
+            rd1 = run_cmd([str(self.bin), "recall", "anything", "--root", str(root), "--json"])
+            self.assertEqual(rd1.returncode, 0, rd1.stderr)
+            self.assertEqual(json.loads(rd1.stdout)["budget_bytes"], 12345)
+            v_ov = run_cmd([str(self.bin), "validate", "--root", str(root), "--strict-graph", "--json"])
+            vd_ov = json.loads(v_ov.stdout)
+            self.assertFalse(vd_ov["ok"])
+            self.assertTrue(any("50-char L0 budget" in w for w in vd_ov["warnings"]))
+
+            # Invalid kura.json fails validate cleanly
+            (root / "kura.json").write_text("{broken", encoding="utf-8")
+            v_bad = run_cmd([str(self.bin), "validate", "--root", str(root), "--strict-graph", "--json"])
+            self.assertNotEqual(v_bad.returncode, 0)
+            self.assertFalse(json.loads(v_bad.stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

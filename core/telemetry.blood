@@ -194,8 +194,9 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
     }
     let zl: Vec<QueryCountStat> = []; for q in z_q.keys_view() { zl.push(QueryCountStat { query: q.clone(), count: z_q.lookup(q) ?? 0 }) }
     zl.sort_by { a, b => if a.count > b.count { Ordering.Less } else if a.count < b.count { Ordering.Greater } else { a.query.cmp(b.query) } }
+    let p_warn = load_kura_limits_or_default(root).memory.promote_warn_chars
     let active_p: Map<str, bool> = Map.new()
-    for m in load_all_memories(root) { if m.state == "active" { active_p.insert(m.id.clone(), m.kind != "wiki_pointer" && m.text.len() > PROMOTE_WARN_BYTES) } }
+    for m in load_all_memories(root) { if m.state == "active" { active_p.insert(m.id.clone(), m.kind != "wiki_pointer" && p_warn > 0 && utf8_char_count(m.text) > p_warn) } }
     let hl: Vec<HotItemStat> = []; for mid in m_hits.keys_view() { hl.push(HotItemStat { id: mid.clone(), hits: m_hits.lookup(mid) ?? 0, last_ts_ms: m_last.lookup(mid) ?? 0i64, promote_candidate: active_p.lookup(mid) ?? false }) }
     hl.sort_by { a, b => if a.hits > b.hits { Ordering.Less } else if a.hits < b.hits { Ordering.Greater } else { a.id.cmp(b.id) } }
     let cold: Vec<str> = []

@@ -28,6 +28,7 @@ pub struct SchedulerConfig {
     pub optimize: bool = true,
     pub soul_sync: bool = false,
     pub soul_config_path: str = "",
+    pub env_soul_warn_chars: Option<u64> = .None,
     pub env_soul_warn_bytes: Option<u64> = .None,
     pub run_on_start: bool = false,
 }
@@ -41,6 +42,7 @@ pub fn clone_scheduler_config(c: SchedulerConfig) -> SchedulerConfig {
         optimize: c.optimize,
         soul_sync: c.soul_sync,
         soul_config_path: c.soul_config_path.clone(),
+        env_soul_warn_chars: c.env_soul_warn_chars,
         env_soul_warn_bytes: c.env_soul_warn_bytes,
         run_on_start: c.run_on_start,
     }
@@ -180,12 +182,17 @@ priv fn record_scheduler_status(
 pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache: KuraHttpCache, backrun: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let t0 = std.sys.Clock.now()
     let env_wb = cfg.env_soul_warn_bytes
+    let env_wc = cfg.env_soul_warn_chars
     let soul_cfg_path = cfg.soul_config_path.clone()
-    let policy = match load_matching_soul_policy(cfg.root, soul_cfg_path, env_wb, .None) {
+    let policy = match load_matching_soul_policy(cfg.root, soul_cfg_path, env_wc, env_wb, .None, .None) {
         .Ok(p) => p,
         .Err(msg) => {
             write_stderr("WARN: kura scheduler: ${msg}")
-            kura_core.SoulBudgetPolicy { default_bytes: env_wb ?? kura_core.SOUL_WARN_BYTES }
+            let ws = kura_core.load_kura_limits_or_default(cfg.root).soul
+            let fp = kura_core.soul_policy_from_limits(ws)
+            if env_wc is .Some(c) { fp.default_chars = c; fp.default_bytes = .None }
+            if env_wb is .Some(b) { fp.default_bytes = .Some(b) }
+            fp
         },
     }
     let rep = kura_core.run_maintain_with_policy(cfg.root, kura_core.MaintainOptions {
@@ -194,7 +201,7 @@ pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache:
         optimize: cfg.optimize,
         rebuild: false,
         in_memory: false,
-    }, policy)
+    }, kura_core.clone_soul_budget_policy(policy))
     let err_msg = ""
     if kura_core.write_maintain_reports(cfg.root, rep) is .Err(msg) {
         err_msg = msg
@@ -215,7 +222,7 @@ pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache:
                     soul_errors = 1u64
                     if err_msg.len() == 0 { err_msg = "soul config root does not match server root" }
                 } else {
-                    let srep = kura_core.sync_soul_targets(scfg.root, scfg.targets, kura_core.SoulSyncOptions { warn_bytes: env_wb ?? scfg.warn_bytes }, "")
+                    let srep = kura_core.sync_soul_targets(scfg.root, scfg.targets, kura_core.SoulSyncOptions { policy: .Some(kura_core.clone_soul_budget_policy(policy)) }, "")
                     soul_changed = srep.changed
                     soul_errors = srep.errors
                     sync_soul_warns = srep.warnings.len()
