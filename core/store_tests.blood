@@ -163,3 +163,23 @@ test "sync_index preserves curated index.md quoting generated markers in prose o
         assert (std.sys.Fs.read_text("c3/index.md")?) == curated
     }
 }
+
+test "cold and warm alias validation match on normalized-equal distinct aliases" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let p1 = "---\nid: temp-a\ntitle: Temp A\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [temp]\naliases: [12°C]\n---\n\nFirst page.\n"
+        let p2 = "---\nid: temp-b\ntitle: Temp B\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-25\nupdated: 2026-12-25\ntags: [temp]\naliases: [12c]\n---\n\nSecond page.\n"
+        assert (write_page_cas("al", WriteRequest { path: "notes/temp-a.md", content: p1, sync_index: false })) is .Ok
+        let cold_errs = validate_single_page_candidate("al", "notes/temp-b.md", p2, IsoDate { year: 2026, month: 12, day: 25 })
+        assert cold_errs.len() == 0
+        let base = build_l2_from_docs([DocRecord {
+            doc_id: "temp-a", path: "notes/temp-a.md", title: "Temp A", kind: "note", domain: "notes",
+            status: "active", confidence: "high", event_date: "", observed_at: "2026-12-25",
+            tags: [], aliases: ["12°C"], wallets: [],
+            title_toks: tokenize("Temp A"), meta_toks: tokenize("12°C"),
+            body_toks: tokenize("First page."), unverified_toks: [],
+            body_verified: "First page.", body_unverified: "",
+        }])
+        let (warm_errs, _) = validate_single_page_candidate_detailed_with_l2("al", "notes/temp-b.md", p2, IsoDate { year: 2026, month: 12, day: 25 }, base, L2DeltaOverlay.empty())
+        assert warm_errs.len() == 0
+    }
+}

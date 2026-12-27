@@ -163,14 +163,20 @@ priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.Inde
         let (cur_vdb, cur_vwal, v_safe) = vec_sigs_stat(c.root)
         let load_vecs = (need_vecs || cur_vdb.exists) && v_safe
 
-        let reused: Option<std.sync.Shared<L2ReadSnap>> = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(c.l2, { slot =>
+        let reused: Option<std.sync.Shared<L2ReadSnap>> = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(c.l2, { mut slot =>
             let .Some(prev) = slot.snap else { return .None }
             let ok = slot.delta.is_empty() && cur_db.exists && cur_db == slot.db_sig && cur_wal == slot.wal_sig
                 && kura_core.file_sigs_equal(cur_sigs, slot.sigs)
                 && (!load_vecs || std.sync.Shared.with<L2ReadSnap, bool>(prev, { s =>
                     s.vecs_loaded && !kura_core.sig_changed(cur_vdb, s.vec_db_sig) && !kura_core.sig_changed(cur_vwal, s.vec_wal_sig)
                 }))
-            if ok { .Some(std.sync.Shared.share(prev)) } else { .None }
+            if ok {
+                slot.dir_paths = cur_dir_paths.clone()
+                slot.dir_sigs = cur_dirs.clone()
+                slot.last_full_scan_ns = now_ns
+                slot.last_stat_ns = now_ns
+                .Some(std.sync.Shared.share(prev))
+            } else { .None }
         })
         match move reused { .Some(snap) => return (.Some(move snap), .None), .None => () }
         if (try std.sys.Fs.make_dir_all(kura_core.join_rel(c.root, ".cache"))) is .Err(_) { return (.None, .None) }

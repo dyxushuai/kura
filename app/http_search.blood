@@ -40,13 +40,19 @@ priv fn resolve_search_min_score(mode_raw: str, opt_ms: Option<f64>, default_str
     })
 }
 
+priv fn resolve_search_query_vec_warn(root: str, kind: str, query: str, caller_vec: Vec<f64>, is_recall: bool) -> (Vec<f64>, Option<str>)
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    if caller_vec.len() > 0 { return (caller_vec.clone(), .None) }
+    if query.trim().len() == 0 || KuraEmbedder.resolve_url("").len() == 0 { return ([], .None) }
+    if is_recall { embed_query_for_recall_warn(root, query, "") }
+    else { embed_query_if_ready_warn(EmbedQueryReq { root: root.clone(), kind: kind.clone(), query: query.clone(), url_override: "" }) }
+}
+
 priv fn resolve_search_query_vec(root: str, kind: str, query: str, caller_vec: Vec<f64>, is_recall: bool) -> Vec<f64>
     needs { std.sys.Fs, KuraEmbedder }
 {
-    if caller_vec.len() > 0 { return caller_vec.clone() }
-    if query.trim().len() == 0 || KuraEmbedder.resolve_url("").len() == 0 { return [] }
-    if is_recall { embed_query_for_recall(root, query, "") }
-    else { embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: kind.clone(), query: query.clone(), url_override: "" }) }
+    resolve_search_query_vec_warn(root, kind, query, caller_vec, is_recall).0
 }
 
 priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response

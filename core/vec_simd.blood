@@ -330,6 +330,33 @@ pub fn FlatVecIndex.search_topk(
     finalize_vec_heap(h_scores, h_docs, q_inv)
 }
 
+/// Bounded cosine top-K over rows whose `doc_idx` is enabled in `allowed_docs` (empty mask allows all).
+pub fn FlatVecIndex.search_topk_masked(
+    idx: FlatVecIndex,
+    qvec: [f64],
+    k: u64,
+    want_domain_opt: Option<u16>,
+    want_flag_opt: Option<u8>,
+    allowed_docs: [u8],
+) -> Vec<(u32, f32)> {
+    if allowed_docs.len == 0 { return idx.search_topk(qvec, k, want_domain_opt, want_flag_opt) }
+    if idx.n_vecs == 0 || idx.dim == 0 || qvec.len != idx.dim || k == 0 { return [] }
+    let (q_i16, q_inv) = quantize_query_i16_padded(qvec, idx.dim_padded)
+    if q_inv <= 0.0f32 { return [] }
+    let q_s = q_i16.view_of(); let qv_s = idx.qvecs.view_of(); let dp = idx.dim_padded
+    let h_scores: Vec<f32> = Vec.with_capacity(k); let h_docs: Vec<u32> = Vec.with_capacity(k)
+    let min_raw: f32 = -1e30f32
+    for r in 0..idx.n_vecs {
+        let di = idx.doc_indices[r].to_u64()
+        if di >= allowed_docs.len || allowed_docs[di] == 0u8 { continue }
+        if want_domain_opt is .Some(wd) { if idx.tag_domain[r] != wd { continue } }
+        if want_flag_opt is .Some(wf) { if (idx.tag_flag[r] & wf) != wf { continue } }
+        let s = simd_dot_i8_padded(q_s, qv_s, r * dp, dp).to_f32() * idx.inv_norms[r]
+        if s >= min_raw { heap_push_topk(mut h_scores, mut h_docs, k, s, idx.doc_indices[r]); if h_scores.len() >= k { min_raw = h_scores[0] } }
+    }
+    finalize_vec_heap(h_scores, h_docs, q_inv)
+}
+
 pub fn build_flat_vec_index_from_map(
     n_docs: u64,
     doc_ids: Vec<str>,

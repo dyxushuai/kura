@@ -195,24 +195,29 @@ priv fn handle_bench_update(mut st: BenchState, doc_id: str, title: str, body: s
     let out = std.sync.Shared.with<SharedBenchCtx, kura_core.WriteOutcome>(st.shared, { ctx =>
         kura_core.write_page_cas_with_l2(st.root, req, ctx.mem_idx, st.delta)
     })
-    if out is .Ok { path, .. } {
-        let fast_patched = if kura_core.parse_single_doc_from_disk(st.root, path) is .Some((pd, _)) {
+    let .Ok { path, .. } = out else {
+        let _ = write_stdout("{\"ok\":false,\"error\":\"write failed\"}\n"); return
+    }
+    let patched = false
+    if kura_core.parse_single_doc_from_disk(st.root, path) is .Some((pd, _)) {
+        let prev_d = st.delta.duplicate()
+        let next_d = std.sync.Shared.with<SharedBenchCtx, Option<kura_core.L2DeltaOverlay>>(st.shared, { ctx =>
+            if !kura_core.l2_doc_keys_unchanged(ctx.mem_idx, pd) { return .None }
+            kura_core.L2DeltaOverlay.with_patched(prev_d, ctx.mem_idx, pd)
+        })
+        if next_d is .Some(nd) { st.delta = nd; patched = true }
+    }
+    if !patched {
+        if kura_core.sync_single_doc_to_db(st.root, path) is .Ok(.Some((pd, _))) {
             let prev_d = st.delta.duplicate()
             let next_d = std.sync.Shared.with<SharedBenchCtx, Option<kura_core.L2DeltaOverlay>>(st.shared, { ctx =>
-                if !kura_core.l2_doc_keys_unchanged(ctx.mem_idx, pd) { return .None }
                 kura_core.L2DeltaOverlay.with_patched(prev_d, ctx.mem_idx, pd)
             })
-            if next_d is .Some(nd) { st.delta = nd; true } else { false }
-        } else { false }
-        if !fast_patched {
-            if kura_core.sync_single_doc_to_db(st.root, path) is .Ok(.Some((pd, _))) {
-                let prev_d = st.delta.duplicate()
-                let next_d = std.sync.Shared.with<SharedBenchCtx, Option<kura_core.L2DeltaOverlay>>(st.shared, { ctx =>
-                    kura_core.L2DeltaOverlay.with_patched(prev_d, ctx.mem_idx, pd)
-                })
-                if next_d is .Some(nd) { st.delta = nd }
-            }
+            if next_d is .Some(nd) { st.delta = nd; patched = true }
         }
+    }
+    if !patched {
+        let _ = write_stdout("{\"ok\":false,\"error\":\"delta patch failed\"}\n"); return
     }
     let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
     let rss = read_proc_kb("VmRSS:")

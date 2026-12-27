@@ -446,19 +446,16 @@ pub fn L1MemIndex.search_hybrid(
     let (lex_cands, strict_ids) = idx.search_ranked_ids(query, opts_lex, as_of_days, true)
     let active_only = !opts.include_candidates && !opts.include_archived
     let flag_opt: Option<u8> = if active_only { .Some(1u8) } else { .None }
-    let v_raw = vec_idx.search_topk(query_vec, if opts.all_scopes && kind_filter.len() == 0 { top_cand } else { vec_idx.n_vecs }, .None, flag_opt)
-    let l_rank: Map<u32, u64> = Map.new()
-    let seen: Set<u32> = Set.new()
-    let all_docs: Vec<u32> = []
+    let mask: Vec<u8> = if !opts.all_scopes || kind_filter.len() > 0 || opts.include_candidates || opts.include_archived {
+        let m: Vec<u8> = Vec.with_capacity(idx.n_docs)
+        for di in 0..idx.n_docs { m.push(if mem_scope_allowed(idx.scopes[di], opts, norm_proj) && mem_state_allowed_at(idx.states[di], idx.obs_days[di], opts, as_of_days) && (kind_filter.len() == 0 || idx.kinds[di] == kind_filter) { 1u8 } else { 0u8 }) }
+        m
+    } else { [] }
+    let v_raw = vec_idx.search_topk_masked(query_vec, top_cand, .None, flag_opt, mask.view_of())
+    let l_rank: Map<u32, u64> = Map.new(); let seen: Set<u32> = Set.new(); let all_docs: Vec<u32> = []
     let l_lim = std.num.min(top_cand, lex_cands.len())
-    for i in 0..l_lim {
-        let d = lex_cands[i].0
-        l_rank.insert(d, i + 1)
-        if seen.insert(d) { all_docs.push(d) }
-    }
-    let v_rank: Map<u32, u64> = Map.new()
-    let v_cos: Map<u32, f64> = Map.new()
-    let v_cos_vals: Vec<f64> = Vec.with_capacity(top_cand)
+    for i in 0..l_lim { let d = lex_cands[i].0; l_rank.insert(d, i + 1); if seen.insert(d) { all_docs.push(d) } }
+    let v_rank: Map<u32, u64> = Map.new(); let v_cos: Map<u32, f64> = Map.new(); let v_cos_vals: Vec<f64> = Vec.with_capacity(top_cand)
     let vr_pos: u64 = 0
     for pair in v_raw {
         let di = pair.0.to_u64()

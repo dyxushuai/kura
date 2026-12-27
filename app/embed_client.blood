@@ -107,29 +107,41 @@ pub struct EmbedQueryReq {
     pub url_override: str = "",
 }
 
-pub fn embed_query_if_ready(req: EmbedQueryReq) -> Vec<f64>
+pub fn embed_query_if_ready_warn(req: EmbedQueryReq) -> (Vec<f64>, Option<str>)
     needs { std.sys.Fs, KuraEmbedder }
 {
     let url = KuraEmbedder.resolve_url(req.url_override)
-    if url.len() == 0 || req.query.trim().len() == 0 { return [] }
-    if !kura_core.has_vectors_for_space(req.root, req.kind, embed_space_key(url)) { return [] }
+    if url.len() == 0 || req.query.trim().len() == 0 { return ([], .None) }
+    if !kura_core.has_vectors_for_space(req.root, req.kind, embed_space_key(url)) { return ([], .None) }
     match KuraEmbedder.embed_batch(url, [req.query.clone()]) {
-        .Ok(vecs) => if vecs.len() == 1 { vecs[0].clone() } else { [] },
-        .Err(_) => [],
+        .Ok(vecs) => if vecs.len() == 1 { (vecs[0].clone(), .None) } else { ([], .Some("embedding fallback to lexical: empty vector response")) },
+        .Err(msg) => ([], .Some("embedding fallback to lexical: ${msg}")),
+    }
+}
+
+pub fn embed_query_if_ready(req: EmbedQueryReq) -> Vec<f64>
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    embed_query_if_ready_warn(req).0
+}
+
+pub fn embed_query_for_recall_warn(root: str, query: str, url_override: str) -> (Vec<f64>, Option<str>)
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    let url = KuraEmbedder.resolve_url(url_override)
+    if url.len() == 0 || query.trim().len() == 0 { return ([], .None) }
+    let sk = embed_space_key(url)
+    if !kura_core.has_vectors_for_space(root, "mem", sk) && !kura_core.has_vectors_for_space(root, "doc", sk) { return ([], .None) }
+    match KuraEmbedder.embed_batch(url, [query.clone()]) {
+        .Ok(vecs) => if vecs.len() == 1 { (vecs[0].clone(), .None) } else { ([], .Some("embedding fallback to lexical: empty vector response")) },
+        .Err(msg) => ([], .Some("embedding fallback to lexical: ${msg}")),
     }
 }
 
 pub fn embed_query_for_recall(root: str, query: str, url_override: str) -> Vec<f64>
     needs { std.sys.Fs, KuraEmbedder }
 {
-    let url = KuraEmbedder.resolve_url(url_override)
-    if url.len() == 0 || query.trim().len() == 0 { return [] }
-    let sk = embed_space_key(url)
-    if !kura_core.has_vectors_for_space(root, "mem", sk) && !kura_core.has_vectors_for_space(root, "doc", sk) { return [] }
-    match KuraEmbedder.embed_batch(url, [query.clone()]) {
-        .Ok(vecs) => if vecs.len() == 1 { vecs[0].clone() } else { [] },
-        .Err(_) => [],
-    }
+    embed_query_for_recall_warn(root, query, url_override).0
 }
 
 priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<(u64, bool), str>

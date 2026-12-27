@@ -234,11 +234,19 @@ pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudg
     if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "index error" }}") }
     let dom_pages = list_domain_md_rel(root); let fp = compute_wiki_fingerprint(root, dom_pages); let actions: Vec<ActionItem> = []
     scan_hygiene_actions(root, dom_pages, opts, eff_wiki, as_of_date.to_epoch_days(), val.warnings, mut actions)
+    let mem_ok = true
     if fs_exists(join_rel(root, "memories")) {
-        let _ = sync_memory_index(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
+        let m_idx = sync_memory_index(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
+        if m_idx.mode == "error" {
+            mem_ok = false
+            hard_errors.push("memory_index: ${if m_idx.err.len() > 0 { m_idx.err.clone() } else { "memory index error" }}")
+        }
         scan_memory_hygiene(root, as_of_date.to_epoch_days(), opts.stale_days, mut actions)
     }
-    if !opts.in_memory { let _ = gc_vectors(root, "doc"); let _ = gc_vectors(root, "mem") }
+    if !opts.in_memory {
+        if gc_vectors(root, "doc") is .Err(msg) { actions.push(ActionItem { severity: "medium", category: "vector_gc", path: ".cache/kura-vectors.sqlite", message: msg }) }
+        if gc_vectors(root, "mem") is .Err(msg) { actions.push(ActionItem { severity: "medium", category: "vector_gc", path: ".cache/kura-vectors.sqlite", message: msg }) }
+    }
     let idx_opt: Option<str> = if has_symlink_component(root, "index.md") { .None } else {
         try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
     }
@@ -247,7 +255,7 @@ pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudg
     if idx_chars >= 3200 { actions.push(ActionItem { severity: "low", category: "scaling", path: "index.md", message: "index.md footprint ${idx_chars}/4000 chars" }) }
     let tel = compute_telemetry_stats_at(root, 7i64, as_of_date.to_epoch_days() * 86_400_000i64 + 86_399_999i64)
     MaintainReport {
-        ok: val.ok && idx_stats.mode != "error", as_of: as_of_date.format(), fingerprint: fp,
+        ok: val.ok && idx_stats.mode != "error" && mem_ok, as_of: as_of_date.format(), fingerprint: fp,
         pages: val.pages, domain_pages: val.domain_pages, links: val.links, manifests_ok: val.manifests_ok,
         inbound_connected: val.inbound_connected, index_chars: idx_chars, index_sync: idx_stats,
         hard_errors, action_items: actions, telemetry_7d: tel,

@@ -130,8 +130,9 @@ priv fn record_l2_id_collision(
     }
 }
 
-/// Populate collision maps from warm `L2MemIndex` + `L2DeltaOverlay` in O(1) RAM (no SQLite or disk walk).
+/// Populate collision maps from warm `L2MemIndex` + `L2DeltaOverlay` (reads disk only on rare normalized-alias hits).
 pub fn populate_collision_maps_from_l2(
+    root: str,
     base: L2MemIndex,
     delta: L2DeltaOverlay,
     rel: str,
@@ -140,7 +141,7 @@ pub fn populate_collision_maps_from_l2(
     mut id_to_rel: Map<str, str>,
     mut alias_owner: Map<str, str>,
     mut active_wallets: Map<str, str>,
-) {
+) needs { std.sys.Fs } {
     if is_index { return }
     let tombs: Set<u32> = Set.new()
     for bi in delta.tombstones { tombs.insert(bi) }
@@ -161,8 +162,20 @@ pub fn populate_collision_maps_from_l2(
                 for bi_u in owners {
                     let bi = bi_u.to_u64()
                     if tombs.contains(bi_u) || base.paths[bi] == rel { continue }
-                    alias_owner.insert(ak.clone(), base.doc_ids[bi].clone())
-                    break
+                    let otxt = try { std.sys.Fs.read_text(join_rel(root, base.paths[bi]))? } catch {
+                        std.sys.IoError { .. } => continue,
+                        std.Malformed { .. } => continue,
+                    }
+                    let .Some(ofm) = parse_frontmatter(otxt).fm else { continue }
+                    let exact_match = if ofm.get_list("aliases") is .Some(oals) {
+                        for oa in oals {
+                            if ascii_lower(oa.trim()) == ak { break true }
+                        } else { false }
+                    } else { false }
+                    if exact_match {
+                        alias_owner.insert(ak.clone(), base.doc_ids[bi].clone())
+                        break
+                    }
                 }
             }
         }
@@ -221,7 +234,7 @@ pub fn validate_single_page_candidate_detailed_with_l2(
     let id_to_rel: Map<str, str> = Map.new()
     let alias_owner: Map<str, str> = Map.new()
     let active_wallets: Map<str, str> = Map.new()
-    populate_collision_maps_from_l2(base, delta, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets)
+    populate_collision_maps_from_l2(root, base, delta, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets)
     finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs)
     (errs, warns)
 }
