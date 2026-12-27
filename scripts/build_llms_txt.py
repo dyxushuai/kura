@@ -88,16 +88,6 @@ BANNED_STALE_PHRASES = (
 )
 
 REPO_PATH_RE = re.compile(r"`((?:core|app|bench|scripts)/[A-Za-z0-9_./-]+\.(?:blood|py|sh|java))`")
-BANNED_SITE_COPY_RE = (
-    ("wave_tag", re.compile(r"\bwave\s+\d+\b", re.I)),
-    ("commit_hash", re.compile(r"\bcommit\s+[0-9a-f]{7,}\b", re.I)),
-    ("zero_errors", re.compile(r"\b0 errors\b", re.I)),
-    ("ci_gates", re.compile(r"\bci gates\b", re.I)),
-    ("interleaved", re.compile(r"\binterleaved\b", re.I)),
-    ("governor", re.compile(r"\bgovernor\b", re.I)),
-    ("clamped", re.compile(r"\bclamped\b", re.I)),
-    ("env_skipped", re.compile(r"\benv[- ]skip(?:s|ped)?\b", re.I)),
-)
 VERSION_RE = re.compile(r'pub fn version\(\) -> str \{\s*"([^"]+)"\s*\}')
 
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
@@ -304,10 +294,10 @@ def _check_site(root: Path, errors: list[str]) -> None:
                 a_norm = " ".join(a.split())
                 if a_norm and a_norm not in body_norm:
                     errors.append(f"[site] FAQPage answer not visible in HTML body: {q}")
-            for label, pat in BANNED_SITE_COPY_RE:
-                m = pat.search(body_norm)
-                if m:
-                    errors.append(f"[site_copy] site/index.html: contains internal/audit phrase ({label}: '{m.group(0)}')")
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from verify_content import verify_content_contracts
+
+            errors.extend(verify_content_contracts(root))
 
     sm = root / "site" / "sitemap.xml"
     if not sm.is_file():
