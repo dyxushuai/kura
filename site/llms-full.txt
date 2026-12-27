@@ -219,7 +219,7 @@ Search combines lexical retrieval with strict concept-coverage gates so irreleva
 
 - Embeddings are L2-normalized and quantized to signed `i8` bytes inside `.cache/kura-vectors.sqlite`.
 - Hybrid mode fuses lexical and cosine rankings using Reciprocal Rank Fusion.
-- `vec_meta` stores `local-gguf://<model_name>` (GGUF mode, ignoring `KURA_EMBED_MODEL`) or a `sha256:` digest of `${KURA_EMBED_URL}#${KURA_EMBED_MODEL}` (HTTP mode) alongside the vector dimension.
+- `vec_meta` stores `local-gguf://<model_name>#<sha16>` (GGUF mode, ignoring `KURA_EMBED_MODEL`) or a `sha256:` digest of `${KURA_EMBED_URL}#${KURA_EMBED_MODEL}` (HTTP mode) alongside the vector dimension.
 - Single-item write hooks call `upsert_vector_batch_in_space`, which verifies space key and dimension inside one `BEGIN IMMEDIATE` transaction and refuses to write on mismatch. Only explicit `kura embed sync` calls `reset_vector_space_for_sync` to clear and re-embed stale spaces.
 
 ## Snapshot read engine and concurrency
@@ -345,7 +345,7 @@ This reference lists environment variables, CLI commands, MCP tools, resource UR
 | `KURA_NO_TELEMETRY` | unset | Set to `1`, `true`, or `yes` (case-insensitive) to disable local JSONL telemetry writes. |
 | `KURA_SERVER_URL` | unset | Optional explicit daemon base URL for Daemon-First CLI discovery (checked before `<root>/.cache/kura-serve.json`). |
 | `KURA_EMBED_URL` | empty | Optional HTTP embedding endpoint (`POST` returning `{"embeddings": [[...]]}`). |
-| `KURA_EMBED_MODEL` | empty | Optional model name combined with `KURA_EMBED_URL` as `${url}#${model}` and hashed into `vec_meta.space_key` (`sha256:`). Ignored in GGUF mode, which uses `local-gguf://<model_name>`. |
+| `KURA_EMBED_MODEL` | empty | Optional model name combined with `KURA_EMBED_URL` as `${url}#${model}` and hashed into `vec_meta.space_key` (`sha256:`). Ignored in GGUF mode, which uses `local-gguf://<model_name>#<sha16>`. |
 | `KURA_EMBED_GGUF` | empty | Optional path to a quantized BERT/XLM-R GGUF v3 model for zero-HTTP in-process inference (`embed local`, `embed sync`, `serve`). |
 | `KURA_SOUL_CONFIG` | `~/.config/kura/soul.json` | Override path for the `kura soul` configuration file. |
 | `KURA_SOUL_WARN_CHARS` | `8192` | Default L0 soul soft warning budget in Unicode characters (`0` disables warnings; invalid values exit `2`; overridden by `--warn-chars` / `--soul-warn-chars`). |
@@ -518,7 +518,7 @@ export KURA_EMBED_MODEL="all-MiniLM-L6-v2"
 kura embed sync --root ~/my-wiki --kind all --json
 ```
 
-When switching endpoints or models, run `kura embed sync` again. `kura` detects the changed space key (`local-gguf://<name>` for GGUF or `sha256:` for HTTP), clears `.cache/kura-vectors.sqlite`, and re-embeds all active and candidate memories and wiki pages. Single-item writes refuse to mix incompatible spaces and leave the existing store untouched.
+When switching endpoints or models, run `kura embed sync` again. `kura` detects the changed space key (`local-gguf://<name>#<sha16>` for GGUF or `sha256:` for HTTP), clears `.cache/kura-vectors.sqlite`, and re-embeds all active and candidate memories and wiki pages. Single-item writes refuse to mix incompatible spaces and leave the existing store untouched.
 
 ## Inspect telemetry and disable logging
 

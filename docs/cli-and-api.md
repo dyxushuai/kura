@@ -21,7 +21,7 @@ This reference lists environment variables, CLI commands, MCP tools, resource UR
 | `KURA_NO_TELEMETRY` | unset | Set to `1`, `true`, or `yes` (case-insensitive) to disable local JSONL telemetry writes. |
 | `KURA_SERVER_URL` | unset | Optional explicit daemon base URL for Daemon-First CLI discovery (checked before `<root>/.cache/kura-serve.json`). |
 | `KURA_EMBED_URL` | empty | Optional HTTP embedding endpoint (`POST` returning `{"embeddings": [[...]]}`). |
-| `KURA_EMBED_MODEL` | empty | Optional model name combined with `KURA_EMBED_URL` as `${url}#${model}` and hashed into `vec_meta.space_key` (`sha256:`). Ignored in GGUF mode, which uses `local-gguf://<model_name>`. |
+| `KURA_EMBED_MODEL` | empty | Optional model name combined with `KURA_EMBED_URL` as `${url}#${model}` and hashed into `vec_meta.space_key` (`sha256:`). Ignored in GGUF mode, which uses `local-gguf://<model_name>#<sha16>`. |
 | `KURA_EMBED_GGUF` | empty | Optional path to a quantized BERT/XLM-R GGUF v3 model for zero-HTTP in-process inference (`embed local`, `embed sync`, `serve`). |
 | `KURA_SOUL_CONFIG` | `~/.config/kura/soul.json` | Override path for the `kura soul` configuration file. |
 | `KURA_SOUL_WARN_CHARS` | `8192` | Default L0 soul soft warning budget in Unicode characters (`0` disables warnings; invalid values exit `2`; overridden by `--warn-chars` / `--soul-warn-chars`). |

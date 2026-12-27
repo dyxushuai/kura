@@ -301,7 +301,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
     let doc_mult_ub: f32 = idx.max_doc_mult * (if idx.has_entities { 1.08f32 } else { 1.0f32 })
     let min_thresh: f32 = if !collect_strict && eff_mode == .Strict { opts.min_score.to_f32() } else { 0.0f32 }
 
-    let keep_k = opts.top
+    let keep_k = std.num.min(opts.top, MAX_SEARCH_TOP)
     let heap: Vec<L2HeapRec> = Vec.with_capacity(keep_k)
     let strict_ids: Set<u32> = Set.new()
 

@@ -430,7 +430,8 @@ pub fn L1MemIndex.search_hybrid(
         norm_proj = pk
     }
     let kind_filter = ascii_lower(opts.kind.trim())
-    let top_cand = std.num.max(opts.top * 10, 64)
+    let eff_top = std.num.min(opts.top, MAX_SEARCH_TOP)
+    let top_cand = std.num.max(eff_top * 10, 64)
     let opts_lex = MemorySearchOptions {
         project: opts.project.clone(), agent: opts.agent.clone(), kind: opts.kind.clone(),
         include_candidates: opts.include_candidates, include_archived: opts.include_archived,
@@ -439,7 +440,7 @@ pub fn L1MemIndex.search_hybrid(
     let (lex_cands, strict_ids) = idx.search_ranked_ids(query, opts_lex, as_of_days, true)
     let active_only = !opts.include_candidates && !opts.include_archived
     let flag_opt: Option<u8> = if active_only { .Some(1u8) } else { .None }
-    let v_raw = vec_idx.search_topk(query_vec, if opts.all_scopes && kind_filter.len() == 0 { top_cand } else { std.num.max(top_cand * 4, 256) }, .None, flag_opt)
+    let v_raw = vec_idx.search_topk(query_vec, if opts.all_scopes && kind_filter.len() == 0 { top_cand } else { vec_idx.n_vecs }, .None, flag_opt)
     let l_rank: Map<u32, u64> = Map.new()
     let seen: Set<u32> = Set.new()
     let all_docs: Vec<u32> = []

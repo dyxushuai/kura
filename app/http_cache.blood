@@ -377,7 +377,7 @@ pub fn KuraHttpCache.write_page_cas_fast(c: KuraHttpCache, req: kura_core.WriteR
             .Some((snap, delta)) => { let r = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s => kura_core.write_page_cas_with_l2_unlocked(c.root, req, s.mem_idx, delta) }); std.sync.Shared.release(move snap); r },
             .None => kura_core.write_page_cas_unlocked(c.root, req),
         }
-        if out is .Ok { path, .. } && kura_core.is_domain_rel(path) { c.patch_l2_after_write(path) } else { c.invalidate_l2() }
+        if out is .Ok { path, .. } { if kura_core.is_domain_rel(path) { c.patch_l2_after_write(path) } else { c.invalidate_l2() } }
         let _ = kura_core.close_lock_fd(move lock_fd); return out
     }
     let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")

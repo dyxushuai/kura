@@ -182,7 +182,7 @@ priv fn mcp_parse_wiki_search(args_json: str) -> Result<(str, SearchOptions, Ind
     }
     let opts = SearchOptions {
         domain: args.domain ?? "",
-        top: args.top ?? 5,
+        top: std.num.min(args.top ?? 5, MAX_SEARCH_TOP),
         min_score,
         active_only: args.active_only ?? false,
         mode: mode_raw,
@@ -199,8 +199,10 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
         },
         "wiki_write" => {
             let .Ok(args) = (try { std.json.decode<WriteArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_write arguments")) }
-            let out = write_page_cas(root, WriteRequest { path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "", dry_run: args.dry_run ?? false, sync_index: args.sync_index ?? true })
+            let is_dry = args.dry_run ?? false
+            let out = write_page_cas(root, WriteRequest { path: args.path, content: args.content, expected_sha256: args.expected_sha256 ?? "", dry_run: is_dry, sync_index: args.sync_index ?? true })
             if tel_on { record_write_telemetry(root, "mcp", out, t0) }
+            let mutated = (out is .Ok { .. }) && !is_dry
             let payload = match out {
                 .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => tool_json(std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings }), false),
                 .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => tool_json(std.json.encode(WriteConflictPayload { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
@@ -208,7 +210,7 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
                 .NotFound { path, message } => tool_json(std.json.encode(WriteErrPayload { status: "not_found", path, errors: [message] }), true),
                 .IoError { path, message } => tool_json(std.json.encode(WriteErrPayload { status: "io_error", path, errors: [message] }), true),
             }
-            .Ok((payload, true, false))
+            .Ok((payload, mutated, false))
         },
         "wiki_inbox_drop" => {
             let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }

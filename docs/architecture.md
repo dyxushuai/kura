@@ -39,7 +39,7 @@ Search combines lexical retrieval with strict concept-coverage gates so irreleva
 
 - Embeddings are L2-normalized and quantized to signed `i8` bytes inside `.cache/kura-vectors.sqlite`.
 - Hybrid mode fuses lexical and cosine rankings using Reciprocal Rank Fusion.
-- `vec_meta` stores `local-gguf://<model_name>` (GGUF mode, ignoring `KURA_EMBED_MODEL`) or a `sha256:` digest of `${KURA_EMBED_URL}#${KURA_EMBED_MODEL}` (HTTP mode) alongside the vector dimension.
+- `vec_meta` stores `local-gguf://<model_name>#<sha16>` (GGUF mode, ignoring `KURA_EMBED_MODEL`) or a `sha256:` digest of `${KURA_EMBED_URL}#${KURA_EMBED_MODEL}` (HTTP mode) alongside the vector dimension.
 - Single-item write hooks call `upsert_vector_batch_in_space`, which verifies space key and dimension inside one `BEGIN IMMEDIATE` transaction and refuses to write on mismatch. Only explicit `kura embed sync` calls `reset_vector_space_for_sync` to clear and re-embed stale spaces.
 
 ## Snapshot read engine and concurrency

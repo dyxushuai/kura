@@ -213,14 +213,23 @@ priv fn flush_aux_tables(mut db: bsqlite.Database, wallets: Vec<(str, str)>, ali
     if tags.len() > 0 { flush_pair_batch(mut db, "INSERT OR IGNORE INTO doc_tags(tag, doc_id) VALUES ", tags)? }
 }
 
-priv fn insert_parsed_doc(mut db: bsqlite.Database, pd: ParsedDoc, check_dup: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if check_dup { delete_doc_by_id(mut db, pd.doc_id)? }
+priv fn insert_parsed_doc(mut db: bsqlite.Database, pd: ParsedDoc, check_dup: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if check_dup {
+        let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pd.doc_id)]
+        let er = db.query_params("SELECT path FROM docs WHERE doc_id = ? LIMIT 1", dp.view_of())?
+        if er.len() > 0 {
+            let existing_rel = cell_str(er.rows[0], 0)
+            if existing_rel.len() > 0 && existing_rel < pd.rel { return false }
+        }
+        delete_doc_by_id(mut db, pd.doc_id)?
+    }
     let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(24)
     append_doc_row_params(pd, mut params)
     flush_docs_batch(mut db, 1, params)?
     let wallets: Vec<(str, str)> = []; let aliases: Vec<(str, str, str)> = []; let tags: Vec<(str, str)> = []
     append_aux_rows(pd, mut wallets, mut aliases, mut tags)
     flush_aux_tables(mut db, wallets, aliases, tags)?
+    true
 }
 
 pub fn bulk_insert_parsed_docs(mut db: bsqlite.Database, parsed: [Option<ParsedDoc>]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -292,8 +301,7 @@ pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileS
                     continue
                 }
                 if prev_id.len() > 0 && prev_id != pd.doc_id { delete_doc_by_id(mut db, prev_id)? }
-                insert_parsed_doc(mut db, pd, !fresh_db || !seen_ids.insert(pd.doc_id.clone()))?
-                indexed += 1
+                if insert_parsed_doc(mut db, pd, !fresh_db || !seen_ids.insert(pd.doc_id.clone()))? { indexed += 1 }
             }
             if indexed > 0 || actual_deleted > 0 {
                 let cnt_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${skipped + indexed}")]

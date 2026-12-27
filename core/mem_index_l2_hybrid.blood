@@ -48,7 +48,8 @@ pub fn L2MemIndex.search_hybrid_with_vec_top(
         return out
     }
     let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
-    let top_cand = std.num.max(opts.top * 10, 64)
+    let eff_top = std.num.min(opts.top, MAX_SEARCH_TOP)
+    let top_cand = std.num.max(eff_top * 10, 64)
     let opts_lex = SearchOptions { domain: opts.domain.clone(), top: top_cand, min_score: opts.min_score, active_only: opts.active_only, mode: opts.mode.clone() }
     let (lex_cands, strict_ids, high_q) = idx.search_ranked_ids(query, opts_lex, enforce_strict)
 
@@ -135,7 +136,8 @@ pub fn L2MemIndex.search_hybrid(
     }
     let dom_opt: Option<u16> = if filter_dom { .Some(want_dom) } else { .None }
     let flag_opt: Option<u8> = if opts.active_only { .Some(1u8) } else { .None }
-    let want_k = if !has_q { opts.top } else { std.num.max(opts.top * 10, 64) }
+    let eff_top = std.num.min(opts.top, MAX_SEARCH_TOP)
+    let want_k = if !has_q { eff_top } else { std.num.max(eff_top * 10, 64) }
     let vec_top = vec_idx.search_topk(query_vec, want_k, dom_opt, flag_opt)
     idx.search_hybrid_with_vec_top(query, opts, vec_top)
 }

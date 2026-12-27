@@ -20,6 +20,7 @@ pub const DEFAULT_WIKI_HARD_MAX_BYTES: u64 = 262144
 pub const DEFAULT_WIKI_HARD_MAX_LINES: u64 = 0
 
 pub const DEFAULT_RECALL_BUDGET_BYTES: u64 = 24576
+pub const MAX_SEARCH_TOP: u64 = 1000
 
 @derive(Copy, std.Json)
 pub struct SoulLimits {

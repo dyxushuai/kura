@@ -141,6 +141,12 @@ pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_
                 let .Some(rec) = read_valid_memory_for_index(root, rel) else {
                     actual_deleted += evict_mem_path(mut db, rel)?; continue
                 }
+                let id_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rec.id)]
+                let er = db.query_params("SELECT path FROM memories WHERE mem_id = ? LIMIT 1", id_p.view_of())?
+                if er.len() > 0 {
+                    let existing_rel = cell_str(er.rows[0], 0)
+                    if existing_rel.len() > 0 && existing_rel < rel { continue }
+                }
                 let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(rec.id)]
                 let _ = db.exec_params("DELETE FROM memories WHERE path = ? OR mem_id = ?", dp.view_of())?
                 let tags_toks = tokenize(std.text.join(rec.tags, " "))

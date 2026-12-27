@@ -130,3 +130,92 @@ test "gc_vectors fails closed when kura.sqlite is corrupted" {
         assert has_vectors(root, "doc")
     }
 }
+
+test "huge top value is safely clamped on L2 search" {
+    let docs: Vec<DocRecord> = [
+        DocRecord {
+            doc_id: "d1", title: "Clamp Test", path: "notes/d1.md",
+            kind: "note", domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+            title_toks: ["clamp", "test"], meta_toks: [],
+            body_toks: ["clamp", "body"], unverified_toks: [],
+            body_verified: "clamp body", body_unverified: "",
+        },
+    ]
+    let idx = build_l2_from_docs(docs)
+    let opts = SearchOptions { domain: "", top: 1_000_000_000u64, min_score: 0.0, active_only: true, mode: "recall" }
+    let hits = idx.search("clamp", opts)
+    assert hits.len() == 1 && hits[0].id == "d1"
+}
+
+test "duplicate doc_id deterministically keeps lexicographically smallest path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-dupid-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Dup ID Test")
+        let p_a = "---\nid: shared-id\ntitle: Winner A\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-27\nupdated: 2026-12-27\n---\n\nWinner alpha body.\n"
+        let p_z = "---\nid: shared-id\ntitle: Loser Z\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nobserved_at: 2026-12-27\nupdated: 2026-12-27\n---\n\nLoser zeta body.\n"
+        std.sys.Fs.make_dir_all(join_rel(root, "notes"))?
+        std.sys.write_text(join_rel(root, "notes/a-first.md"), p_a)?
+        std.sys.write_text(join_rel(root, "notes/z-second.md"), p_z)?
+        let _ = sync_index_only(root, IndexOptions { rebuild: true })
+        let db = bsqlite.Database.open(join_rel(root, ".cache/kura.sqlite"))?
+        let r1 = try { let rs = db.query("SELECT path FROM docs WHERE doc_id = 'shared-id'")?; rs.len() == 1 && cell_str(rs.rows[0], 0) == "notes/a-first.md" }
+        bsqlite.Database.close(move db)
+        match r1 { .Ok(ok) => assert ok, .Err(_) => assert false }
+        // Re-sync after touching z-second.md must still keep notes/a-first.md.
+        std.sys.write_text(join_rel(root, "notes/z-second.md"), "${p_z}\n")?
+        let _ = sync_index_only(root, IndexOptions {})
+        let db2 = bsqlite.Database.open(join_rel(root, ".cache/kura.sqlite"))?
+        let r2 = try { let rs = db2.query("SELECT path FROM docs WHERE doc_id = 'shared-id'")?; rs.len() == 1 && cell_str(rs.rows[0], 0) == "notes/a-first.md" }
+        bsqlite.Database.close(move db2)
+        match r2 { .Ok(ok) => assert ok, .Err(_) => assert false }
+    }
+}
+
+test "scoped L1 hybrid search is not starved by 300 unrelated vectors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-l1-starve-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "L1 Starve Test")
+        let db = bsqlite.Database.open_memory_rw()?
+        let vec_map: Map<str, Vec<u8>> = Map.new()
+        let v_hot: Vec<f64> = [1.0, 0.0]
+        let v_tgt: Vec<f64> = [0.95, 0.31]
+        let mi_res = try {
+            let _ = db.exec("CREATE TABLE memories (id INTEGER PRIMARY KEY, mem_id TEXT UNIQUE, path TEXT, mtime_ns INTEGER, ctime_ns INTEGER, inode INTEGER, size_bytes INTEGER, tok_count INTEGER, scope TEXT, kind TEXT, state TEXT, origin TEXT, observed_at TEXT, updated TEXT, tags_json TEXT, why TEXT, wiki_target TEXT, text_body TEXT, tags_toks TEXT, why_toks TEXT, text_toks TEXT)")?
+            for i in 0..300 {
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text("m_other_${i}"), bsqlite.OwnedVal.text("memories/o_${i}.md"),
+                    bsqlite.OwnedVal.Int(1i64), bsqlite.OwnedVal.Int(1i64), bsqlite.OwnedVal.Int(1i64), bsqlite.OwnedVal.Int(10i64), bsqlite.OwnedVal.Int(2i64),
+                    bsqlite.OwnedVal.text("project:github.com/other/repo"), bsqlite.OwnedVal.text("fact"), bsqlite.OwnedVal.text("active"), bsqlite.OwnedVal.text("agent"),
+                    bsqlite.OwnedVal.text("2026-12-27"), bsqlite.OwnedVal.text("2026-12-27"), bsqlite.OwnedVal.text("[]"),
+                    bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text("unrelated fact"),
+                    bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text("unrel fact"),
+                ]
+                let _ = db.exec_params("INSERT INTO memories(mem_id,path,mtime_ns,ctime_ns,inode,size_bytes,tok_count,scope,kind,state,origin,observed_at,updated,tags_json,why,wiki_target,text_body,tags_toks,why_toks,text_toks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", p.view_of())?
+                vec_map.insert("m_other_${i}", quantize_l2_i8(v_hot.view_of()))
+            }
+            let tp: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text("m_target"), bsqlite.OwnedVal.text("memories/target.md"),
+                bsqlite.OwnedVal.Int(1i64), bsqlite.OwnedVal.Int(1i64), bsqlite.OwnedVal.Int(1i64), bsqlite.OwnedVal.Int(10i64), bsqlite.OwnedVal.Int(2i64),
+                bsqlite.OwnedVal.text("project:github.com/target/repo"), bsqlite.OwnedVal.text("fact"), bsqlite.OwnedVal.text("active"), bsqlite.OwnedVal.text("agent"),
+                bsqlite.OwnedVal.text("2026-12-27"), bsqlite.OwnedVal.text("2026-12-27"), bsqlite.OwnedVal.text("[]"),
+                bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text("target semantic secret"),
+                bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.text("target semant secret"),
+            ]
+            let _ = db.exec_params("INSERT INTO memories(mem_id,path,mtime_ns,ctime_ns,inode,size_bytes,tok_count,scope,kind,state,origin,observed_at,updated,tags_json,why,wiki_target,text_body,tags_toks,why_toks,text_toks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tp.view_of())?
+            vec_map.insert("m_target", quantize_l2_i8(v_tgt.view_of()))
+            build_l1_mem_index(mut db)?
+        }
+        bsqlite.Database.close(move db)
+        let .Ok(mi) = mi_res else { assert false; return }
+        let vi = mi.build_vec_index(vec_map)
+        let opts = MemorySearchOptions { project: "github.com/target/repo", top: 5, min_score: 0.0, mode: "recall" }
+        let qv: Vec<f64> = [1.0, 0.0]
+        let hits = mi.search_hybrid(vi, "zzznomatch", opts, 20814i64, qv.view_of())
+        assert hits.len() == 1 && hits[0].id == "m_target"
+    }
+}

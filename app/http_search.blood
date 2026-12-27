@@ -71,7 +71,7 @@ priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, te
         .Some(s) => match (try { std.num.parse_f64(s)? }) { .Ok(v) => v, .Err(_) => def_ms },
         .None => def_ms,
     }
-    let top = top_opt ?? 5
+    let top = std.num.min(top_opt ?? 5, kura_core.MAX_SEARCH_TOP)
     let active_only = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "active_only") ?? "")
     if parse_query_bool(http.Form.get_cloned(pairs.view_of(), "rebuild") ?? "") {
         return json_err_resp(400u16, "rebuild=true is not allowed on GET /api/search; use POST /api/maintain with {\"rebuild\": true}")
@@ -117,7 +117,7 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         q,
         kura_core.SearchOptions {
             domain: args.domain ?? "",
-            top: args.top ?? 5,
+            top: std.num.min(args.top ?? 5, kura_core.MAX_SEARCH_TOP),
             min_score,
             active_only: args.active_only ?? false,
             mode: mode_raw,

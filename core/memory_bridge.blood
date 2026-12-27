@@ -89,11 +89,11 @@ pub fn prepare_recall_plan(req: RecallRequest, mode_override: str) -> Result<Rec
     .Ok(RecallPlan {
         mem_opts: MemorySearchOptions {
             project: req.project.clone(), agent: req.agent.clone(),
-            include_candidates: req.include_candidates, top: req.top_memories,
+            include_candidates: req.include_candidates, top: std.num.min(req.top_memories, MAX_SEARCH_TOP),
             min_score: mem_min, mode: mode_str.clone(),
         },
         wiki_opts: SearchOptions {
-            top: req.top_wiki, min_score: wiki_min,
+            top: std.num.min(req.top_wiki, MAX_SEARCH_TOP), min_score: wiki_min,
             active_only: req.active_only_wiki, mode: mode_str,
         },
     })

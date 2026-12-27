@@ -202,6 +202,15 @@ pub fn serve_http_sharded(
         std.num.min(8, std.num.max(1, std.tasks.Tasks.width()))
     } else { 1 }
     let sock_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port)
+    if port != 0u16 && want_shards > 1 {
+        let probe: Result<std.os.Fd, ()> = try {
+            Result.Ok(std.sys.Net.listen(sock_addr, std.sys.ListenOptions { reuse_port: false, backlog: 1 })?)
+        } catch { std.sys.IoError { .. } => Result.Err(()) }
+        match move probe {
+            .Ok(pfd) => std.sys.Net.close_quiet(move pfd),
+            .Err(_) => { write_stderr("ERROR: port ${cfg.host}:${port} is already in use"); return (1u8, port, 0) },
+        }
+    }
     let first_opt: Result<std.os.Fd, ()> = try {
         Result.Ok(std.sys.Net.listen(sock_addr, std.sys.ListenOptions { reuse_port: want_shards > 1, backlog: 512 })?)
     } catch { std.sys.IoError { .. } => Result.Err(()) }
@@ -209,7 +218,7 @@ pub fn serve_http_sharded(
         .Ok(fd) => move fd,
         .Err(_) => match (try { http.listen_on(addr, port)? }) {
             .Ok(fd) => move fd,
-            .Err(_) => return (1u8, port, 0),
+            .Err(_) => { write_stderr("ERROR: failed to bind ${cfg.host}:${port}"); return (1u8, port, 0) },
         },
     }
     defer { std.sys.Net.close_quiet(move primary) }

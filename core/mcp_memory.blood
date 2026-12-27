@@ -171,7 +171,7 @@ pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, MemorySearchOptions,
         include_candidates: args.include_candidates ?? false,
         include_archived: args.include_archived ?? false,
         all_scopes: args.all_scopes ?? false,
-        top: args.top ?? 8,
+        top: std.num.min(args.top ?? 8, MAX_SEARCH_TOP),
         min_score,
         mode: mode_raw,
     }, proj))
@@ -238,7 +238,7 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
                 record_mem_save_telemetry(root, "mcp", scope_str, out, t0)
             }
             let (payload, is_err) = encode_save_memory_outcome(out)
-            .Ok((tool_json(payload, is_err), false, true))
+            .Ok((tool_json(payload, is_err), false, !is_err && !is_dry))
         },
         "memory_forget" => {
             let .Ok(args) = (try { std.json.decode<MemForgetArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_forget arguments")) }
@@ -246,7 +246,7 @@ pub fn exec_memory_tool_stateless(root: str, telemetry_enabled: bool, name: str,
             if telemetry_enabled {
                 record_mem_forget_telemetry(root, "mcp", res.ok, t0)
             }
-            .Ok((tool_json(std.json.encode(res), !res.ok), false, true))
+            .Ok((tool_json(std.json.encode(res), !res.ok), false, res.ok))
         },
         "memory_list" => {
             let .Ok(args) = (try { std.json.decode<MemListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_list arguments")) }

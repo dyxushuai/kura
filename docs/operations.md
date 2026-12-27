@@ -61,7 +61,7 @@ export KURA_EMBED_MODEL="all-MiniLM-L6-v2"
 kura embed sync --root ~/my-wiki --kind all --json
 ```
 
-When switching endpoints or models, run `kura embed sync` again. `kura` detects the changed space key (`local-gguf://<name>` for GGUF or `sha256:` for HTTP), clears `.cache/kura-vectors.sqlite`, and re-embeds all active and candidate memories and wiki pages. Single-item writes refuse to mix incompatible spaces and leave the existing store untouched.
+When switching endpoints or models, run `kura embed sync` again. `kura` detects the changed space key (`local-gguf://<name>#<sha16>` for GGUF or `sha256:` for HTTP), clears `.cache/kura-vectors.sqlite`, and re-embeds all active and candidate memories and wiki pages. Single-item writes refuse to mix incompatible spaces and leave the existing store untouched.
 
 ## Inspect telemetry and disable logging
 

@@ -118,7 +118,8 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
             }
         }
         let enforce_strict = resolve_search_mode(opts.mode, opts.min_score) == .Strict
-        let top_cand = std.num.max(opts.top * 10, 64)
+        let eff_top = std.num.min(opts.top, MAX_SEARCH_TOP)
+        let top_cand = std.num.max(eff_top * 10, 64)
         let opts_lex = SearchOptions { domain: opts.domain.clone(), top: top_cand + delta.tombstones.len(), min_score: opts.min_score, active_only: opts.active_only, mode: opts.mode.clone() }
         let (b_cands, b_strict, high_q) = idx.search_ranked_ids(query, opts_lex, enforce_strict)
         let (d_cands, d_strict, _) = delta_idx.search_ranked_ids_ext(query, opts_lex, enforce_strict, ext_idf)
