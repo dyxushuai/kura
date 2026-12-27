@@ -1,45 +1,41 @@
-/// Opt-in in-process GGUF BERT/XLM-R embedder implementing `KuraEmbedder` with zero HTTP calls.
+/// Opt-in in-process GGUF BERT/XLM-R embedder retaining the fingerprinted ReadMap for its lifetime.
 namespace kura_cli
 
 priv const LOCAL_EMBED_CACHE_CAP: u64 = 2048
-
-priv linear struct LocalGgufState {
-    model: kura_core.BertGgufModel,
-    sc: kura_core.BertScratch,
-    cache: Map<str, Vec<f64>>,
-}
-
-priv fn drop_local_gguf_state(move st: LocalGgufState) {
-    let LocalGgufState { model, sc: _, cache: _ } = move st
-    kura_core.close_bert_gguf(move model)
-}
+priv const EMBED_BATCH_CHUNK_SIZE: u64 = 64
 
 pub linear struct LocalGgufHandle {
-    inner: std.sync.Shared<std.sync.Mutex<LocalGgufState>>,
+    model: std.sync.Shared<BertMeta>,
+    mmap: std.sync.Shared<std.sync.Mutex<std.ReadMap>>,
+    cache: std.sync.Shared<std.sync.Mutex<Map<str, Vec<f64>>>>,
     model_name: str,
     model_url: str,
     gguf_path: str,
 }
 
-priv fn gguf_content_fingerprint(path: str) -> str needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "0" }
-    let hex = kura_core.sha256_hex(raw.view_of())
-    if hex.len() >= 16 { hex[0..16].clone() } else { hex }
-}
-
 pub fn open_local_gguf(path: str) -> Result<LocalGgufHandle, str> needs { std.sys.Fs } {
-    let m = kura_core.open_bert_gguf(path)?
-    let name = m.name.clone()
-    let fp = gguf_content_fingerprint(path)
+    let raw = match (try { std.sys.Fs.read(path)? }) {
+        .Ok(bytes) => move bytes,
+        .Err(e) => return .Err("failed to read GGUF ${path}: ${std.text.show(e)}"),
+    }
+    let m = kura_core.load_bert_gguf_bytes(std.bytes.Bytes.from_vec(move raw))?
+    let hex = kura_core.sha256_hex(m.map.view_of())
+    let fp = if hex.len() >= 16 { hex[0..16].clone() } else { hex }
+    let meta = bert_meta_from_model(path, m, true)
+    let name = meta.name.clone()
     let url = "local-gguf://${name}#${fp}"
-    let st = LocalGgufState { model: move m, sc: kura_core.new_bert_scratch(), cache: Map.new<str, Vec<f64>>() }
-    let inner = std.sync.Shared.new_mutex<LocalGgufState>(move st)
-    .Ok(LocalGgufHandle { inner: move inner, model_name: name, model_url: url, gguf_path: path.clone() })
+    let map = kura_core.into_bert_gguf_map(move m)
+    let mmap = std.sync.Shared.new_mutex<std.ReadMap>(move map)
+    let model = std.sync.Shared.new<BertMeta>(move meta)
+    let cache = std.sync.Shared.new_mutex<Map<str, Vec<f64>>>(Map.new<str, Vec<f64>>())
+    .Ok(LocalGgufHandle { model: move model, mmap: move mmap, cache: move cache, model_name: name, model_url: url, gguf_path: path.clone() })
 }
 
 pub fn share_local_gguf(h: LocalGgufHandle) -> LocalGgufHandle {
     LocalGgufHandle {
-        inner: std.sync.Shared.share(h.inner),
+        model: std.sync.Shared.share(h.model),
+        mmap: std.sync.Shared.share(h.mmap),
+        cache: std.sync.Shared.share(h.cache),
         model_name: h.model_name.clone(),
         model_url: h.model_url.clone(),
         gguf_path: h.gguf_path.clone(),
@@ -47,8 +43,10 @@ pub fn share_local_gguf(h: LocalGgufHandle) -> LocalGgufHandle {
 }
 
 pub fn release_local_gguf(move h: LocalGgufHandle) {
-    let LocalGgufHandle { inner, model_name: _, model_url: _, gguf_path: _ } = move h
-    std.sync.Shared.release_mutex_with<LocalGgufState>(move inner, { move st => drop_local_gguf_state(move st) })
+    let LocalGgufHandle { model, mmap, cache, model_name: _, model_url: _, gguf_path: _ } = move h
+    std.sync.Shared.release(move model)
+    std.sync.Shared.release_mutex_with<std.ReadMap>(move mmap, { move mp => close_mmap_quiet(move mp) })
+    std.sync.Shared.release_mutex<Map<str, Vec<f64>>>(move cache)
 }
 
 priv fn cache_insert_bounded(mut cache: Map<str, Vec<f64>>, move key: str, move vec: Vec<f64>) {
@@ -56,101 +54,152 @@ priv fn cache_insert_bounded(mut cache: Map<str, Vec<f64>>, move key: str, move 
     cache.insert(move key, move vec)
 }
 
-/// Dynamic atomic work-stealing batch embedder across up to `max_threads` worker cores (default 8).
-priv fn embed_miss_parallel(
-    gguf_path: str, move texts: Vec<str>, max_threads: u64,
-) -> Result<Vec<Vec<f64>>, str> needs { std.sys.Fs, std.tasks.Tasks } {
-    let n = texts.len()
-    let cap_t = if max_threads == 0 { 8 } else { max_threads }
-    let workers = std.num.min(n, std.num.min(cap_t, std.num.max(1, std.tasks.Tasks.width())))
-    let shared_texts = std.sync.Shared.new(move texts)
+priv fn prepare_x0_from_buf(
+    buf: [u8], cfg: kura_core.BertConfig, tok: kura_core.TokSpans, emb: kura_core.EmbSpans, text: str,
+) -> (u64, Vec<f32>) {
+    let ids = kura_core.bert_tokenize_view(buf, cfg, tok, text)
+    let seq_len = ids.len()
+    let x0: Vec<f32> = Vec.filled(seq_len * cfg.hidden, 0.0f32)
+    kura_core.embed_tokens_norm_into(buf, cfg, emb, ids.view_of(), mut x0)
+    (seq_len, x0)
+}
+
+/// Dynamic atomic work-stealing batch embedder running purely over packed layer bytes (zero file reopens).
+priv fn embed_x0_batch_parallel(
+    meta: std.sync.Shared<BertMeta>, move items: Vec<(u64, Vec<f32>)>, max_threads: u64,
+) -> Vec<Vec<f64>> needs { std.tasks.Tasks } {
+    let n = items.len()
+    let avail = std.num.max(1, std.tasks.Tasks.width())
+    let cap_t = if max_threads == 0 { std.num.min(16, avail) } else { max_threads }
+    let workers = std.num.min(n, std.num.min(cap_t, avail))
+    let shared_items = std.sync.Shared.new(move items)
     let next_idx = std.sync.Shared.new_atomic<u64>(0u64)
-    let path_s = gguf_path.clone()
-    let batches = std.tasks.run_workers<Result<Vec<(u64, Vec<f64>)>, str>>(workers, { _wi =>
-        let m_res = kura_core.open_bert_gguf(path_s)
-        let wm = match move m_res { .Ok(m) => move m, .Err(msg) => return .Err(msg.clone()) }
-        defer kura_core.close_bert_gguf(move wm)
-        let sc = kura_core.new_bert_scratch()
-        let buf = wm.map.view_of(); let layers = wm.layers.view_of()
-        let cfg = wm.cfg.clone(); let tok = wm.tok.clone(); let emb = wm.emb
-        let st_ref = std.sync.Shared.share(shared_texts)
+    let batches = std.tasks.run_workers<Vec<(u64, Vec<f64>)>>(workers, { _wi =>
+        let mr = std.sync.Shared.share(meta)
+        let ir = std.sync.Shared.share(shared_items)
         let idx_ref = std.sync.Shared.share(next_idx)
-        defer { std.sync.Shared.release(move st_ref); std.sync.Shared.release_atomic(move idx_ref) }
+        defer {
+            std.sync.Shared.release(move mr)
+            std.sync.Shared.release(move ir)
+            std.sync.Shared.release_atomic(move idx_ref)
+        }
+        let sc = kura_core.new_bert_scratch()
         let part: Vec<(u64, Vec<f64>)> = []
         loop {
             let i = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(idx_ref, { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
             if i >= n { break }
-            let vec = std.sync.Shared.with<Vec<str>, Vec<f64>>(st_ref, { all =>
-                let ids = kura_core.bert_tokenize_view(buf, cfg, tok, all[i])
-                kura_core.bert_embed_ids_into(buf, cfg, emb, layers, ids.view_of(), mut sc)
+            let vec = std.sync.Shared.with<BertMeta, Vec<f64>>(mr, { bm =>
+                std.sync.Shared.with<Vec<(u64, Vec<f32>)>, Vec<f64>>(ir, { all =>
+                    let seq_len = all[i].0
+                    sc.x = all[i].1.clone()
+                    kura_core.bert_forward_from_x0_into(bm.layer_bytes.view_of(), bm.cfg, bm.par_layers.view_of(), seq_len, mut sc)
+                })
             })
             part.push((i, vec))
         }
-        .Ok(part)
+        part
     })
     std.sync.Shared.release_atomic(move next_idx)
-    std.sync.Shared.release(move shared_texts)
+    std.sync.Shared.release(move shared_items)
     let out: Vec<Vec<f64>> = Vec.filled(n, [])
     for b in batches {
-        match b {
-            .Ok(pairs) => { for p in pairs { out[p.0] = p.1.clone() } },
-            .Err(msg) => return .Err(msg.clone()),
-        }
+        for p in b { out[p.0] = p.1.clone() }
     }
-    .Ok(out)
+    out
 }
 
 priv fn local_gguf_embed_batch_inner(
-    inner: std.sync.Shared<std.sync.Mutex<LocalGgufState>>,
-    gguf_path: str, texts: Vec<str>,
-) -> Result<Vec<Vec<f64>>, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    model: std.sync.Shared<BertMeta>,
+    mmap: std.sync.Shared<std.sync.Mutex<std.ReadMap>>,
+    cache: std.sync.Shared<std.sync.Mutex<Map<str, Vec<f64>>>>,
+    texts: Vec<str>,
+) -> Result<Vec<Vec<f64>>, str> needs { std.tasks.Tasks } {
     if texts.len() == 0 { return .Ok([]) }
     let n = texts.len()
     let results: Vec<Vec<f64>> = Vec.filled(n, [])
     let miss_idx: Vec<u64> = []; let miss_txt: Vec<str> = []
-    std.sync.Shared.with_mutex<LocalGgufState, ()>(inner, { mut st =>
-        if n < 4 {
-            let buf = st.model.map.view_of(); let layers = st.model.layers.view_of()
-            let cfg = st.model.cfg.clone(); let tok = st.model.tok.clone(); let emb = st.model.emb
-            for i in 0..n {
-                let t = texts[i]
-                let hit_opt = try { st.cache.get(t)? }
-                if hit_opt is .Ok(cached) { results[i] = cached.clone() }
-                else {
-                    let ids = kura_core.bert_tokenize_view(buf, cfg, tok, t)
-                    let v = kura_core.bert_embed_ids_into(buf, cfg, emb, layers, ids.view_of(), mut st.sc)
-                    cache_insert_bounded(mut st.cache, t.clone(), v.clone())
-                    results[i] = v
-                }
-            }
-        } else {
-            for i in 0..n {
-                let t = texts[i]
-                let hit_opt = try { st.cache.get(t)? }
-                if hit_opt is .Ok(cached) { results[i] = cached.clone() }
-                else { miss_idx.push(i); miss_txt.push(t.clone()) }
-            }
+    std.sync.Shared.with_mutex<Map<str, Vec<f64>>, ()>(cache, { c =>
+        for i in 0..n {
+            let t = texts[i]
+            let hit_opt = try { c.get(t)? }
+            if hit_opt is .Ok(cached) { results[i] = cached.clone() }
+            else { miss_idx.push(i); miss_txt.push(t.clone()) }
         }
     })
     if miss_txt.len() == 0 { return .Ok(results) }
-    let computed = if miss_txt.len() >= 4 && std.tasks.Tasks.width() > 1 {
-        embed_miss_parallel(gguf_path, miss_txt.clone(), 8)?
-    } else {
-        std.sync.Shared.with_mutex<LocalGgufState, Vec<Vec<f64>>>(inner, { mut st =>
-            let buf = st.model.map.view_of(); let layers = st.model.layers.view_of()
-            let cfg = st.model.cfg.clone(); let tok = st.model.tok.clone(); let emb = st.model.emb
-            let out: Vec<Vec<f64>> = Vec.with_capacity(miss_txt.len())
-            for t in miss_txt {
-                let ids = kura_core.bert_tokenize_view(buf, cfg, tok, t)
-                out.push(kura_core.bert_embed_ids_into(buf, cfg, emb, layers, ids.view_of(), mut st.sc))
-            }
-            out
+    let has_packed = std.sync.Shared.with<BertMeta, bool>(model, { bm =>
+        bm.layer_bytes.len() > 0 && bm.par_layers.len() == bm.cfg.n_layers
+    })
+    let computed: Vec<Vec<f64>> = if !has_packed {
+        let sc = kura_core.new_bert_scratch()
+        let out: Vec<Vec<f64>> = Vec.with_capacity(miss_txt.len())
+        for t in miss_txt {
+            let v = std.sync.Shared.with<BertMeta, Vec<f64>>(model, { bm =>
+                std.sync.Shared.with_mutex<std.ReadMap, Vec<f64>>(mmap, { mp =>
+                    let bv = mp.view_of()
+                    let ids = kura_core.bert_tokenize_view(bv, bm.cfg, bm.tok, t)
+                    kura_core.bert_embed_ids_into(bv, bm.cfg, bm.emb, bm.layers.view_of(), ids.view_of(), mut sc)
+                })
+            })
+            out.push(v)
+        }
+        out
+    } else if miss_txt.len() == 1 {
+        let (seq_len, x0) = std.sync.Shared.with<BertMeta, (u64, Vec<f32>)>(model, { bm =>
+            std.sync.Shared.with_mutex<std.ReadMap, (u64, Vec<f32>)>(mmap, { mp =>
+                prepare_x0_from_buf(mp.view_of(), bm.cfg, bm.tok, bm.emb, miss_txt[0])
+            })
         })
+        [bert_forward_x0_parallel(model, move x0, seq_len, 0)]
+    } else if miss_txt.len() >= 4 && std.tasks.Tasks.width() > 1 {
+        let out_all: Vec<Vec<f64>> = Vec.with_capacity(miss_txt.len())
+        let start: u64 = 0
+        while start < miss_txt.len() {
+            let end = std.num.min(miss_txt.len(), start + EMBED_BATCH_CHUNK_SIZE)
+            let prepared: Vec<(u64, Vec<f32>)> = std.sync.Shared.with<BertMeta, Vec<(u64, Vec<f32>)>>(model, { bm =>
+                std.sync.Shared.with_mutex<std.ReadMap, Vec<(u64, Vec<f32>)>>(mmap, { mp =>
+                    let bv = mp.view_of()
+                    let prep: Vec<(u64, Vec<f32>)> = Vec.with_capacity(end - start)
+                    for k in start..end { prep.push(prepare_x0_from_buf(bv, bm.cfg, bm.tok, bm.emb, miss_txt[k])) }
+                    prep
+                })
+            })
+            if prepared.len() >= 4 {
+                let chunk_out = embed_x0_batch_parallel(model, move prepared, 0)
+                for v in move chunk_out { out_all.push(move v) }
+            } else {
+                let sc = kura_core.new_bert_scratch()
+                std.sync.Shared.with<BertMeta, ()>(model, { bm =>
+                    for item in prepared {
+                        sc.x = item.1.clone()
+                        out_all.push(kura_core.bert_forward_from_x0_into(bm.layer_bytes.view_of(), bm.cfg, bm.par_layers.view_of(), item.0, mut sc))
+                    }
+                })
+            }
+            start = end
+        }
+        out_all
+    } else {
+        let sc = kura_core.new_bert_scratch()
+        let out: Vec<Vec<f64>> = Vec.with_capacity(miss_txt.len())
+        for t in miss_txt {
+            let (seq_len, x0) = std.sync.Shared.with<BertMeta, (u64, Vec<f32>)>(model, { bm =>
+                std.sync.Shared.with_mutex<std.ReadMap, (u64, Vec<f32>)>(mmap, { mp =>
+                    prepare_x0_from_buf(mp.view_of(), bm.cfg, bm.tok, bm.emb, t)
+                })
+            })
+            sc.x = x0
+            let v = std.sync.Shared.with<BertMeta, Vec<f64>>(model, { bm =>
+                kura_core.bert_forward_from_x0_into(bm.layer_bytes.view_of(), bm.cfg, bm.par_layers.view_of(), seq_len, mut sc)
+            })
+            out.push(v)
+        }
+        out
     }
-    std.sync.Shared.with_mutex<LocalGgufState, ()>(inner, { mut st =>
+    std.sync.Shared.with_mutex<Map<str, Vec<f64>>, ()>(cache, { mut c =>
         for j in 0..miss_idx.len() {
             let v = computed[j].clone()
-            cache_insert_bounded(mut st.cache, miss_txt[j].clone(), v.clone())
+            cache_insert_bounded(mut c, miss_txt[j].clone(), v.clone())
             results[miss_idx[j]] = v
         }
     })
@@ -158,12 +207,16 @@ priv fn local_gguf_embed_batch_inner(
 }
 
 pub layer LocalGgufEmbedder(
-    inner: std.sync.Shared<std.sync.Mutex<LocalGgufState>>, model_name: str, model_url: str, gguf_path: str,
-): KuraEmbedder needs { std.sys.Fs, std.tasks.Tasks } {
+    model: std.sync.Shared<BertMeta>,
+    mmap: std.sync.Shared<std.sync.Mutex<std.ReadMap>>,
+    cache: std.sync.Shared<std.sync.Mutex<Map<str, Vec<f64>>>>,
+    model_name: str,
+    model_url: str,
+): KuraEmbedder needs { std.tasks.Tasks } {
     fn resolve_url(override_url: str) -> str { let _ = override_url; model_url.clone() }
     fn resolve_model() -> str { model_name.clone() }
     fn embed_batch(url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str> {
-        let _ = url; local_gguf_embed_batch_inner(inner, gguf_path, texts)
+        let _ = url; local_gguf_embed_batch_inner(model, mmap, cache, texts)
     }
 }
 
@@ -210,7 +263,7 @@ pub fn cmd_embed_local(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, st
     let _ = root0
     let gguf_path = resolve_embed_gguf_env()
     let do_tokenize = false; let stdin_json = false; let as_json = false
-    let bench_n: u64 = 0; let nw_opt: u64 = 8
+    let bench_n: u64 = 0; let nw_opt: u64 = 0
     let texts: Vec<str> = []
     let i: u64 = 2
     while i < args.len() {
@@ -235,35 +288,74 @@ pub fn cmd_embed_local(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, st
     }
     let t0 = std.sys.Clock.now()
     let m_res = kura_core.open_bert_gguf(gguf_path)
-    let load_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    let open_ns = std.sys.Clock.now() - t0
     let m = match move m_res { .Ok(bm) => move bm, .Err(err_msg) => { write_stderr("ERROR: ${err_msg}"); return 1u8 } }
     defer kura_core.close_bert_gguf(move m)
     let model_name = m.name.clone(); let dim = m.cfg.hidden
     let buf = m.map.view_of(); let layers = m.layers.view_of()
     let cfg = m.cfg.clone(); let tok = m.tok.clone(); let emb = m.emb
-    let tok_ids: Vec<Vec<u32>> = []; let embs: Vec<Vec<f64>> = []
-    let sc = kura_core.new_bert_scratch()
-    if !do_tokenize && texts.len() >= 4 && nw_opt > 1 && std.tasks.Tasks.width() > 1 {
-        for t in texts { tok_ids.push(kura_core.bert_tokenize_view(buf, cfg, tok, t)) }
-        match embed_miss_parallel(gguf_path, texts.clone(), nw_opt) {
-            .Ok(vs) => embs = vs,
-            .Err(err_msg) => { write_stderr("ERROR: ${err_msg}"); return 1u8 },
+    let tok_ids: Vec<Vec<u32>> = Vec.with_capacity(texts.len())
+    for t in texts { tok_ids.push(kura_core.bert_tokenize_view(buf, cfg, tok, t)) }
+    let avail = std.num.max(1, std.tasks.Tasks.width())
+    let eff_t = if nw_opt == 0 { std.num.min(16, avail) } else { nw_opt }
+    let use_batch_par = !do_tokenize && texts.len() >= 4 && eff_t > 1 && avail > 1
+    let any_single_par = false
+    if !do_tokenize && !use_batch_par && nw_opt != 1 && avail > 1 {
+        for ids in tok_ids {
+            if choose_par_bert_workers(ids.len(), avail, nw_opt) > 1 { any_single_par = true; break }
         }
-    } else {
-        for t in texts {
-            let ids = kura_core.bert_tokenize_view(buf, cfg, tok, t)
-            if !do_tokenize { embs.push(kura_core.bert_embed_ids_into(buf, cfg, emb, layers, ids.view_of(), mut sc)) }
-            tok_ids.push(ids)
+    }
+    let need_pack = use_batch_par || any_single_par
+    let tp0 = std.sys.Clock.now()
+    let meta = std.sync.Shared.new<BertMeta>(bert_meta_from_model(gguf_path, m, need_pack))
+    defer std.sync.Shared.release(move meta)
+    let pack_ns = std.sys.Clock.now() - tp0
+    let load_ms = (open_ns + pack_ns).to_f64() / 1_000_000.0
+    let has_packed = std.sync.Shared.with<BertMeta, bool>(meta, { bm =>
+        bm.layer_bytes.len() > 0 && bm.par_layers.len() == bm.cfg.n_layers
+    })
+    let embs: Vec<Vec<f64>> = []
+    let sc = kura_core.new_bert_scratch()
+    if use_batch_par && has_packed {
+        embs.reserve(texts.len())
+        let start: u64 = 0
+        while start < texts.len() {
+            let end = std.num.min(texts.len(), start + EMBED_BATCH_CHUNK_SIZE)
+            let prepared: Vec<(u64, Vec<f32>)> = Vec.with_capacity(end - start)
+            for k in start..end {
+                let ids = tok_ids[k].view_of()
+                let seq_len = ids.len
+                let x0: Vec<f32> = Vec.filled(seq_len * cfg.hidden, 0.0f32)
+                kura_core.embed_tokens_norm_into(buf, cfg, emb, ids, mut x0)
+                prepared.push((seq_len, x0))
+            }
+            let chunk_out = embed_x0_batch_parallel(meta, move prepared, eff_t)
+            for v in move chunk_out { embs.push(move v) }
+            start = end
+        }
+    } else if !do_tokenize {
+        embs.reserve(texts.len())
+        for ids in tok_ids {
+            if nw_opt != 1 && choose_par_bert_workers(ids.len(), avail, nw_opt) > 1 && has_packed {
+                embs.push(bert_embed_ids_parallel(meta, buf, ids.view_of(), nw_opt))
+            } else {
+                embs.push(kura_core.bert_embed_ids_into(buf, cfg, emb, layers, ids.view_of(), mut sc))
+            }
         }
     }
     let p50_ms: f64 = 0.0; let min_ms: f64 = 0.0
-    if bench_n > 0 && texts.len() > 0 {
-        let q_ids = kura_core.bert_tokenize_view(buf, cfg, tok, texts[0])
-        for _ in 0..3u64 { let _ = kura_core.bert_embed_ids_into(buf, cfg, emb, layers, q_ids.view_of(), mut sc) }
+    if bench_n > 0 && tok_ids.len() > 0 {
+        let q_ids = tok_ids[0].view_of()
+        let use_par = nw_opt != 1 && choose_par_bert_workers(q_ids.len, avail, nw_opt) > 1 && has_packed
+        for _ in 0..3u64 {
+            if use_par { let _ = bert_embed_ids_parallel(meta, buf, q_ids, nw_opt) }
+            else { let _ = kura_core.bert_embed_ids_into(buf, cfg, emb, layers, q_ids, mut sc) }
+        }
         let samples: Vec<f64> = Vec.with_capacity(bench_n)
         for _ in 0..bench_n {
             let s0 = std.sys.Clock.now()
-            let _ = kura_core.bert_embed_ids_into(buf, cfg, emb, layers, q_ids.view_of(), mut sc)
+            if use_par { let _ = bert_embed_ids_parallel(meta, buf, q_ids, nw_opt) }
+            else { let _ = kura_core.bert_embed_ids_into(buf, cfg, emb, layers, q_ids, mut sc) }
             samples.push((std.sys.Clock.now() - s0).to_f64() / 1_000_000.0)
         }
         sort_f64_asc(mut samples); min_ms = samples[0]; p50_ms = samples[samples.len() / 2]

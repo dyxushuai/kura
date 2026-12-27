@@ -209,21 +209,19 @@ pub fn bert_pool_norm(x: [f32], seq_len: u64, hidden: u64) -> Vec<f64> {
     pooled
 }
 
-pub fn bert_embed_ids_into(
-    buf: [u8], cfg: BertConfig, emb: EmbSpans, layers: [LayerSpans], ids: [u32], mut sc: BertScratch,
+pub fn bert_forward_from_x0_into(
+    buf: [u8], cfg: BertConfig, layers: [LayerSpans], seq_len: u64, mut sc: BertScratch,
 ) -> Vec<f64> {
-    let seq_len = ids.len; let hidden = cfg.hidden
+    let hidden = cfg.hidden
     if seq_len == 0 || hidden == 0 { return Vec.filled(hidden, 0.0) }
     let sh = seq_len * hidden; let sf = seq_len * cfg.ffn_dim
+    if sc.x.len() < sh { return Vec.filled(hidden, 0.0) }
     let q_need = std.num.max(sh, sf)
     let w_need = 4 * std.num.max(hidden, cfg.ffn_dim)
-    ensure_f32_len(mut sc.x, sh); ensure_f32_len(mut sc.q, sh)
-    ensure_f32_len(mut sc.k, sh); ensure_f32_len(mut sc.v, sh)
-    ensure_f32_len(mut sc.ctx, sh); ensure_f32_len(mut sc.ff, sf)
-    ensure_f32_len(mut sc.scores, seq_len); ensure_i16_len(mut sc.q_x, q_need)
-    ensure_i16_len(mut sc.w_i16, w_need)
-
-    embed_tokens_norm_into(buf, cfg, emb, ids, mut sc.x)
+    ensure_f32_len(mut sc.q, sh); ensure_f32_len(mut sc.k, sh)
+    ensure_f32_len(mut sc.v, sh); ensure_f32_len(mut sc.ctx, sh)
+    ensure_f32_len(mut sc.ff, sf); ensure_f32_len(mut sc.scores, seq_len)
+    ensure_i16_len(mut sc.q_x, q_need); ensure_i16_len(mut sc.w_i16, w_need)
     let wt = sc.w_i16.view_of_mut()
 
     for l in 0..cfg.n_layers {
@@ -251,6 +249,16 @@ pub fn bert_embed_ids_into(
     }
 
     bert_pool_norm(sc.x.view_of()[0..sh], seq_len, hidden)
+}
+
+pub fn bert_embed_ids_into(
+    buf: [u8], cfg: BertConfig, emb: EmbSpans, layers: [LayerSpans], ids: [u32], mut sc: BertScratch,
+) -> Vec<f64> {
+    let seq_len = ids.len; let hidden = cfg.hidden
+    if seq_len == 0 || hidden == 0 { return Vec.filled(hidden, 0.0) }
+    ensure_f32_len(mut sc.x, seq_len * hidden)
+    embed_tokens_norm_into(buf, cfg, emb, ids, mut sc.x)
+    bert_forward_from_x0_into(buf, cfg, layers, seq_len, mut sc)
 }
 
 pub fn bert_embed_ids(m: BertGgufModel, ids: [u32], mut sc: BertScratch) -> Vec<f64> {

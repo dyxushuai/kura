@@ -314,7 +314,12 @@ pub fn open_bert_gguf(path: str) -> Result<BertGgufModel, str> needs { std.sys.F
     }
 }
 
-pub fn close_bert_gguf(move m: BertGgufModel) {
+pub fn into_bert_gguf_map(move m: BertGgufModel) -> std.ReadMap {
     let BertGgufModel { map, cfg: _, tok: _, emb: _, layers: _, name: _ } = move m
+    move map
+}
+
+pub fn close_bert_gguf(move m: BertGgufModel) {
+    let map = into_bert_gguf_map(move m)
     let _ = close_read_map_ok(move map)
 }

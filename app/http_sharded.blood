@@ -71,7 +71,7 @@ priv fn run_secondary_shard(
         },
         .Local { handle } => {
             defer release_local_gguf(move handle)
-            provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
+            provide { LocalGgufEmbedder(handle.model, handle.mmap, handle.cache, handle.model_name, handle.model_url) } {
                 provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, backrun) } {
                     serve_secondary_loop(listener, serve_opts, stop)
                 }
@@ -93,7 +93,7 @@ priv fn serve_primary_with_embedder(
         .Http { url, model } => provide { StaticEmbedder(url, model) } {
             serve_reactor_shared(primary, signals, serve_opts, cfg, cache, backrun)
         },
-        .Local { handle } => provide { LocalGgufEmbedder(handle.inner, handle.model_name, handle.model_url, handle.gguf_path) } {
+        .Local { handle } => provide { LocalGgufEmbedder(handle.model, handle.mmap, handle.cache, handle.model_name, handle.model_url) } {
             serve_reactor_shared(primary, signals, serve_opts, cfg, cache, backrun)
         },
     }

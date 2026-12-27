@@ -133,7 +133,7 @@ priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys
     let res = if embed_gguf.len() > 0 && embed_url.len() == 0 {
         match open_local_gguf(embed_gguf) {
             .Ok(h) => {
-                let r = provide { LocalGgufEmbedder(h.inner, h.model_name, h.model_url, h.gguf_path) } { sync_embeddings(root, kind, "") }
+                let r = provide { LocalGgufEmbedder(h.model, h.mmap, h.cache, h.model_name, h.model_url) } { sync_embeddings(root, kind, "") }
                 release_local_gguf(move h)
                 r
             },
@@ -155,7 +155,8 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
     let write_idx = r_opts.write_idx
     let n = cur_sigs.len()
     let orig_sigs = kura_core.clone_file_sigs(cur_sigs)
-    let workers = std.num.min(8, std.num.max(1, std.tasks.Tasks.width()))
+    let max_w = std.num.min(16, std.num.max(1, std.tasks.Tasks.width()))
+    let workers = std.num.min(max_w, std.num.max(1, (n + 63) / 64))
     let chunk = (n + workers - 1) / workers
     let sig_shared = std.sync.Shared.new(move cur_sigs)
     let root_s = root.clone()
