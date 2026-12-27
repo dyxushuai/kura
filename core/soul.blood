@@ -10,7 +10,7 @@ pub struct SoulTarget {
     pub frontmatter: str = "", pub warn_chars: Option<u64> = .None,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct SoulBackrunConfig {
     pub enabled: bool = true, pub cooldown_secs: u64 = 600, pub timeout_secs: u64 = 120,
 }

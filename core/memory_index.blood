@@ -230,9 +230,8 @@ pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str,
 pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } {
     if !opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
         let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
-        if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
-            db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
-            let sr = try { let _ = db.exec("PRAGMA journal_mode=WAL")?; sync_mem_db(mut db, root, "disk", db_path, opts)? }
+        if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
+            let sr = try { sync_mem_db(mut db, root, "disk", db_path, opts)? }
             bsqlite.Database.close(move db)
             if sr is .Ok(stats) { return stats }
         }
@@ -255,10 +254,8 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
     let as_of_days = today_utc_date().to_epoch_days()
     if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
         let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
-        if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
-            db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+        if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
             let run_res = try {
-                let _ = db.exec("PRAGMA journal_mode=WAL")?
                 let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
                 let mi = build_l1_mem_index(mut db)?
                 (st, mi.search(query, eff_opts, as_of_days), mi.scope_warnings(eff_opts))
@@ -303,11 +300,22 @@ pub fn mem_scope_allowed(scope: str, opts: MemorySearchOptions, norm_proj: str) 
     false
 }
 
+pub const CANDIDATE_HARD_TTL_DAYS: i64 = 30i64
+
+pub fn is_expired_candidate(state: str, obs_days: i64, as_of_days: i64) -> bool {
+    state == "candidate" && obs_days >= 0i64 && (as_of_days - obs_days) > CANDIDATE_HARD_TTL_DAYS
+}
+
 pub fn mem_state_allowed(state: str, opts: MemorySearchOptions) -> bool {
     if state == "active" { return true }
     if state == "candidate" { return opts.include_candidates }
     if state == "archived" || state == "superseded" { return opts.include_archived }
     false
+}
+
+pub fn mem_state_allowed_at(state: str, obs_days: i64, opts: MemorySearchOptions, as_of_days: i64) -> bool {
+    if is_expired_candidate(state, obs_days, as_of_days) && !opts.include_archived { return false }
+    mem_state_allowed(state, opts)
 }
 
 /// O(N) Pigeonhole inverted-index near-duplicate memory detector.

@@ -255,22 +255,24 @@ test "fuzz_path_confinement" (seed: u64, mut t: std.Tape) {
 
 // cf5f866 + 1fc8810: prepare_recall_plan forwards mode and rejects invalid project deterministically.
 test "prop_cf5f866_1fc8810_recall_plan_mode_and_errors" {
-    verify.property(verify.TrialOptions { seed: 109u64, trials: 150u64, name: "recall_plan" }, { mut t =>
-        let m = if t.bool() { "strict" } else { "recall" }
-        let ov = if t.pick(3) == 0 { "" } else if t.bool() { "strict" } else { "recall" }
-        let want = if ov.len() > 0 { ov.clone() } else { m.clone() }
-        let req = RecallRequest { query: "test", mode: m.clone() }
-        let ok_plan = match prepare_recall_plan(req, ov) {
-            .Ok(p) => p.mem_opts.mode == want && p.wiki_opts.mode == want,
-            .Err(_) => false,
-        }
-        let bad_req = RecallRequest { query: "test", project: "invalid_bare_name", mode: m }
-        let bad_err = match prepare_recall_plan(bad_req, ov) {
-            .Ok(_) => false,
-            .Err(r) => !r.ok && r.err.len() > 0,
-        }
-        ok_plan && bad_err
-    })
+    provide { std.sys.MemFs } {
+        verify.property(verify.TrialOptions { seed: 109u64, trials: 150u64, name: "recall_plan" }, { mut t =>
+            let m = if t.bool() { "strict" } else { "recall" }
+            let ov = if t.pick(3) == 0 { "" } else if t.bool() { "strict" } else { "recall" }
+            let want = if ov.len() > 0 { ov.clone() } else { m.clone() }
+            let req = RecallRequest { query: "test", mode: m.clone() }
+            let ok_plan = match prepare_recall_plan("/tmp/kura-prop-root", req, ov) {
+                .Ok(p) => p.mem_opts.mode == want && p.wiki_opts.mode == want,
+                .Err(_) => false,
+            }
+            let bad_req = RecallRequest { query: "test", project: "invalid_bare_name", mode: m }
+            let bad_err = match prepare_recall_plan("/tmp/kura-prop-root", bad_req, ov) {
+                .Ok(_) => false,
+                .Err(r) => !r.ok && r.err.len() > 0,
+            }
+            ok_plan && bad_err
+        })
+    }
 }
 
 // 9ee7e5c: ISO date epoch conversion round-trips for all generated valid dates; frontmatter rejects bad headers.

@@ -277,6 +277,20 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                     "use effective_vec_cos_threshold(..., DEFAULT_VEC_COS_THRESHOLD) from core/vector_rank.blood"
                 )
 
+            # 11. single_sqlite_open_boundary
+            if (
+                (rel.startswith("core/") or rel.startswith("app/"))
+                and rel.endswith(".blood")
+                and not is_test
+                and rel != "core/safe_io.blood"
+                and "bsqlite.Database.open_rw(" in ln
+                and not exc_ok
+            ):
+                errors.append(
+                    f"[single_sqlite_open_boundary] {rel}:{idx}: raw bsqlite.Database.open_rw( outside core/safe_io.blood; "
+                    "use open_kura_db_rw / open_kura_db_path_rw"
+                )
+
         # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in app/)
         if rel.startswith("app/") and rel.endswith(".blood") and not is_test:
             _check_embed_client_funs(rel, text, today, errors)

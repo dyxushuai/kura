@@ -82,13 +82,7 @@ pub fn init_vec_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
 }
 
 pub fn open_vec_rw(root: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
-        return .Err("vector store path is a symlink")
-    }
-    match (try { bsqlite.Database.open_rw(vectors_db_path(root))? }) {
-        .Ok(d) => { d.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 }); .Ok(move d) },
-        .Err(e) => .Err("failed to open vector store: ${std.text.show(e)}"),
-    }
+    open_kura_db_rw(root, ".cache/kura-vectors.sqlite")
 }
 
 priv fn cell_blob_bytes(row: bsqlite.OutRow, col: u64) -> Vec<u8> {
@@ -250,7 +244,6 @@ pub fn delete_vector_item(root: str, kind: str, item_id: str) -> Result<bool, st
     if !fs_exists(vectors_db_path(root)) { return .Ok(false) }
     let db = open_vec_rw(root)?
     let dr = try {
-        let _ = db.exec("PRAGMA journal_mode=WAL")?
         init_vec_schema(mut db)?
         let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(item_id)]
         db.exec_params("DELETE FROM vec_items WHERE kind = ? AND item_id = ?", p.view_of())?

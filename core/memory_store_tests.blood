@@ -294,3 +294,13 @@ test "short project resolution resolves uniquely, rejects ambiguous/unknown, and
         assert saw_stale && saw_backlog && saw_dup
     }
 }
+
+test "candidate hard TTL hides stale candidates unless include_archived" {
+    let base = match validate_iso_date("2026-12-27") { .Some(d) => d.to_epoch_days(), .None => 0i64 }
+    let fresh_opts = MemorySearchOptions { include_candidates: true, include_archived: false }
+    let arch_opts = MemorySearchOptions { include_candidates: true, include_archived: true }
+    assert mem_state_allowed_at("candidate", base - 30i64, fresh_opts, base)
+    assert !mem_state_allowed_at("candidate", base - 31i64, fresh_opts, base)
+    assert mem_state_allowed_at("candidate", base - 31i64, arch_opts, base)
+    assert mem_state_allowed_at("active", base - 365i64, MemorySearchOptions {}, base)
+}

@@ -352,8 +352,7 @@ pub fn sync_single_doc_to_db(root: str, rel: str) -> Result<Option<(ParsedDoc, F
     let db_path = join_rel(root, ".cache/kura.sqlite")
     if !fs_exists(db_path) { return .Ok(.None) }
     let .Some((pd, sf)) = parse_single_doc_from_disk(root, rel) else { return .Ok(.None) }
-    let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { return .Err("failed to open sqlite") }
-    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let .Ok(db) = open_kura_db_rw(root, ".cache/kura.sqlite") else { return .Err("failed to open sqlite") }
     let run_res = try {
         if !db_schema_matches(mut db) { false } else {
             let _ = db.exec("PRAGMA synchronous=NORMAL")?
@@ -399,10 +398,8 @@ priv fn run_with_mode(root: str, query: str, do_query: bool, opts: SearchOptions
             return SearchResponse { query: query.clone(), index: err_sync_stats("index database path contains a symlink"), results: [] }
         }
         if (try std.sys.Fs.make_dir_all(join_rel(root, ".cache"))) is .Ok {
-            if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
-                db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+            if open_kura_db_rw(root, ".cache/kura.sqlite") is .Ok(db) {
                 let run_res = try {
-                    let _ = db.exec("PRAGMA journal_mode=WAL")?
                     let st = sync_into(mut db, root, idx_opts, true)?
                     let hs = if do_query { build_l2_mem_index(mut db)?.search(query, opts) } else { [] }
                     (st, hs)

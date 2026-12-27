@@ -91,10 +91,8 @@ pub fn search_memories_hybrid(
     let as_of_days = today_utc_date().to_epoch_days()
     if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
         let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
-        if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
-            db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+        if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
             let run_res = try {
-                let _ = db.exec("PRAGMA journal_mode=WAL")?
                 let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
                 let mi = build_l1_mem_index(mut db)?
                 (st, move mi)
@@ -119,10 +117,8 @@ pub fn search_wiki_hybrid(
     }
     let db_path = join_rel(root, ".cache/kura.sqlite")
     if ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura.sqlite") {
-        if (try { bsqlite.Database.open_rw(db_path)? }) is .Ok(db) {
-            db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+        if open_kura_db_rw(root, ".cache/kura.sqlite") is .Ok(db) {
             let run_res = try {
-                let _ = db.exec("PRAGMA journal_mode=WAL")?
                 let st = sync_into(mut db, root, idx_opts, true)?
                 let mi = build_l2_mem_index(mut db)?
                 (st, move mi)
@@ -166,7 +162,7 @@ pub fn pack_recall_response(
 }
 
 pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    let plan = match prepare_recall_plan_in_root(root, req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
+    let plan = match prepare_recall_plan(root, req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
     let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec)
     let wiki_resp = search_wiki_hybrid(root, req.query, plan.wiki_opts, IndexOptions {}, query_vec)
     with_recall_warnings(assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)

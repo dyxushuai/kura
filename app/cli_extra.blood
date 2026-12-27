@@ -183,13 +183,16 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
             return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to create .cache" }, idx_md)
         }
     }
-    let db_res = try { if no_cache { bsqlite.Database.open_memory_rw()? } else { bsqlite.Database.open_rw(db_path)? } }
+    let db_res: Result<bsqlite.Database, str> = if no_cache {
+        match (try { bsqlite.Database.open_memory_rw()? }) {
+            .Ok(d) => .Ok(move d),
+            .Err(e) => .Err("${std.text.show(e)}"),
+        }
+    } else { kura_core.open_kura_db_path_rw(db_path) }
     let .Ok(db) = db_res else {
         return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to open sqlite" }, idx_md)
     }
-    if !no_cache { db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 }) }
     let run_res = try {
-        if !no_cache { let _ = db.exec("PRAGMA journal_mode=WAL")? }
         kura_core.sync_parsed_into_with_sigs(mut db, parsed.view_of(), n, opts, !no_cache)?
     }
     bsqlite.Database.close(move db)

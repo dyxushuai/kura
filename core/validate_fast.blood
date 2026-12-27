@@ -70,8 +70,7 @@ pub fn try_populate_collision_maps_from_db(
     }
     let db_path = join_rel(root, ".cache/kura.sqlite")
     if !fs_exists(db_path) { return false }
-    let .Ok(db) = (try { bsqlite.Database.open_rw(db_path)? }) else { return false }
-    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    let .Ok(db) = open_kura_db_rw(root, ".cache/kura.sqlite") else { return false }
     let run_res = try {
         let schema_ok = db_schema_matches(mut db)
         let count_ok = if !schema_ok {

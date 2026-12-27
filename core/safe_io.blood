@@ -1,0 +1,28 @@
+/// Centralized safe SQLite RW opening with symlink checks, busy timeout, and WAL mode.
+namespace kura_core
+
+pub const SQLITE_BUSY_TIMEOUT_NS: i64 = 5_000_000_000i64
+
+/// Opens an absolute SQLite path read-write with `SQLITE_BUSY_TIMEOUT_NS` and WAL mode.
+pub fn open_kura_db_path_rw(db_path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    let db = match (try { bsqlite.Database.open_rw(db_path)? }) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err("failed to open sqlite ${db_path}: ${std.text.show(e)}"),
+    }
+    db.set_busy_timeout(std.time.Duration { ns: SQLITE_BUSY_TIMEOUT_NS })
+    match (try { let _ = db.exec("PRAGMA journal_mode=WAL")? }) {
+        .Ok(_) => .Ok(move db),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            .Err("failed to enable WAL on ${db_path}: ${std.text.show(e)}")
+        },
+    }
+}
+
+/// Opens a `.cache/` SQLite database under `root` read-write after rejecting symlink components.
+pub fn open_kura_db_rw(root: str, rel_db: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, rel_db) {
+        return .Err("sqlite database path contains a symlink: ${rel_db}")
+    }
+    open_kura_db_path_rw(join_rel(root, rel_db))
+}

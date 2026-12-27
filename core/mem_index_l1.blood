@@ -293,7 +293,7 @@ pub fn L1MemIndex.search_ranked_ids(
                     let d = idx.post_doc[p]
                     let di = d.to_u64()
                     if !mem_scope_allowed(idx.scopes[di], opts, norm_proj) { continue }
-                    if !mem_state_allowed(idx.states[di], opts) { continue }
+                    if !mem_state_allowed_at(idx.states[di], idx.obs_days[di], opts, as_of_days) { continue }
                     if kind_filter.len() > 0 && idx.kinds[di] != kind_filter { continue }
                     let tfp = idx.post_tf_packed[p]
                     if seen_d.insert(d) { cand_docs.push(d) }
@@ -463,7 +463,7 @@ pub fn L1MemIndex.search_hybrid(
     for pair in v_raw {
         let di = pair.0.to_u64()
         if !mem_scope_allowed(idx.scopes[di], opts, norm_proj) { continue }
-        if !mem_state_allowed(idx.states[di], opts) { continue }
+        if !mem_state_allowed_at(idx.states[di], idx.obs_days[di], opts, as_of_days) { continue }
         if kind_filter.len() > 0 && idx.kinds[di] != kind_filter { continue }
         vr_pos += 1
         let cv = pair.1.to_f64()

@@ -100,12 +100,7 @@ priv fn build_recall_plan(req: RecallRequest, resolved_proj: str, mode_override:
     }
 }
 
-pub fn prepare_recall_plan(req: RecallRequest, mode_override: str) -> Result<RecallPlan, RecallResponse> {
-    if validate_recall_project_opt(req) is .Some(err_r) { return .Err(err_r) }
-    .Ok(build_recall_plan(req, req.project, mode_override, []))
-}
-
-pub fn prepare_recall_plan_in_root(root: str, req: RecallRequest, mode_override: str) -> Result<RecallPlan, RecallResponse> needs { std.sys.Fs } {
+pub fn prepare_recall_plan(root: str, req: RecallRequest, mode_override: str) -> Result<RecallPlan, RecallResponse> needs { std.sys.Fs } {
     let resolved_proj = req.project.clone(); let extra_warnings: Vec<str> = []
     if req.project.trim().len() > 0 {
         match resolve_project_key_in_root(root, req.project) {
@@ -399,13 +394,7 @@ pub fn promote_memory(root: str, req: PromoteMemoryRequest) -> PromoteMemoryResu
 }
 
 pub fn recall_context(root: str, req: RecallRequest) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    let plan = match prepare_recall_plan_in_root(root, req, "") {
-        .Ok(p) => p,
-        .Err(err_r) => return err_r,
-    }
-    let mem_resp = search_memories(root, req.query, plan.mem_opts, IndexOptions {})
-    let wiki_resp = sync_and_search(root, req.query, plan.wiki_opts, IndexOptions {})
-    with_recall_warnings(assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
+    recall_context_with_mode(root, req, "")
 }
 
 priv fn load_wiki_status_by_id(root: str) -> Map<str, str> needs { std.sys.Fs } {
