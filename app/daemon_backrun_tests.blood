@@ -72,6 +72,21 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
     }
 }
 
+test "candidate triage singleflight lease enforces threshold and cooldown" {
+    provide { std.sys.Host } {
+        let bh = SoulBackrunHandle.new(SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
+        defer bh.release()
+        assert bh.try_claim_candidate_triage_hint(0u64, 0i64) is .None
+        assert bh.try_claim_candidate_triage_hint(4u64, 7i64) is .None
+        let .Some(h1) = bh.try_claim_candidate_triage_hint(5u64, 0i64) else { assert false; return }
+        assert h1.contains("memory_consolidate_requested pending_candidates=5")
+        assert bh.try_claim_candidate_triage_hint(10u64, 20i64) is .None
+        let bh_age = SoulBackrunHandle.new(SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
+        defer bh_age.release()
+        assert bh_age.try_claim_candidate_triage_hint(1u64, 8i64) is .Some(_)
+    }
+}
+
 test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt soul.json" {
     assert is_loopback_http_url("http://127.0.0.1:7331")
     assert is_loopback_http_url("http://localhost:7331")

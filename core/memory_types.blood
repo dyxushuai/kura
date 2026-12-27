@@ -139,6 +139,55 @@ pub fn normalize_project_key(raw: str) -> Result<str, str> {
     .Ok("${host}/${owner}/${repo}")
 }
 
+pub enum ProjectResolveOutcome {
+    Canonical(str),
+    Resolved { key: str, warning: str },
+    Invalid(str),
+}
+
+pub fn resolve_project_key_against_scopes(raw: str, known_scopes: Vec<str>) -> ProjectResolveOutcome {
+    let orig_err = match normalize_project_key(raw) {
+        .Ok(pk) => return ProjectResolveOutcome.Canonical(pk),
+        .Err(e) => e,
+    }
+    let t = raw.trim()
+    let s = if t.starts_with("project:") { t[8..t.len()].trim() } else { t }
+    let cleaned = trim_trailing_slashes(s)
+    if cleaned.len() == 0 || has_ctl_or_null(cleaned) || cleaned.starts_with("/") || cleaned.starts_with("dir:") || cleaned.contains("..") || cleaned.contains("\\") {
+        return ProjectResolveOutcome.Invalid(orig_err)
+    }
+    let needle = ascii_lower(cleaned)
+    let suffix = "/${needle}"
+    let seen: Set<str> = Set.new()
+    let matches: Vec<str> = []
+    for scope in known_scopes {
+        if !scope.starts_with("project:") || scope.starts_with("project:dir:") { continue }
+        let pk = scope[8..scope.len()].clone()
+        let pk_low = ascii_lower(pk)
+        if pk_low.ends_with(suffix) && seen.insert(pk.clone()) {
+            matches.push(pk)
+        }
+    }
+    if matches.len() == 1 {
+        let m = matches[0].clone()
+        return ProjectResolveOutcome.Resolved {
+            key: m.clone(),
+            warning: "resolved short project '${t}' -> '${m}'; pass full host/owner/repo next time",
+        }
+    }
+    if matches.len() > 1 {
+        matches.sort()
+        let buf = std.bytes.Bytes.new()
+        for i in 0..matches.len() {
+            if i > 0 { buf.push_str(", ") }
+            buf.push_str(matches[i])
+        }
+        let joined = buf.to_str() ?? ""
+        return ProjectResolveOutcome.Invalid("ambiguous project '${t}'; matches: ${joined}. Pass full host/owner/repo")
+    }
+    ProjectResolveOutcome.Invalid(orig_err)
+}
+
 pub fn parse_scope(raw: str) -> Result<Scope, str> {
     let t = raw.trim()
     if t.len() == 0 || t == "global" { return .Ok(.Global) }

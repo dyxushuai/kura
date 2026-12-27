@@ -2,6 +2,9 @@
 namespace kura_cli
 
 priv const BACKRUN_CHECK_GAP_NS: u64 = 10_000_000_000u64
+priv const CAND_TRIAGE_COOLDOWN_NS: u64 = 1_800_000_000_000u64
+priv const CAND_TRIAGE_MIN_COUNT: u64 = 5u64
+priv const CAND_TRIAGE_STALE_DAYS: i64 = 7i64
 priv const MAX_PROPOSAL_BYTES: u64 = 262_144u64
 pub const PROPOSAL_REL: str = ".cache/soul-trim-proposal.md"
 pub const DISCOVERY_REL: str = ".cache/kura-serve.json"
@@ -84,6 +87,7 @@ pub struct SoulBackrunHandle {
     priv last_check_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv lease_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv next_allowed_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv next_cand_hint_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv status: std.sync.Shared<std.sync.Mutex<SoulBackrunStatus>>,
 }
 
@@ -95,6 +99,7 @@ pub fn SoulBackrunHandle.new(cfg: SoulBackrunConfig) -> SoulBackrunHandle {
         last_check_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         lease_until_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         next_allowed_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        next_cand_hint_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         status: std.sync.Shared.new_mutex<SoulBackrunStatus>(initial_backrun_status(cfg.enabled, ppath)),
     }
 }
@@ -106,16 +111,18 @@ pub fn SoulBackrunHandle.share(h: SoulBackrunHandle) -> SoulBackrunHandle {
         last_check_ns: std.sync.Shared.share(h.last_check_ns),
         lease_until_ns: std.sync.Shared.share(h.lease_until_ns),
         next_allowed_ns: std.sync.Shared.share(h.next_allowed_ns),
+        next_cand_hint_ns: std.sync.Shared.share(h.next_cand_hint_ns),
         status: std.sync.Shared.share(h.status),
     }
 }
 
 pub fn SoulBackrunHandle.release(move h: SoulBackrunHandle) {
-    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, status } = move h
+    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, next_cand_hint_ns, status } = move h
     std.sync.Shared.release(move in_flight)
     std.sync.Shared.release(move last_check_ns)
     std.sync.Shared.release(move lease_until_ns)
     std.sync.Shared.release(move next_allowed_ns)
+    std.sync.Shared.release(move next_cand_hint_ns)
     std.sync.Shared.release_mutex(move status)
 }
 
@@ -276,6 +283,20 @@ pub fn validate_and_write_proposal(root: str, fp: str, raw_content: str) -> Resu
 
 priv fn clear_in_flight(h: SoulBackrunHandle) {
     std.sync.Shared.with<std.sync.Atomic<u8>, ()>(h.in_flight, |a: std.sync.Atomic<u8>| { a.store(0u8, std.sync.Ordering.Release) })
+}
+
+pub fn SoulBackrunHandle.try_claim_candidate_triage_hint(h: SoulBackrunHandle, cand_count: u64, oldest_age_days: i64) -> Option<str> needs { std.sys.Clock } {
+    if !h.cfg.enabled || cand_count == 0u64 { return .None }
+    if cand_count < CAND_TRIAGE_MIN_COUNT && oldest_age_days <= CAND_TRIAGE_STALE_DAYS { return .None }
+    let now = std.sys.Clock.now()
+    let cool_ns = if h.cfg.cooldown_secs > 0u64 { h.cfg.cooldown_secs * 1_000_000_000u64 } else { CAND_TRIAGE_COOLDOWN_NS }
+    let won = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(h.next_cand_hint_ns, |a: std.sync.Atomic<u64>| -> bool {
+        let cur = a.load(std.sync.Ordering.Acquire)
+        if now < cur { return false }
+        a.compare_exchange(cur, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
+    })
+    if !won { return .None }
+    .Some("[kura:memory_consolidate_requested pending_candidates=${cand_count}] ${cand_count} L1 candidate memories are excluded from default recall (oldest ${oldest_age_days}d). You hold the singleflight consolidation lease. When convenient without disrupting the user's task: call memory_list(state=\"candidate\") to review - activate durable rules/facts via memory_save(id=..., candidate=false, expected_sha256=...), merge duplicates, or archive stale drafts via memory_forget.")
 }
 
 pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {

@@ -214,6 +214,10 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
                 if backrun.try_claim_prompt_hint() is .Some(hint) {
                     res = kura_core.with_recall_warnings(res, [hint])
                 }
+                let (cand_cnt, cand_age) = cache.candidate_backlog()
+                if backrun.try_claim_candidate_triage_hint(cand_cnt, cand_age) is .Some(chint) {
+                    res = kura_core.with_recall_warnings(res, [chint])
+                }
             }
             if cache.telemetry_enabled {
                 kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_log, scope: p_log, start_ns: t0 }, res)

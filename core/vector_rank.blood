@@ -84,10 +84,9 @@ pub fn search_memories_hybrid(
     if query_vec.len == 0 || !has_vectors(root, "mem") {
         return search_memories(root, query, opts, idx_opts)
     }
-    if opts.project.trim().len() > 0 {
-        if normalize_project_key(opts.project) is .Err(msg) {
-            return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] }
-        }
+    let (eff_opts, extra_warns) = match resolve_search_project_opts(root, opts) {
+        .Ok(p) => p,
+        .Err(msg) => return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] },
     }
     let as_of_days = today_utc_date().to_epoch_days()
     if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
@@ -103,12 +102,13 @@ pub fn search_memories_hybrid(
             bsqlite.Database.close(move db)
             if run_res is .Ok((stats, mi)) {
                 let vidx = mi.build_vec_index(load_vectors_for_kind(root, "mem"))
-                let hits = mi.search_hybrid(vidx, query, opts, as_of_days, query_vec)
-                return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: mi.scope_warnings(opts) }
+                let hits = mi.search_hybrid(vidx, query, eff_opts, as_of_days, query_vec)
+                return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: merge_unique_warnings(extra_warns, mi.scope_warnings(eff_opts)) }
             }
         }
     }
-    search_memories(root, query, opts, idx_opts)
+    let fb = search_memories(root, query, eff_opts, idx_opts)
+    MemorySearchResponse { query: fb.query, index: fb.index, results: fb.results, warnings: merge_unique_warnings(extra_warns, fb.warnings) }
 }
 
 pub fn search_wiki_hybrid(
@@ -166,10 +166,10 @@ pub fn pack_recall_response(
 }
 
 pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    let plan = match prepare_recall_plan(req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
+    let plan = match prepare_recall_plan_in_root(root, req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
     let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec)
     let wiki_resp = search_wiki_hybrid(root, req.query, plan.wiki_opts, IndexOptions {}, query_vec)
-    assemble_recall_response(req, mem_resp, wiki_resp)
+    with_recall_warnings(assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
 }
 
 pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {

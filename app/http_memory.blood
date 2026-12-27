@@ -262,6 +262,10 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, te
         if backrun.try_claim_prompt_hint() is .Some(hint) {
             res = kura_core.with_recall_warnings(res, [hint])
         }
+        let (cand_cnt, cand_age) = cache.candidate_backlog()
+        if backrun.try_claim_candidate_triage_hint(cand_cnt, cand_age) is .Some(chint) {
+            res = kura_core.with_recall_warnings(res, [chint])
+        }
     }
     let status = if res.ok {
         200u16

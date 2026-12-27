@@ -448,53 +448,53 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
 
 pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core.MemorySearchOptions, query_vec: [f64]) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
     let as_of_days = kura_core.today_utc_date().to_epoch_days()
-    if opts.project.trim().len() > 0 {
-        if kura_core.normalize_project_key(opts.project) is .Err(msg) {
-            return kura_core.MemorySearchResponse { query: query.clone(), index: kura_core.IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg }, results: [] }
-        }
+    let (eff_opts, extra_warns) = match kura_core.resolve_search_project_opts(c.root, opts) {
+        .Ok(p) => p,
+        .Err(msg) => return kura_core.MemorySearchResponse { query: query.clone(), index: kura_core.IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg }, results: [] },
     }
     if kura_core.has_symlink_component(c.root, ".cache") || kura_core.has_symlink_component(c.root, ".cache/kura-memory.sqlite") {
         c.invalidate_l1()
-        return kura_core.search_memories_hybrid(c.root, query, opts, kura_core.IndexOptions {}, query_vec)
+        let fb = kura_core.search_memories_hybrid(c.root, query, eff_opts, kura_core.IndexOptions {}, query_vec)
+        return kura_core.MemorySearchResponse { query: fb.query, index: fb.index, results: fb.results, warnings: kura_core.merge_unique_warnings(extra_warns, fb.warnings) }
     }
     let db_path = kura_core.join_rel(kura_core.join_rel(c.root, ".cache"), "kura-memory.sqlite")
-    let need_vecs = query_vec.len > 0
-    let now_ns = std.perf.now_ns()
-    let cur_db = kura_core.stat_file_sig(db_path)
-    let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
+    let need_vecs = query_vec.len > 0; let now_ns = std.perf.now_ns(); let cur_db = kura_core.stat_file_sig(db_path); let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
     let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
     if share_l1_snap(c.l1) is .Some(snap) {
         let r = std.sync.Shared.with<L1ReadSnap, Option<kura_core.MemorySearchResponse>>(snap, { s =>
             if !l1_snap_fresh_o1(c.root, s, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns, c.freshness_ns) { .None }
             else {
-                let hits = s.mem_idx.search_hybrid(s.vec_idx, query, opts, as_of_days, query_vec)
-                .Some(kura_core.MemorySearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: s.mem_idx.scope_warnings(opts) })
+                let hits = s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, query_vec)
+                .Some(kura_core.MemorySearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: kura_core.merge_unique_warnings(extra_warns, s.mem_idx.scope_warnings(eff_opts)) })
             }
         })
         std.sync.Shared.release(move snap)
         if r is .Some(resp) { return resp }
     }
     let (miss_snap, miss_stats) = refresh_l1_snap(c, db_path, need_vecs, now_ns)
-    match move miss_snap {
-        .Some(snap) => {
-            let (hits, warns, fb_stats) = std.sync.Shared.with<L1ReadSnap, (Vec<kura_core.MemorySearchHit>, Vec<str>, kura_core.IndexSyncStats)>(snap, { s =>
-                (s.mem_idx.search_hybrid(s.vec_idx, query, opts, as_of_days, query_vec), s.mem_idx.scope_warnings(opts), s.stats.clone())
-            })
-            std.sync.Shared.release(move snap)
-            let st = match move miss_stats { .Some(ms) => move ms, .None => fb_stats }
-            return kura_core.MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: warns }
-        },
-        .None => (),
+    if (move miss_snap) is .Some(snap) {
+        let (hits, warns, fb_stats) = std.sync.Shared.with<L1ReadSnap, (Vec<kura_core.MemorySearchHit>, Vec<str>, kura_core.IndexSyncStats)>(snap, { s =>
+            (s.mem_idx.search_hybrid(s.vec_idx, query, eff_opts, as_of_days, query_vec), s.mem_idx.scope_warnings(eff_opts), s.stats.clone())
+        })
+        std.sync.Shared.release(move snap)
+        let st = match move miss_stats { .Some(ms) => move ms, .None => fb_stats }
+        return kura_core.MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: kura_core.merge_unique_warnings(extra_warns, warns) }
     }
-    kura_core.search_memories_hybrid(c.root, query, opts, kura_core.IndexOptions {}, query_vec)
+    let fb = kura_core.search_memories_hybrid(c.root, query, eff_opts, kura_core.IndexOptions {}, query_vec)
+    kura_core.MemorySearchResponse { query: fb.query, index: fb.index, results: fb.results, warnings: kura_core.merge_unique_warnings(extra_warns, fb.warnings) }
+}
+
+pub fn KuraHttpCache.candidate_backlog(c: KuraHttpCache) -> (u64, i64) needs { std.sys.Clock } {
+    if share_l1_snap(c.l1) is .Some(snap) {
+        let (cnt, obs) = std.sync.Shared.with<L1ReadSnap, (u64, i64)>(snap, { s => (s.mem_idx.candidate_count, s.mem_idx.oldest_candidate_obs_days) })
+        std.sync.Shared.release(move snap)
+        return (cnt, if obs >= 0i64 { std.num.max(0i64, kura_core.today_utc_date().to_epoch_days() - obs) } else { 0i64 })
+    }
+    (0u64, 0i64)
 }
 
 pub fn KuraHttpCache.recall(c: KuraHttpCache, req: kura_core.RecallRequest, query_vec: [f64]) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    let plan = match kura_core.prepare_recall_plan(req, "") {
-        .Ok(p) => p,
-        .Err(err_r) => return err_r,
-    }
-    let mem_resp = c.search_memory(req.query, plan.mem_opts, query_vec)
-    let wiki_resp = c.search_wiki(req.query, plan.wiki_opts, kura_core.IndexOptions {}, query_vec)
-    kura_core.assemble_recall_response(req, mem_resp, wiki_resp)
+    let plan = match kura_core.prepare_recall_plan_in_root(c.root, req, "") { .Ok(p) => p, .Err(err_r) => return err_r }
+    let mem_resp = c.search_memory(req.query, plan.mem_opts, query_vec); let wiki_resp = c.search_wiki(req.query, plan.wiki_opts, kura_core.IndexOptions {}, query_vec)
+    kura_core.with_recall_warnings(kura_core.assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
 }

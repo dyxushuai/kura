@@ -125,10 +125,35 @@ pub fn record_write_telemetry(root: str, transport: str, out: WriteOutcome, star
     record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "wiki_write", transport: transport.clone(), status, ok, elapsed_ms: elapsed_ms_since(start_ns) })
 }
 
+priv fn classify_mem_save_err(out: SaveMemoryOutcome) -> str {
+    match out {
+        .Saved { .. } => "",
+        .SimilarExists { .. } => "similar_exists",
+        .Conflict { .. } => "cas_conflict",
+        .IoError { .. } => "io_error",
+        .Invalid { errors } => {
+            if errors.len() == 0 { return "validation_error" }
+            let e = errors[0]
+            if e.contains("secret") { "secret_detected" }
+            else if e.contains("exceeds") || e.contains("bytes") || e.contains("too long") || e.contains("chars") { "limit_exceeded" }
+            else if e.contains("cannot be empty") { "empty_text" }
+            else if e.contains("cannot change memory scope") { "scope_change_forbidden" }
+            else if e.contains("state transition") { "invalid_state_transition" }
+            else if e.contains("not found") { "not_found" }
+            else if e.contains("wiki_target") { "invalid_wiki_target" }
+            else if e.contains("origin") { "invalid_origin" }
+            else if e.contains("kind") { "invalid_kind" }
+            else if e.contains("scope") || e.contains("repo key") || e.contains("project") { "invalid_scope" }
+            else { "validation_error" }
+        },
+    }
+}
+
 pub fn record_mem_save_telemetry(root: str, transport: str, scope: str, out: SaveMemoryOutcome, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
     let ids: Vec<str> = []
+    let err_code = classify_mem_save_err(out)
     let (status, ok) = match out { .Saved { id, .. } => { ids.push(id.clone()); ("ok", true) }, .SimilarExists { .. } => ("similar_exists", false), .Conflict { .. } => ("conflict", false), .Invalid { .. } => ("invalid", false), .IoError { .. } => ("io_error", false) }
-    record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "memory_save", transport: transport.clone(), scope: scrub_scope_field(scope), status, ok, top_ids: ids, elapsed_ms: elapsed_ms_since(start_ns) })
+    record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "memory_save", transport: transport.clone(), scope: scrub_scope_field(scope), status, ok, error_code: err_code, top_ids: ids, elapsed_ms: elapsed_ms_since(start_ns) })
 }
 
 pub fn record_mem_forget_telemetry(root: str, transport: str, ok: bool, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {

@@ -213,3 +213,22 @@ test "invalid_project telemetry sets error_code and is excluded from zero_hit_ca
         assert st.search_calls == 3 && st.zero_hit_calls == 1 && st.zero_hit_rate == 0.5
     }
 }
+
+test "record_mem_save_telemetry classifies structured error_code" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-tel-savecode-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "Save ErrCode Test")
+        let t0 = std.sys.Clock.now()
+        record_mem_save_telemetry(root, "mcp", "global", SaveMemoryOutcome.Invalid { errors: ["'foo' is not a repo key"] }, t0)
+        record_mem_save_telemetry(root, "mcp", "global", SaveMemoryOutcome.Invalid { errors: ["potential secret detected in memory text"] }, t0)
+        record_mem_save_telemetry(root, "mcp", "global", SaveMemoryOutcome.SimilarExists { candidates: [], message: "dup" }, t0)
+        record_mem_save_telemetry(root, "mcp", "global", SaveMemoryOutcome.Conflict { id: "m_1", expected_sha256: "a", current_sha256: "b", diff: "", message: "cas" }, t0)
+        let raw = std.sys.Fs.read_text(join_rel(root, TELEMETRY_REL))?
+        assert raw.contains("\"error_code\":\"invalid_scope\"")
+        assert raw.contains("\"error_code\":\"secret_detected\"")
+        assert raw.contains("\"error_code\":\"similar_exists\"")
+        assert raw.contains("\"error_code\":\"cas_conflict\"")
+    }
+}

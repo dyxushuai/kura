@@ -11,6 +11,7 @@ pub struct SimilarCandidate {
     pub jaccard: f64,
     pub containment: f64,
     pub text: str,
+    pub sha256: str = "",
 }
 
 pub struct MemoryListOptions {
@@ -382,7 +383,7 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
             if sims.len() > 0 {
                 return SaveMemoryOutcome.SimilarExists {
                     candidates: sims,
-                    message: "similar memory already exists in ${scope_str}/${kind_str}; update existing id or pass force=true",
+                    message: "similar active/candidate memory already exists in ${scope_str}; update existing id with expected_sha256 (see candidates[].sha256) or pass force=true",
                 }
             }
         }

@@ -25,6 +25,24 @@ test "memory_store_save_dedup_cas_forget" {
         })
         assert dup is .SimilarExists { .. }
 
+        // Cross-kind duplicate in the same scope must also be rejected and return sha256 for 1-step update.
+        let dup_xk = save_memory(root, SaveMemoryRequest {
+            scope: "global",
+            kind: "fact",
+            text: "Never invoke kani or cbmc inside Proxmox LXC containers in prod.",
+            tags: ["lxc"],
+        })
+        let .SimilarExists { candidates: xk_cands, .. } = dup_xk else { assert false; return }
+        assert xk_cands.len() >= 1 && xk_cands[0].id == id1 && xk_cands[0].sha256 == sha1
+        let upd_xk = save_memory(root, SaveMemoryRequest {
+            id: xk_cands[0].id.clone(),
+            scope: "global",
+            kind: "rule",
+            text: "Never invoke kani or cbmc inside Proxmox LXC containers.",
+            expected_sha256: xk_cands[0].sha256.clone(),
+        })
+        let .Saved { new_sha256: sha1, .. } = upd_xk else { assert false; return }
+
         // CAS mismatch must return Conflict.
         let conflict = save_memory(root, SaveMemoryRequest {
             id: id1.clone(),
@@ -205,5 +223,74 @@ test "memory_store_partial_update_preserves_and_explicitly_clears_metadata" {
         let Some((cleared, _)) = find_memory_by_id(root, pid) else { assert false; return }
         assert cleared.state == "active" && cleared.why == "" && cleared.tags.len() == 0
         assert cleared.kind == "rule" && cleared.source_agent == "claude"
+    }
+}
+
+test "short project resolution resolves uniquely, rejects ambiguous/unknown, and preserves cross-kind/candidate hygiene" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-short-proj-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "Short Project Test")
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/dyxushuai/tailflash", kind: "rule",
+            text: "Tailflash repository must remain private always.",
+        })
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/org-a/demo", kind: "fact",
+            text: "Org A demo project invariant alpha.",
+        })
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "project:github.com/org-b/demo", kind: "fact",
+            text: "Org B demo project invariant beta.",
+        })
+
+        // Unique short project resolves with warning in both search_memories and recall_context.
+        let sm = search_memories(root, "private", MemorySearchOptions { project: "tailflash", top: 5 }, IndexOptions {})
+        assert sm.index.mode != "error" && sm.results.len() == 1
+        assert sm.warnings.len() >= 1 && sm.warnings[0].contains("resolved short project 'tailflash' -> 'github.com/dyxushuai/tailflash'")
+
+        let rc = recall_context(root, RecallRequest { query: "private", project: "tailflash", budget_bytes: 2048 })
+        assert rc.ok && rc.memories.len() == 1
+        assert rc.warnings.len() >= 1 && rc.warnings[0].contains("resolved short project 'tailflash' -> 'github.com/dyxushuai/tailflash'")
+
+        // Ambiguous short project fails closed.
+        let amb = recall_context(root, RecallRequest { query: "demo", project: "demo", budget_bytes: 2048 })
+        assert !amb.ok && amb.err.contains("ambiguous project")
+
+        // Unknown short project still fails closed.
+        let unk = recall_context(root, RecallRequest { query: "demo", project: "not-a-repo", budget_bytes: 2048 })
+        assert !unk.ok && unk.err.contains("not a repo key")
+
+        // Cross-kind duplicate hygiene & candidate backlog/stale hygiene.
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "fact",
+            text: "Bypass2 keepalived VIP 192.168.1.208 stays MASTER on gtr7.",
+        })
+        let _ = save_memory(root, SaveMemoryRequest {
+            scope: "global", kind: "preference", force: true,
+            text: "Bypass2 keepalived VIP 192.168.1.208 stays MASTER on gtr7!",
+        })
+        for i in 0..5 {
+            let _ = save_memory(root, SaveMemoryRequest {
+                scope: "global", kind: "fact", candidate: true, force: true,
+                text: "Unique pending candidate memory item number ${i} with distinct tokens.",
+            })
+        }
+        // Backdate one candidate file beyond 7 days to trigger stale_candidate_memory.
+        let old_p = join_rel(root, "memories/global/m_00000000old1.md")
+        let old_md = "---\nid: m_00000000old1\nscope: \"global\"\nkind: fact\nstate: candidate\norigin: inferred\nobserved_at: 2026-12-01\nupdated: 2026-12-01\ntags: []\n---\n\nStale old candidate memory for hygiene detection.\n"
+        std.sys.write_text(old_p, old_md)?
+
+        let actions: Vec<ActionItem> = []
+        let as_of = match validate_iso_date("2026-12-27") { .Some(d) => d.to_epoch_days(), .None => 0i64 }
+        scan_memory_hygiene(root, as_of, 90i64, mut actions)
+        let saw_stale = false; let saw_backlog = false; let saw_dup = false
+        for a in actions {
+            if a.category == "stale_candidate_memory" { saw_stale = true }
+            if a.category == "candidate_memory_backlog" { saw_backlog = true }
+            if a.category == "duplicate_memory" { saw_dup = true }
+        }
+        assert saw_stale && saw_backlog && saw_dup
     }
 }

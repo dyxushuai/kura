@@ -24,6 +24,8 @@ pub struct L1MemIndex {
     pub scope_counts_ac: Map<str, u32>,
     pub scope_counts_aa: Map<str, u32>,
     pub scope_counts_all: Map<str, u32>,
+    pub candidate_count: u64 = 0,
+    pub oldest_candidate_obs_days: i64 = -1i64,
 
     pub term_to_id: Map<str, u32>,
     pub term_df: Vec<u32>,
@@ -84,8 +86,8 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
 
     let sc_active: Map<str, u32> = Map.new()
     let sc_ac: Map<str, u32> = Map.new()
-    let sc_aa: Map<str, u32> = Map.new()
-    let sc_all: Map<str, u32> = Map.new()
+    let sc_aa: Map<str, u32> = Map.new(); let sc_all: Map<str, u32> = Map.new()
+    let cand_count: u64 = 0; let oldest_cand: i64 = -1i64
 
     let term_to_id: Map<str, u32> = Map.new()
     let term_docs: Vec<Vec<u32>> = []
@@ -119,13 +121,16 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
             bump_scope_count(mut sc_aa, sc)
         } else if st == "candidate" {
             bump_scope_count(mut sc_ac, sc)
+            cand_count += 1
         } else if st == "archived" || st == "superseded" {
             bump_scope_count(mut sc_aa, sc)
         }
 
+        let obs_day = match validate_iso_date(obs) { .Some(od) => od.to_epoch_days(), .None => -1i64 }
+        if st == "candidate" && obs_day >= 0i64 && (oldest_cand < 0i64 || obs_day < oldest_cand) { oldest_cand = obs_day }
         mem_ids.push(mid); paths.push(path); scopes.push(sc); kinds.push(kd.clone()); states.push(st.clone())
         observed_ats.push(obs.clone()); updateds.push(upd); whys.push(why.clone()); wiki_targets.push(wt); text_bodies.push(txt.clone())
-        obs_days.push(match validate_iso_date(obs) { .Some(od) => od.to_epoch_days(), .None => -1i64 })
+        obs_days.push(obs_day)
         has_cjk.push(if l1_has_cjk(txt) || l1_has_cjk(why) { 1u8 } else { 0u8 })
         tok_counts.push(tc)
         if tc > 0i64 { sum_toks += tc.to_u64() }
@@ -189,6 +194,7 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
         whys, wiki_targets, text_bodies, obs_days, has_cjk, norm_dl, state_w, kind_boost,
         state_flag, scope_counts_active: sc_active, scope_counts_ac: sc_ac,
         scope_counts_aa: sc_aa, scope_counts_all: sc_all,
+        candidate_count: cand_count, oldest_candidate_obs_days: oldest_cand,
         term_to_id, term_df, term_post_start, term_post_len, post_doc, post_tf_packed,
     }
 }

@@ -42,7 +42,7 @@ pub fn find_similar_memories(root: str, q: SimilarQuery) -> Vec<SimilarCandidate
     let sa = mem_token_set(q.text)
     if sa.len() < 3 { return out }
     for rec in load_all_memories(root) {
-        if rec.id == q.exclude_id || rec.scope != q.scope || rec.kind != q.kind { continue }
+        if rec.id == q.exclude_id || rec.scope != q.scope { continue }
         if rec.state != "active" && rec.state != "candidate" { continue }
         let sb = mem_token_set(rec.text)
         if sb.len() < 3 { continue }
@@ -56,10 +56,49 @@ pub fn find_similar_memories(root: str, q: SimilarQuery) -> Vec<SimilarCandidate
             out.push(SimilarCandidate {
                 id: rec.id.clone(), path: rec.rel_path.clone(), scope: rec.scope.clone(), kind: rec.kind.clone(),
                 state: rec.state.clone(), jaccard: jacc, containment: cont, text: rec.text.clone(),
+                sha256: rec.sha256.clone(),
             })
         }
     }
     out
+}
+
+pub fn collect_known_project_scopes(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for rec in load_all_memories(root) {
+        if rec.scope.starts_with("project:") && seen.insert(rec.scope.clone()) {
+            out.push(rec.scope.clone())
+        }
+    }
+    out
+}
+
+pub fn resolve_project_key_in_root(root: str, raw: str) -> ProjectResolveOutcome needs { std.sys.Fs } {
+    if normalize_project_key(raw) is .Ok(pk) {
+        return ProjectResolveOutcome.Canonical(pk)
+    }
+    resolve_project_key_against_scopes(raw, collect_known_project_scopes(root))
+}
+
+pub fn merge_unique_warnings(base: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    if extra.len() == 0 { return base.clone() }
+    let out = base.clone()
+    for w in extra { if !out.contains(w) { out.push(w.clone()) } }
+    out
+}
+
+pub fn resolve_search_project_opts(root: str, opts: MemorySearchOptions) -> Result<(MemorySearchOptions, Vec<str>), str> needs { std.sys.Fs } {
+    if opts.project.trim().len() == 0 { return .Ok((opts.clone(), [])) }
+    match resolve_project_key_in_root(root, opts.project) {
+        .Canonical(_) => .Ok((opts.clone(), [])),
+        .Resolved { key, warning } => {
+            let eff = opts.clone()
+            eff.project = key
+            .Ok((eff, [warning]))
+        },
+        .Invalid(msg) => .Err(msg),
+    }
 }
 
 priv fn init_mem_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -209,10 +248,9 @@ pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs 
 }
 
 pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opts: IndexOptions) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
-    if opts.project.trim().len() > 0 {
-        if normalize_project_key(opts.project) is .Err(msg) {
-            return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] }
-        }
+    let (eff_opts, extra_warns) = match resolve_search_project_opts(root, opts) {
+        .Ok(p) => p,
+        .Err(msg) => return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] },
     }
     let as_of_days = today_utc_date().to_epoch_days()
     if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
@@ -223,11 +261,11 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
                 let _ = db.exec("PRAGMA journal_mode=WAL")?
                 let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
                 let mi = build_l1_mem_index(mut db)?
-                (st, mi.search(query, opts, as_of_days), mi.scope_warnings(opts))
+                (st, mi.search(query, eff_opts, as_of_days), mi.scope_warnings(eff_opts))
             }
             bsqlite.Database.close(move db)
             if run_res is .Ok((stats, hits, warns)) {
-                return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: warns }
+                return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: merge_unique_warnings(extra_warns, warns) }
             }
         }
     }
@@ -236,11 +274,11 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
             let run_res = try {
                 let st = sync_mem_db(mut mdb, root, "memory", ":memory:", idx_opts)?
                 let mi = build_l1_mem_index(mut mdb)?
-                (st, mi.search(query, opts, as_of_days), mi.scope_warnings(opts))
+                (st, mi.search(query, eff_opts, as_of_days), mi.scope_warnings(eff_opts))
             }
             bsqlite.Database.close(move mdb)
             match run_res {
-                .Ok((stats, hits, warns)) => MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: warns },
+                .Ok((stats, hits, warns)) => MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: merge_unique_warnings(extra_warns, warns) },
                 .Err(e) => MemorySearchResponse { query: query.clone(), index: err_sync_stats("${std.text.show(e)}"), results: [] },
             }
         },
@@ -285,7 +323,7 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
         let tlen = ts.len()
         tok_sets.push(move ts)
         if tlen < 3 { continue }
-        let bkey = "${m.scope}\n${m.kind}"
+        let bkey = m.scope.clone()
         let list = buckets.get(bkey) ?? []
         list.push(i)
         buckets.insert(bkey, move list)
@@ -336,8 +374,9 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
                 let cont = if min_len > 0 { inter.to_f64() / min_len.to_f64() } else { 0.0 }
                 if min_len >= 3 && (jacc >= 0.50 || cont >= 0.75) {
                     let a_rec = mems[mi]; let b_rec = mems[mj]
-                    if mi < mj { out.push((a_rec.rel_path.clone(), b_rec.id.clone(), "${a_rec.scope}/${a_rec.kind}")) }
-                    else { out.push((b_rec.rel_path.clone(), a_rec.id.clone(), "${b_rec.scope}/${b_rec.kind}")) }
+                    let desc = if a_rec.kind == b_rec.kind { "${a_rec.scope}/${a_rec.kind}" } else { "${a_rec.scope} (${a_rec.kind} vs ${b_rec.kind})" }
+                    if mi < mj { out.push((a_rec.rel_path.clone(), b_rec.id.clone(), desc)) }
+                    else { out.push((b_rec.rel_path.clone(), a_rec.id.clone(), desc)) }
                 }
             }
         }
