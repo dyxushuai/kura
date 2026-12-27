@@ -120,7 +120,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
 ## Sync shared agent instructions
 
-`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a character-based budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, `soul.json` `warn_chars`, per-target `targets[].warn_chars`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS`). Run `kura soul status --check` to detect drift. When rendered soul output exceeds budget, `kura serve` uses a `singleflight` lease (enabled by default; disable with `--no-soul-prompt`) to append one agent-agnostic compression prompt to `kura_recall` `warnings` so the calling agent can submit a proposal-only `.cache/soul-trim-proposal.md` via `soul_propose_trim` or `POST /api/soul/proposal` without spawning subprocesses or mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file, tracks size budgets, and detects drift with `kura soul status --check`. When output exceeds budget, `kura serve` prompts the calling agent to submit a trim proposal without mutating `soul.md`. See [CLI and API reference](docs/cli-and-api.md) for budget settings and endpoints.
 
 ```sh
 kura soul presets
@@ -144,20 +144,20 @@ Nine presets are built in. See [Integrations guide](docs/integrations.md) for Cl
 | `droid` | `~/.factory/AGENTS.md` | `fence` |
 | `goose` | `~/.config/goose/.goosehints` | `fence` |
 
-## Verified benchmarks
+## Benchmarks
 
-Measured on `2026-12-26` (head-to-head, BEIR, MAB, and LongMemEval suites; pre-Wave 5 refactor) and `2026-12-27` (Tier 3 and pure-Blood GGUF Wave 5) on Linux (`--release --opt 3 --lto thin`, 0 errors) against tuned Apache Lucene 10.1.0 (JDK 21 Panama Vector SIMD + `MMapDirectory` + `forceMerge(1)` + HNSW) and LanceDB 0.42.1 (Rust/Arrow FTS + IVF-PQ + RRF). See [Benchmarks](bench/README.md) for full tables, busy-vs-idle `scale_25k` notes (`56,365 QPS` idle), `100K` IVF-Flat tradeoff (`Recall@10 = 0.2967`), and reproduction commands.
+Measured on Linux (`--release --opt 3 --lto thin`) against tuned Apache Lucene 10.1.0 and LanceDB 0.42.1. See [Benchmarks](bench/README.md) for full tables, tradeoffs, and reproduction commands.
 
 | Suite | Metric | `kura` result | Notes |
 | --- | --- | --- | --- |
 | NFCorpus (3,633 docs) | Lex / Vec / Hybrid `p50` | `0.017` / `0.052` / `0.119 ms` | `0.3271` / `0.3502` `nDCG@10`; `66.1 MB` RSS |
 | SciFact (5,183 docs) | Lex / Vec / Hybrid `p50` | `0.116` / `0.067` / `0.305 ms` | `0.6804` / `0.7021` `nDCG@10`; `c8` vec `71,798 QPS` |
-| Scale 25K (25,000 docs) | Lex / Vec / Hybrid `p50` | `0.090` / `0.211` / `0.439 ms` | Update `0.80 ms`; vec `R@10` `0.9700` (vs `0.4190` Lucene, `0.2043` LanceDB); idle `c8` lex `56,365 QPS`; `108.1 MB` RSS |
+| Scale 25K (25,000 docs) | Lex / Vec / Hybrid `p50` | `0.090` / `0.211` / `0.439 ms` | Update `0.80 ms`; vec `R@10` `0.97` vs `0.42` Lucene / `0.20` LanceDB; `108.1 MB` RSS |
 | BEIR SciFact / NFCorpus | Hybrid `nDCG@10` (HTTP) | `0.7023` / `0.3502` | `2.1 ms` / `2.2 ms` HTTP `p50` (vs `0.688` / `0.350` ref) |
 | MemoryAgentBench `sh_6k` / `sh_32k` | Top-1 accuracy | `0.9900` / `0.9500` | `0` stale-fact leaks (`1.0000` with `forget_save`) |
 | LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0` / default `0.5`) | `0.9104` / `0.2743` | `0.8667` abstention rate at default `0.5` |
-| Tier 3 (1,000 docs, `v0.4.1`/`37a1f32`, HTTP-only) | Warm REST / HTTP MCP `p50` | `0.124` / `0.162 ms` | `sync-index` rebuild `26.391 ms`; peak RSS `17.477 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
-| Pure-Blood GGUF (Wave 5, `pmm-l12-i8`) | `seq=10` / `seq=70` `p50` | `4.17` / `24.48 ms` | `77/77` exact tok; avg cosine `0.997907` vs ORT; `2.63x` faster than `38687d1` at `seq=98` (`39.99 ms`) |
+| Tier 3 (1,000 docs) | Warm REST / HTTP MCP `p50` | `0.124` / `0.162 ms` | Index rebuild `26.4 ms`; peak RSS `17.5 MB`; 8-process concurrent write check |
+| Pure-Blood GGUF | `seq=10` / `seq=70` `p50` | `4.17` / `24.48 ms` | Offline BERT/XLM-R; `0.998` cosine vs ONNX Runtime |
 
 ## How kura compares
 

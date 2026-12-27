@@ -490,22 +490,22 @@
 
     <section id="layers" aria-labelledby="layers-heading">
       <h2 id="layers-heading">Three layers of Markdown knowledge</h2>
-      <p class="section-desc">Plain UTF-8 Markdown stays the sole source of truth. Disposable SQLite caches and CSR Block-Max WAND indexes live under <code>.cache/</code>, with limits tuned in <code>kura.json</code>.</p>
+      <p class="section-desc">Plain UTF-8 Markdown stays the sole source of truth. Disposable SQLite caches and in-memory indexes live under <code>.cache/</code>.</p>
       <div class="grid-3">
         <article class="layer-card">
           <h3>Always-on rules</h3>
-          <p class="layer-meta">L0 soul | 8K chars soft</p>
-          <p>Standing rules in <code>soul.md</code> and <code>soul/&lt;agent&gt;.md</code> synced across nine presets with drift checks and caller-driven singleflight trim proposals (<code>soul_propose_trim</code>).</p>
+          <p class="layer-meta">L0 soul</p>
+          <p>Standing instructions in <code>soul.md</code> synced across nine coding agent presets with drift checks and trim proposals.</p>
         </article>
         <article class="layer-card">
           <h3>Scoped working memory</h3>
-          <p class="layer-meta">L1 memory | 2K chars soft, 16 KB hard</p>
-          <p>Typed facts, rules, and procedures scoped to <code>global</code>, <code>project:&lt;host/owner/repo&gt;</code>, or <code>agent:&lt;name&gt;</code> with <code>why</code> notes, CAS safety, and promotion to L2.</p>
+          <p class="layer-meta">L1 memory</p>
+          <p>Typed facts, rules, and procedures scoped to global, project, or agent context with safe concurrent writes and wiki promotion.</p>
         </article>
         <article class="layer-card">
           <h3>Compiled reference wiki</h3>
-          <p class="layer-meta">L2 wiki | 32K chars soft, 256 KB hard</p>
-          <p>Linked Markdown pages audited in <code>log.md</code>, indexed in memory with BM25+ and optional offline pure-Blood GGUF BERT/XLM-R or HTTP <code>i8</code> hybrid vectors.</p>
+          <p class="layer-meta">L2 wiki</p>
+          <p>Linked Markdown pages indexed in memory with BM25+ and optional offline GGUF or HTTP hybrid vector search.</p>
         </article>
       </div>
     </section>
@@ -584,8 +584,8 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
     </section>
 
     <section id="benchmarks" aria-labelledby="bench-heading">
-      <h2 id="bench-heading">Verified benchmarks (0 errors)</h2>
-      <p class="section-desc">Head-to-head, BEIR, MAB, and LongMemEval rows measured 2026-12-26 (5 interleaved rounds, pre-Wave 5); pure-Blood GGUF row measured 2026-12-27 (Wave 5, commit <code>594164b</code>); Tier 3 refreshed 2026-12-27 (<code>v0.4.1</code>, commit <code>37a1f32</code>, Blood <code>0.0.25</code>).</p>
+      <h2 id="bench-heading">Benchmarks</h2>
+      <p class="section-desc">Measured on Linux. Full tables and reproduction commands in <a href="https://github.com/dyxushuai/kura/blob/main/bench/README.md">bench/README.md</a>.</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -594,12 +594,12 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
           <tbody>
             <tr><td>NFCorpus (3,633 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.017 / 0.052 / 0.119 ms</strong></td><td>0.3271 / 0.3502 nDCG@10; 66.1 MB RSS</td></tr>
             <tr><td>SciFact (5,183 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.116 / 0.067 / 0.305 ms</strong></td><td>0.6804 / 0.7021 nDCG@10; c8 vec 71,798 QPS</td></tr>
-            <tr><td>Scale 25K (25,000 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.090 / 0.211 / 0.439 ms</strong></td><td>Vec R@10 0.9700 vs 0.4190 Lucene / 0.2043 LanceDB; idle c8 lex 56,365 QPS</td></tr>
+            <tr><td>Scale 25K (25,000 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.090 / 0.211 / 0.439 ms</strong></td><td>Vec R@10 0.97 vs 0.42 Lucene / 0.20 LanceDB; 56k lex QPS</td></tr>
             <tr><td>BEIR SciFact / NFCorpus</td><td>Hybrid nDCG@10 (HTTP)</td><td><strong>0.7023 / 0.3502</strong></td><td>2.1 ms / 2.2 ms HTTP p50 (0.688 / 0.350 ref)</td></tr>
             <tr><td>MemoryAgentBench sh_6k / sh_32k</td><td>Top-1 accuracy</td><td><strong>0.9900 / 0.9500</strong></td><td>0 stale leaks; forget_save 1.0000</td></tr>
             <tr><td>LongMemEval-S (500 instances)</td><td>Recall@5 (min_score=0.0)</td><td><strong>0.9104</strong></td><td>0.8667 abstention rate at default 0.5</td></tr>
-            <tr><td>Tier 3 (1,000 docs, HTTP-only)</td><td>Serve / HTTP MCP p50</td><td><strong>0.124 / 0.162 ms</strong></td><td>sync-index rebuild 26.391 ms; 17.477 MB peak RSS; 12/12 CI gates</td></tr>
-            <tr><td>Pure-Blood GGUF (Wave 5)</td><td>seq=10 / seq=70 p50</td><td><strong>4.17 / 24.48 ms</strong></td><td>77/77 exact tok; avg cosine 0.997907 vs ORT; 2.63x faster at seq=98</td></tr>
+            <tr><td>Tier 3 (1,000 docs)</td><td>Serve / HTTP MCP p50</td><td><strong>0.124 / 0.162 ms</strong></td><td>26.4 ms index rebuild; 17.5 MB peak RSS</td></tr>
+            <tr><td>Pure-Blood GGUF</td><td>seq=10 / seq=70 p50</td><td><strong>4.17 / 24.48 ms</strong></td><td>Offline BERT/XLM-R embeddings; 0.998 cosine vs ONNX Runtime</td></tr>
           </tbody>
         </table>
       </div>
