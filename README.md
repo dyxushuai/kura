@@ -2,16 +2,16 @@
 
 [![CI](https://github.com/dyxushuai/kura/actions/workflows/ci.yml/badge.svg)](https://github.com/dyxushuai/kura/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![MCP: stdio + Streamable HTTP](https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable%20HTTP-0ea5e9.svg)](docs/cli-and-api.md)
+[![MCP: Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-0ea5e9.svg)](docs/cli-and-api.md)
 [![Blood: 0.0.23](https://img.shields.io/badge/Blood-0.0.23-334155.svg)](https://github.com/anomalyco/blood)
 
 `kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. It compiles to one native binary written in Blood `0.0.23`, with zero external runtime dependencies and zero network capabilities in `kura_core`.
 
-All facts stay in plain UTF-8 Markdown files under a directory you choose. Disposable WAL-backed SQLite metadata caches under `.cache/` compile into unified CSR in-memory inverted indexes (Block-Max WAND for L2), and `kura` exposes a CLI, a stdio MCP server, a Streamable HTTP MCP server, and a local REST API. Optional dense vector search runs either in-process with pure-Blood GGUF BERT/XLM-R inference (`--embed-gguf` / `KURA_EMBED_GGUF`, zero network) or over HTTP (`KURA_EMBED_URL`).
+All facts stay in plain UTF-8 Markdown files under a directory you choose. Disposable WAL-backed SQLite metadata caches under `.cache/` compile into unified CSR in-memory inverted indexes (Block-Max WAND for L2), and `kura` exposes a Daemon-First CLI (`--local` fallback), a Streamable HTTP MCP server (`/mcp`), and a local REST API (`/api/*`). Optional dense vector search runs either in-process with pure-Blood GGUF BERT/XLM-R inference (`--embed-gguf` / `KURA_EMBED_GGUF`, zero network) or over HTTP (`KURA_EMBED_URL`).
 
 ```mermaid
 flowchart LR
-    A["Coding Agents (Claude, Codex, Cursor, +6)"] --> B["stdio MCP / Streamable HTTP /mcp / REST /api/* / CLI"]
+    A["Coding Agents (Claude, Codex, Cursor, +6)"] --> B["Streamable HTTP /mcp / REST /api/* / Daemon-First CLI"]
     B --> C["kura native binary (Blood 0.0.23)"]
     C --> D["L0 Soul (soul.md, 4 KB)"]
     C --> E["L1 Memories (memories/, 800 B / 240 B ptr)"]
@@ -79,7 +79,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
 	In another terminal, check `http://127.0.0.1:7331/health`. You should receive JSON with `"ok": true` and `"service": "kura"`.
 
-5. Connect your coding agent over Streamable HTTP or stdio.
+5. Connect your coding agent over Streamable HTTP (`/mcp`).
 
 	For a Streamable HTTP client such as Claude Code or Codex, point the client at `http://127.0.0.1:7331/mcp`:
 
@@ -94,22 +94,11 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 }
 ```
 
-	If you prefer stdio without a background daemon, run `kura mcp --root ~/my-wiki` directly:
-
-```json
-{
-	"mcpServers": {
-		"wiki": {
-			"command": "kura",
-			"args": ["mcp", "--root", "~/my-wiki"]
-		}
-	}
-}
-```
+	Local CLI calls automatically discover the running `kura serve` instance via `<root>/.cache/kura-serve.json` (or `KURA_SERVER_URL`) after checking canonical `root` on `/health`. Pass `--local` before a subcommand to bypass the daemon.
 
 ## Sync shared agent instructions
 
-`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file. Run `kura soul status --check` to detect drift.
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a unified budget policy (`warn_bytes`, per-target `targets[].warn_bytes`, `kura soul set-budget`, `KURA_SOUL_WARN_BYTES`). Run `kura soul status --check` to detect drift. When configured with `--soul-backrun-cmd` (or `soul.json` `backrun`), `kura serve` triggers an optional lazy `singleflight` background job on `POST /mcp` or `POST /api/recall` to write a proposal-only `.cache/soul-trim-proposal.md` without mutating `soul.md`.
 
 ```sh
 kura soul presets
@@ -145,7 +134,7 @@ Measured on `2026-12-26` (head-to-head, BEIR, MAB, and LongMemEval suites; pre-W
 | BEIR SciFact / NFCorpus | Hybrid `nDCG@10` (HTTP) | `0.7023` / `0.3502` | `2.1 ms` / `2.2 ms` HTTP `p50` (vs `0.688` / `0.350` ref) |
 | MemoryAgentBench `sh_6k` / `sh_32k` | Top-1 accuracy | `0.9900` / `0.9500` | `0` stale-fact leaks (`1.0000` with `forget_save`) |
 | LongMemEval-S (500 instances) | `Recall@5` (`min_score=0.0`) | `0.9104` | `0.8667` abstention rate at default `0.5` |
-| Tier 3 (1,000 docs, Wave 5) | Warm HTTP / stdio MCP `p50` | `0.215` / `0.125 ms` | `sync-index` rebuild `26.379 ms`; peak RSS `14.352 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
+| Tier 3 (1,000 docs, HTTP-only) | Warm REST / HTTP MCP `p50` | `0.374` / `0.389 ms` | `sync-index` rebuild `54.198 ms`; peak RSS `14.930 MB`; 12/12 CI gates, 8-process CAS 0 corruption |
 | Pure-Blood GGUF (Wave 5, `pmm-l12-i8`) | `seq=10` / `seq=70` `p50` | `4.17` / `24.48 ms` | `77/77` exact tok; avg cosine `0.997907` vs ORT; `2.63x` faster than `38687d1` at `seq=98` (`39.99 ms`) |
 
 ## How kura compares

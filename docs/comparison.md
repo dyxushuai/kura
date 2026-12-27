@@ -12,7 +12,7 @@ This page compares `kura` with three common ways teams store context for AI codi
 | Cross-agent rule sync | Copy rules manually into each agent file | Built-in `kura soul` syncs 9 agent presets with drift checks | Not usually included | Prompt injection through SDK or API layer |
 | Precision and abstention | Always loaded into prompt | `strict` mode drops weak matches; `recall` mode keeps low-confidence hits | Varies; many return top-K matches regardless of relevance | Varies; typically score-thresholded vector or graph retrieval |
 | Offline privacy | Fully local | Fully local by default; optional offline pure-Blood GGUF (`--embed-gguf` / `KURA_EMBED_GGUF`) or HTTP `KURA_EMBED_URL` in `kura_cli` | Usually local unless external LLM or embedder keys are set | Cloud-hosted by default or self-hosted multi-service stack |
-| MCP transports | Not applicable | `stdio` and Streamable HTTP `/mcp`, plus local REST `/api/*` | Usually `stdio`; HTTP varies by project | SDK/REST primary; MCP often added as a wrapper |
+| MCP transports | Not applicable | Streamable HTTP `/mcp`, plus local REST `/api/*` and daemon-first CLI | Usually `stdio`; HTTP varies by project | SDK/REST primary; MCP often added as a wrapper |
 | Readability and recovery | Edit directly in any editor | Delete `.cache/` anytime and rebuild from Markdown | Depends on whether Markdown or SQL is primary | Requires DB export or admin tooling |
 
 Note: This table compares architecture and operational model only. Run the reproducible suites in [Benchmarks](../bench/README.md) to measure retrieval and latency on your own hardware.

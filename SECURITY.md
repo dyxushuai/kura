@@ -4,7 +4,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 
 ## Network and HTTP boundaries
 
-- `kura serve` and `kura mcp --http` bind to `127.0.0.1:7331` by default.
+- `kura serve` binds to `127.0.0.1:7331` by default and writes `<root>/.cache/kura-serve.json` (`pid`, `url`, `root`, `auth_required`) without storing bearer tokens so local CLI invocations can discover it safely.
 - Non-loopback binds refuse to start unless you pass `--token` (or set `KURA_TOKEN`) or explicitly pass `--allow-unauthenticated`.
 - Bearer token comparison uses constant-time equality (`std.crypto.ct_eq`).
 - Unauthenticated loopback mode accepts only localhost `Host` and `Origin` headers (`localhost`, `127.0.0.1`, and `[::1]`) and returns HTTP `403` for other values.
@@ -20,6 +20,7 @@ This document describes how `kura` isolates local data, protects HTTP endpoints,
 - Reads and writes reject symlinks, dotfiles, path-traversal segments, and disallowed extensions across wiki, memory, soul, and cache directories.
 - `kura soul` configs, `kura soul` targets, and `kura timer render --out-dir` verify both ancestor directories and leaf paths before reading, writing, or deleting. Local multi-user TOCTOU races between `lstat` and `open` on regular files are outside the single-user threat model.
 - `kura_core` declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`; `test_caps` adds `.Env`). Optional HTTP embedding requests live only in `kura_cli`. The `diff` package is the sole `allow_ffi: true` dependency in `kura_core` (restricted to an explicit callback allowlist).
+- Optional in-service soul compression backrun (`--soul-backrun-cmd` or `soul.json` `backrun`) isolates stdin from caller queries and telemetry, scans generated proposals for secrets before writing `.cache/soul-trim-proposal.md` with `base_sha256`, enforces cooldown with exponential backoff and `SIGTERM` timeouts, and never mutates `soul.md` or `soul/*.md`.
 - Local GGUF model files passed via `--embed-gguf` or `KURA_EMBED_GGUF` are parsed in pure Blood without network access (`core/embed_gguf.blood`) and fuzzed by `fuzz_gguf_parser` (`core/prop_bug_tests.blood`).
 - Secret scanning runs before writing wiki pages, memories, and soul files. Detected literals block the write. Patterns cover GitHub tokens, OpenAI project, service, and legacy `sk-` keys, Anthropic keys, Google API keys, AWS keys, Slack tokens, PEM private keys, EVM private key assignments, and `Authorization: Bearer` headers.
 - Telemetry previews and scope strings run through secret scanning before writing `.cache/kura-telemetry.jsonl`. Matching values are stored as `[redacted]`.

@@ -74,6 +74,11 @@ BANNED_STALE_PHRASES = (
     "fts5 rebuild",
     "fts5 'merge'",
     "and token count",
+    "stdio mcp",
+    "kura mcp",
+    "mcp --http",
+    "core/index_cache.blood",
+    "measure_stdio_mcp",
 )
 
 REPO_PATH_RE = re.compile(r"`((?:core|app|bench|scripts)/[A-Za-z0-9_./-]+\.(?:blood|py|sh|java))`")

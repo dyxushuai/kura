@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>kura | Local Markdown Memory, Wiki, and Agent Instruction Sync</title>
-  <meta name="description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync for AI coding agents. CSR search, pure-Blood GGUF vectors, stdio and HTTP MCP.">
+  <meta name="description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync for AI coding agents. CSR search, pure-Blood GGUF vectors, HTTP MCP, daemon-first CLI.">
   <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
   <link rel="canonical" href="https://dyxushuai.github.io/kura/">
   <link rel="alternate" type="text/plain" title="LLMs Context Index" href="llms.txt">
@@ -28,7 +28,7 @@
       {
         "@type": ["SoftwareApplication", "SoftwareSourceCode"],
         "name": "kura",
-        "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF BERT/XLM-R or HTTP i8 hybrid vectors, stdio and Streamable HTTP MCP, and local REST API.",
+        "description": "Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md/AGENTS.md sync manager for AI coding agents. Single native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF BERT/XLM-R or HTTP i8 hybrid vectors, Streamable HTTP MCP (/mcp), local REST API, and daemon-first CLI.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS",
         "softwareVersion": "0.2.0",
@@ -50,7 +50,7 @@
           "Unified CSR in-memory search (Block-Max WAND for L2) backed by WAL-mode SQLite metadata caches with BM25+ and strict abstention",
           "Optional quantized i8 hybrid vector search via in-process pure-Blood GGUF BERT/XLM-R (KURA_EMBED_GGUF / --embed-gguf), HTTP KURA_EMBED_URL, BBQ, and IVF-Flat",
           "Formal state-machine and differential proofs, bug-regression property tests, and 3 native fuzz targets",
-          "15 MCP tools and kura:// resources over stdio and Streamable HTTP",
+          "15 MCP tools and kura:// resources over Streamable HTTP (/mcp), local REST API, and daemon-first CLI",
           "Exclusive flock and expected_sha256 compare-and-swap locking",
           "Built-in periodic maintenance scheduler and secret scanning"
         ]
@@ -87,7 +87,7 @@
             "@type": "HowToStep",
             "position": 5,
             "name": "Connect your coding agent",
-            "text": "Configure your MCP client to use http://127.0.0.1:7331/mcp over Streamable HTTP or kura mcp --root ~/my-wiki over stdio."
+            "text": "Configure your MCP client to use http://127.0.0.1:7331/mcp over Streamable HTTP."
           }
         ]
       },
@@ -253,7 +253,7 @@
     <header>
       <span class="badge">v0.2.0 | Blood 0.0.23 | MIT</span>
       <h1>kura</h1>
-      <p class="lead">Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md / AGENTS.md sync manager for AI coding agents. Compiles to one native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF BERT/XLM-R or HTTP i8 hybrid vectors, 15 MCP tools over stdio and Streamable HTTP, and zero external runtime dependencies.</p>
+      <p class="lead">Local-first Markdown knowledge base, scoped persistent memory store, and CLAUDE.md / AGENTS.md sync manager for AI coding agents. Compiles to one native binary with CSR in-memory search (Block-Max WAND), optional in-process pure-Blood GGUF BERT/XLM-R or HTTP i8 hybrid vectors, 15 MCP tools over Streamable HTTP (/mcp), a Daemon-First CLI, and zero external runtime dependencies.</p>
       <div class="cta-row">
         <a class="btn btn-primary" href="https://github.com/dyxushuai/kura">View on GitHub</a>
         <a class="btn" href="llms.txt">llms.txt</a>
@@ -293,7 +293,7 @@ kura recall "pull request tests" --root ~/my-wiki --budget 4096 --json
 kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 # Optional zero-Python offline hybrid search:
 # kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331 --embed-gguf ~/.cache/kura-models/model-i8.gguf</code></pre>
-      <p>Connect Claude Code, Codex CLI, or Cursor to <code>http://127.0.0.1:7331/mcp</code> over Streamable HTTP, or invoke <code>kura mcp --root ~/my-wiki</code> over stdio.</p>
+      <p>Connect Claude Code, Codex CLI, or Cursor to <code>http://127.0.0.1:7331/mcp</code> over Streamable HTTP. Local CLI commands discover the running daemon automatically (bypass with <code>--local</code>).</p>
     </section>
 
     <section aria-labelledby="agents-heading">
@@ -330,7 +330,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
           <tr><td>BEIR SciFact / NFCorpus</td><td>Hybrid nDCG@10 (HTTP)</td><td>0.7023 / 0.3502</td><td>2.1 ms / 2.2 ms HTTP p50 (0.688 / 0.350 ref)</td></tr>
           <tr><td>MemoryAgentBench sh_6k / sh_32k</td><td>Top-1 accuracy</td><td>0.9900 / 0.9500</td><td>0 stale leaks; forget_save 1.0000</td></tr>
           <tr><td>LongMemEval-S (500 instances)</td><td>Recall@5 (min_score=0.0)</td><td>0.9104</td><td>0.8667 abstention rate at default 0.5</td></tr>
-          <tr><td>Tier 3 (1,000 docs, Wave 5)</td><td>Serve / stdio MCP p50</td><td>0.215 / 0.125 ms</td><td>sync-index rebuild 26.379 ms; 14.352 MB peak RSS; 12/12 CI gates</td></tr>
+          <tr><td>Tier 3 (1,000 docs, HTTP-only)</td><td>Serve / HTTP MCP p50</td><td>0.374 / 0.389 ms</td><td>sync-index rebuild 54.198 ms; 14.930 MB peak RSS; 12/12 CI gates</td></tr>
           <tr><td>Pure-Blood GGUF (Wave 5)</td><td>seq=10 / seq=70 p50</td><td>4.17 / 24.48 ms</td><td>77/77 exact tok; avg cosine 0.997907 vs ORT; 2.63x faster at seq=98</td></tr>
         </tbody>
       </table>

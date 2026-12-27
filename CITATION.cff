@@ -16,7 +16,7 @@ abstract: >-
   caches, optional pure-Blood in-process GGUF BERT/XLM-R or HTTP i8 hybrid
   vector fusion (BBQ and IVF-Flat), formal and property/fuzz verification,
   flock and SHA-256 compare-and-swap write safety, secret scanning, 15 MCP
-  tools over stdio and Streamable HTTP, and a local REST API.
+  tools over Streamable HTTP (/mcp), a local REST API, and a daemon-first CLI.
 authors:
   - alias: dyxushuai
 keywords:

@@ -106,14 +106,14 @@ Evaluated across all 500 instances (470 positive, 30 `_abs` abstention, 417,355 
 - `Recall@5 (min_score=0.0)`: `0.9104`
 - `Recall@5 (default=0.5)`: `0.2743` (`Abstention rate`: `0.8667`, 26 of 30 `_abs` abstained).
 
-### Tier 3: Scaling and 8-process CAS contention (`2026-12-27`, Wave 5)
+### Tier 3: Scaling and 8-process CAS contention (`2026-12-27`, HTTP-only MCP)
 
-| Scale | Serve `p50` / `p95` | stdio MCP `p50` / `p95` | Cold CLI `p50` | `sync-index` rebuild `p50` | `maintain` rebuild `p50` | Peak RSS |
+| Scale | Serve `p50` / `p95` | HTTP MCP `p50` / `p95` | Cold CLI `p50` | `sync-index` rebuild `p50` | `maintain` rebuild `p50` | Peak RSS |
 | --- | --- | --- | --- | --- | --- | --- |
-| `100` | `0.202` / `0.340 ms` | `0.152` / `0.269 ms` | `5.553 ms` | `10.973 ms` | `26.640 ms` | `12.551 MB` |
-| `1,000` | `0.215` / `0.569 ms` | `0.125` / `0.214 ms` | `13.612 ms` | `26.379 ms` | `600.824 ms` | `14.352 MB` |
+| `100` | `0.482` / `1.113 ms` | `0.701` / `2.064 ms` | `5.811 ms` | `11.649 ms` | `106.858 ms` | `13.121 MB` |
+| `1,000` | `0.374` / `1.923 ms` | `0.389` / `0.802 ms` | `24.717 ms` | `54.198 ms` | `874.790 ms` | `14.930 MB` |
 
-8-process CAS races (`wiki_race`, `mem_race`, `storm`) passed with zero corruption, and all 12 CI gates passed at the `1,000`-document scale (`sync-index` rebuild dropped from `56.99 ms` under legacy FTS5 to `26.379 ms` under CSR).
+8-process CAS races (`wiki_race`, `mem_race`, `storm`) passed with zero corruption, and all 12 CI gates passed at the `1,000`-document scale (`http_mcp_p50_le_15ms`, `http_mcp_p95_le_35ms`, `http_mcp_zero_errors`).
 
 ## Tier 2 external suites
 
@@ -166,7 +166,7 @@ python3 -m bench.run_memoryagentbench
 
 ## Tier 3 scaling and contention
 
-`bench/perf.py` generates synthetic wiki and memory corpora at `100`, `1,000`, and `10,000` documents, measures warm persistent `serve`, stdio MCP, cold CLI latency, incremental sync, cold rebuild, peak RSS, and runs 8-process CAS write races.
+`bench/perf.py` generates synthetic wiki and memory corpora at `100`, `1,000`, and `10,000` documents, measures warm persistent `serve`, Streamable HTTP `/mcp`, cold CLI latency, incremental sync, cold rebuild, peak RSS, and runs 8-process CAS write races.
 
 ```sh
 KURA_NO_TELEMETRY=1 python3 bench/perf.py --bin ./kura --scales 100,1000
