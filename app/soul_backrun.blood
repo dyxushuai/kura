@@ -1,10 +1,7 @@
-/// Discovery file, unified soul budget state, and singleflight soul backrun worker.
+/// Discovery file, unified soul budget state, and caller-driven singleflight soul trim lease.
 namespace kura_cli
 
 priv const BACKRUN_CHECK_GAP_NS: u64 = 10_000_000_000u64
-priv const BACKRUN_SLEEP_SLICE_NS: u64 = 5_000_000_000u64
-priv const STDIN_CHUNK_BYTES: u64 = 8_192u64
-priv const WATCHDOG_POLL_NS: u64 = 50_000_000u64
 priv const MAX_PROPOSAL_BYTES: u64 = 262_144u64
 pub const PROPOSAL_REL: str = ".cache/soul-trim-proposal.md"
 pub const DISCOVERY_REL: str = ".cache/kura-serve.json"
@@ -13,47 +10,81 @@ priv const PROPOSAL_HDR_SUFFIX: str = " -->"
 
 @derive(std.Json)
 priv struct ServeDiscovery { pid: u32, url: str, root: str, root_sha256: str = "", auth_required: bool }
+
 @derive(std.Json)
 pub struct SoulBackrunStatus {
-    pub enabled: bool, pub running: bool, pub runs: u64, pub last_run_at: str,
-    pub last_ok: bool, pub last_elapsed_ms: u64, pub last_base_sha256: str,
-    pub proposal_ready: bool, pub proposal_path: str, pub last_err: str,
+    pub enabled: bool,
+    pub mode: str,
+    pub lease_active: bool,
+    pub prompts_issued: u64,
+    pub submissions: u64,
+    pub last_run_at: str,
+    pub last_ok: bool,
+    pub last_base_sha256: str,
+    pub proposal_ready: bool,
+    pub proposal_path: str,
+    pub last_err: str,
 }
+
 @derive(std.Json)
 pub struct SoulProposalResp { pub exists: bool, pub path: str, pub base_sha256: str, pub content: str, pub status: str }
+
+@derive(std.Json)
+pub struct SoulProposalSubmitResp {
+    pub ok: bool,
+    pub path: str,
+    pub base_sha256: str,
+    pub bytes_written: u64,
+    pub status: str,
+    pub err: str,
+}
+
 pub struct SoulBackrunConfig {
-    pub root: str = "", pub soul_config_path: str = "",
-    pub env_warn_chars: Option<u64> = .None, pub env_warn_bytes: Option<u64> = .None,
-    pub command: Vec<str> = [], pub cooldown_secs: u64 = 600u64, pub timeout_secs: u64 = 120u64,
+    pub root: str = "",
+    pub soul_config_path: str = "",
+    pub env_warn_chars: Option<u64> = .None,
+    pub env_warn_bytes: Option<u64> = .None,
+    pub enabled: bool = true,
+    pub cooldown_secs: u64 = 600u64,
+    pub lease_secs: u64 = 120u64,
     pub allow_http_soul_sync: bool = false,
 }
+
 pub fn clone_backrun_config(c: SoulBackrunConfig) -> SoulBackrunConfig {
-    let cmd: Vec<str> = []; for s in c.command { cmd.push(s.clone()) }
     SoulBackrunConfig {
         root: c.root.clone(), soul_config_path: c.soul_config_path.clone(),
         env_warn_chars: c.env_warn_chars, env_warn_bytes: c.env_warn_bytes,
-        command: cmd, cooldown_secs: c.cooldown_secs, timeout_secs: c.timeout_secs,
+        enabled: c.enabled, cooldown_secs: c.cooldown_secs, lease_secs: c.lease_secs,
         allow_http_soul_sync: c.allow_http_soul_sync,
     }
 }
+
 pub fn clone_backrun_status(s: SoulBackrunStatus) -> SoulBackrunStatus {
-    SoulBackrunStatus { enabled: s.enabled, running: s.running, runs: s.runs, last_run_at: s.last_run_at.clone(), last_ok: s.last_ok, last_elapsed_ms: s.last_elapsed_ms, last_base_sha256: s.last_base_sha256.clone(), proposal_ready: s.proposal_ready, proposal_path: s.proposal_path.clone(), last_err: s.last_err.clone() }
+    SoulBackrunStatus {
+        enabled: s.enabled, mode: s.mode.clone(), lease_active: s.lease_active,
+        prompts_issued: s.prompts_issued, submissions: s.submissions,
+        last_run_at: s.last_run_at.clone(), last_ok: s.last_ok,
+        last_base_sha256: s.last_base_sha256.clone(), proposal_ready: s.proposal_ready,
+        proposal_path: s.proposal_path.clone(), last_err: s.last_err.clone(),
+    }
 }
+
 pub fn initial_backrun_status(enabled: bool, prop_path: str) -> SoulBackrunStatus {
-    SoulBackrunStatus { enabled, running: false, runs: 0u64, last_run_at: "", last_ok: true, last_elapsed_ms: 0u64, last_base_sha256: "", proposal_ready: false, proposal_path: prop_path.clone(), last_err: "" }
+    SoulBackrunStatus {
+        enabled, mode: if enabled { "caller_prompt" } else { "disabled" },
+        lease_active: false, prompts_issued: 0u64, submissions: 0u64,
+        last_run_at: "", last_ok: true, last_base_sha256: "",
+        proposal_ready: false, proposal_path: prop_path.clone(), last_err: "",
+    }
 }
 
 pub struct SoulBackrunHandle {
     pub cfg: SoulBackrunConfig,
     priv in_flight: std.sync.Shared<std.sync.Atomic<u8>>,
-    priv stopping: std.sync.Shared<std.sync.Atomic<u8>>,
     priv last_check_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv lease_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv next_allowed_ns: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv fail_streak: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv wake_iters: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv last_fp: std.sync.Shared<std.sync.Mutex<str>>,
     priv status: std.sync.Shared<std.sync.Mutex<SoulBackrunStatus>>,
-    priv wake: std.sync.Shared<std.sync.Channel<u8>>,
 }
 
 pub fn SoulBackrunHandle.new(cfg: SoulBackrunConfig) -> SoulBackrunHandle {
@@ -61,79 +92,40 @@ pub fn SoulBackrunHandle.new(cfg: SoulBackrunConfig) -> SoulBackrunHandle {
     SoulBackrunHandle {
         cfg: clone_backrun_config(cfg),
         in_flight: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8)),
-        stopping: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8)),
         last_check_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        lease_until_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         next_allowed_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
-        fail_streak: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
-        wake_iters: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
-        last_fp: std.sync.Shared.new_mutex<str>(""),
-        status: std.sync.Shared.new_mutex<SoulBackrunStatus>(initial_backrun_status(cfg.command.len() > 0, ppath)),
-        wake: std.sync.Shared.new<std.sync.Channel<u8>>(std.sync.Channel.new<u8>(1u64)),
+        status: std.sync.Shared.new_mutex<SoulBackrunStatus>(initial_backrun_status(cfg.enabled, ppath)),
     }
 }
 
 pub fn SoulBackrunHandle.share(h: SoulBackrunHandle) -> SoulBackrunHandle {
     SoulBackrunHandle {
         cfg: clone_backrun_config(h.cfg),
-        in_flight: std.sync.Shared.share(h.in_flight), stopping: std.sync.Shared.share(h.stopping),
-        last_check_ns: std.sync.Shared.share(h.last_check_ns), next_allowed_ns: std.sync.Shared.share(h.next_allowed_ns),
-        fail_streak: std.sync.Shared.share(h.fail_streak), wake_iters: std.sync.Shared.share(h.wake_iters),
-        last_fp: std.sync.Shared.share(h.last_fp), status: std.sync.Shared.share(h.status),
-        wake: std.sync.Shared.share(h.wake),
+        in_flight: std.sync.Shared.share(h.in_flight),
+        last_check_ns: std.sync.Shared.share(h.last_check_ns),
+        lease_until_ns: std.sync.Shared.share(h.lease_until_ns),
+        next_allowed_ns: std.sync.Shared.share(h.next_allowed_ns),
+        status: std.sync.Shared.share(h.status),
     }
 }
 
 pub fn SoulBackrunHandle.release(move h: SoulBackrunHandle) {
-    let SoulBackrunHandle { cfg: _, in_flight, stopping, last_check_ns, next_allowed_ns, fail_streak, wake_iters, last_fp, status, wake } = move h
-    std.sync.Shared.release(move in_flight); std.sync.Shared.release(move stopping)
-    std.sync.Shared.release(move last_check_ns); std.sync.Shared.release(move next_allowed_ns)
-    std.sync.Shared.release(move fail_streak); std.sync.Shared.release(move wake_iters)
-    std.sync.Shared.release_mutex(move last_fp); std.sync.Shared.release_mutex(move status)
-    std.sync.Shared.release_with<std.sync.Channel<u8>>(move wake, |move ch: std.sync.Channel<u8>| { ch.release() })
+    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, status } = move h
+    std.sync.Shared.release(move in_flight)
+    std.sync.Shared.release(move last_check_ns)
+    std.sync.Shared.release(move lease_until_ns)
+    std.sync.Shared.release(move next_allowed_ns)
+    std.sync.Shared.release_mutex(move status)
 }
 
-pub fn SoulBackrunHandle.is_enabled(h: SoulBackrunHandle) -> bool { h.cfg.command.len() > 0 }
+pub fn SoulBackrunHandle.is_enabled(h: SoulBackrunHandle) -> bool { h.cfg.enabled }
 
-pub fn SoulBackrunHandle.is_stopping(h: SoulBackrunHandle) -> bool {
-    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(h.stopping, |a: std.sync.Atomic<u8>| -> bool { a.load(std.sync.Ordering.Acquire) != 0u8 })
-}
-
-priv fn backrun_loop_iters(h: SoulBackrunHandle) -> u64 {
-    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.wake_iters, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
-}
-
-pub fn SoulBackrunHandle.request_stop(h: SoulBackrunHandle) {
-    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(h.stopping, |a: std.sync.Atomic<u8>| { a.store(1u8, std.sync.Ordering.Release) })
-    std.sync.Shared.with<std.sync.Channel<u8>, ()>(h.wake, |ch: std.sync.Channel<u8>| { ch.close() })
-}
-
-pub fn SoulBackrunHandle.snapshot(h: SoulBackrunHandle) -> SoulBackrunStatus {
-    std.sync.Shared.with_mutex<SoulBackrunStatus, SoulBackrunStatus>(h.status, |mut s: SoulBackrunStatus| -> SoulBackrunStatus { clone_backrun_status(s) })
-}
-
-pub fn SoulBackrunHandle.maybe_trigger(h: SoulBackrunHandle) needs { std.sys.Clock } {
-    if !h.is_enabled() || h.is_stopping() { return }
+pub fn SoulBackrunHandle.snapshot(h: SoulBackrunHandle) -> SoulBackrunStatus needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let last_chk = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.last_check_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
-    if last_chk > 0u64 && now < last_chk + BACKRUN_CHECK_GAP_NS { return }
-    let next_ok = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
-    if now < next_ok { return }
-    let won = std.sync.Shared.with<std.sync.Atomic<u8>, bool>(h.in_flight, |a: std.sync.Atomic<u8>| -> bool {
-        a.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
-    })
-    if !won { return }
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.last_check_ns, |a: std.sync.Atomic<u64>| { a.store(now, std.sync.Ordering.Release) })
-    let _ = std.sync.Shared.with<std.sync.Channel<u8>, bool>(h.wake, |ch: std.sync.Channel<u8>| -> bool { ch.try_send(1u8) is .Ok(_) })
-}
-
-pub fn split_cmd_argv(raw: str) -> Vec<str> {
-    let out: Vec<str> = []; let b: [u8] = raw; let i: u64 = 0u64
-    while i < b.len {
-        while i < b.len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1u64 }
-        let start = i
-        while i < b.len && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 { i += 1u64 }
-        if i > start { out.push(raw[start..i].clone()) }
-    }
+    let lease_until = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.lease_until_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+    let out = std.sync.Shared.with_mutex<SoulBackrunStatus, SoulBackrunStatus>(h.status, |mut s: SoulBackrunStatus| -> SoulBackrunStatus { clone_backrun_status(s) })
+    out.lease_active = now < lease_until
     out
 }
 
@@ -196,7 +188,8 @@ priv fn trim_nl_end(s: str) -> str {
     if n == s.len() { s.clone() } else { s[0..n].clone() }
 }
 
-pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, env_wb: Option<u64>) -> Option<(str, bool, str)> needs { std.sys.Fs } {
+/// Returns `(base_sha256, overflow, breakdown_oneline, has_overrides)` or `.None` when missing/secret-bearing.
+pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, env_wb: Option<u64>) -> Option<(str, bool, str, bool)> needs { std.sys.Fs } {
     let base_abs = kura_core.join_rel(root, "soul.md")
     if kura_core.has_symlink_component(root, "soul.md") || !kura_core.fs_exists(base_abs) { return .None }
     let policy = match load_matching_soul_policy(root, soul_cfg_path, env_wc, env_wb, .None, .None) { .Ok(p) => p, .Err(_) => return .None }
@@ -211,8 +204,10 @@ pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, en
     let rtok = kura_core.estimate_tokens(base_clean)
     let bev = kura_core.evaluate_soul_budget(kura_core.clone_soul_budget_policy(policy), "soul.md", "", rb, rc, rtok)
     let overflow = bev.warn.len() > 0
-    let breakdown = std.bytes.Bytes.new(); let overrides_buf = std.bytes.Bytes.new()
-    if overflow { breakdown.push_str("- ${bev.warn}\n") }
+    let breakdown: Vec<str> = []
+    if overflow { breakdown.push(bev.warn.clone()) }
+    let has_overrides = false
+    let sec_hit = kura_core.scan_secrets_in_text(base_txt).len() > 0
     let names: Vec<str> = []; let soul_dir = kura_core.join_rel(root, "soul")
     if !kura_core.has_symlink_component(root, "soul") && kura_core.fs_exists(soul_dir) {
         let entries = try { std.sys.Fs.list(soul_dir)? } catch { std.sys.IoError { .. } => [] }
@@ -233,8 +228,9 @@ pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, en
         fp_buf.push_str("${rel}:${ev.budget_chars ?? 0u64}:${ev.budget_bytes ?? 0u64}\n"); fp_buf.push_str(ov_txt); fp_buf.push_str("\n")
         if ev.warn.len() > 0 {
             overflow = true
-            breakdown.push_str("- ${ev.warn}\n")
-            overrides_buf.push_str("\n## ${rel}\n${ov_txt}\n")
+            has_overrides = true
+            breakdown.push(ev.warn.clone())
+            if kura_core.scan_secrets_in_text(ov_txt).len() > 0 { sec_hit = true }
         }
     }
     for ag in kura_core.policy_override_agents(policy) {
@@ -243,26 +239,30 @@ pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>, en
         fp_buf.push_str("soul.md(${ag}):${ev.budget_chars ?? 0u64}:${ev.budget_bytes ?? 0u64}\n")
         if ev.warn.len() > 0 {
             overflow = true
-            breakdown.push_str("- ${ev.warn}\n")
+            breakdown.push(ev.warn.clone())
         }
     }
     let fp = kura_core.sha256_hex(fp_buf.view_of())
-    if !overflow { return .Some((fp, false, "")) }
-    let bundle = "base_sha256=${fp}\n\n# Soul L0 Budget Overflow Bundle\n\n## Budget Breakdown\n${breakdown.to_str() ?? ""}\n## soul.md\n${base_txt}\n${overrides_buf.to_str() ?? ""}"
-    if kura_core.scan_secrets_in_text(bundle).len() > 0 { return .None }
-    .Some((fp, true, bundle))
+    if overflow && sec_hit { return .None }
+    let summary = std.bytes.Bytes.new()
+    for i in 0..breakdown.len() {
+        if i > 0 { summary.push_str("; ") }
+        summary.push_str(breakdown[i])
+    }
+    .Some((fp, overflow, summary.to_str() ?? "", has_overrides))
 }
 
-pub fn compute_soul_fingerprint_and_overflow(root: str, soul_cfg_path: str, env_wc: Option<u64>, env_wb: Option<u64>) -> Option<(str, str)> needs { std.sys.Fs } {
-    match compute_soul_state(root, soul_cfg_path, env_wc, env_wb) { .Some((fp, true, bundle)) => .Some((fp, bundle)), _ => .None }
+pub fn build_caller_trim_prompt(fp: str, breakdown: str, has_overrides: bool) -> str {
+    let read_hint = if has_overrides { "kura://soul and overflowing kura://soul/<agent>" } else { "kura://soul" }
+    "[kura:soul_trim_requested base_sha256=${fp}] L0 soul exceeds budget (${breakdown}). You hold the singleflight trim lease (other concurrent callers will not be prompted). When convenient without disrupting the user's task: read ${read_hint}, compress to ~85% of budget while preserving all safety invariants, hard rules, exact commands/paths, and trigger conditions (optionally offload long procedures via memory_save), then submit ONLY the compressed Markdown via MCP tool soul_propose_trim (base_sha256=\"${fp}\", content=...) or POST /api/soul/proposal. Never overwrite soul.md directly and never include secrets."
 }
 
-pub fn validate_and_write_proposal(root: str, fp: str, raw_stdout: str) -> Result<str, str> needs { std.sys.Fs } {
-    let sec = kura_core.scan_secrets_in_text(raw_stdout)
-    if sec.len() > 0 { return .Err("secret detected in backrun proposal (${sec[0]})") }
-    let clean = raw_stdout.trim()
-    if clean.len() == 0 { return .Err("backrun command produced empty proposal") }
-    if clean.len() > MAX_PROPOSAL_BYTES { return .Err("backrun proposal exceeded ${MAX_PROPOSAL_BYTES} bytes") }
+pub fn validate_and_write_proposal(root: str, fp: str, raw_content: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let sec = kura_core.scan_secrets_in_text(raw_content)
+    if sec.len() > 0 { return .Err("secret detected in soul trim proposal (${sec[0]})") }
+    let clean = raw_content.trim()
+    if clean.len() == 0 { return .Err("soul trim proposal content must not be empty") }
+    if clean.len() > MAX_PROPOSAL_BYTES { return .Err("soul trim proposal exceeded ${MAX_PROPOSAL_BYTES} bytes") }
     if kura_core.has_symlink_component(root, ".cache") { return .Err("symlink rejected: .cache") }
     check_rel_regular_or_missing(root, PROPOSAL_REL)?
     let mk_ok = try { std.sys.Fs.make_dir_all(kura_core.join_rel(root, ".cache"))?; true } catch { std.sys.IoError { .. } => false }
@@ -271,195 +271,104 @@ pub fn validate_and_write_proposal(root: str, fp: str, raw_stdout: str) -> Resul
     let body = "${PROPOSAL_HDR_PREFIX}${fp}${PROPOSAL_HDR_SUFFIX}\n\n${clean}\n"
     let wr_ok = try { std.sys.Fs.write_atomic(prop_path, body)?; true } catch { std.sys.IoError { .. } => false }
     if !wr_ok { return .Err("failed to write proposal file") }
-    .Ok(prop_path)
-}
-
-priv fn drain_child_stdout(mut child: std.sys.IoChild, mut out_buf: std.bytes.Bytes, timeout_ns: u64) -> bool {
-    let chunk = std.bytes.Bytes.new()
-    let rn = try { child.read_stdout_within(mut chunk, timeout_ns)? } catch { std.sys.IoError { .. } => 0u64 }
-    if rn == 0u64 { return false }
-    let data = chunk.view_of(); let i: u64 = 0u64
-    while i < data.len && out_buf.len() < MAX_PROPOSAL_BYTES { out_buf.push_byte(data[i]); i += 1u64 }
-    data.len > 0 && out_buf.len() >= MAX_PROPOSAL_BYTES && i < data.len
-}
-
-priv fn run_backrun_cmd(h: SoulBackrunHandle, bundle: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
-    if h.is_stopping() { return .Err("aborted on shutdown") }
-    let cmd_vec: Vec<str> = []; for s in h.cfg.command { cmd_vec.push(s.clone()) }
-    if cmd_vec.len() == 0 { return .Err("backrun command is empty") }
-    let t_secs = if h.cfg.timeout_secs > 0u64 { h.cfg.timeout_secs } else { 120u64 }
-    let deadline_ns = std.sys.Clock.now() + t_secs * 1_000_000_000u64
-    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = try { std.sys.spawn_io(std.sys.argv_command(cmd_vec), opts)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to spawn backrun command"),
-    }
-    let child_pid = child.pid().to_u64()
-    let in_bytes: [u8] = bundle
-    let out_buf = std.bytes.Bytes.new(); let truncated = false
-    let off: u64 = 0u64; let write_err = ""
-    let wd_done = std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8))
-    let wd_wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
-    defer {
-        std.sync.Shared.release(move wd_done)
-        std.sync.Shared.release_with<std.sync.WaitFlag>(move wd_wf, |move wf: std.sync.WaitFlag| { wf.close() })
-    }
-    scope {
-        let wd: std.tasks.Task<(), std.tasks.NoError> = fork {
-            let d_sh = std.sync.Shared.share(wd_done); let w_sh = std.sync.Shared.share(wd_wf); let h_sh = h.share()
-            defer { std.sync.Shared.release(move d_sh); std.sync.Shared.release(move w_sh); h_sh.release() }
-            while std.sync.Shared.with<std.sync.Atomic<u8>, bool>(d_sh, |a: std.sync.Atomic<u8>| -> bool { a.load(std.sync.Ordering.Acquire) == 0u8 }) {
-                if h_sh.is_stopping() || std.sys.Clock.now() >= deadline_ns {
-                    let _ = try { std.sys.Process.kill(child_pid, 9i32)?; true } catch { std.os.Errno { .. } => false }
-                    break
-                }
-                let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(w_sh, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(WATCHDOG_POLL_NS) })
-            }
-        }
-        while off < in_bytes.len {
-            if h.is_stopping() { write_err = "aborted on shutdown"; break }
-            if std.sys.Clock.now() >= deadline_ns { write_err = "timed out after ${t_secs}s"; break }
-            let end = std.num.min(in_bytes.len, off + STDIN_CHUNK_BYTES)
-            match (try { child.write_some(in_bytes[off..end])? }) {
-                .Ok(n) => {
-                    if n > 0u64 {
-                        off += n
-                        if drain_child_stdout(mut child, mut out_buf, 1_000_000u64) { truncated = true }
-                    } else if drain_child_stdout(mut child, mut out_buf, WATCHDOG_POLL_NS) { truncated = true }
-                },
-                .Err(e) => {
-                    if e.kind is .WouldBlock {
-                        if drain_child_stdout(mut child, mut out_buf, WATCHDOG_POLL_NS) { truncated = true }
-                    } else {
-                        write_err = if h.is_stopping() { "aborted on shutdown" }
-                            else if std.sys.Clock.now() >= deadline_ns { "timed out after ${t_secs}s" }
-                            else { "failed to write backrun stdin" }
-                        break
-                    }
-                },
-            }
-        }
-        std.sync.Shared.with<std.sync.Atomic<u8>, ()>(wd_done, |a: std.sync.Atomic<u8>| { a.store(1u8, std.sync.Ordering.Release) })
-        std.sync.Shared.with<std.sync.WaitFlag, ()>(wd_wf, |wf: std.sync.WaitFlag| { wf.notify_all() })
-        std.tasks.Task.join_ok<()>(move wd)
-    }
-    if write_err.len() > 0 || off < in_bytes.len {
-        child.abort()
-        return .Err(if write_err.len() > 0 { write_err } else { "incomplete backrun stdin transfer" })
-    }
-    child.close_stdin()
-    let exit_opt: Option<std.sys.Exit> = .None; let err_msg = ""
-    while exit_opt is .None {
-        if h.is_stopping() { err_msg = "aborted on shutdown"; break }
-        if std.sys.Clock.now() >= deadline_ns { err_msg = "timed out after ${t_secs}s"; break }
-        if drain_child_stdout(mut child, mut out_buf, 100_000_000u64) { truncated = true }
-        let wr = try { child.wait_within(150_000_000u64)? } catch { std.sys.IoError { .. } => .None }
-        if wr is .Some(ex) { exit_opt = .Some(ex) }
-    }
-    if err_msg.len() > 0 { child.abort(); return .Err(err_msg) }
-    while out_buf.len() <= MAX_PROPOSAL_BYTES {
-        let prev = out_buf.len()
-        if drain_child_stdout(mut child, mut out_buf, 50_000_000u64) { truncated = true }
-        if out_buf.len() == prev { break }
-    }
-    let ex = match exit_opt {
-        .Some(e) => { let _ = try { child.close_exit()? } catch { std.sys.IoError { .. } => e }; e },
-        .None => { child.abort(); return .Err("missing child exit status") },
-    }
-    match ex {
-        .Code { code } => if code != 0u8 { return .Err("backrun command exited with code ${code}") },
-        .Signal { number } => return .Err("backrun command killed by signal ${number}"),
-        .Unknown => return .Err("backrun command exited with unknown status"),
-    }
-    if truncated { return .Err("backrun stdout exceeded ${MAX_PROPOSAL_BYTES} bytes") }
-    .Ok(out_buf.into_str_lossy())
+    .Ok(body.len())
 }
 
 priv fn clear_in_flight(h: SoulBackrunHandle) {
     std.sync.Shared.with<std.sync.Atomic<u8>, ()>(h.in_flight, |a: std.sync.Atomic<u8>| { a.store(0u8, std.sync.Ordering.Release) })
 }
 
-priv fn update_backrun_status(h: SoulBackrunHandle, ok: bool, stamp: str, elapsed_ms: u64, fp: str, prop_ready: bool, err: str) {
-    std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut s: SoulBackrunStatus| {
-        s.running = false; s.runs += 1u64; s.last_ok = ok; s.last_run_at = stamp.clone()
-        s.last_elapsed_ms = elapsed_ms; s.last_base_sha256 = fp.clone(); s.proposal_ready = prop_ready; s.last_err = err.clone()
+pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !h.cfg.enabled || h.cfg.root.len() == 0 { return .None }
+    let now = std.sys.Clock.now()
+    let cool_secs = std.num.max(h.cfg.lease_secs, h.cfg.cooldown_secs)
+    let cool_ns = cool_secs * 1_000_000_000u64
+    let gap_ns = std.num.min(BACKRUN_CHECK_GAP_NS, cool_ns)
+    let next_ok = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+    if now < next_ok { return .None }
+    let last_chk = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.last_check_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+    if gap_ns > 0u64 && last_chk > 0u64 && now < last_chk + gap_ns { return .None }
+    let won = std.sync.Shared.with<std.sync.Atomic<u8>, bool>(h.in_flight, |a: std.sync.Atomic<u8>| -> bool {
+        a.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
     })
-}
-
-pub fn run_backrun_once(h: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if !won { return .None }
     defer clear_in_flight(h)
-    let .Some((fp, bundle)) = compute_soul_fingerprint_and_overflow(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars, h.cfg.env_warn_bytes) else { return }
+    let next_ok2 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+    if now < next_ok2 { return .None }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.last_check_ns, |a: std.sync.Atomic<u64>| { a.store(now, std.sync.Ordering.Release) })
+    let .Some((fp, overflow, breakdown, has_overrides)) = compute_soul_state(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars, h.cfg.env_warn_bytes) else { return .None }
+    if !overflow {
+        std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| {
+            st.last_base_sha256 = fp.clone()
+            st.proposal_ready = false
+        })
+        return .None
+    }
     let prop_exists = match check_rel_regular_or_missing(h.cfg.root, PROPOSAL_REL) {
         .Ok(b) => b,
-        .Err(msg) => {
-            update_backrun_status(h, false, kura_core.utc_compact_stamp(), 0u64, fp, false, msg)
-            write_stderr("WARN: kura backrun: ${msg}")
-            return
-        },
+        .Err(_) => false,
     }
     if prop_exists {
         let prop_path = kura_core.join_rel(h.cfg.root, PROPOSAL_REL)
         let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(prop_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
         if existing_opt is .Some(existing) {
             if parse_proposal_base_sha256(existing) == fp {
-                std.sync.Shared.with_mutex<str, ()>(h.last_fp, |mut s: str| { s = fp.clone() })
-                std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| { st.last_base_sha256 = fp.clone(); st.proposal_ready = true })
-                return
+                std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| {
+                    st.last_base_sha256 = fp.clone()
+                    st.proposal_ready = true
+                })
+                return .None
             }
         }
     }
-    std.sync.Shared.with_mutex<str, ()>(h.last_fp, |mut s: str| { s = "" })
-    std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| { st.proposal_ready = false })
-    if kura_core.has_symlink_component(h.cfg.root, ".cache") {
-        let msg = "symlink rejected: .cache"
-        update_backrun_status(h, false, kura_core.utc_compact_stamp(), 0u64, fp, false, msg)
-        write_stderr("WARN: kura backrun: ${msg}")
-        return
-    }
-    let mk_ok = try { std.sys.Fs.make_dir_all(kura_core.join_rel(h.cfg.root, ".cache"))?; true } catch { std.sys.IoError { .. } => false }
-    if !mk_ok {
-        let msg = "failed to create .cache directory"
-        update_backrun_status(h, false, kura_core.utc_compact_stamp(), 0u64, fp, false, msg)
-        write_stderr("WARN: kura backrun: ${msg}")
-        return
-    }
-    std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| { st.running = true })
-    let t0 = std.sys.Clock.now()
-    let res: Result<str, str> = match run_backrun_cmd(h, bundle) { .Ok(stdout) => validate_and_write_proposal(h.cfg.root, fp, stdout), .Err(msg) => .Err(msg) }
-    let t1 = std.sys.Clock.now()
-    let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+    let lease_ns = h.cfg.lease_secs * 1_000_000_000u64
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.lease_until_ns, |a: std.sync.Atomic<u64>| { a.store(now + lease_ns, std.sync.Ordering.Release) })
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| { a.store(now + cool_ns, std.sync.Ordering.Release) })
     let stamp = kura_core.utc_compact_stamp()
-    match res {
-        .Ok(_) => {
-            std.sync.Shared.with_mutex<str, ()>(h.last_fp, |mut s: str| { s = fp.clone() })
-            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.fail_streak, |a: std.sync.Atomic<u64>| { a.store(0u64, std.sync.Ordering.Release) })
-            if h.cfg.cooldown_secs > 0u64 {
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| { a.store(t1 + h.cfg.cooldown_secs * 1_000_000_000u64, std.sync.Ordering.Release) })
-            }
-            update_backrun_status(h, true, stamp, elapsed_ms, fp, true, "")
-            write_stderr("kura backrun: proposal ready base_sha256=${fp} elapsed_ms=${elapsed_ms}")
-        },
-        .Err(msg) => {
-            let fails = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.fail_streak, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 })
-            let cool = if h.cfg.cooldown_secs > 0u64 { h.cfg.cooldown_secs } else { 600u64 }
-            let backoff_ns = (cool << std.num.min(fails - 1u64, 4u64)) * 1_000_000_000u64
-            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| { a.store(t1 + backoff_ns, std.sync.Ordering.Release) })
-            update_backrun_status(h, false, stamp, elapsed_ms, fp, false, msg)
-            write_stderr("WARN: kura backrun: ${msg} (fails=${fails})")
-        },
-    }
+    std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| {
+        st.prompts_issued += 1u64
+        st.last_run_at = stamp.clone()
+        st.last_ok = true
+        st.last_base_sha256 = fp.clone()
+        st.proposal_ready = false
+        st.last_err = ""
+    })
+    .Some(build_caller_trim_prompt(fp, breakdown, has_overrides))
 }
 
-pub fn backrun_loop(h: SoulBackrunHandle) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    if !h.is_enabled() { return }
-    while !h.is_stopping() {
-        let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.wake_iters, |a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
-        let pending = std.sync.Shared.with<std.sync.Atomic<u8>, bool>(h.in_flight, |a: std.sync.Atomic<u8>| -> bool { a.load(std.sync.Ordering.Acquire) != 0u8 })
-        if pending { run_backrun_once(h); continue }
-        let _ = std.sync.Shared.with<std.sync.Channel<u8>, bool>(h.wake, |ch: std.sync.Channel<u8>| -> bool {
-            match ch.recv_timeout(BACKRUN_SLEEP_SLICE_NS) {
-                .Ok(_) => true,
-                .Err(_) => false,
-            }
-        })
+priv fn submit_err(code: u16, base_sha: str, msg: str) -> (u16, SoulProposalSubmitResp) {
+    (code, SoulProposalSubmitResp { ok: false, path: PROPOSAL_REL, base_sha256: base_sha.clone(), bytes_written: 0u64, status: "error", err: msg.clone() })
+}
+
+pub fn SoulBackrunHandle.submit_proposal(h: SoulBackrunHandle, base_sha256: str, content: str) -> (u16, SoulProposalSubmitResp) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((cur_fp, _, _, _)) = compute_soul_state(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars, h.cfg.env_warn_bytes) else {
+        return submit_err(404u16, "", "soul.md not found or unreadable")
+    }
+    let want_fp = base_sha256.trim()
+    if want_fp != cur_fp {
+        return submit_err(409u16, cur_fp, "stale base_sha256 (expected ${cur_fp})")
+    }
+    let stamp = kura_core.utc_compact_stamp()
+    match validate_and_write_proposal(h.cfg.root, cur_fp, content) {
+        .Ok(bytes_written) => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.lease_until_ns, |a: std.sync.Atomic<u64>| { a.store(0u64, std.sync.Ordering.Release) })
+            std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| {
+                st.submissions += 1u64
+                st.last_run_at = stamp.clone()
+                st.last_ok = true
+                st.last_base_sha256 = cur_fp.clone()
+                st.proposal_ready = true
+                st.last_err = ""
+            })
+            (200u16, SoulProposalSubmitResp { ok: true, path: PROPOSAL_REL, base_sha256: cur_fp, bytes_written, status: "ready", err: "" })
+        },
+        .Err(msg) => {
+            std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| {
+                st.last_run_at = stamp.clone()
+                st.last_ok = false
+                st.last_err = msg.clone()
+            })
+            submit_err(422u16, cur_fp, msg)
+        },
     }
 }

@@ -358,39 +358,31 @@ class KuraSoulE2ETest(unittest.TestCase):
             self.assertTrue(any("4097" in w for w in json.loads(vo.stdout)["warnings"]))
 
     def test_in_service_soul_backrun_singleflight_and_sigterm(self) -> None:
+        import re
         import signal
         import time
+        import urllib.error
         import urllib.request
 
         def _req(url: str, body: dict | None = None) -> tuple[int, dict]:
             data = json.dumps(body).encode() if body is not None else None
-            headers = {"Content-Type": "application/json"} if body is not None else {}
+            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"} if body is not None else {}
             r = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
-            with urllib.request.urlopen(r, timeout=5.0) as resp:
-                return resp.status, json.loads(resp.read().decode())
+            try:
+                with urllib.request.urlopen(r, timeout=5.0) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode())
 
         with tempfile.TemporaryDirectory(prefix="kura-backrun-e2e-") as td:
             base = Path(td)
             wiki = base / "wiki"
             seed_synthetic_wiki(wiki)
             (wiki / "soul.md").write_text("# Big\n" + ("a" * 4200) + "\n", encoding="utf-8")
-            log_file = base / "invocations.log"
-            script = base / "fake_agent.py"
-            script.write_text(
-                "#!/usr/bin/env python3\n"
-                "import sys\n"
-                "from pathlib import Path\n"
-                "inp = sys.stdin.read()\n"
-                f"Path({str(log_file)!r}).open('a').write(inp + '\\n---END---\\n')\n"
-                "print('# Proposed Soul Trim\\nTrimmed cleanly.')\n",
-                encoding="utf-8",
-            )
-            script.chmod(0o755)
             cfg = base / "soul.json"
             cfg.write_text(json.dumps({
                 "version": 1, "root": str(wiki), "warn_bytes": 4096,
                 "targets": [{"agent": "claude", "path": str(base / "CLAUDE.md"), "mode": "fence", "enabled": True}],
-                "backrun": {"enabled": True, "command": [str(script)], "cooldown_secs": 60, "timeout_secs": 10},
             }), encoding="utf-8")
             proc = __import__("subprocess").Popen(
                 [str(self.kura_bin), "serve", "--root", str(wiki), "--host", "127.0.0.1", "--port", "0", "--soul-config", str(cfg)],
@@ -405,27 +397,48 @@ class KuraSoulE2ETest(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 self.assertTrue(url)
-                # Trigger via POST /api/recall with sentinel query that MUST NOT leak to stdin
+                # Singleflight: 1st recall gets trim prompt in warnings; 2nd does not.
                 secret_q = "UNIQUE_QUERY_SENTINEL_9911"
-                _req(f"{url}/api/recall", {"query": secret_q, "mode": "strict"})
-                _req(f"{url}/api/recall", {"query": secret_q, "mode": "strict"})
-                sb = {}
-                for _ in range(60):
-                    _, h = _req(f"{url}/health")
-                    sb = h.get("soul_backrun", {})
-                    if sb.get("proposal_ready"):
-                        break
-                    time.sleep(0.05)
-                self.assertTrue(sb.get("proposal_ready"), msg=sb)
-                self.assertEqual(sb.get("runs"), 1)
-                self.assertNotIn(secret_q, log_file.read_text(encoding="utf-8"))
+                _, r1 = _req(f"{url}/api/recall", {"query": secret_q, "mode": "strict"})
+                _, r2 = _req(f"{url}/api/recall", {"query": secret_q, "mode": "strict"})
+                w1 = r1.get("warnings", [])
+                self.assertEqual(len(w1), 1, msg=r1)
+                self.assertIn("[kura:soul_trim_requested base_sha256=", w1[0])
+                self.assertIn("soul_propose_trim", w1[0])
+                self.assertNotIn(secret_q, w1[0])
+                self.assertEqual(r2.get("warnings", []), [], msg=r2)
+                m = re.search(r"base_sha256=([0-9a-f]+)", w1[0])
+                assert m is not None
+                fp = m.group(1)
+
+                _, h1 = _req(f"{url}/health")
+                sb1 = h1.get("soul_backrun", {})
+                self.assertTrue(sb1.get("enabled"))
+                self.assertEqual(sb1.get("mode"), "caller_prompt")
+                self.assertTrue(sb1.get("lease_active"))
+                self.assertEqual(sb1.get("prompts_issued"), 1)
+
+                # MCP soul_propose_trim: wrong base_sha256 and secret fail; valid succeeds.
+                _, mcp_stale = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": "deadbeef", "content": "# Trimmed\n"}}})
+                self.assertTrue(mcp_stale["result"]["isError"])
+                _, mcp_sec = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "leaked " + make_synthetic_pat_secret()}}})
+                self.assertTrue(mcp_sec["result"]["isError"])
+                _, mcp_ok = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "# Proposed Soul Trim\nTrimmed cleanly.\n"}}})
+                self.assertFalse(mcp_ok["result"]["isError"], msg=mcp_ok)
+
+                _, h2 = _req(f"{url}/health")
+                sb2 = h2.get("soul_backrun", {})
+                self.assertFalse(sb2.get("lease_active"))
+                self.assertEqual(sb2.get("submissions"), 1)
+                self.assertTrue(sb2.get("proposal_ready"))
+
                 _, prop = _req(f"{url}/api/soul/proposal")
                 self.assertTrue(prop["exists"])
-                self.assertTrue(prop["base_sha256"])
+                self.assertEqual(prop["status"], "ready")
+                self.assertEqual(prop["base_sha256"], fp)
                 self.assertIn("Proposed Soul Trim", prop["content"])
                 # soul.md must remain untouched
                 self.assertIn("# Big", (wiki / "soul.md").read_text(encoding="utf-8"))
-                # GET /api/soul/status returns live report
                 st_s, srep = _req(f"{url}/api/soul/status")
                 self.assertEqual(st_s, 200)
                 self.assertEqual(srep["results"][0]["budget_bytes"], 4096)

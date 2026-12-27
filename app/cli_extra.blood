@@ -67,8 +67,8 @@ priv fn cmd_timer(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.
 }
 
 priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
-    let bool_flags: Vec<str> = ["--allow-unauthenticated", "--no-maintain-optimize", "--soul-sync", "--run-on-start", "--no-telemetry"]
-    let val_flags: Vec<str> = ["--root", "--host", "--port", "--token", "--maintain-interval", "--maintain-stale-days", "--maintain-inbox-days", "--soul-config", "--soul-backrun-cmd", "--soul-backrun-cooldown", "--soul-backrun-timeout", "--embed-gguf"]
+    let bool_flags: Vec<str> = ["--allow-unauthenticated", "--no-maintain-optimize", "--soul-sync", "--no-soul-prompt", "--run-on-start", "--no-telemetry"]
+    let val_flags: Vec<str> = ["--root", "--host", "--port", "--token", "--maintain-interval", "--maintain-stale-days", "--maintain-inbox-days", "--soul-config", "--soul-backrun-cooldown", "--soul-backrun-timeout", "--embed-gguf"]
     let .Some(f) = parse_cli_flags(args, 1, "serve", FlagSpec { val_flags, bool_flags }) else { return 2u8 }
     let root = canonical_root_key(f.get_or("--root", root0))
     let tel_on = tel0 && !f.has("--no-telemetry")
@@ -97,20 +97,15 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     let resolved_gguf = if gguf_raw.len() > 0 { expand_home(gguf_raw) } else { resolve_embed_gguf_env() }
     let sc_raw = f.get_or("--soul-config", "")
     let resolved_soul_cfg = if sc_raw.len() > 0 { expand_home(sc_raw) } else { default_soul_config_path() }
-    let br_cmd: Vec<str> = []
+    let br_enabled = !f.has("--no-soul-prompt")
     let br_cool: u64 = 600u64
-    let br_timeout: u64 = 120u64
-    if f.get("--soul-backrun-cmd") is .Some(raw_cmd) {
-        br_cmd = split_cmd_argv(raw_cmd)
-        if br_cmd.len() == 0 { write_stderr("ERROR: --soul-backrun-cmd must not be empty"); return 2u8 }
-    } else if kura_core.fs_exists(resolved_soul_cfg) {
+    let br_lease: u64 = 120u64
+    if kura_core.fs_exists(resolved_soul_cfg) {
         if load_soul_config(resolved_soul_cfg) is .Ok(scfg) {
             if canonical_root_key(scfg.root) == canonical_root_key(root) {
                 if scfg.backrun is .Some(bc) {
-                    if bc.enabled && bc.command.len() > 0 {
-                        for s in bc.command { br_cmd.push(s.clone()) }
-                        br_cool = bc.cooldown_secs; br_timeout = bc.timeout_secs
-                    }
+                    if !bc.enabled { br_enabled = false }
+                    br_cool = bc.cooldown_secs; br_lease = bc.timeout_secs
                 }
             }
         }
@@ -120,10 +115,10 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
         let .Some(secs) = parse_duration_secs(v) else { write_stderr("ERROR: invalid --soul-backrun-cooldown: ${v}"); return 2u8 }
         br_cool_f = secs
     }
-    let br_timeout_f = br_timeout
+    let br_lease_f = br_lease
     if f.get("--soul-backrun-timeout") is .Some(v) {
         let .Some(secs) = parse_duration_secs(v) else { write_stderr("ERROR: invalid --soul-backrun-timeout: ${v}"); return 2u8 }
-        br_timeout_f = secs
+        br_lease_f = secs
     }
     let scheduler = SchedulerConfig {
         root: root.clone(), interval_secs: maintain_interval, stale_days, inbox_warn_days: inbox_days,
@@ -132,7 +127,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     }
     let backrun = SoulBackrunConfig {
         root: root.clone(), soul_config_path: resolved_soul_cfg, env_warn_chars: env_wc, env_warn_bytes: env_wb,
-        command: br_cmd, cooldown_secs: br_cool_f, timeout_secs: br_timeout_f,
+        enabled: br_enabled, cooldown_secs: br_cool_f, lease_secs: br_lease_f,
         allow_http_soul_sync: soul_sync,
     }
     run_http_server(HttpServerConfig {

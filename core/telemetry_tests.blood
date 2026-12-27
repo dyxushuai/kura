@@ -71,6 +71,7 @@ priv fn tel_mcp_call(root: str, raw: str) -> McpOutcome needs { std.sys.Fs, std.
             record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res)
             mcp_reply_json(id, std.json.encode(res), !res.ok)
         },
+        .SoulProposeTrim { id, .. } => mcp_reply_json(id, "{\"ok\":false,\"err\":\"requires http daemon\"}", true),
     }
 }
 

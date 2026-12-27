@@ -118,37 +118,40 @@ class KuraDaemonHardeningE2ETests(unittest.TestCase):
                 proc.send_signal(signal.SIGTERM)
                 self.assertEqual(proc.wait(timeout=5.0), 0)
 
-    def test_blocked_stdin_backrun_sigterm_exits_promptly(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kura-sigterm-stdin-") as td:
+    def test_no_soul_prompt_disables_hints_and_sigterm_exits_promptly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-no-soul-prompt-") as td:
             base = Path(td)
             root = base / "wiki"
             seed_synthetic_wiki(root)
-            (root / "soul.md").write_text("# Huge\n" + ("a" * 140_000) + "\n", encoding="utf-8")
+            (root / "soul.md").write_text("# Huge\n" + ("a" * 5000) + "\n", encoding="utf-8")
             cfg = base / "soul.json"
             cfg.write_text(json.dumps({
                 "version": 1, "root": str(root), "warn_bytes": 100,
                 "targets": [{"agent": "claude", "path": str(base / "CLAUDE.md"), "mode": "fence", "enabled": True}],
-                "backrun": {"enabled": True, "command": ["/bin/sh", "-c", "sleep 30"], "cooldown_secs": 60, "timeout_secs": 30},
             }), encoding="utf-8")
             proc, base_url = _spawn_http_server([
                 str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0",
-                "--soul-config", str(cfg), "--soul-backrun-cooldown", "1m", "--soul-backrun-timeout", "30s",
+                "--soul-config", str(cfg), "--no-soul-prompt",
             ])
             try:
-                st, _ = _http_req(
+                st_h, h_raw = _http_req(f"{base_url}/health")
+                self.assertEqual(st_h, 200)
+                sb = json.loads(h_raw)["soul_backrun"]
+                self.assertFalse(sb["enabled"])
+                self.assertEqual(sb["mode"], "disabled")
+                st, r_raw = _http_req(
                     f"{base_url}/api/recall",
                     method="POST",
                     body=json.dumps({"query": "trigger", "mode": "strict"}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                 )
                 self.assertEqual(st, 200)
-                time.sleep(0.35)
+                self.assertEqual(json.loads(r_raw).get("warnings", []), [])
                 t0 = time.monotonic()
                 proc.send_signal(signal.SIGTERM)
                 rc = proc.wait(timeout=4.0)
-                elapsed = time.monotonic() - t0
                 self.assertEqual(rc, 0)
-                self.assertLess(elapsed, 3.0)
+                self.assertLess(time.monotonic() - t0, 3.0)
             finally:
                 if proc.poll() is None:
                     proc.kill()

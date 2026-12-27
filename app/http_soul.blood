@@ -93,6 +93,9 @@ priv fn handle_api_soul_sync_or_status(root: str, br_cfg: SoulBackrunConfig, che
     json_raw_resp(if check_only || safe_rep.errors == 0u64 { 200u16 } else { 500u16 }, std.json.encode(safe_rep))
 }
 
+@derive(std.Json)
+priv struct ProposalSubmitArgs { base_sha256: str, content: str }
+
 priv fn handle_api_soul_proposal(root: str, br_cfg: SoulBackrunConfig) -> http.Response needs { std.sys.Fs } {
     if check_rel_regular_or_missing(root, PROPOSAL_REL) is .Err(msg) { return json_err_resp(400u16, msg) }
     let prop_path = kura_core.join_rel(root, PROPOSAL_REL)
@@ -105,8 +108,17 @@ priv fn handle_api_soul_proposal(root: str, br_cfg: SoulBackrunConfig) -> http.R
     }
     let base_sha = parse_proposal_base_sha256(txt)
     let st = match compute_soul_state(root, br_cfg.soul_config_path, br_cfg.env_warn_chars, br_cfg.env_warn_bytes) {
-        .Some((cur_fp, _, _)) => if base_sha.len() > 0 && base_sha == cur_fp { "ready" } else { "stale" },
+        .Some((cur_fp, _, _, _)) => if base_sha.len() > 0 && base_sha == cur_fp { "ready" } else { "stale" },
         .None => "unknown",
     }
     json_raw_resp(200u16, std.json.encode(SoulProposalResp { exists: true, path: PROPOSAL_REL, base_sha256: base_sha, content: txt, status: st }))
+}
+
+priv fn handle_api_soul_proposal_post(req: http.Request, backrun: SoulBackrunHandle) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let .Ok(args) = (try { std.json.decode<ProposalSubmitArgs>(raw)? }) else {
+        return json_err_resp(400u16, "invalid soul proposal JSON body")
+    }
+    let (status, resp) = backrun.submit_proposal(args.base_sha256, args.content)
+    json_raw_resp(status, std.json.encode(resp))
 }

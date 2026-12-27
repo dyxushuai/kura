@@ -46,6 +46,7 @@ EXPECTED_TOOLS = {
     "memory_list",
     "memory_promote",
     "kura_recall",
+    "soul_propose_trim",
 }
 
 

@@ -165,7 +165,7 @@ priv fn format_mcp_http_resp(move outcome: kura_core.McpOutcome, wants_sse: bool
     }
 }
 
-priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response
+priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, backrun: SoulBackrunHandle) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
 {
     let acc = kura_core.ascii_lower(req.header("Accept") ?? "")
@@ -210,10 +210,19 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache) -> h
             let q_log = rreq.query.clone()
             let p_log = rreq.project.clone()
             let res = cache.recall(rreq, qvec.view_of())
+            if res.ok {
+                if backrun.try_claim_prompt_hint() is .Some(hint) {
+                    res = kura_core.with_recall_warnings(res, [hint])
+                }
+            }
             if cache.telemetry_enabled {
                 kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_log, scope: p_log, start_ns: t0 }, res)
             }
             kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
+        },
+        .SoulProposeTrim { id, base_sha256, content } => {
+            let (st, resp) = backrun.submit_proposal(base_sha256, content)
+            kura_core.mcp_reply_json(id, std.json.encode(resp), st >= 400u16)
         },
     }
     format_mcp_http_resp(move outcome, wants_sse)
@@ -294,6 +303,7 @@ priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(.Get, "/api/soul/status", 29u32)?
     b.add(.Post, "/api/soul/sync", 30u32)?
     b.add(.Get, "/api/soul/proposal", 31u32)?
+    b.add(.Post, "/api/soul/proposal", 32u32, big)?
 }
 
 priv fn default_disabled_status() -> SchedulerStatus { initial_scheduler_status(false, 0u64, false) }
@@ -305,9 +315,10 @@ priv fn dispatch_http_route(
     tel_on: bool,
     cache: KuraHttpCache,
     sched_status: SchedulerStatus,
-    br_cfg: SoulBackrunConfig,
+    backrun: SoulBackrunHandle,
     br_status: SoulBackrunStatus,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let br_cfg = backrun.cfg
     if http.unmatched_response(req) is .Some(answer) { return answer }
     if req.route_id == 1u32 {
         let canon_root = canonical_root_key(root)
@@ -341,7 +352,7 @@ priv fn dispatch_http_route(
         return if is_mcp { attach_localhost_cors(cors_orig, move denied) } else { denied }
     }
     let resp = match req.route_id {
-        2u32 => handle_mcp_post(req, root, cache),
+        2u32 => handle_mcp_post(req, root, cache, backrun),
         3u32 => http.Response.no_content(),
         4u32 => http.Response.wrong_method("POST, DELETE"),
         10u32 => {
@@ -373,13 +384,14 @@ priv fn dispatch_http_route(
         22u32 => handle_api_memory_save(req, root, cache, tel_on),
         23u32 => handle_api_memory_forget(req, root, cache),
         24u32 => handle_api_memory_promote(req, root, cache),
-        25u32 => handle_api_recall(req, root, cache, tel_on),
+        25u32 => handle_api_recall(req, root, cache, tel_on, backrun),
         26u32 => handle_api_embed_sync(req, root, cache),
         27u32 => handle_api_stats(req, root),
         28u32 => json_raw_resp(200u16, std.json.encode(sched_status)),
         29u32 => handle_api_soul_sync_or_status(root, br_cfg, true),
         30u32 => handle_api_soul_sync_or_status(root, br_cfg, false),
         31u32 => handle_api_soul_proposal(root, br_cfg),
+        32u32 => handle_api_soul_proposal_post(req, backrun),
         _ => http.Response.status(404u16),
     }
     if is_mcp { attach_localhost_cors(cors_orig, move resp) } else { resp }
@@ -391,8 +403,7 @@ priv fn dispatch_with_live_sched(
     let rid = req.route_id
     let sst = if rid == 1u32 || rid == 28u32 { sched.snapshot() } else { default_disabled_status() }
     let bst = if rid == 1u32 { backrun.snapshot() } else { initial_backrun_status(false, "") }
-    let resp = dispatch_http_route(mut req, root, token, tel_on, cache, sst, backrun.cfg, bst)
-    if (rid == 2u32 || rid == 25u32) && resp.status < 400u16 { backrun.maybe_trigger() }
+    let resp = dispatch_http_route(mut req, root, token, tel_on, cache, sst, backrun, bst)
     resp
 }
 
@@ -401,7 +412,9 @@ layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.C
     defer release_http_cache(move cache)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_http_route(mut req, root, token, true, cache, default_disabled_status(), SoulBackrunConfig { root: root.clone() }, initial_backrun_status(false, ""))
+        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
+        defer br.release()
+        dispatch_http_route(mut req, root, token, true, cache, default_disabled_status(), br, initial_backrun_status(false, ""))
     }
 }
 
@@ -410,7 +423,9 @@ layer KuraHttpAppLive(root: str, token: str, telemetry_enabled: bool): http.App 
     defer release_http_cache(move cache)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, default_disabled_status(), SoulBackrunConfig { root: root.clone() }, initial_backrun_status(false, ""))
+        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
+        defer br.release()
+        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, default_disabled_status(), br, initial_backrun_status(false, ""))
     }
 }
 
@@ -451,19 +466,7 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
     let backrun = SoulBackrunHandle.new(cfg.backrun)
     defer { release_http_cache(move cache); sched.release(); backrun.release() }
     let serve_opts = http.ServeOptions { addr, config: http.Config { max_body: cfg.max_body_bytes }, drain_ms: 2000 }
-    if !backrun.is_enabled() {
-        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
-        return rc
-    }
-    scope {
-        let bg_b: std.tasks.Task<(), std.tasks.NoError> = fork {
-            let b_sh = backrun.share()
-            defer b_sh.release()
-            backrun_loop(b_sh)
-        }
-        let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
-        sched.request_stop(); backrun.request_stop()
-        std.tasks.Task.join_ok<()>(move bg_b)
-        rc
-    }
+    let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, sched, backrun)
+    sched.request_stop()
+    rc
 }

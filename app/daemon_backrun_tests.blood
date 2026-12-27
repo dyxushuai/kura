@@ -1,81 +1,12 @@
-/// Regression unit tests for backrun channel wakeup, stdin timeout watchdog, discovery ownership, and HTTP soul hardening.
+/// Regression unit tests for caller-driven singleflight soul trim lease, proposal submission, discovery ownership, and HTTP soul hardening.
 namespace kura_cli
 
-priv fn sleep_ms_loop(ms: u64) {
-    let wf = std.sync.WaitFlag.new()
-    let _ = wf.wait_timeout(ms * 1_000_000u64)
-    wf.close()
-}
-
-test "backrun_loop parks cleanly on channel after trigger without busy-looping" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("kura-br-idle-")?
+test "caller-driven singleflight lease issues one prompt, accepts proposal, rejects stale/secret, and handles delete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-br-lease-")?
         defer { let _ = try tmp.close() }
         let root = tmp.path()
-        let _ = kura_core.init_wiki(root, "Idle Test")
-        std.sys.write_text(kura_core.join_rel(root, "soul.md"), "# Small\nOK.\n")?
-        let scfg_path = kura_core.join_rel(root, "soul.json")
-        let scfg = kura_core.SoulConfig {
-            version: 1, root: root.clone(), warn_chars: .Some(8000u64),
-            targets: [kura_core.SoulTarget { agent: "claude", path: kura_core.join_rel(root, "CLAUDE.md"), mode: "fence", enabled: true }],
-        }
-        assert save_soul_config(scfg_path, scfg) is .Ok
-
-        let bcfg = SoulBackrunConfig {
-            root: root.clone(), soul_config_path: scfg_path,
-            command: ["/bin/sh", "-c", "cat >/dev/null && printf '# Trimmed\\nok\\n'"],
-            cooldown_secs: 60u64, timeout_secs: 5u64,
-        }
-        let bh = SoulBackrunHandle.new(bcfg)
-        defer bh.release()
-        scope {
-            let job: std.tasks.Task<(), std.tasks.NoError> = fork {
-                let b_sh = bh.share()
-                defer b_sh.release()
-                backrun_loop(b_sh)
-            }
-            sleep_ms_loop(50u64)
-            bh.maybe_trigger()
-            sleep_ms_loop(250u64)
-            let iters = backrun_loop_iters(bh)
-            bh.request_stop()
-            std.tasks.Task.join_ok<()>(move job)
-            assert iters <= 10u64
-        }
-    }
-}
-
-test "run_backrun_cmd aborts blocked stdin >128KiB within timeout" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("kura-br-stdin-")?
-        defer { let _ = try tmp.close() }
-        let root = tmp.path()
-        let big_b = std.bytes.Bytes.new()
-        for _ in 0..140_000 { big_b.push_byte(97u8) }
-        let bundle = big_b.to_str() ?? ""
-        let bcfg = SoulBackrunConfig {
-            root: root.clone(), command: ["/bin/sh", "-c", "sleep 30"],
-            cooldown_secs: 60u64, timeout_secs: 1u64,
-        }
-        let bh = SoulBackrunHandle.new(bcfg)
-        defer bh.release()
-        let t0 = std.sys.Clock.now()
-        let res = run_backrun_cmd(bh, bundle)
-        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
-        match res {
-            .Ok(_) => assert false,
-            .Err(msg) => assert msg.contains("timed out"),
-        }
-        assert elapsed_ms < 4500u64
-    }
-}
-
-test "backrun proposal regeneration on delete, cooldown, 1x backoff, and unknown status" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("kura-br-regen-")?
-        defer { let _ = try tmp.close() }
-        let root = tmp.path()
-        let _ = kura_core.init_wiki(root, "Regen Test")
+        let _ = kura_core.init_wiki(root, "Lease Test")
         let xs_b = std.bytes.Bytes.new()
         for _ in 0..80 { xs_b.push_byte(120u8) }
         let xs = xs_b.to_str() ?? ""
@@ -89,36 +20,42 @@ test "backrun proposal regeneration on delete, cooldown, 1x backoff, and unknown
 
         let bcfg = SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
-            command: ["/bin/sh", "-c", "cat >/dev/null && printf '# Trimmed\\nCompact.\\n'"],
-            cooldown_secs: 30u64, timeout_secs: 5u64,
+            enabled: true, cooldown_secs: 0u64, lease_secs: 0u64,
         }
         let bh = SoulBackrunHandle.new(bcfg)
         defer bh.release()
-        run_backrun_once(bh)
-        assert bh.snapshot().runs == 1u64 && bh.snapshot().proposal_ready
-        // Success sets cooldown on next_allowed_ns.
-        let next_ok = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(bh.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
-        assert next_ok > std.sys.Clock.now()
+        let .Some((fp, ovf, _, _)) = compute_soul_state(root, scfg_path, .None, .None) else { assert false; return }
+        assert ovf
 
-        // Deleting proposal file allows regeneration even with unchanged fingerprint.
-        std.sys.Fs.remove(kura_core.join_rel(root, PROPOSAL_REL))?
-        run_backrun_once(bh)
-        assert bh.snapshot().runs == 2u64 && bh.snapshot().proposal_ready
-
-        // First failure backoff is 1x cooldown (not 2x).
-        let fcfg = SoulBackrunConfig {
+        // First claim returns prompt with base_sha256; active cooldown blocks duplicate claim.
+        let bcfg_cool = SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
-            command: ["/bin/sh", "-c", "exit 1"],
-            cooldown_secs: 10u64, timeout_secs: 5u64,
+            enabled: true, cooldown_secs: 60u64, lease_secs: 30u64,
         }
-        let fh = SoulBackrunHandle.new(fcfg)
-        defer fh.release()
+        let hc = SoulBackrunHandle.new(bcfg_cool)
+        defer hc.release()
+        let .Some(hint) = hc.try_claim_prompt_hint() else { assert false; return }
+        assert hint.contains("[kura:soul_trim_requested base_sha256=${fp}]") && hint.contains("soul_propose_trim")
+        assert hc.try_claim_prompt_hint() is .None
+        let snap1 = hc.snapshot()
+        assert snap1.enabled && snap1.mode == "caller_prompt" && snap1.lease_active && snap1.prompts_issued == 1u64
+
+        // Stale base_sha256 -> 409; secret -> 422; valid -> 200 clears lease_active.
+        let (st_stale, _) = hc.submit_proposal("deadbeef", "# Trimmed\nCompact.\n")
+        assert st_stale == 409u16
+        let sec_pfx = "ghp_"
+        let sec_tok = "${sec_pfx}123456789012345678901234567890123456"
+        let (st_sec, _) = hc.submit_proposal(fp, "leaked ${sec_tok}")
+        assert st_sec == 422u16
+        let (st_ok, resp_ok) = hc.submit_proposal(fp, "# Trimmed\nCompact.\n")
+        assert st_ok == 200u16 && resp_ok.ok && resp_ok.status == "ready"
+        let snap2 = hc.snapshot()
+        assert !snap2.lease_active && snap2.submissions == 1u64 && snap2.proposal_ready
+
+        // Matching proposal skips re-prompting even with 0 cooldown; deleting proposal allows re-prompting.
+        assert bh.try_claim_prompt_hint() is .None
         std.sys.Fs.remove(kura_core.join_rel(root, PROPOSAL_REL))?
-        let tf0 = std.sys.Clock.now()
-        run_backrun_once(fh)
-        let f_next = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fh.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
-        let wait_ns = if f_next > tf0 { f_next - tf0 } else { 0u64 }
-        assert wait_ns >= 9_000_000_000u64 && wait_ns < 15_000_000_000u64
+        assert bh.try_claim_prompt_hint() is .Some(_)
 
         // Proposal present while soul.md is missing reports "unknown", never "ready".
         let _ = validate_and_write_proposal(root, "fakefp", "# Old Proposal\n")

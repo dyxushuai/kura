@@ -70,4 +70,4 @@ Add custom targets with `kura soul add <agent> [path] --mode fence|replace` (als
 
 ## Scoping tip for multi-repo workspaces
 
-Pass `project` to `kura_recall` and `memory_search` as `host/owner/repo` from `git remote` (for example `github.com/owner/repo`). Omit `project` when working across multiple repositories or when you want only `global` memories. See [CLI, MCP, and HTTP reference](cli-and-api.md) for all 15 tools and resource URIs.
+Pass `project` to `kura_recall` and `memory_search` as `host/owner/repo` from `git remote` (for example `github.com/owner/repo`). Omit `project` when working across multiple repositories or when you want only `global` memories. See [CLI, MCP, and HTTP reference](cli-and-api.md) for all 16 tools and resource URIs.

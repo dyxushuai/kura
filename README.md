@@ -100,7 +100,7 @@ kura serve --root ~/my-wiki --host 127.0.0.1 --port 7331
 
 ## Sync shared agent instructions
 
-`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a unified budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, legacy `soul.json` `warn_bytes`, per-target `targets[].warn_chars` / `warn_bytes`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`). Run `kura soul status --check` to detect drift. When configured with `--soul-backrun-cmd` (or `soul.json` `backrun`), `kura serve` triggers an optional lazy `singleflight` background job on `POST /mcp` or `POST /api/recall` to write a proposal-only `.cache/soul-trim-proposal.md` without mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
+`kura soul` renders `soul.md` (and optional per-agent overrides in `soul/<agent>.md`) into each local agent instruction file using a unified budget policy (default `8192` Unicode chars via `<root>/kura.json` `limits.soul.warn_chars`, legacy `soul.json` `warn_bytes`, per-target `targets[].warn_chars` / `warn_bytes`, `kura soul set-budget`, and `KURA_SOUL_WARN_CHARS` / `KURA_SOUL_WARN_BYTES`). Run `kura soul status --check` to detect drift. When rendered soul output exceeds budget, `kura serve` uses a `singleflight` lease (enabled by default; disable with `--no-soul-prompt`) to append one agent-agnostic compression prompt to `kura_recall` `warnings` so the calling agent can submit a proposal-only `.cache/soul-trim-proposal.md` via `soul_propose_trim` or `POST /api/soul/proposal` without spawning subprocesses or mutating `soul.md`. `POST /api/soul/sync` requires starting `kura serve` with `--soul-sync`.
 
 ```sh
 kura soul presets
@@ -157,7 +157,7 @@ Read the full engineering breakdown and when not to use `kura` in [How kura comp
 - [How kura compares](docs/comparison.md): Tradeoffs against static prompt files, local MCP servers, and cloud memory platforms.
 - [Frequently asked questions](docs/faq.md): Concise answers on setup, concurrency, abstention, privacy, and benchmarks.
 - [Architecture and design](docs/architecture.md): Three-layer model, CSR in-memory indexing (Block-Max WAND), BM25+ ranking, pure-Blood GGUF inference, and vector space isolation.
-- [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI flag, 15 MCP tools, `kura://` URIs, and REST routes.
+- [CLI, MCP, and HTTP reference](docs/cli-and-api.md): Environment variables, every CLI flag, 16 MCP tools, `kura://` URIs, and REST routes.
 - [Operations guide](docs/operations.md): Running `kura serve`, bearer auth, embeddings, telemetry, timers, and tests.
 - [Benchmarks](bench/README.md): Public external suites and scaling and contention checks.
 - [Contributing](CONTRIBUTING.md), [Security](SECURITY.md), and [CITATION.cff](CITATION.cff).

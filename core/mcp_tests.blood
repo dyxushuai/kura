@@ -26,6 +26,7 @@ priv fn test_mcp_outcome(root: str, tel_on: bool, raw: [u8]) -> McpOutcome needs
             if tel_on { record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res) }
             mcp_reply_json(id, std.json.encode(res), !res.ok)
         },
+        .SoulProposeTrim { id, .. } => mcp_reply_json(id, "{\"ok\":false,\"err\":\"requires http daemon\"}", true),
     }
 }
 
@@ -56,6 +57,7 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         let .Some(r_list) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else { assert false }
         assert r_list.contains("wiki_search") && r_list.contains("wiki_read") && r_list.contains("wiki_write")
         assert r_list.contains("wiki_inbox_drop") && r_list.contains("wiki_validate") && r_list.contains("wiki_sync_index") && r_list.contains("wiki_maintain")
+        assert r_list.contains("soul_propose_trim")
         assert r_list.contains("github.com/owner/repo") && r_list.contains("project:dir:<abs>")
 
         // 4. wiki_write create -> wiki_read -> wiki_write stale conflict

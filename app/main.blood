@@ -61,7 +61,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out.push_str("  embed local --gguf PATH [--tokenize] [--bench N] [--threads N] [--stdin-json] [--json] TEXT...\n")
     out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--mode strict|recall] [--embed-url URL] [--no-telemetry] [--json]\n")
     out.push_str("  stats [--root DIR] [--days N] [--json]\n")
-    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--maintain-interval DUR] [--maintain-stale-days N] [--maintain-inbox-days N] [--no-maintain-optimize] [--soul-sync] [--soul-config PATH] [--soul-backrun-cmd CMD] [--soul-backrun-cooldown DUR] [--soul-backrun-timeout DUR] [--embed-gguf PATH] [--run-on-start] [--no-telemetry]\n")
+    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--maintain-interval DUR] [--maintain-stale-days N] [--maintain-inbox-days N] [--no-maintain-optimize] [--soul-sync] [--soul-config PATH] [--no-soul-prompt] [--soul-backrun-cooldown DUR] [--soul-backrun-timeout DUR] [--embed-gguf PATH] [--run-on-start] [--no-telemetry]\n")
     out.push_str("  bench-engine\n")
     let _ = write_stdout(out.to_str() ?? "")
 }

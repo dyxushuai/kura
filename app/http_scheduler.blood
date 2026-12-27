@@ -241,7 +241,6 @@ pub fn run_scheduler_cycle(cfg: SchedulerConfig, handle: SchedulerHandle, cache:
             },
         }
     }
-    backrun.maybe_trigger()
     let t1 = std.sys.Clock.now()
     let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
     let stamp = kura_core.utc_compact_stamp()

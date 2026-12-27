@@ -361,9 +361,8 @@ test "parse_duration_secs and run_scheduler_cycle maintain + soul sync" {
 test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and discovery file" {
     assert parse_proposal_base_sha256("<!-- kura-proposal: base_sha256=abc123 -->\n\nbody\n") == "abc123"
     assert parse_proposal_base_sha256("no header") == ""
-    assert split_cmd_argv("  /bin/sh  -c\techo  ").len() == 3
 
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-backrun-")?
         defer { let _ = try tmp.close() }
         let root = tmp.path()
@@ -378,10 +377,11 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         }
         assert save_soul_config(scfg_path, scfg) is .Ok
 
-        // Fingerprint + overflow bundle.
-        let .Some((fp1, bundle1)) = compute_soul_fingerprint_and_overflow(root, scfg_path, .None, .None) else { assert false; return }
-        assert bundle1.contains("base_sha256=${fp1}") && bundle1.contains("Rule alpha")
-        assert compute_soul_fingerprint_and_overflow(root, scfg_path, .None, .Some(0u64)) is .None
+        // Fingerprint + overflow state.
+        let .Some((fp1, ovf1, bd1, _)) = compute_soul_state(root, scfg_path, .None, .None) else { assert false; return }
+        assert ovf1 && bd1.contains("10B")
+        let .Some((_, ovf0, _, _)) = compute_soul_state(root, scfg_path, .None, .Some(0u64)) else { assert false; return }
+        assert !ovf0
 
         // Secret rejection does not write proposal.
         let tok_pfx = "ghp_"
@@ -399,32 +399,21 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         remove_serve_discovery(root, std.sys.Process.pid(), disc_url)
         assert !kura_core.fs_exists(disc_path)
 
-        // End-to-end backrun command writes proposal and skips duplicates across restarts.
+        // End-to-end caller-driven claim + POST /api/soul/proposal + dedup across restarts.
         let bcfg = SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
-            command: ["/bin/sh", "-c", "cat >/dev/null && printf '# Trimmed Soul\\nCompact rule.\\n'"],
-            cooldown_secs: 60u64, timeout_secs: 10u64, allow_http_soul_sync: true,
+            enabled: true, cooldown_secs: 60u64, lease_secs: 30u64, allow_http_soul_sync: true,
         }
         let bh1 = SoulBackrunHandle.new(bcfg)
         defer bh1.release()
-        run_backrun_once(bh1)
-        let st1 = bh1.snapshot()
-        assert st1.runs == 1u64 && st1.last_ok && st1.proposal_ready && st1.last_base_sha256 == fp1
-        assert (std.sys.Fs.read_text(kura_core.join_rel(root, "soul.md"))?) == soul_txt
-        let prop_txt = std.sys.Fs.read_text(kura_core.join_rel(root, ".cache/soul-trim-proposal.md"))?
-        assert parse_proposal_base_sha256(prop_txt) == fp1 && prop_txt.contains("Compact rule.")
-
-        // Fresh handle simulating restart sees matching base_sha256 header and skips rerun.
-        let bh2 = SoulBackrunHandle.new(bcfg)
-        defer bh2.release()
-        run_backrun_once(bh2)
-        assert bh2.snapshot().runs == 0u64 && bh2.snapshot().proposal_ready
-
-        // REST endpoints: proposal, status, sync.
+        let .Some(prompt) = bh1.try_claim_prompt_hint() else { assert false; return }
+        assert prompt.contains(fp1) && bh1.snapshot().prompts_issued == 1u64
         let cache = KuraHttpCache.new(root, false)
         let sched = SchedulerHandle.new(SchedulerConfig { root: root.clone() })
         defer { release_http_cache(move cache); sched.release() }
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, sched, bh2) } {
+        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, sched, bh1) } {
+            let post_ok = http.call_req(http.TestReq.post("/api/soul/proposal").bearer("tok").body_json("{\"base_sha256\":\"${fp1}\",\"content\":\"# Trimmed Soul\\nCompact rule.\\n\"}"))
+            assert post_ok.status == 200u16 && (post_ok.body_text()?).contains("\"status\":\"ready\"")
             let rp = http.call_req(http.TestReq.get("/api/soul/proposal").bearer("tok"))
             assert rp.status == 200u16 && (rp.body_text()?).contains("\"status\":\"ready\"")
             let rs = http.call_req(http.TestReq.get("/api/soul/status").bearer("tok"))
@@ -432,6 +421,15 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
             let ry = http.call_req(http.TestReq.post("/api/soul/sync").bearer("tok"))
             assert ry.status == 200u16 && (ry.body_text()?).contains("\"changed\":1")
         }
+        assert (std.sys.Fs.read_text(kura_core.join_rel(root, "soul.md"))?) == soul_txt
+        let prop_txt = std.sys.Fs.read_text(kura_core.join_rel(root, ".cache/soul-trim-proposal.md"))?
+        assert parse_proposal_base_sha256(prop_txt) == fp1 && prop_txt.contains("Compact rule.")
+
+        // Fresh handle simulating restart sees matching base_sha256 header and skips re-prompting.
+        let bh2 = SoulBackrunHandle.new(bcfg)
+        defer bh2.release()
+        assert bh2.try_claim_prompt_hint() is .None
+        assert bh2.snapshot().prompts_issued == 0u64 && bh2.snapshot().proposal_ready
     }
 }
 

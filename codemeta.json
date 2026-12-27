@@ -29,7 +29,7 @@
     "CSR in-memory search (Block-Max WAND for L2) backed by WAL-mode SQLite metadata caches with English stemming, CJK bigrams, BM25+ scoring, and strict abstention",
     "Optional quantized i8 hybrid vector search via in-process pure-Blood GGUF BERT/XLM-R (KURA_EMBED_GGUF / --embed-gguf), HTTP KURA_EMBED_URL, or caller query_vec / query_vec_f32_b64 with sha256 space isolation, BBQ, and IVF-Flat acceleration",
     "Formal state-machine and differential proofs, bug-regression property tests, and 3 native fuzz targets",
-    "15 MCP tools and kura:// resources over Streamable HTTP (/mcp), local REST API, and daemon-first CLI with --local fallback",
+    "16 MCP tools and kura:// resources over Streamable HTTP (/mcp), local REST API, and daemon-first CLI with --local fallback",
     "Config-driven kura soul sync for 9 coding agent presets including Claude Code, Codex, and Cursor",
     "Exclusive flock and expected_sha256 compare-and-swap writes with unified diff conflict responses",
     "Built-in periodic maintenance scheduler, unified L0 soul budget policy, optional singleflight soul trim proposal backrun, and secret scanning before writes"

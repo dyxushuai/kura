@@ -1,6 +1,6 @@
 # Repository instructions
 
-`kura` is the standalone pure-Blood (`0.0.25`) three-layer engine managing L0 soul (`soul.md` via `kura soul`), L1 memory (`memories/` + `.cache/kura-memory.sqlite`), and L2 Markdown wiki (`.cache/kura.sqlite`, optional `.cache/kura-vectors.sqlite`), served via unified CSR in-memory indexes (`L1MemIndex` / `L2MemIndex`), optional pure-Blood GGUF inference (`kura embed local`, `--embed-gguf`, `KURA_EMBED_GGUF`), Streamable HTTP MCP (`/mcp`, 15 tools), a REST JSON API, and a Daemon-First CLI (`--local` bypass). It must remain completely decoupled from any personal knowledge base data.
+`kura` is the standalone pure-Blood (`0.0.25`) three-layer engine managing L0 soul (`soul.md` via `kura soul`), L1 memory (`memories/` + `.cache/kura-memory.sqlite`), and L2 Markdown wiki (`.cache/kura.sqlite`, optional `.cache/kura-vectors.sqlite`), served via unified CSR in-memory indexes (`L1MemIndex` / `L2MemIndex`), optional pure-Blood GGUF inference (`kura embed local`, `--embed-gguf`, `KURA_EMBED_GGUF`), Streamable HTTP MCP (`/mcp`, 16 tools), a REST JSON API, and a Daemon-First CLI (`--local` bypass). It must remain completely decoupled from any personal knowledge base data.
 
 ## Hard rules
 

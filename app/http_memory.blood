@@ -229,7 +229,7 @@ priv fn handle_api_memory_promote(req: http.Request, root: str, cache: KuraHttpC
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
+priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool, backrun: SoulBackrunHandle) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
 {
     let .Ok(args) = (try { std.json.decode<RecallApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
@@ -257,6 +257,11 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, te
     }, qvec.view_of())
     if tel_on {
         kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "http", query: q_log, scope: proj_str, start_ns: t0 }, res)
+    }
+    if res.ok {
+        if backrun.try_claim_prompt_hint() is .Some(hint) {
+            res = kura_core.with_recall_warnings(res, [hint])
+        }
     }
     let status = if res.ok {
         200u16
