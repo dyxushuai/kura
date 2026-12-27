@@ -107,10 +107,7 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         .Ok(v) => v,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
-    let caller_vec = args.query_vec ?? []
-    let has_caller_v = caller_vec.len() > 0
-    let (qvec, emb_warn) = resolve_search_query_vec_warn(root, "mem", args.query, caller_vec, false)
-    let exp_sp = if !has_caller_v && qvec.len() > 0 { current_embed_space_hash("") } else { "" }
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "mem", args.query, args.query_vec ?? [], false)
     let proj_str = args.project ?? ""
     let resp = svc_mem_search(root, cache, "http", args.query, proj_str, kura_core.MemorySearchOptions {
         project: proj_str.clone(),
@@ -212,10 +209,7 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, ba
         return json_err_resp(400u16, msg)
     }
     let proj_str = args.project ?? ""
-    let caller_vec = args.query_vec ?? []
-    let has_caller_v = caller_vec.len() > 0
-    let (qvec, emb_warn) = resolve_search_query_vec_warn(root, "mem", args.query, caller_vec, true)
-    let exp_sp = if !has_caller_v && qvec.len() > 0 { current_embed_space_hash("") } else { "" }
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "mem", args.query, args.query_vec ?? [], true)
     let def_budget = kura_core.load_kura_limits_or_default(root).recall.default_budget_bytes
     let res = svc_recall(root, cache, backrun, "http", kura_core.RecallRequest {
         query: args.query,

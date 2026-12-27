@@ -2,7 +2,7 @@
 namespace kura_core
 
 pub fn version() -> str {
-    "0.5.1"
+    "0.5.2"
 }
 
 @derive(Copy, std.Eq, std.Show)

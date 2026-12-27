@@ -78,9 +78,14 @@ pub fn embed_texts_live(embed_url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>
     if url.len() == 0 { return .Err("empty embed URL") }
     if texts.len() == 0 { return .Ok([]) }
     let payload = std.json.encode(EmbedBatchReq { texts: texts.clone() })
+    let timeout = if texts.len() == 1 {
+        http.ClientTimeout { connect_ms: 1_000, headers_ms: 3_000, total_ms: 3_000, idle_ms: 3_000 }
+    } else {
+        http.ClientTimeout { connect_ms: 2_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+    }
     let req = http.ClientRequest.post(url)
         .with_json_body(payload)
-        .with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+        .with_timeout(timeout)
     let res = provide {
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),

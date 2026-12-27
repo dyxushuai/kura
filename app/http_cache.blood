@@ -37,6 +37,7 @@ pub struct KuraHttpCache {
     pub l1: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>,
     pub l2_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
     pub l1_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    pub embed_open_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 pub fn KuraHttpCache.new(root: str, telemetry_enabled: bool) -> KuraHttpCache {
@@ -46,6 +47,7 @@ pub fn KuraHttpCache.new(root: str, telemetry_enabled: bool) -> KuraHttpCache {
         l1: std.sync.Shared.new_mutex<L1SnapSlot>(L1SnapSlot { snap: .None, dir_paths: [], dir_sigs: [], gen: 0u64 }),
         l2_sync_lock: std.sync.Shared.new_mutex<()>(()),
         l1_sync_lock: std.sync.Shared.new_mutex<()>(()),
+        embed_open_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
     }
 }
 
@@ -54,11 +56,12 @@ pub fn KuraHttpCache.share(c: KuraHttpCache) -> KuraHttpCache {
         root: c.root.clone(), telemetry_enabled: c.telemetry_enabled, freshness_ns: c.freshness_ns,
         l2: std.sync.Shared.share(c.l2), l1: std.sync.Shared.share(c.l1),
         l2_sync_lock: std.sync.Shared.share(c.l2_sync_lock), l1_sync_lock: std.sync.Shared.share(c.l1_sync_lock),
+        embed_open_until_ns: std.sync.Shared.share(c.embed_open_until_ns),
     }
 }
 
 pub fn release_http_cache(move c: KuraHttpCache) {
-    let KuraHttpCache { root: _, telemetry_enabled: _, freshness_ns: _, l2, l1, l2_sync_lock, l1_sync_lock } = move c
+    let KuraHttpCache { root: _, telemetry_enabled: _, freshness_ns: _, l2, l1, l2_sync_lock, l1_sync_lock, embed_open_until_ns } = move c
     std.sync.Shared.release_mutex_with<L2SnapSlot>(move l2, { move slot =>
         let L2SnapSlot { snap, .. } = move slot
         match move snap { .Some(s) => std.sync.Shared.release(move s), .None => () }
@@ -69,6 +72,22 @@ pub fn release_http_cache(move c: KuraHttpCache) {
     })
     std.sync.Shared.release_mutex(move l2_sync_lock)
     std.sync.Shared.release_mutex(move l1_sync_lock)
+    std.sync.Shared.release_atomic(move embed_open_until_ns)
+}
+
+pub const EMBED_CIRCUIT_COOLDOWN_NS: u64 = 30_000_000_000u64
+
+pub fn KuraHttpCache.embed_circuit_open(c: KuraHttpCache, now_ns: u64) -> bool {
+    let until = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(c.embed_open_until_ns, { a => a.load(std.sync.Ordering.Acquire) })
+    now_ns < until
+}
+
+pub fn KuraHttpCache.trip_embed_circuit(c: KuraHttpCache, now_ns: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(c.embed_open_until_ns, { a => a.store(now_ns + EMBED_CIRCUIT_COOLDOWN_NS, std.sync.Ordering.Release) })
+}
+
+pub fn KuraHttpCache.reset_embed_circuit(c: KuraHttpCache) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(c.embed_open_until_ns, { a => a.store(0u64, std.sync.Ordering.Release) })
 }
 
 priv fn share_l1_snap(slot: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>) -> Option<std.sync.Shared<L1ReadSnap>> {

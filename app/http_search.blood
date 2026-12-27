@@ -40,19 +40,33 @@ priv fn resolve_search_min_score(mode_raw: str, opt_ms: Option<f64>, default_str
     })
 }
 
-priv fn resolve_search_query_vec_warn(root: str, kind: str, query: str, caller_vec: Vec<f64>, is_recall: bool) -> (Vec<f64>, Option<str>)
+priv fn resolve_cached_query_vec_warn(
+    cache: KuraHttpCache,
+    root: str,
+    kind: str,
+    query: str,
+    caller_vec: Vec<f64>,
+    is_recall: bool,
+) -> (Vec<f64>, str, Option<str>)
     needs { std.sys.Fs, KuraEmbedder }
 {
-    if caller_vec.len() > 0 { return (caller_vec.clone(), .None) }
-    if query.trim().len() == 0 || KuraEmbedder.resolve_url("").len() == 0 { return ([], .None) }
-    if is_recall { embed_query_for_recall_warn(root, query, "") }
-    else { embed_query_if_ready_warn(EmbedQueryReq { root: root.clone(), kind: kind.clone(), query: query.clone(), url_override: "" }) }
-}
-
-priv fn resolve_search_query_vec(root: str, kind: str, query: str, caller_vec: Vec<f64>, is_recall: bool) -> Vec<f64>
-    needs { std.sys.Fs, KuraEmbedder }
-{
-    resolve_search_query_vec_warn(root, kind, query, caller_vec, is_recall).0
+    if caller_vec.len() > 0 { return (caller_vec.clone(), "", .None) }
+    if query.trim().len() == 0 || KuraEmbedder.resolve_url("").len() == 0 { return ([], "", .None) }
+    let now_ns = std.perf.now_ns()
+    if cache.embed_circuit_open(now_ns) {
+        return ([], "", .Some("embedding circuit open; fallback to lexical"))
+    }
+    let (qvec, warn) = if is_recall { embed_query_for_recall_warn(root, query, "") }
+        else { embed_query_if_ready_warn(EmbedQueryReq { root: root.clone(), kind: kind.clone(), query: query.clone(), url_override: "" }) }
+    if warn is .Some(_) {
+        cache.trip_embed_circuit(now_ns)
+        return ([], "", warn)
+    }
+    if qvec.len() > 0 {
+        cache.reset_embed_circuit()
+        return (qvec, current_embed_space_hash(""), .None)
+    }
+    ([], "", .None)
 }
 
 priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
@@ -86,9 +100,11 @@ priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, te
         return json_err_resp(400u16, "no_cache=true is not allowed on GET /api/search; use POST /api/maintain with {\"no_cache\": true}")
     }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = resolve_search_query_vec(root, "doc", q, [], false)
-    let exp_sp = if qvec.len() > 0 { current_embed_space_hash("") } else { "" }
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "doc", q, [], false)
     let resp = cache.search_wiki(q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of(), exp_sp)
+    if emb_warn is .Some(ew) {
+        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
+    }
     if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
@@ -119,8 +135,7 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         .Err(msg) => return json_err_resp(400u16, msg),
     }
     let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = resolve_search_query_vec(root, "doc", q, caller_vec.clone(), false)
-    let exp_sp = if caller_vec.len() == 0 && qvec.len() > 0 { current_embed_space_hash("") } else { "" }
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "doc", q, caller_vec, false)
     let resp = cache.search_wiki(
         q,
         kura_core.SearchOptions {
@@ -134,6 +149,9 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         qvec.view_of(),
         exp_sp,
     )
+    if emb_warn is .Some(ew) {
+        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
+    }
     if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }

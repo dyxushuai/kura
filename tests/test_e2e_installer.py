@@ -42,8 +42,17 @@ class TestInstallerScript(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kura-inst-e2e-") as td:
             root = Path(td) / "wiki"
             root.mkdir(parents=True, exist_ok=True)
+            bad_ws = subprocess.run(
+                ["sh", str(self.script), "--dry-run", "--setup", "--version", "v0.5.2", "--root", "/tmp/my wiki"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_ws.returncode, 0)
+            self.assertIn("whitespace", bad_ws.stderr)
+
             dry = subprocess.run(
-                ["sh", str(self.script), "--dry-run", "--setup", "--version", "v0.5.1", "--root", str(root)],
+                ["sh", str(self.script), "--dry-run", "--setup", "--version", "v0.5.2", "--root", str(root)],
                 capture_output=True,
                 text=True,
                 check=False,

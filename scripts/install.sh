@@ -75,8 +75,12 @@ validate_setup_args() {
         *) echo "error: --root must be an absolute path or start with ~/ (got '${ROOT}')" >&2; exit 1 ;;
     esac
     case "${ROOT}" in
-        *%*|*\$*|*'
-'*) echo "error: --root contains unsafe systemd characters" >&2; exit 1 ;;
+        *%*|*\$*|*'"'*|*'\\'*|*[[:space:]]*|*'
+'*) echo "error: --root contains unsafe systemd or whitespace characters" >&2; exit 1 ;;
+    esac
+    case "${PREFIX}" in
+        *%*|*\$*|*'"'*|*'\\'*|*[[:space:]]*|*'
+'*) echo "error: --prefix contains unsafe systemd or whitespace characters" >&2; exit 1 ;;
     esac
 }
 

@@ -402,3 +402,15 @@ test "prop_http_host_guard_rejects_dns_rebinding" {
     assert parse_ipv4_host("256.0.0.1") is .None
     assert parse_ipv4_host("127.0.0") is .None
 }
+
+test "KuraHttpCache embed circuit breaker trips for 30s and resets cleanly" {
+    let cache = KuraHttpCache.new("cb-test", false)
+    let t0: u64 = 1_000_000_000u64
+    assert !cache.embed_circuit_open(t0)
+    cache.trip_embed_circuit(t0)
+    assert cache.embed_circuit_open(t0 + 1_000_000_000u64)
+    assert !cache.embed_circuit_open(t0 + EMBED_CIRCUIT_COOLDOWN_NS)
+    cache.reset_embed_circuit()
+    assert !cache.embed_circuit_open(t0 + 1_000_000_000u64)
+    release_http_cache(move cache)
+}
