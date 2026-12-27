@@ -1,4 +1,4 @@
-/// Discovery file, unified soul budget state, and caller-driven singleflight soul trim lease.
+/// Unified soul budget state and caller-driven singleflight L0/L1 recall leases.
 namespace kura_cli
 
 priv const BACKRUN_CHECK_GAP_NS: u64 = 10_000_000_000u64
@@ -7,12 +7,8 @@ priv const CAND_TRIAGE_MIN_COUNT: u64 = 5u64
 priv const CAND_TRIAGE_STALE_DAYS: i64 = 7i64
 priv const MAX_PROPOSAL_BYTES: u64 = 262_144u64
 pub const PROPOSAL_REL: str = ".cache/soul-trim-proposal.md"
-pub const DISCOVERY_REL: str = ".cache/kura-serve.json"
 priv const PROPOSAL_HDR_PREFIX: str = "<!-- kura-proposal: base_sha256="
 priv const PROPOSAL_HDR_SUFFIX: str = " -->"
-
-@derive(std.Json)
-priv struct ServeDiscovery { pid: u32, url: str, root: str, root_sha256: str = "", auth_required: bool }
 
 @derive(std.Json)
 pub struct SoulBackrunStatus {
@@ -133,53 +129,6 @@ pub fn SoulBackrunHandle.snapshot(h: SoulBackrunHandle) -> SoulBackrunStatus nee
     let out = std.sync.Shared.with_mutex<SoulBackrunStatus, SoulBackrunStatus>(h.status, |mut s: SoulBackrunStatus| -> SoulBackrunStatus { clone_backrun_status(s) })
     out.lease_active = now < lease_until
     out
-}
-
-/// Check that `rel` inside `root` has no symlink component within `root` and is regular or missing.
-pub fn check_rel_regular_or_missing(root: str, rel: str) -> Result<bool, str> needs { std.sys.Fs } {
-    if kura_core.has_symlink_component(root, rel) {
-        return .Err("symlink rejected: ${rel}")
-    }
-    let abs = kura_core.join_rel(root, rel)
-    let st_res = try { std.sys.Fs.lstat(abs)? }
-    match st_res {
-        .Ok(st) => if st.kind is .File { .Ok(true) } else { .Err("target is not a regular file: ${rel}") },
-        .Err(e) => if e.kind is .NotFound { .Ok(false) } else { .Err("failed to stat target: ${rel}") },
-    }
-}
-
-pub fn write_serve_discovery(cfg: HttpServerConfig, bound_port: u16) -> str needs { std.sys.Fs, std.sys.Process } {
-    let serve_url = if cfg.host == "0.0.0.0" {
-        "http://127.0.0.1:${bound_port}"
-    } else if parse_ipv4_host(cfg.host) is .Some(a) {
-        if is_loopback_u32(a) { "http://${cfg.host}:${bound_port}" } else { return "" }
-    } else {
-        return ""
-    }
-    if kura_core.has_symlink_component(cfg.root, ".cache") { return "" }
-    if check_rel_regular_or_missing(cfg.root, DISCOVERY_REL) is .Err(_) { return "" }
-    let cache_dir = kura_core.join_rel(cfg.root, ".cache")
-    let disc_path = kura_core.join_rel(cfg.root, DISCOVERY_REL)
-    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
-    let root_key = canonical_root_key(cfg.root)
-    let payload = std.json.encode(ServeDiscovery {
-        pid: std.sys.Process.pid(), url: serve_url.clone(), root: root_key.clone(),
-        root_sha256: kura_core.sha256_hex(root_key), auth_required: cfg.token.len() > 0,
-    })
-    let ok = try { std.sys.Fs.write_atomic(disc_path, "${payload}\n")?; true } catch { std.sys.IoError { .. } => false }
-    if ok { serve_url } else { "" }
-}
-
-pub fn remove_serve_discovery(root: str, expected_pid: u32, expected_url: str) needs { std.sys.Fs } {
-    if expected_url.len() == 0 { return }
-    if check_rel_regular_or_missing(root, DISCOVERY_REL) is .Ok(true) {
-        let disc_path = kura_core.join_rel(root, DISCOVERY_REL)
-        let raw = try { std.sys.Fs.read_text(disc_path)? } catch { std.sys.IoError { .. } => return, std.Malformed { .. } => return }
-        let .Ok(sf) = (try { std.json.decode<ServeDiscovery>(raw)? }) else { return }
-        if sf.pid == expected_pid && sf.url == expected_url {
-            let _ = try { std.sys.Fs.remove(disc_path)?; true } catch { std.sys.IoError { .. } => false }
-        }
-    }
 }
 
 pub fn parse_proposal_base_sha256(content: str) -> str {

@@ -96,7 +96,7 @@ priv fn handle_api_memory_list(req: http.Request, root: str) -> http.Response ne
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
+priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
 {
     let .Ok(args) = (try { std.json.decode<MemSearchApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
@@ -107,10 +107,9 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         .Ok(v) => v,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let qvec = resolve_search_query_vec(root, "mem", args.query, args.query_vec ?? [], false)
     let proj_str = args.project ?? ""
-    let resp = cache.search_memory(args.query, kura_core.MemorySearchOptions {
+    let resp = svc_mem_search(root, cache, "http", args.query, proj_str, kura_core.MemorySearchOptions {
         project: proj_str.clone(),
         agent: args.agent ?? "",
         kind: args.kind ?? "",
@@ -121,19 +120,15 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
         min_score,
         mode: mode_raw,
     }, qvec.view_of())
-    if tel_on {
-        kura_core.record_memory_search_telemetry(root, kura_core.MemSearchTelMeta { transport: "http", query: args.query.clone(), scope: proj_str, start_ns: t0 }, resp)
-    }
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
 
-priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
+priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
 {
     let .Ok(args) = (try { std.json.decode<MemSaveApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory save JSON body")
     }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let mask = kura_core.MemoryUpdateMask {
         partial: true,
         set_scope: args.scope is .Some(_),
@@ -147,7 +142,7 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCach
         set_source_session: args.source_session is .Some(_),
     }
     let scope_str = args.scope ?? "global"
-    let out = kura_core.save_memory(root, kura_core.SaveMemoryRequest {
+    let out = svc_mem_save(root, cache, "http", scope_str, kura_core.SaveMemoryRequest {
         id: args.id ?? "",
         scope: scope_str.clone(),
         kind: args.kind ?? "fact",
@@ -164,21 +159,12 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCach
         dry_run: args.dry_run ?? false,
         update_mask: mask,
     })
-    if tel_on { kura_core.record_mem_save_telemetry(root, "http", scope_str, out, t0) }
     let status: u16 = match out {
         .Saved { .. } => 200u16,
         .SimilarExists { .. } => 409u16,
         .Conflict { .. } => 409u16,
         .Invalid { .. } => 400u16,
         .IoError { .. } => 500u16,
-    }
-    if status == 200u16 {
-        cache.invalidate_l1()
-        if !(args.dry_run ?? false) {
-            if out is .Saved { id: saved_id, .. } {
-                embed_saved_memory_if_enabled(root, saved_id)
-            }
-        }
     }
     let (payload, _) = kura_core.encode_save_memory_outcome(out)
     json_raw_resp(status, payload)
@@ -188,14 +174,7 @@ priv fn handle_api_memory_forget(req: http.Request, root: str, cache: KuraHttpCa
     let .Ok(args) = (try { std.json.decode<MemForgetApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory forget JSON body")
     }
-    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-    let res = kura_core.forget_memory(root, args.id, args.expected_sha256 ?? "")
-    if cache.telemetry_enabled {
-        kura_core.record_mem_forget_telemetry(root, "http", res.ok, t0)
-    }
-    if res.ok {
-        cache.invalidate_l1()
-    }
+    let res = svc_mem_forget(root, cache, "http", args.id, args.expected_sha256 ?? "")
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
@@ -203,33 +182,20 @@ priv fn handle_api_memory_promote(req: http.Request, root: str, cache: KuraHttpC
     let .Ok(args) = (try { std.json.decode<MemPromoteApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory promote JSON body")
     }
-    let dry_run = args.dry_run ?? false
-    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-    let res = kura_core.promote_memory(root, kura_core.PromoteMemoryRequest {
+    let res = svc_mem_promote(root, cache, "http", kura_core.PromoteMemoryRequest {
         memory_id: args.memory_id,
         wiki_path: args.wiki_path,
         wiki_content: args.wiki_content,
         pointer_summary: args.pointer_summary ?? "",
         wiki_expected_sha256: args.wiki_expected_sha256 ?? "",
         memory_expected_sha256: args.memory_expected_sha256 ?? "",
-        dry_run,
+        dry_run: args.dry_run ?? false,
         sync_index: args.sync_index ?? true,
     })
-    if cache.telemetry_enabled {
-        kura_core.record_mem_promote_telemetry(root, "http", res.ok, t0)
-    }
-    if res.ok {
-        cache.invalidate_l2()
-        cache.invalidate_l1()
-        if !dry_run {
-            embed_saved_memory_if_enabled(root, res.memory_id)
-            embed_written_page_if_enabled(root, res.wiki_page_id)
-        }
-    }
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool, backrun: SoulBackrunHandle) -> http.Response
+priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, backrun: SoulBackrunHandle) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
 {
     let .Ok(args) = (try { std.json.decode<RecallApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
@@ -239,14 +205,12 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, te
     if kura_core.parse_search_mode(mode_raw) is .Err(msg) {
         return json_err_resp(400u16, msg)
     }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let proj_str = args.project ?? ""
-    let q_log = args.query.clone()
     let qvec = resolve_search_query_vec(root, "mem", args.query, args.query_vec ?? [], true)
     let def_budget = kura_core.load_kura_limits_or_default(root).recall.default_budget_bytes
-    let res = cache.recall(kura_core.RecallRequest {
+    let res = svc_recall(root, cache, backrun, "http", kura_core.RecallRequest {
         query: args.query,
-        project: proj_str.clone(),
+        project: proj_str,
         agent: args.agent ?? "",
         budget_bytes: args.budget_bytes ?? def_budget,
         top_memories: args.top_memories ?? 6,
@@ -255,18 +219,6 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, te
         active_only_wiki: args.active_only_wiki ?? true,
         mode: mode_raw,
     }, qvec.view_of())
-    if tel_on {
-        kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "http", query: q_log, scope: proj_str, start_ns: t0 }, res)
-    }
-    if res.ok {
-        if backrun.try_claim_prompt_hint() is .Some(hint) {
-            res = kura_core.with_recall_warnings(res, [hint])
-        }
-        let (cand_cnt, cand_age) = cache.candidate_backlog()
-        if backrun.try_claim_candidate_triage_hint(cand_cnt, cand_age) is .Some(chint) {
-            res = kura_core.with_recall_warnings(res, [chint])
-        }
-    }
     let status = if res.ok {
         200u16
     } else if res.err.contains("project") || res.err.contains("invalid") {

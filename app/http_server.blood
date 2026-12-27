@@ -194,33 +194,13 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
             kura_core.mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
         },
         .MemSearch { id, query, opts, scope_log } => {
-            let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
             let qvec: Vec<f64> = if has_emb { embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "mem", query: query.clone(), url_override: "" }) } else { [] }
-            let q_log = query.clone()
-            let resp = cache.search_memory(query, opts, qvec.view_of())
-            if cache.telemetry_enabled {
-                kura_core.record_memory_search_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_log, scope: scope_log, start_ns: t0 }, resp)
-            }
+            let resp = svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of())
             kura_core.mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
         },
         .Recall { id, req: rreq } => {
-            let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
             let qvec: Vec<f64> = if has_emb { embed_query_for_recall(root, rreq.query, "") } else { [] }
-            let q_log = rreq.query.clone()
-            let p_log = rreq.project.clone()
-            let res = cache.recall(rreq, qvec.view_of())
-            if res.ok {
-                if backrun.try_claim_prompt_hint() is .Some(hint) {
-                    res = kura_core.with_recall_warnings(res, [hint])
-                }
-                let (cand_cnt, cand_age) = cache.candidate_backlog()
-                if backrun.try_claim_candidate_triage_hint(cand_cnt, cand_age) is .Some(chint) {
-                    res = kura_core.with_recall_warnings(res, [chint])
-                }
-            }
-            if cache.telemetry_enabled {
-                kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_log, scope: p_log, start_ns: t0 }, res)
-            }
+            let res = svc_recall(root, cache, backrun, "mcp", rreq, qvec.view_of())
             kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
         },
         .SoulProposeTrim { id, base_sha256, content } => {
@@ -377,11 +357,11 @@ priv fn dispatch_http_route(
         16u32 => handle_api_validate(req, root, br_cfg),
         17u32 => handle_api_maintain(req, root, cache, br_cfg),
         20u32 => handle_api_memory_list(req, root),
-        21u32 => handle_api_memory_search(req, root, cache, tel_on),
-        22u32 => handle_api_memory_save(req, root, cache, tel_on),
+        21u32 => handle_api_memory_search(req, root, cache),
+        22u32 => handle_api_memory_save(req, root, cache),
         23u32 => handle_api_memory_forget(req, root, cache),
         24u32 => handle_api_memory_promote(req, root, cache),
-        25u32 => handle_api_recall(req, root, cache, tel_on, backrun),
+        25u32 => handle_api_recall(req, root, cache, backrun),
         26u32 => handle_api_embed_sync(req, root, cache),
         27u32 => handle_api_stats(req, root),
         29u32 => handle_api_soul_sync_or_status(root, br_cfg, true),

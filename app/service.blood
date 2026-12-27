@@ -1,0 +1,108 @@
+/// Thin HTTP/MCP service facade keeping cache invalidation, leases, embedding hooks, and telemetry in lockstep.
+namespace kura_cli
+
+pub fn svc_mem_search(
+    root: str,
+    cache: KuraHttpCache,
+    transport: str,
+    query: str,
+    scope_log: str,
+    opts: kura_core.MemorySearchOptions,
+    query_vec: [f64],
+) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let q_log = query.clone()
+    let resp = cache.search_memory(query, opts, query_vec)
+    if cache.telemetry_enabled {
+        kura_core.record_memory_search_telemetry(
+            root,
+            kura_core.MemSearchTelMeta { transport: transport.clone(), query: q_log, scope: scope_log.clone(), start_ns: t0 },
+            resp,
+        )
+    }
+    resp
+}
+
+pub fn svc_mem_save(
+    root: str,
+    cache: KuraHttpCache,
+    transport: str,
+    scope_log: str,
+    req: kura_core.SaveMemoryRequest,
+) -> kura_core.SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let dry_run = req.dry_run
+    let out = kura_core.save_memory(root, req)
+    if cache.telemetry_enabled { kura_core.record_mem_save_telemetry(root, transport, scope_log, out, t0) }
+    if out is .Saved { id: saved_id, .. } {
+        cache.invalidate_l1()
+        if !dry_run { embed_saved_memory_if_enabled(root, saved_id) }
+    }
+    out
+}
+
+pub fn svc_mem_forget(
+    root: str,
+    cache: KuraHttpCache,
+    transport: str,
+    id: str,
+    expected_sha256: str,
+) -> kura_core.ForgetMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let res = kura_core.forget_memory(root, id, expected_sha256)
+    if cache.telemetry_enabled { kura_core.record_mem_forget_telemetry(root, transport, res.ok, t0) }
+    if res.ok { cache.invalidate_l1() }
+    res
+}
+
+pub fn svc_mem_promote(
+    root: str,
+    cache: KuraHttpCache,
+    transport: str,
+    req: kura_core.PromoteMemoryRequest,
+) -> kura_core.PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let dry_run = req.dry_run
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let res = kura_core.promote_memory(root, req)
+    if cache.telemetry_enabled { kura_core.record_mem_promote_telemetry(root, transport, res.ok, t0) }
+    if res.ok {
+        cache.invalidate_l2()
+        cache.invalidate_l1()
+        if !dry_run {
+            embed_saved_memory_if_enabled(root, res.memory_id)
+            embed_written_page_if_enabled(root, res.wiki_page_id)
+        }
+    }
+    res
+}
+
+pub fn svc_recall(
+    root: str,
+    cache: KuraHttpCache,
+    backrun: SoulBackrunHandle,
+    transport: str,
+    req: kura_core.RecallRequest,
+    query_vec: [f64],
+) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let q_log = req.query.clone()
+    let p_log = req.project.clone()
+    let res = cache.recall(req, query_vec)
+    if res.ok {
+        if backrun.try_claim_prompt_hint() is .Some(hint) {
+            res = kura_core.with_recall_warnings(res, [hint])
+        }
+        let (cand_cnt, cand_age) = cache.candidate_backlog()
+        if backrun.try_claim_candidate_triage_hint(cand_cnt, cand_age) is .Some(chint) {
+            res = kura_core.with_recall_warnings(res, [chint])
+        }
+    }
+    if cache.telemetry_enabled {
+        kura_core.record_recall_telemetry(
+            root,
+            kura_core.MemSearchTelMeta { transport: transport.clone(), query: q_log, scope: p_log, start_ns: t0 },
+            res,
+        )
+    }
+    res
+}

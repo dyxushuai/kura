@@ -296,7 +296,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
             _check_embed_client_funs(rel, text, today, errors)
 
         # 10. no_syscalls_under_cache_mutex
-        if rel == "app/http_cache.blood":
+        if rel in ("app/http_cache.blood", "app/http_cache_l2.blood"):
             _check_cache_mutex_syscalls(rel, text, today, errors)
 
         # 4. http_get_readonly
