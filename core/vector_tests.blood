@@ -102,7 +102,7 @@ test "search_wiki_hybrid enforces active_only and domain filters on vectors" {
         let entries: Vec<VectorUpsertEntry> = []
         for m in missing {
             let v: Vec<f64> = if m.item_id == "old-net" { [0.99, 0.14, 0.0, 0.0] } else { [0.92, 0.39, 0.0, 0.0] }
-            entries.push(VectorUpsertEntry { item_id: m.item_id, content_sha: m.content_sha, vec: v })
+            entries.push(VectorUpsertEntry { item_id: m.item_id.clone(), content_sha: m.content_sha.clone(), vec: v })
         }
         assert (upsert_vector_batch(root, "doc", entries)) is .Ok(2)
 

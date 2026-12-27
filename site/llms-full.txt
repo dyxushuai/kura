@@ -11,16 +11,16 @@
 [![CI](https://github.com/dyxushuai/kura/actions/workflows/ci.yml/badge.svg)](https://github.com/dyxushuai/kura/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MCP: Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-0ea5e9.svg)](docs/cli-and-api.md)
-[![Blood: 0.0.23](https://img.shields.io/badge/Blood-0.0.23-334155.svg)](https://github.com/anomalyco/blood)
+[![Blood: 0.0.25](https://img.shields.io/badge/Blood-0.0.25-334155.svg)](https://github.com/anomalyco/blood)
 
-`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. It compiles to one native binary written in Blood `0.0.23`, with zero external runtime dependencies and zero network capabilities in `kura_core`.
+`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. It compiles to one native binary written in Blood `0.0.25`, with zero external runtime dependencies and zero network capabilities in `kura_core`.
 
 All facts stay in plain UTF-8 Markdown files under a directory you choose. Disposable WAL-backed SQLite metadata caches under `.cache/` compile into unified CSR in-memory inverted indexes (Block-Max WAND for L2), and `kura` exposes a Daemon-First CLI (`--local` fallback), a Streamable HTTP MCP server (`/mcp`), and a local REST API (`/api/*`). Optional dense vector search runs either in-process with pure-Blood GGUF BERT/XLM-R inference (`--embed-gguf` / `KURA_EMBED_GGUF`, zero network) or over HTTP (`KURA_EMBED_URL`).
 
 ```mermaid
 flowchart LR
     A["Coding Agents (Claude, Codex, Cursor, +6)"] --> B["Streamable HTTP /mcp / REST /api/* / Daemon-First CLI"]
-    B --> C["kura native binary (Blood 0.0.23)"]
+    B --> C["kura native binary (Blood 0.0.25)"]
     C --> D["L0 Soul (soul.md, 8K chars soft)"]
     C --> E["L1 Memories (memories/, 2K chars soft)"]
     C --> F["L2 Wiki (Markdown, 32K chars soft)"]
@@ -43,7 +43,7 @@ All soft budgets (CJK-fair Unicode characters) and hard DoS byte ceilings are ce
 
 In five steps you will build `kura`, initialize a directory, save and recall a memory, and connect a coding agent.
 
-1. Install `kura` (prebuilt Linux `x86_64` release or build from source with Blood `0.0.23`):
+1. Install `kura` (prebuilt Linux `x86_64` release or build from source with Blood `0.0.25`):
 
 	Prebuilt Linux `x86_64`:
 
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install
 
 	Pass `--version v0.3.2`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
 
-	Or build from source with Blood `0.0.23`:
+	Or build from source with Blood `0.0.25`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -592,7 +592,7 @@ This page compares `kura` with three common ways teams store context for AI codi
 | Dimension | Static prompt files (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`) | `kura` | Runtime-hosted local MCP servers (for example `basic-memory`, `mcp-memory-service`) | Database or cloud memory platforms (for example `Mem0`, `Zep`, `Graphiti`) |
 | --- | --- | --- | --- | --- |
 | Source of truth | Plain Markdown files edited by hand | Plain Markdown files (L0 soul, L1 memories, L2 wiki) with Git history | Local Markdown or embedded database, varies by tool | External graph, vector, relational DB, or hosted API |
-| Runtime dependencies | None | One native binary (Blood `0.0.23`), SQLite metadata caches and CSR in-memory indexes under `.cache/` | Python or Node.js runtime and package environment | External services, containers, or hosted API keys |
+| Runtime dependencies | None | One native binary (Blood `0.0.25`), SQLite metadata caches and CSR in-memory indexes under `.cache/` | Python or Node.js runtime and package environment | External services, containers, or hosted API keys |
 | Concurrent write safety | Manual edits can overwrite changes | Exclusive `flock`, `expected_sha256` CAS, unified diff on `409` conflict | Varies by server; many use last-write-wins | Database transactions and API concurrency control |
 | Cross-agent rule sync | Copy rules manually into each agent file | Built-in `kura soul` syncs 9 agent presets with drift checks | Not usually included | Prompt injection through SDK or API layer |
 | Precision and abstention | Always loaded into prompt | `strict` mode drops weak matches; `recall` mode keeps low-confidence hits | Varies; many return top-K matches regardless of relevance | Varies; typically score-thresholded vector or graph retrieval |
@@ -628,7 +628,7 @@ Do not choose `kura` if your primary requirement is one of the following:
 - **Shared multi-user cloud memory.** `kura` targets single-user local workspaces and uses advisory `flock` on local filesystems.
 - **Distributed corpora beyond one host.** `kura` stores derived SQLite metadata caches, CSR in-memory inverted indexes, and optional quantized `i8` vector indexes on a single machine. Large multi-million-document search clusters need a distributed search engine.
 - **Multimodal or binary asset RAG.** `kura` indexes UTF-8 Markdown files only. It does not parse PDFs, images, audio, or video.
-- **Environments where you cannot run Blood `0.0.23` or build a local binary.** Building from source requires the Blood `0.0.23` toolchain described in the [README](../README.md).
+- **Environments where you cannot run Blood `0.0.25` or build a local binary.** Building from source requires the Blood `0.0.25` toolchain described in the [README](../README.md).
 
 ---
 
@@ -640,7 +640,7 @@ These concise answers explain what `kura` does, how it runs locally, and how it 
 
 ## What is kura?
 
-`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood `0.0.23` with zero external runtime dependencies. Every fact stays in plain UTF-8 Markdown on disk across three layers (L0 soul, L1 memories, and L2 wiki), while disposable SQLite metadata caches (compiled into unified CSR in-memory indexes) live under `.cache/`. It exposes a Daemon-First CLI (`--local` fallback), a Streamable HTTP MCP server (`/mcp`), and a local REST API (`/api/*`).
+`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood `0.0.25` with zero external runtime dependencies. Every fact stays in plain UTF-8 Markdown on disk across three layers (L0 soul, L1 memories, and L2 wiki), while disposable SQLite metadata caches (compiled into unified CSR in-memory indexes) live under `.cache/`. It exposes a Daemon-First CLI (`--local` fallback), a Streamable HTTP MCP server (`/mcp`), and a local REST API (`/api/*`).
 
 ## How do I share persistent memory across Claude Code, Codex, and Cursor?
 

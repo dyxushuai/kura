@@ -445,7 +445,7 @@ pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut acti
     }
     for dup in find_duplicate_memory_pairs(mems) {
         actions.push(ActionItem {
-            severity: "low", category: "duplicate_memory", path: dup.0,
+            severity: "low", category: "duplicate_memory", path: dup.0.clone(),
             message: "near-duplicate memory '${dup.1}' in ${dup.2}",
         })
     }

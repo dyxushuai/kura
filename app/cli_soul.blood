@@ -166,7 +166,7 @@ priv fn cmd_soul_presets(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
     let rows: Vec<kura_core.SoulTarget> = []
     for p in soul_presets() {
         let full = if home.len() > 0 { "${home}/${p.rel_path}" } else { "~/${p.rel_path}" }
-        rows.push(kura_core.SoulTarget { agent: p.agent, path: full, mode: p.mode, enabled: true, frontmatter: p.frontmatter })
+        rows.push(kura_core.SoulTarget { agent: p.agent.clone(), path: full, mode: p.mode.clone(), enabled: true, frontmatter: p.frontmatter.clone() })
     }
     if f.has("--json") { let _ = write_stdout("${std.json.encode(rows)}\n"); return 0u8 }
     for r in rows { let _ = write_stdout("${r.agent}\t${r.mode}\t${r.path}\n") }
@@ -190,7 +190,7 @@ priv fn cmd_soul_init(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std
     for p in soul_presets() {
         let full = "${home}/${p.rel_path}"
         if kura_core.fs_exists("${home}/${p.detect_dir}") || kura_core.fs_exists(full) {
-            targets.push(kura_core.SoulTarget { agent: p.agent, path: full, mode: p.mode, enabled: true, frontmatter: p.frontmatter })
+            targets.push(kura_core.SoulTarget { agent: p.agent.clone(), path: full, mode: p.mode.clone(), enabled: true, frontmatter: p.frontmatter.clone() })
         }
     }
     let cfg = kura_core.SoulConfig { version: 1, root: root.clone(), warn_bytes, warn_chars, targets, backrun: .None }

@@ -146,7 +146,7 @@ pub fn list_missing_vector_items(root: str, kind: str) -> Vec<MissingVectorItem>
                 if old_sha == m.sha256 { continue }
             }
             let text = if m.why.trim().len() > 0 { "${m.text}\n${m.why}" } else { m.text.clone() }
-            out.push(MissingVectorItem { item_id: m.id, content_sha: m.sha256, text })
+            out.push(MissingVectorItem { item_id: m.id.clone(), content_sha: m.sha256.clone(), text })
         }
         return out
     }

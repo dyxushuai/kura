@@ -54,8 +54,8 @@ pub fn find_similar_memories(root: str, q: SimilarQuery) -> Vec<SimilarCandidate
         let cont = if min_len > 0 { inter.to_f64() / min_len.to_f64() } else { 0.0 }
         if jacc >= 0.50 || cont >= 0.75 {
             out.push(SimilarCandidate {
-                id: rec.id, path: rec.rel_path, scope: rec.scope, kind: rec.kind,
-                state: rec.state, jaccard: jacc, containment: cont, text: rec.text,
+                id: rec.id.clone(), path: rec.rel_path.clone(), scope: rec.scope.clone(), kind: rec.kind.clone(),
+                state: rec.state.clone(), jaccard: jacc, containment: cont, text: rec.text.clone(),
             })
         }
     }

@@ -4,7 +4,7 @@ Follow these steps to set up a development checkout, verify changes, and submit 
 
 ## Prerequisites
 
-- Blood `0.0.23` installed under `$HOME/.blood/bin/blood`.
+- Blood `0.0.25` installed under `$HOME/.blood/bin/blood`.
 - Python `3.12` or newer for end-to-end tests, invariant checks, and benchmarks.
 
 ## Run local checks

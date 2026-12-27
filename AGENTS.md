@@ -1,6 +1,6 @@
 # Repository instructions
 
-`kura` is the standalone pure-Blood (`0.0.23`) three-layer engine managing L0 soul (`soul.md` via `kura soul`), L1 memory (`memories/` + `.cache/kura-memory.sqlite`), and L2 Markdown wiki (`.cache/kura.sqlite`, optional `.cache/kura-vectors.sqlite`), served via unified CSR in-memory indexes (`L1MemIndex` / `L2MemIndex`), optional pure-Blood GGUF inference (`kura embed local`, `--embed-gguf`, `KURA_EMBED_GGUF`), Streamable HTTP MCP (`/mcp`, 15 tools), a REST JSON API, and a Daemon-First CLI (`--local` bypass). It must remain completely decoupled from any personal knowledge base data.
+`kura` is the standalone pure-Blood (`0.0.25`) three-layer engine managing L0 soul (`soul.md` via `kura soul`), L1 memory (`memories/` + `.cache/kura-memory.sqlite`), and L2 Markdown wiki (`.cache/kura.sqlite`, optional `.cache/kura-vectors.sqlite`), served via unified CSR in-memory indexes (`L1MemIndex` / `L2MemIndex`), optional pure-Blood GGUF inference (`kura embed local`, `--embed-gguf`, `KURA_EMBED_GGUF`), Streamable HTTP MCP (`/mcp`, 15 tools), a REST JSON API, and a Daemon-First CLI (`--local` bypass). It must remain completely decoupled from any personal knowledge base data.
 
 ## Hard rules
 
@@ -20,7 +20,7 @@
 | Full-range max-abs `i8` quantization on dense vectors | Architecture (`quantize_l2_i8` in `core/vector_store.blood`) + `core/vector_tests.blood` |
 | Tokenizer edits auto-invalidate L1 & L2 SQLite indexes | Architecture (`tokenizer_schema_tag()` in `core/tokenize.blood`) + `core/vector_space_tests.blood` |
 | Vector space isolation & sync-only resets (`upsert_vector_batch_in_space`, `reset_vector_space_for_sync`) | Architecture (`core/vector_space.blood`) + `scripts/check_repo_invariants.py` (`vector_space_boundary`) |
-| No Blood `0.0.23` / `bsqlite` runtime traps (`i8x32.sdot`, `PRAGMA temp_store`, `VALUES('rebuild')`, `COUNT(*) FROM docs`, `std.tasks`/`std.sys.Net` in `core/`) | `scripts/check_repo_invariants.py` (`blood_runtime_traps`) + `tests/test_e2e_security.py` |
+| No Blood `0.0.25` / `bsqlite` runtime traps (`i8x32.sdot`, `PRAGMA temp_store`, `VALUES('rebuild')`, `COUNT(*) FROM docs`, `std.tasks`/`std.sys.Net` in `core/`) | `scripts/check_repo_invariants.py` (`blood_runtime_traps`) + `tests/test_e2e_security.py` |
 | No filesystem syscalls inside `L2SnapSlot` mutex; unified `StaticEmbedder` across all HTTP shards | Architecture (`app/http_cache.blood`, `app/http_sharded.blood`) + `scripts/check_repo_invariants.py` (`no_syscalls_under_cache_mutex`) |
 | `GET /api/search` stays read-only (`rebuild: false, in_memory: false`) | `scripts/check_repo_invariants.py` (`http_get_readonly`) + `app/http_search.blood` + `app/http_server_tests.blood` |
 | No secrets or personal homelab/trader identifiers in `.blood`/`.py`/`.md`/`.sh`/`.yml` | `scripts/check_repo_invariants.py` (`no_secrets_or_personal_data`) |
