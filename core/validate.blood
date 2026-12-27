@@ -268,7 +268,7 @@ pub fn check_page_fm(
     }
 }
 
-pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -> ValidateReport needs { std.sys.Fs } {
+pub fn validate_wiki_at_policy(root: str, opts: ValidateOptions, policy: SoulBudgetPolicy, as_of_date: IsoDate) -> ValidateReport needs { std.sys.Fs } {
     let as_of_days = as_of_date.to_epoch_days()
     let max_days = as_of_days + 1i64
     let errors: Vec<str> = []
@@ -339,7 +339,7 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
     } else {
         0
     }
-    validate_soul_files_with_budget(root, false, opts.soul_warn_bytes, mut errors, mut warnings)
+    validate_soul_files_with_policy(root, false, policy, mut errors, mut warnings)
 
     let link_docs: Vec<str> = []
     for p in pages { link_docs.push(p.clone()) }
@@ -443,6 +443,10 @@ pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -
         stale_warnings,
         memory_pages,
     }
+}
+
+pub fn validate_wiki_at(root: str, opts: ValidateOptions, as_of_date: IsoDate) -> ValidateReport needs { std.sys.Fs } {
+    validate_wiki_at_policy(root, opts, SoulBudgetPolicy { default_bytes: opts.soul_warn_bytes }, as_of_date)
 }
 
 pub fn validate_wiki(root: str, opts: ValidateOptions) -> ValidateReport needs { std.sys.Fs, std.sys.Clock } {

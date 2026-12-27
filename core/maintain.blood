@@ -68,6 +68,9 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
         if w.contains("stale active entity") {
             let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
             actions.push(ActionItem { severity: "medium", category: "stale_entity", path: p, message: w.clone() })
+        } else if w.contains("L0 budget") {
+            let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
+            actions.push(ActionItem { severity: "medium", category: "soul_budget", path: p, message: w.clone() })
         }
     }
     for item in scan_inbox_items(root, as_of_days, opts.inbox_warn_days) {
@@ -215,8 +218,8 @@ pub fn utf8_char_count(s: str) -> u64 {
     n
 }
 
-pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
-    let val = validate_wiki_at(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, soul_warn_bytes: opts.soul_warn_bytes, as_of: .Some(as_of_date) }, as_of_date)
+pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudgetPolicy, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
+    let val = validate_wiki_at_policy(root, ValidateOptions { strict_graph: true, max_lines: opts.max_lines, max_bytes: opts.max_bytes, stale_days: opts.stale_days, soul_warn_bytes: policy.default_bytes, as_of: .Some(as_of_date) }, policy, as_of_date)
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let hard_errors = val.errors
     if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "index error" }}") }
@@ -240,6 +243,14 @@ pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) ->
         inbound_connected: val.inbound_connected, index_chars: idx_chars, index_sync: idx_stats,
         hard_errors, action_items: actions, telemetry_7d: tel,
     }
+}
+
+pub fn run_maintain_at(root: str, opts: MaintainOptions, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {
+    run_maintain_at_policy(root, opts, SoulBudgetPolicy { default_bytes: opts.soul_warn_bytes }, as_of_date)
+}
+
+pub fn run_maintain_with_policy(root: str, opts: MaintainOptions, policy: SoulBudgetPolicy) -> MaintainReport needs { std.sys.Fs, std.sys.Clock } {
+    run_maintain_at_policy(root, opts, policy, today_utc_date())
 }
 
 pub fn run_maintain(root: str, opts: MaintainOptions) -> MaintainReport needs { std.sys.Fs, std.sys.Clock } {

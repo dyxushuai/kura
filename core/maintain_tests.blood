@@ -174,3 +174,50 @@ test "run_maintain_at counts index.md scaling footprint by UTF-8 characters not 
         assert has_action_cat(r_asc, "scaling")
     }
 }
+
+test "run_maintain_at emits soul_budget action items and respects zero and policy overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-soulb-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        m_write(
+            join_rel(root, "index.md"),
+            "---\nid: index\ntitle: Index\nkind: index\ndomain: root\nupdated: 2026-12-25\n---\n",
+        )?
+        m_write(join_rel(root, "log.md"), "# Log\n\n## [2026-12-25] lint | check\n\n- Ok.\n")?
+        let big = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 4200u64 { big.push_byte(97u8); i += 1 }
+        m_write(join_rel(root, "soul.md"), big.to_str() ?? "")?
+        m_write(join_rel(root, "soul/claude.md"), "extra\n")?
+
+        let .Some(as_of) = validate_iso_date("2026-12-25") else { assert false }
+        let r_warn = run_maintain_at(root, MaintainOptions {}, as_of)
+        assert r_warn.ok
+        let soul_hits: u64 = 0
+        for a in r_warn.action_items {
+            if a.category == "soul_budget" {
+                assert a.severity == "medium"
+                soul_hits += 1
+            }
+        }
+        assert soul_hits == 2u64
+
+        let r_zero = run_maintain_at(root, MaintainOptions { soul_warn_bytes: 0u64 }, as_of)
+        assert r_zero.ok
+        assert !has_action_cat(r_zero, "soul_budget")
+
+        let pol = SoulBudgetPolicy { default_bytes: 5000u64, force_all: false, target_overrides: [("claude", 100u64)] }
+        let r_pol = run_maintain_at_policy(root, MaintainOptions {}, pol, as_of)
+        assert r_pol.ok
+        let claude_hits: u64 = 0
+        for a in r_pol.action_items {
+            if a.category == "soul_budget" {
+                assert a.path == "soul/claude.md"
+                claude_hits += 1
+            }
+        }
+        assert claude_hits == 1u64
+    }
+}
