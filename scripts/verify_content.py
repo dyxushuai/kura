@@ -145,6 +145,8 @@ def check_install_commands(markdown: str, rel_path: str, install_script: Path) -
         args = shlex.split(dash.group(1)) if dash else []
         if "--dry-run" not in args:
             args.append("--dry-run")
+        if not any(a == "--version" or a.startswith("--version=") for a in args):
+            args.extend(["--version", "v0.0.0"])
 
         with tempfile.TemporaryDirectory(prefix="kura-cmd-contract-") as fake_home:
             env = dict(os.environ)
