@@ -168,6 +168,7 @@
   </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #07080b;
       --surface: #0d1016;
       --surface-2: #141821;
@@ -177,8 +178,8 @@
       --text: #f3f4f6;
       --muted: #9da3b0;
       --accent: #ff5d38;
+      --accent-hover: #ff7959;
       --accent-soft: rgba(255, 93, 56, 0.14);
-      --accent-line: rgba(255, 93, 56, 0.45);
       --accent-ink: #0b0c10;
       --ok: #22c55e;
       --ok-ink: #052010;
@@ -187,7 +188,8 @@
       --aura-2: rgba(56, 84, 148, 0.16);
       --nav-bg: rgba(7, 8, 11, 0.82);
       --svg-node: #10141c;
-      --svg-dim: rgba(255, 255, 255, 0.16);
+      --svg-dim: rgba(255, 255, 255, 0.38);
+      --shadow-workbench: 0 24px 64px -28px rgba(0, 0, 0, 0.55);
       --font-sans: "Space Grotesk", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --fs-h2: clamp(1.65rem, 2.8vw, 2.2rem);
@@ -198,6 +200,7 @@
 
     @media (prefers-color-scheme: light) {
       :root {
+        color-scheme: light;
         --bg: #f7f7f4;
         --surface: #ffffff;
         --surface-2: #efefea;
@@ -206,23 +209,28 @@
         --border-strong: rgba(17, 18, 21, 0.22);
         --text: #111215;
         --muted: #525663;
-        --accent: #cf3818;
-        --accent-soft: rgba(207, 56, 24, 0.09);
-        --accent-line: rgba(207, 56, 24, 0.45);
+        --accent: #c43214;
+        --accent-hover: #a6280e;
+        --accent-soft: rgba(196, 50, 20, 0.09);
         --accent-ink: #ffffff;
         --ok: #15803d;
         --ok-ink: #ffffff;
         --grid-line: rgba(17, 18, 21, 0.045);
-        --aura-1: rgba(207, 56, 24, 0.11);
+        --aura-1: rgba(196, 50, 20, 0.11);
         --aura-2: rgba(34, 60, 120, 0.07);
         --nav-bg: rgba(247, 247, 244, 0.86);
         --svg-node: #ffffff;
-        --svg-dim: rgba(17, 18, 21, 0.18);
+        --svg-dim: rgba(17, 18, 21, 0.46);
+        --shadow-workbench: 0 24px 56px -30px rgba(17, 18, 21, 0.16);
       }
     }
 
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; overflow-x: clip; }
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-block-start: 76px;
+      overflow-x: clip;
+    }
     body {
       margin: 0;
       font-family: var(--font-sans);
@@ -231,17 +239,53 @@
       background-color: var(--bg);
       color: var(--text);
       -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
       overflow-x: clip;
       max-width: 100%;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    .skip-link {
+      position: fixed;
+      top: 0.75rem;
+      left: 0.75rem;
+      z-index: 100;
+      padding: 0.55rem 0.9rem;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: var(--fs-sm);
+      font-weight: 700;
+      text-decoration: none;
+      transform: translateY(-200%);
+    }
+    .skip-link:focus-visible {
+      transform: translateY(0);
+      outline: 2px solid var(--text);
+      outline-offset: 2px;
     }
 
     code, pre, .mono { font-family: var(--font-mono); }
     a {
       color: var(--accent);
-      text-decoration: none;
-      transition: opacity 160ms var(--ease), color 160ms var(--ease);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      text-decoration-thickness: from-font;
+      transition: color 160ms var(--ease);
     }
-    a:hover { opacity: 0.82; text-decoration: underline; text-underline-offset: 3px; }
+    @media (hover: hover) {
+      a:hover { color: var(--accent-hover); }
+    }
 
     .container {
       width: 100%;
@@ -257,7 +301,7 @@
       z-index: 40;
       background: transparent;
       border-bottom: 1px solid transparent;
-      transition: background-color 220ms var(--ease), border-color 220ms var(--ease), backdrop-filter 220ms var(--ease);
+      transition: background-color 220ms var(--ease), border-color 220ms var(--ease);
     }
     .topbar.scrolled {
       background: var(--nav-bg);
@@ -269,8 +313,8 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 1.25rem;
-      height: 68px;
+      gap: 1rem;
+      min-height: 68px;
     }
     .brand {
       display: flex;
@@ -288,8 +332,11 @@
       letter-spacing: -0.04em;
       color: var(--text);
       text-decoration: none;
+      padding: 0.35rem 0;
     }
-    .brand-name:hover { opacity: 1; text-decoration: none; }
+    @media (hover: hover) {
+      .brand-name:hover { color: var(--text); text-decoration: none; }
+    }
     .brand-seal {
       width: 10px;
       height: 10px;
@@ -308,21 +355,23 @@
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 1.5rem;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 0.2rem 1.25rem;
       font-size: var(--fs-sm);
       font-weight: 500;
-      overflow-x: auto;
-      scrollbar-width: none;
     }
-    .nav-links::-webkit-scrollbar { display: none; }
     .nav-links a {
       color: var(--muted);
       white-space: nowrap;
-    }
-    .nav-links a:hover {
-      color: var(--text);
-      opacity: 1;
       text-decoration: none;
+      padding: 0.45rem 0;
+    }
+    @media (hover: hover) {
+      .nav-links a:hover {
+        color: var(--text);
+        text-decoration: none;
+      }
     }
 
     /* Hero takeover bleeding to y=0 */
@@ -353,11 +402,12 @@
     }
     .hero h1 {
       font-size: clamp(2.8rem, 6.6vw, 5.3rem);
-      line-height: 0.96;
+      line-height: 1.08;
       letter-spacing: -0.045em;
       font-weight: 700;
       margin: 0 auto 1.45rem;
       max-width: 15ch;
+      text-wrap: balance;
       color: var(--text);
     }
     .hero-sub {
@@ -375,10 +425,7 @@
       border-radius: 14px;
       overflow: hidden;
       text-align: left;
-      box-shadow: 0 24px 64px -28px rgba(0, 0, 0, 0.55);
-    }
-    @media (prefers-color-scheme: light) {
-      .workbench { box-shadow: 0 24px 56px -30px rgba(17, 18, 21, 0.16); }
+      box-shadow: var(--shadow-workbench);
     }
     .hero-workbench {
       max-width: 1040px;
@@ -387,14 +434,12 @@
     .tab-bar {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 0.25rem;
       padding: 0.5rem 0.65rem;
       background: var(--surface-2);
       border-bottom: 1px solid var(--border);
-      overflow-x: auto;
-      scrollbar-width: none;
     }
-    .tab-bar::-webkit-scrollbar { display: none; }
     .tab-btn {
       appearance: none;
       border: 1px solid transparent;
@@ -404,20 +449,22 @@
       font-size: var(--fs-sm);
       font-weight: 600;
       padding: 0.42rem 0.9rem;
-      border-radius: 8px;
+      border-radius: 6px;
       cursor: pointer;
       white-space: nowrap;
       transition: background-color 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease);
     }
-    .tab-btn:hover { color: var(--text); }
-    .tab-btn:focus-visible, .pillar-btn:focus-visible, .copy-btn:focus-visible, summary:focus-visible {
+    @media (hover: hover) {
+      .tab-btn:hover { color: var(--text); }
+    }
+    a:focus-visible, [tabindex="0"]:focus-visible, .tab-btn:focus-visible, .pillar-btn:focus-visible, .copy-btn:focus-visible, summary:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
     .tab-btn[aria-selected="true"] {
       background: var(--surface);
       color: var(--text);
-      border-color: var(--border-strong);
+      border-color: var(--accent);
     }
     .cmd-row {
       display: flex;
@@ -429,13 +476,12 @@
     .cmd-row code {
       flex: 1;
       min-width: 0;
-      overflow-x: auto;
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.55;
       font-size: 0.8125rem;
       color: var(--text);
-      scrollbar-width: none;
     }
-    .cmd-row code::-webkit-scrollbar { display: none; }
     .cmd-panel[hidden], .agent-panel[hidden], .pillar-panel[hidden] { display: none; }
     .agent-pre {
       display: flex;
@@ -467,10 +513,13 @@
       font-size: var(--fs-sm);
       font-weight: 700;
       cursor: pointer;
-      transition: background-color 160ms var(--ease), border-color 160ms var(--ease), opacity 160ms var(--ease), transform 140ms var(--ease);
+      -webkit-tap-highlight-color: transparent;
+      transition: background-color 160ms var(--ease), border-color 160ms var(--ease), transform 150ms var(--ease);
     }
-    .copy-btn:hover { opacity: 0.9; }
-    .copy-btn:active { transform: scale(0.98); }
+    @media (hover: hover) {
+      .copy-btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    }
+    .copy-btn:not(:disabled):active { transform: scale(0.96); }
     .copy-btn.copied { background: var(--ok); border-color: var(--ok); color: var(--ok-ink); }
 
     .hero-note {
@@ -528,26 +577,17 @@
       position: relative;
       cursor: pointer;
       color: var(--muted);
-      transition: background-color 180ms var(--ease), color 180ms var(--ease);
+      border-inline-start: 2px solid transparent;
+      transition: background-color 180ms var(--ease), color 180ms var(--ease), border-color 180ms var(--ease);
     }
-    .pillar-btn::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 2px;
-      background: var(--accent);
-      transform: scaleY(0);
-      transform-origin: center;
-      transition: transform 220ms var(--ease);
+    @media (hover: hover) {
+      .pillar-btn:hover { color: var(--text); background: var(--surface); }
     }
-    .pillar-btn:hover { color: var(--text); background: var(--surface); }
     .pillar-btn[aria-selected="true"] {
       color: var(--text);
+      border-inline-start-color: var(--accent);
       background: linear-gradient(90deg, var(--accent-soft), transparent 72%);
     }
-    .pillar-btn[aria-selected="true"]::before { transform: scaleY(1); }
     .pillar-title {
       display: block;
       font-family: var(--font-sans);
@@ -574,12 +614,15 @@
     }
     .stage-svg-wrap {
       padding: 1.5rem 1.25rem 1rem;
+      overflow-x: auto;
+      scrollbar-width: thin;
       background:
         radial-gradient(520px 260px at 50% 0%, var(--accent-soft), transparent 70%),
         var(--surface);
     }
     .arch-svg {
       width: 100%;
+      min-width: 520px;
       height: auto;
       display: block;
     }
@@ -594,18 +637,18 @@
       stroke: var(--svg-dim);
       stroke-width: 1.5;
       stroke-linecap: round;
-      transition: stroke 220ms var(--ease), opacity 220ms var(--ease);
+      transition: stroke 220ms var(--ease);
     }
     .svg-title {
       fill: var(--text);
       font-family: var(--font-sans);
-      font-size: 13px;
+      font-size: 14px;
       font-weight: 600;
     }
     .svg-sub {
       fill: var(--muted);
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 12px;
     }
     .arch-node.active .svg-box {
       stroke: var(--accent);
@@ -767,10 +810,10 @@
     .faq-list { border-top: 1px solid var(--border); }
     details {
       border-bottom: 1px solid var(--border);
-      padding: 1.15rem 0;
     }
     summary {
       cursor: pointer;
+      padding: 1.15rem 0;
       font-weight: 600;
       font-size: var(--fs-body);
       color: var(--text);
@@ -783,6 +826,7 @@
     summary::-webkit-details-marker { display: none; }
     summary::after {
       content: "+";
+      content: "+" / "";
       font-family: var(--font-mono);
       font-size: var(--fs-body);
       color: var(--accent);
@@ -791,7 +835,7 @@
     }
     details[open] summary::after { transform: rotate(45deg); }
     details p {
-      margin: 0.7rem 0 0;
+      margin: 0 0 1.15rem;
       color: var(--muted);
       font-size: var(--fs-body);
       max-width: 65ch;
@@ -807,8 +851,16 @@
       gap: 0.85rem 1.5rem;
       font-size: var(--fs-body);
     }
-    .links-grid a { color: var(--text); }
-    .links-grid a:hover { color: var(--accent); }
+    .links-grid a {
+      color: var(--text);
+      text-decoration: underline;
+      text-decoration-color: var(--border-strong);
+      text-underline-offset: 3px;
+      text-decoration-thickness: from-font;
+    }
+    @media (hover: hover) {
+      .links-grid a:hover { color: var(--accent); text-decoration-color: var(--accent); }
+    }
 
     footer {
       border-top: 1px solid var(--border);
@@ -833,29 +885,29 @@
     }
 
     @media (max-width: 960px) {
-      .why-grid, .agents-layout { grid-template-columns: 1fr; }
-      .stratum { grid-template-columns: 1fr; gap: 0.65rem; padding: 1.75rem 0; }
+      .nav-meta { display: none; }
+      .why-grid, .agents-layout { grid-template-columns: minmax(0, 1fr); }
+      .stratum { grid-template-columns: minmax(0, 1fr); gap: 0.65rem; padding: 1.75rem 0; }
       .links-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
 
     @media (max-width: 720px) {
       .container { padding: 0 1.1rem; }
-      .nav-meta, .nav-links .hide-sm { display: none; }
-      .nav-links { gap: 1rem; }
+      .topbar-inner { gap: 0.65rem; }
+      .nav-links { gap: 0.1rem 0.85rem; }
       .hero-wrap { padding: 6.4rem 0 3.25rem; }
       .hero h1 { font-size: clamp(2.35rem, 11vw, 3.2rem); }
       .band { padding: 3.5rem 0; }
-      .meters { grid-template-columns: 1fr; gap: 1.25rem; }
-      .links-grid { grid-template-columns: 1fr; }
+      .meters { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+      .links-grid { grid-template-columns: minmax(0, 1fr); }
       .tab-btn { padding: 0.38rem 0.65rem; }
       .cmd-row, .agent-pre { flex-wrap: wrap; }
-      .cmd-row code { white-space: normal; word-break: break-word; line-height: 1.55; }
       .copy-btn { width: 100%; }
     }
 
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
-      a, .topbar, .tab-btn, .copy-btn, .pillar-btn, .pillar-btn::before, .svg-box, .svg-wire, .meter-fill, summary::after, .js-ready [data-reveal] {
+      a, .topbar, .tab-btn, .copy-btn, .pillar-btn, .svg-box, .svg-wire, summary::after, .js-ready [data-reveal] {
         transition: none;
       }
       .js-ready [data-reveal] { opacity: 1; transform: none; }
@@ -863,6 +915,8 @@
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <span class="sr-only" id="copy-status" role="status" aria-live="polite"></span>
   <header class="topbar" id="topbar">
     <div class="container topbar-inner">
       <div class="brand">
@@ -870,17 +924,17 @@
         <span class="nav-meta">v0.5.4 | Blood 0.0.25 | MIT</span>
       </div>
       <nav class="nav-links" aria-label="Primary">
-        <a class="hide-sm" href="#why">Why kura</a>
-        <a class="hide-sm" href="#layers">Layers</a>
+        <a href="#why">Why kura</a>
+        <a href="#layers">Layers</a>
         <a href="#benchmarks">Performance</a>
         <a href="#agents">Agents</a>
-        <a class="hide-sm" href="#faq">FAQ</a>
+        <a href="#faq">FAQ</a>
         <a href="https://github.com/dyxushuai/kura">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <main>
+  <main id="main-content">
     <div class="hero-wrap">
       <section class="hero container" id="install" aria-label="Install kura">
         <h1>Shared Markdown memory for every coding agent.</h1>
@@ -888,9 +942,9 @@
 
         <div class="workbench hero-workbench" id="hero-cmd-box">
           <div class="tab-bar" role="tablist" aria-label="Install method">
-            <button class="tab-btn" type="button" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="true">Agent prompt</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-shell" aria-controls="panel-shell" aria-selected="false">Shell install</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false">Source</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="true" tabindex="0">Agent prompt</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-shell" aria-controls="panel-shell" aria-selected="false" tabindex="-1">Shell install</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false" tabindex="-1">Source</button>
           </div>
 
           <div class="cmd-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent">
@@ -927,32 +981,27 @@
 
       <div class="why-grid" id="pillar-explorer">
         <div class="pillar-list" role="tablist" aria-orientation="vertical" aria-label="Core advantages">
-          <button class="pillar-btn" type="button" role="tab" id="ptab-binary" aria-controls="ppanel-binary" aria-selected="true" data-mode="binary">
+          <button class="pillar-btn" type="button" role="tab" id="ptab-binary" aria-controls="ppanel-binary" aria-selected="true" tabindex="0" data-mode="binary">
             <span class="pillar-title">One binary, zero daemon stack</span>
             <span class="pillar-copy">11 MiB native executable with no Docker, Python, or Node runtime. Plain UTF-8 Markdown stays in Git while .cache/ can be deleted and rebuilt anytime.</span>
           </button>
-          <button class="pillar-btn" type="button" role="tab" id="ptab-search" aria-controls="ppanel-search" aria-selected="false" data-mode="search">
+          <button class="pillar-btn" type="button" role="tab" id="ptab-search" aria-controls="ppanel-search" aria-selected="false" tabindex="-1" data-mode="search">
             <span class="pillar-title">Offline GGUF inference and sub-ms search</span>
             <span class="pillar-copy">In-memory CSR with Block-Max WAND pairs with pure-Blood AVX2 BERT/XLM-R embeddings, scaling smoothly across Flat, BBQ, and IVF-Flat vector indexes.</span>
           </button>
-          <button class="pillar-btn" type="button" role="tab" id="ptab-safety" aria-controls="ppanel-safety" aria-selected="false" data-mode="safety">
+          <button class="pillar-btn" type="button" role="tab" id="ptab-safety" aria-controls="ppanel-safety" aria-selected="false" tabindex="-1" data-mode="safety">
             <span class="pillar-title">Deterministic safety before writes land</span>
             <span class="pillar-copy">Pre-write secret scanning, flock with O_NOFOLLOW, SHA-256 compare-and-swap conflicts with diffs, and atomic vector-space swaps prevent silent corruption.</span>
           </button>
-          <button class="pillar-btn" type="button" role="tab" id="ptab-verify" aria-controls="ppanel-verify" aria-selected="false" data-mode="verify">
+          <button class="pillar-btn" type="button" role="tab" id="ptab-verify" aria-controls="ppanel-verify" aria-selected="false" tabindex="-1" data-mode="verify">
             <span class="pillar-title">Formally checked concurrency and recovery</span>
             <span class="pillar-copy">Exhaustive state-machine and liveness checks cover cache generations, atomic swaps, and singleflight leases alongside property tests and native fuzzers.</span>
           </button>
         </div>
 
         <div class="stage-panel">
-          <div class="stage-svg-wrap">
-            <svg class="arch-svg" viewBox="0 0 600 320" role="img" aria-label="Interactive kura architecture blueprint">
-              <defs>
-                <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" opacity="0.35"></path>
-                </marker>
-              </defs>
+          <div class="stage-svg-wrap" tabindex="0" role="region" aria-label="kura architecture diagram">
+            <svg class="arch-svg" viewBox="0 0 600 320" role="img" aria-label="kura architecture connecting 9 coding agents to the binary, write gate, hybrid search core, Markdown source, and formal models">
 
               <!-- Wires -->
               <g class="arch-wire" data-groups="binary,search,safety,verify">
@@ -1036,28 +1085,28 @@
 
           <div class="stage-console">
             <div class="pillar-panel" id="ppanel-binary" role="tabpanel" aria-labelledby="ptab-binary">
-              <pre><span class="muted-line"># Live kura-serve footprint</span>
+              <pre tabindex="0" role="region" aria-label="Binary footprint output"><span class="muted-line"># Live kura-serve footprint</span>
 binary size      <span class="accent-line">11 MiB</span>   (zero runtime dependencies)
 daemon RSS base  ~22-30 MiB (no model loaded)
-daemon RSS full  <span class="accent-line">171 MiB</span>  (incl. 120 MiB GGUF snapshot + 21 MiB layers)
+daemon RSS full  <span class="accent-line">171 MiB</span>  (including 120 MiB GGUF snapshot + 21 MiB layers)
 source of truth  plain UTF-8 Markdown tracked in Git</pre>
             </div>
             <div class="pillar-panel" id="ppanel-search" role="tabpanel" aria-labelledby="ptab-search" hidden>
-              <pre><span class="muted-line"># Pure-Blood local inference and retrieval</span>
+              <pre tabindex="0" role="region" aria-label="Search latency output"><span class="muted-line"># Pure-Blood local inference and retrieval</span>
 hot /mcp recall   <span class="accent-line">2.25 ms p50</span> (query vector LRU, ~10 KB JSON)
 cold /mcp recall  10-25 ms    (live GGUF embed + L1/L2 hybrid RRF)
 batch32 GGUF      <span class="accent-line">510 texts/s</span> (cos=1.0000000 vs single-thread)
 vector scaling    Flat (&lt;8K) -> BBQ (8K-65K) -> IVF-Flat (&gt;=65,536)</pre>
             </div>
             <div class="pillar-panel" id="ppanel-safety" role="tabpanel" aria-labelledby="ptab-safety" hidden>
-              <pre><span class="muted-line"># Write boundary invariants</span>
+              <pre tabindex="0" role="region" aria-label="Safety invariants output"><span class="muted-line"># Write boundary invariants</span>
 secret scan       blocks API keys and tokens before disk write
 concurrency       exclusive flock (O_NOFOLLOW) + expected_sha256 CAS
 conflict response <span class="accent-line">HTTP 409</span> with unified diff (disk untouched)
 vector isolation  sha256 space key + atomic replace transaction</pre>
             </div>
             <div class="pillar-panel" id="ppanel-verify" role="tabpanel" aria-labelledby="ptab-verify" hidden>
-              <pre><span class="muted-line"># Automated correctness coverage</span>
+              <pre tabindex="0" role="region" aria-label="Verification coverage output"><span class="muted-line"># Automated correctness coverage</span>
 state machines    http cache gen CAS, atomic vec swap, backrun lease
 liveness proof    LeadsTo progress strictly tied to claimed hint
 regression suite  <span class="accent-line">property tests</span> for historical bug fixes
@@ -1081,7 +1130,7 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
             <h3>Always-on standing instructions</h3>
             <p>Maintain one <code>soul.md</code> and sync managed instruction blocks into nine coding agent presets with drift checks and budget-aware trim proposals.</p>
           </div>
-          <div class="stratum-code">soul.md
+          <div class="stratum-code" tabindex="0" role="region" aria-label="L0 soul sync paths">soul.md
   -> ~/.claude/CLAUDE.md
   -> ~/.codex/AGENTS.md
   -> ~/.cursor/rules/kura-soul.mdc</div>
@@ -1093,7 +1142,7 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
             <h3>Scoped working memory</h3>
             <p>Store typed facts, rules, and procedures scoped to global, project, or agent context with soft budgets, hard DoS byte caps, and promotion into wiki pages.</p>
           </div>
-          <div class="stratum-code">memories/&lt;scope&gt;/&lt;id&gt;.md
+          <div class="stratum-code" tabindex="0" role="region" aria-label="L1 memory layout">memories/&lt;scope&gt;/&lt;id&gt;.md
   kind: fact | rule | procedure
   state: active | candidate
   guard: flock + expected_sha256</div>
@@ -1105,7 +1154,7 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
             <h3>Compiled reference knowledge</h3>
             <p>Keep linked long-form Markdown pages indexed in memory with BM25+, strict concept-coverage abstention, and optional offline GGUF or HTTP hybrid vector fusion.</p>
           </div>
-          <div class="stratum-code">&lt;domain&gt;/&lt;slug&gt;.md
+          <div class="stratum-code" tabindex="0" role="region" aria-label="L2 wiki layout">&lt;domain&gt;/&lt;slug&gt;.md
   lex: CSR + Block-Max WAND
   vec: i8 AVX2 (Flat / BBQ / IVF)
   fuse: Reciprocal Rank Fusion</div>
@@ -1125,7 +1174,6 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
             <span class="meter-label">Single native binary</span>
             <span class="meter-val">11 MiB</span>
           </div>
-          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.14);"></div></div>
           <p class="meter-note">Zero external runtime dependencies. Base daemon RSS ~22-30 MiB.</p>
         </div>
 
@@ -1134,7 +1182,6 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
             <span class="meter-label">Hot /mcp recall latency</span>
             <span class="meter-val">2.25 ms p50</span>
           </div>
-          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.22);"></div></div>
           <p class="meter-note">Cached query vector, full L1/L2 hybrid response (~10 KB JSON).</p>
         </div>
 
@@ -1143,7 +1190,6 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
             <span class="meter-label">Cold /mcp recall with local GGUF</span>
             <span class="meter-val">10-25 ms</span>
           </div>
-          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.42);"></div></div>
           <p class="meter-note">Live multilingual BERT embedding + retrieval, ~510 texts/s batch.</p>
         </div>
 
@@ -1152,21 +1198,21 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
             <span class="meter-label">Scale 25K hybrid search</span>
             <span class="meter-val">0.439 ms p50</span>
           </div>
-          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.97);"></div></div>
           <p class="meter-note">0.97 vector Recall@10 vs 0.42 Lucene and 0.20 LanceDB references.</p>
         </div>
       </div>
 
-      <div class="table-wrap bench-table">
+      <div class="table-wrap bench-table" tabindex="0" role="region" aria-label="Benchmark results">
         <table>
+          <caption class="sr-only">kura benchmark results across latency, memory footprint, and recall suites</caption>
           <thead>
-            <tr><th>Suite</th><th>Metric</th><th>kura result</th><th>Reference or note</th></tr>
+            <tr><th scope="col">Suite</th><th scope="col">Metric</th><th scope="col">kura result</th><th scope="col">Reference or note</th></tr>
           </thead>
           <tbody>
-            <tr><td>Live daemon v0.5.4</td><td>/health and /mcp recall p50</td><td><strong>0.33 / 2.25 ms</strong></td><td>10-25 ms cold w/ local GGUF; 171 MiB RSS incl. 120 MiB model</td></tr>
+            <tr><td>Live daemon v0.5.4</td><td>/health and /mcp recall p50</td><td><strong>0.33 / 2.25 ms</strong></td><td>10-25 ms cold with local GGUF; 171 MiB RSS including 120 MiB model</td></tr>
             <tr><td>NFCorpus (3,633 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.017 / 0.052 / 0.119 ms</strong></td><td>0.3271 / 0.3502 nDCG@10; 66.1 MB RSS</td></tr>
             <tr><td>SciFact (5,183 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.116 / 0.067 / 0.305 ms</strong></td><td>0.6804 / 0.7021 nDCG@10; c8 vec 71,798 QPS</td></tr>
-            <tr><td>Scale 25K (25,000 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.090 / 0.211 / 0.439 ms</strong></td><td>Vec R@10 0.97 vs 0.42 Lucene / 0.20 LanceDB; 56k lex QPS</td></tr>
+            <tr><td>Scale 25K (25,000 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.090 / 0.211 / 0.439 ms</strong></td><td>Vec R@10 0.97 vs 0.42 Lucene / 0.20 LanceDB; 56K lex QPS</td></tr>
             <tr><td>BEIR SciFact / NFCorpus</td><td>Hybrid nDCG@10 (HTTP)</td><td><strong>0.7023 / 0.3502</strong></td><td>2.1 ms / 2.2 ms HTTP p50 (0.688 / 0.350 ref)</td></tr>
             <tr><td>MemoryAgentBench sh_6k / sh_32k</td><td>Top-1 accuracy</td><td><strong>0.9900 / 0.9500</strong></td><td>0 stale leaks; forget_save 1.0000</td></tr>
             <tr><td>LongMemEval-S (500 instances)</td><td>Recall@5 (min_score=0.0 / default 0.5)</td><td><strong>0.9104 / 0.2743</strong></td><td>0.8667 abstention rate at default 0.5</td></tr>
@@ -1186,10 +1232,10 @@ native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
       <div class="agents-layout">
         <div class="workbench" id="agent-mcp-box">
           <div class="tab-bar" role="tablist" aria-label="MCP client configuration">
-            <button class="tab-btn" type="button" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="true">Claude Code</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="false">Codex CLI</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-cursor" aria-controls="panel-cursor" aria-selected="false">Cursor</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-other" aria-controls="panel-other" aria-selected="false">Other MCP</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="true" tabindex="0">Claude Code</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="false" tabindex="-1">Codex CLI</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-cursor" aria-controls="panel-cursor" aria-selected="false" tabindex="-1">Cursor</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-other" aria-controls="panel-other" aria-selected="false" tabindex="-1">Other MCP</button>
           </div>
 
           <div class="agent-panel" id="panel-claude" role="tabpanel" aria-labelledby="tab-claude">
@@ -1233,10 +1279,11 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
           </div>
         </div>
 
-        <div class="table-wrap preset-table">
+        <div class="table-wrap preset-table" tabindex="0" role="region" aria-label="Agent soul presets">
           <table>
+            <caption class="sr-only">Built-in kura soul sync presets and target configuration files</caption>
             <thead>
-              <tr><th>Preset</th><th>Target file</th><th>Sync mode</th></tr>
+              <tr><th scope="col">Preset</th><th scope="col">Target file</th><th scope="col">Sync mode</th></tr>
             </thead>
             <tbody>
               <tr><td><code>claude</code></td><td><code>~/.claude/CLAUDE.md</code></td><td><code>fence</code></td></tr>
@@ -1337,11 +1384,14 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
       function wireTabs(containerId, onActivate) {
         var box = document.getElementById(containerId);
         if (!box) return;
+        var list = box.querySelector('[role="tablist"]');
+        var isVertical = list && list.getAttribute("aria-orientation") === "vertical";
         var tabs = Array.prototype.slice.call(box.querySelectorAll('[role="tab"]'));
         function activate(btn) {
           tabs.forEach(function (t) {
             var active = t === btn;
             t.setAttribute("aria-selected", active ? "true" : "false");
+            t.setAttribute("tabindex", active ? "0" : "-1");
             var panel = document.getElementById(t.getAttribute("aria-controls"));
             if (panel) panel.hidden = !active;
           });
@@ -1350,11 +1400,18 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
         tabs.forEach(function (btn, idx) {
           btn.addEventListener("click", function () { activate(btn); });
           btn.addEventListener("keydown", function (e) {
-            var forward = e.key === "ArrowRight" || e.key === "ArrowDown";
-            var backward = e.key === "ArrowLeft" || e.key === "ArrowUp";
-            if (forward || backward) {
+            var next = -1;
+            if (isVertical) {
+              if (e.key === "ArrowDown") next = (idx + 1) % tabs.length;
+              else if (e.key === "ArrowUp") next = (idx - 1 + tabs.length) % tabs.length;
+            } else {
+              if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+              else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+            }
+            if (e.key === "Home") next = 0;
+            else if (e.key === "End") next = tabs.length - 1;
+            if (next !== -1) {
               e.preventDefault();
-              var next = (idx + (forward ? 1 : -1) + tabs.length) % tabs.length;
               activate(tabs[next]);
               tabs[next].focus();
             }
@@ -1379,6 +1436,14 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
         if (mode) highlightDiagram(mode);
       });
 
+      var copyStatus = document.getElementById("copy-status");
+      var copyTimers = new WeakMap();
+      function announceCopy(msg) {
+        if (!copyStatus) return;
+        copyStatus.textContent = "";
+        window.setTimeout(function () { copyStatus.textContent = msg; }, 20);
+      }
+
       function copyText(text) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           return navigator.clipboard.writeText(text);
@@ -1392,9 +1457,10 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
             ta.style.opacity = "0";
             document.body.appendChild(ta);
             ta.select();
-            document.execCommand("copy");
+            var ok = document.execCommand("copy");
             document.body.removeChild(ta);
-            resolve();
+            if (ok) resolve();
+            else reject(new Error("execCommand returned false"));
           } catch (err) {
             reject(err);
           }
@@ -1406,13 +1472,29 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
           var el = document.getElementById(btn.getAttribute("data-copy-target"));
           if (!el) return;
           var text = (el.textContent || "").trim();
+          var prev = copyTimers.get(btn);
+          if (prev) window.clearTimeout(prev);
           copyText(text).then(function () {
             btn.textContent = "Copied";
             btn.classList.add("copied");
-            window.setTimeout(function () {
+            announceCopy("Copied to clipboard.");
+            copyTimers.set(btn, window.setTimeout(function () {
               btn.textContent = "Copy";
               btn.classList.remove("copied");
-            }, 1600);
+            }, 1600));
+          }).catch(function () {
+            btn.textContent = "Failed";
+            btn.classList.remove("copied");
+            announceCopy("Unable to copy. Select the text and press Ctrl+C.");
+            try {
+              var range = document.createRange();
+              range.selectNodeContents(el);
+              var sel = window.getSelection();
+              if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+            } catch (e) {}
+            copyTimers.set(btn, window.setTimeout(function () {
+              btn.textContent = "Copy";
+            }, 2400));
           });
         });
       });
@@ -1426,7 +1508,7 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
               io.unobserve(entry.target);
             }
           });
-        }, { threshold: 0.08, rootMargin: "0px 0px -24px 0px" });
+        }, { threshold: 0.01, rootMargin: "0px" });
         reveals.forEach(function (el) { io.observe(el); });
       } else {
         reveals.forEach(function (el) { el.classList.add("in-view"); });
