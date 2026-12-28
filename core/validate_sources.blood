@@ -140,7 +140,7 @@ pub fn validate_sources(root: str, mut errors: Vec<str>) -> u64 needs { std.sys.
                 },
             }
             let got = sha256_hex(fbytes.view_of())
-            let exp = recorded.get(name) ?? ""
+            let exp = recorded.get_view(name) ?? ""
             if got != exp {
                 errors.push("${m_rel}: sha256 mismatch for '${name}'")
                 bad = true

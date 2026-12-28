@@ -291,8 +291,8 @@ priv fn linear_4cols_i8(
     let t: u64 = 0
     if seq_len >= 4 && w_i16.len >= 4 * k_dim && (k_dim & 15) == 0 {
         widen_4cols_i8_to_i16(ws0, ws1, ws2, ws3, k_dim, mut w_i16)
-        let wt0 = w_i16[0..k_dim]; let wt1 = w_i16[k_dim..(2 * k_dim)]
-        let wt2 = w_i16[(2 * k_dim)..(3 * k_dim)]; let wt3 = w_i16[(3 * k_dim)..(4 * k_dim)]
+        let wt0: [i16] = w_i16[0..k_dim]; let wt1: [i16] = w_i16[k_dim..(2 * k_dim)]
+        let wt2: [i16] = w_i16[(2 * k_dim)..(3 * k_dim)]; let wt3: [i16] = w_i16[(3 * k_dim)..(4 * k_dim)]
         while t + 2 < seq_len {
             let x0 = t * k_dim; let x1 = x0 + k_dim; let x2 = x1 + k_dim
             let (d00, d01, d02, d03, d10, d11, d12, d13, d20, d21, d22, d23) = dot_3x4_i16(
@@ -345,10 +345,10 @@ pub fn linear_i8_simd_range_w(
     let q_bytes = n_end * k_dim; let sb_bytes = n_end * 4
     if proj.q_off + q_bytes > buf.len || proj.s_off + sb_bytes > buf.len || proj.b_off + sb_bytes > buf.len { return }
     if out_base + (n_end - n_start) > out_stride { return }
-    let q_s = q_x[0..q_need]
-    let w_buf = buf[proj.q_off..(proj.q_off + q_bytes)]
-    let s_buf = buf[proj.s_off..(proj.s_off + sb_bytes)]
-    let b_buf = buf[proj.b_off..(proj.b_off + sb_bytes)]
+    let q_s: [i16] = q_x[0..q_need]
+    let w_buf: [u8] = buf[proj.q_off..(proj.q_off + q_bytes)]
+    let s_buf: [u8] = buf[proj.s_off..(proj.s_off + sb_bytes)]
+    let b_buf: [u8] = buf[proj.b_off..(proj.b_off + sb_bytes)]
     let out_full = out.view_of_mut()
     let n = n_start
     while n + 3 < n_end {
@@ -365,7 +365,7 @@ pub fn linear_i8_simd_range_w(
         n += 4
     }
     while n < n_end {
-        let w0 = n * k_dim; let ws0 = w_buf[w0..(w0 + k_dim)]
+        let w0 = n * k_dim; let ws0: [u8] = w_buf[w0..(w0 + k_dim)]
         let sc = s_x * read_f32_le_bytes(s_buf, n * 4); let bi = read_f32_le_bytes(b_buf, n * 4)
         let col = (n - n_start) + out_base
         for t in 0..seq_len {

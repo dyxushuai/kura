@@ -135,10 +135,10 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
         outbound_by_rel.insert(rel.clone(), move out_set)
     }
     for src in dom_pages {
-        if (status_by_rel.get(src) ?? "") != "active" { continue }
-        let out_s = outbound_by_rel.get(src) ?? Set.new()
+        if (status_by_rel.get_view(src) ?? "") != "active" { continue }
+        let .Some(out_s) = outbound_by_rel.get_view(src) else { continue }
         for tgt in out_s.items_view() {
-            if (status_by_rel.get(tgt) ?? "") == "superseded" {
+            if (status_by_rel.get_view(tgt) ?? "") == "superseded" {
                 if sup_by_rel.lookup(tgt) is .Some(repl_id) {
                     if id_to_rel.lookup(repl_id) is .Some(repl_rel) {
                         if repl_rel != src && !out_s.contains(repl_rel) {

@@ -36,7 +36,7 @@ pub struct L1MemIndex {
 }
 
 priv fn add_l1_packed_tf(mut tfs: Map<u32, u32>, mut order: Vec<u32>, tid: u32, shift: u32) {
-    let cur = tfs.get(tid) ?? 0u32
+    let cur = tfs.lookup(tid) ?? 0u32
     if cur == 0u32 { order.push(tid) }
     let field = (cur >> shift) & 0xffu32
     if field < 255u32 {
@@ -46,7 +46,7 @@ priv fn add_l1_packed_tf(mut tfs: Map<u32, u32>, mut order: Vec<u32>, tid: u32, 
 }
 
 priv fn bump_scope_count(mut m: Map<str, u32>, sc: str) {
-    let prev = m.get(sc) ?? 0u32
+    let prev = m.lookup(sc) ?? 0u32
     m.insert(sc.clone(), prev + 1u32)
 }
 
@@ -159,7 +159,7 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
         for tid in doc_terms {
             let ti = tid.to_u64()
             term_docs[ti].push(d_u32)
-            term_tfs[ti].push(doc_tfs.get(tid) ?? 0u32)
+            term_tfs[ti].push(doc_tfs.lookup(tid) ?? 0u32)
         }
     }
 
@@ -209,13 +209,13 @@ pub fn L1MemIndex.scope_warnings(idx: L1MemIndex, opts: MemorySearchOptions) -> 
     let .Ok(pk) = normalize_project_key(opts.project) else { return [] }
     let sc = "project:${pk}"
     let cnt = if opts.include_candidates && opts.include_archived {
-        idx.scope_counts_all.get(sc) ?? 0u32
+        idx.scope_counts_all.lookup(sc) ?? 0u32
     } else if opts.include_candidates {
-        idx.scope_counts_ac.get(sc) ?? 0u32
+        idx.scope_counts_ac.lookup(sc) ?? 0u32
     } else if opts.include_archived {
-        idx.scope_counts_aa.get(sc) ?? 0u32
+        idx.scope_counts_aa.lookup(sc) ?? 0u32
     } else {
-        idx.scope_counts_active.get(sc) ?? 0u32
+        idx.scope_counts_active.lookup(sc) ?? 0u32
     }
     if cnt == 0u32 {
         ["no memories in scope '${sc}' (returned global matches only; verify host/owner/repo from git remote or omit project)"]
@@ -297,13 +297,7 @@ pub fn L1MemIndex.search_ranked_ids(
                     if kind_filter.len() > 0 && idx.kinds[di] != kind_filter { continue }
                     let tfp = idx.post_tf_packed[p]
                     if seen_d.insert(d) { cand_docs.push(d) }
-                    if doc_term_tf.lookup(d) is .Some(lst) {
-                        let nl = lst
-                        nl.push((tid, tfp))
-                        doc_term_tf.insert(d, nl)
-                    } else {
-                        doc_term_tf.insert(d, [(tid, tfp)])
-                    }
+                    doc_term_tf.push_entry(d, (tid, tfp))
                 }
                 df
             },
@@ -319,9 +313,10 @@ pub fn L1MemIndex.search_ranked_ids(
     let strict_ids: Set<u32> = Set.new()
     for d in cand_docs {
         let di = d.to_u64()
-        let tf_pairs = doc_term_tf.get(d) ?? []
         let tf_map: Map<u32, u32> = Map.new()
-        for pair in tf_pairs { tf_map.insert(pair.0, pair.1) }
+        if doc_term_tf.get_view(d) is .Some(tf_pairs) {
+            for pair in tf_pairs.view_of() { tf_map.insert(pair.0, pair.1) }
+        }
         let ndl = idx.norm_dl[di].to_f64()
 
         let raw_s: f64 = 0.0
@@ -343,8 +338,8 @@ pub fn L1MemIndex.search_ranked_ids(
                 let hit_c = false
                 let hit_rare = false
                 for alt in c.alts {
-                    let idf = idf_by_tok.get(alt) ?? 0.0
-                    let c_idf = cov_idf_by_tok.get(alt) ?? idf
+                    let idf = idf_by_tok.lookup(alt) ?? 0.0
+                    let c_idf = cov_idf_by_tok.lookup(alt) ?? idf
                     if c_idf > c_max_cov { c_max_cov = c_idf }
                     let .Some(tid) = idx.term_to_id.lookup(alt) else { continue }
                     let .Some(tfp) = tf_map.lookup(tid) else { continue }
@@ -356,7 +351,7 @@ pub fn L1MemIndex.search_ranked_ids(
                         hit_c = true
                         let bm = idf * (((tf_w * 2.2) / (tf_w + 1.2 * ndl)) + 0.25)
                         if bm > best_bm { best_bm = bm }
-                        if is_asc && (df_by_tid.get(tid) ?? 0) * 4 <= idx.n_docs { hit_rare = true }
+                        if is_asc && (df_by_tid.lookup(tid) ?? 0) * 4 <= idx.n_docs { hit_rare = true }
                     }
                 }
                 total_idf += c_max_cov
@@ -373,7 +368,7 @@ pub fn L1MemIndex.search_ranked_ids(
                 let tf_w = ((tfp >> 16) & 0xffu32).to_f64() * 3.0 + ((tfp >> 8) & 0xffu32).to_f64() * 1.2 + (tfp & 0xffu32).to_f64() * 1.5
                 if tf_w <= 0.0 { continue }
                 matched_c += 1
-                let idf = idf_by_tok.get(t) ?? 0.0
+                let idf = idf_by_tok.lookup(t) ?? 0.0
                 raw_s += idf * (((tf_w * 2.2) / (tf_w + 1.2 * ndl)) + 0.25)
             }
         }
@@ -473,9 +468,9 @@ pub fn L1MemIndex.search_hybrid(
     let dom_id: Option<u32> = if lex_cands.len() == 1 { .Some(lex_cands[0].0) } else if lex_cands.len() >= 2 && lex_cands[0].1 >= 2.0 * lex_cands[1].1 { .Some(lex_cands[0].0) } else { .None }
     let fused: Vec<(u32, f64)> = []
     for d in all_docs {
-        let lr = l_rank.get(d) ?? 0
-        let vr = v_rank.get(d) ?? 0
-        let cos = v_cos.get(d) ?? 0.0
+        let lr = l_rank.lookup(d) ?? 0
+        let vr = v_rank.lookup(d) ?? 0
+        let cos = v_cos.lookup(d) ?? 0.0
         if enforce_strict && !strict_ids.contains(d) && cos < eff_cos { continue }
         fused.push((d, rrf_fused_score(lr, vr, if lr == 1 && (dom_id == .Some(d)) { 0.020 } else { 0.0 })))
     }

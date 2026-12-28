@@ -97,7 +97,7 @@ pub fn fuse_rrf_rank_mode(
     let eff_cos = if enforce_strict { effective_vec_cos_threshold(cos_vals.view_of(), cos_threshold) } else { cos_threshold }
     let scored: Vec<(str, f64, u64, u64, f64)> = []
     for id in cands {
-        let lr = lex_rank.get(id) ?? 0; let vr = vec_rank.get(id) ?? 0; let cos = cos_map.get(id) ?? 0.0
+        let lr = lex_rank.lookup(id) ?? 0; let vr = vec_rank.lookup(id) ?? 0; let cos = cos_map.lookup(id) ?? 0.0
         if enforce_strict && !strict_lex_ids.contains(id) && cos < eff_cos { continue }
         scored.push((id.clone(), rrf_score(lr, vr), lr, vr, cos))
     }

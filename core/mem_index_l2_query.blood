@@ -186,7 +186,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
     let q_hex: Vec<str> = []
     for tok in raw_toks {
         let w: f32 = if is_high_signal_token(tok) { 1.0f32 } else { 0.35f32 }
-        if w > (q_w_map.get(tok) ?? 0.0f32) { q_w_map.insert(tok.clone(), w) }
+        if w > (q_w_map.lookup(tok) ?? 0.0f32) { q_w_map.insert(tok.clone(), w) }
     }
     for k in q_w_map.keys_view() {
         if is_high_signal_token(k) { high_q.push(k.clone()) }
@@ -215,7 +215,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         for alt in concepts[ci].alts {
             let iv: f32 = match idx.term_to_id.lookup(alt) {
                 .Some(tid) => {
-                    if bit != 0u64 { term_cmask.insert(tid, (term_cmask.get(tid) ?? 0u64) | bit) }
+                    if bit != 0u64 { term_cmask.insert(tid, (term_cmask.lookup(tid) ?? 0u64) | bit) }
                     if eff_n > 0 { lucene_idf(eff_n, ext_df.lookup(alt) ?? idx.term_df[tid.to_u64()].to_u64()).to_f32() } else { idx.term_idf[tid.to_u64()] }
                 },
                 .None => lucene_idf(df_n, ext_df.lookup(alt) ?? 0).to_f32(),
@@ -272,11 +272,11 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         let ti = tid.to_u64()
         let p_len = idx.term_post_len[ti].to_u64()
         if p_len == 0 { continue }
-        let qw = q_w_map.get(k) ?? 0.35f32
+        let qw = q_w_map.lookup(k) ?? 0.35f32
         let p_start = idx.term_post_start[ti].to_u64()
         let b_start = idx.term_blk_start[ti].to_u64()
         let b_cnt = idx.term_blk_count[ti].to_u64()
-        let cm = term_cmask.get(tid) ?? 0u64
+        let cm = term_cmask.lookup(tid) ?? 0u64
         let c_ub: f32 = 0.0f32
         if cm != 0u64 && n_c <= 63 {
             for ci in 0..n_c { if (cm & (1u64 << ci)) != 0u64 { c_ub += c_idf_max[ci] } }

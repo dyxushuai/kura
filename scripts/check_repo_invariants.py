@@ -31,6 +31,20 @@ RECALL_OWNER_ALLOW = {
     "core/vector_rank.blood",
 }
 VECTOR_SYNC_ALLOWED_FNS = {"sync_one_kind", "sync_embeddings"}
+HOT_ZERO_COPY_FILES = {
+    "app/embed_local.blood",
+    "core/mem_index_l1.blood",
+    "core/mem_index_l2_query.blood",
+    "core/mem_index_l2_delta.blood",
+    "core/mem_index_l2_hybrid.blood",
+    "core/vector_rank.blood",
+    "core/memory_index.blood",
+    "core/maintain.blood",
+    "core/maintain_mentions.blood",
+    "core/validate.blood",
+    "core/validate_sources.blood",
+}
+JSON_VALUE_RE = re.compile(r"std\.json\.Value\b|\bValue\.parse\b|\bdecode_value\b")
 
 
 def _iter_repo_files(root: Path) -> list[str]:
@@ -290,6 +304,24 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                     f"[single_sqlite_open_boundary] {rel}:{idx}: raw bsqlite.Database.open_rw( outside core/safe_io.blood; "
                     "use open_kura_db_rw / open_kura_db_path_rw"
                 )
+
+            # 12. Zero-copy ratchets (no json.Value, no prod std.bytes.of_str, no hot .get( clones)
+            if (rel.startswith("core/") or rel.startswith("app/")) and rel.endswith(".blood") and not is_test and not exc_ok:
+                if JSON_VALUE_RE.search(ln):
+                    errors.append(
+                        f"[no_json_value] {rel}:{idx}: dynamic std.json.Value / decode_value in prod; "
+                        "use @derive(std.Json) or std.json.Doc"
+                    )
+                if "std.bytes.of_str(" in ln:
+                    errors.append(
+                        f"[no_prod_of_str] {rel}:{idx}: std.bytes.of_str( copies the entire string; "
+                        "bind a byte view (`let b: [u8] = s`) instead"
+                    )
+                if rel in HOT_ZERO_COPY_FILES and ".get(" in ln:
+                    errors.append(
+                        f"[no_hot_map_get_clone] {rel}:{idx}: Map.get( clones in hot zero-copy module; "
+                        "use get_view or push_entry"
+                    )
 
         # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in app/)
         if rel.startswith("app/") and rel.endswith(".blood") and not is_test:

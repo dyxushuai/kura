@@ -370,7 +370,7 @@ pub fn validate_wiki_at_policy(root: str, opts: ValidateOptions, policy: SoulBud
     let link_count: u64 = 0
 
     for doc in link_docs {
-        let cleaned = strip_code_and_comments(bodies.get(doc) ?? "")
+        let cleaned = strip_code_and_comments(bodies.get_view(doc) ?? "")
         let is_index = doc == "index.md"
         let is_dom = dom_set.contains(doc)
         let base_dir = path_parent_rel(doc)

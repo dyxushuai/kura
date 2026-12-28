@@ -121,8 +121,7 @@ priv fn local_gguf_embed_batch_inner(
     std.sync.Shared.with_mutex<Map<str, Vec<f64>>, ()>(cache, { c =>
         for i in 0..n {
             let t = texts[i]
-            let hit_opt = try { c.get(t)? }
-            if hit_opt is .Ok(cached) { results[i] = cached.clone() }
+            if c.get_view(t) is .Some(cached) { results[i] = cached.to_owned() }
             else { miss_idx.push(i); miss_txt.push(t.clone()) }
         }
     })

@@ -335,16 +335,14 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
         let tlen = ts.len()
         tok_sets.push(move ts)
         if tlen < 3 { continue }
-        let bkey = m.scope.clone()
-        let list = buckets.get(bkey) ?? []
-        list.push(i)
-        buckets.insert(bkey, move list)
+        buckets.push_entry(m.scope.clone(), i)
     }
 
     let out: Vec<(str, str, str)> = []
     for bkey in buckets.keys_view() {
-        let idxs = buckets.get(bkey) ?? []
-        if idxs.len() < 2 { continue }
+        let .Some(idxs_v) = buckets.get_view(bkey) else { continue }
+        if idxs_v.len() < 2 { continue }
+        let idxs = idxs_v.to_owned()
         idxs.sort_by { a, b =>
             let la = tok_sets[a].len(); let lb = tok_sets[b].len()
             if la != lb { la.cmp(lb) } else { a.cmp(b) }
@@ -352,9 +350,7 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
         let inv: Map<str, Vec<u64>> = Map.new()
         for pos in 0..idxs.len() {
             for tok in tok_sets[idxs[pos]].items_view() {
-                let plist = inv.get(tok) ?? []
-                plist.push(pos)
-                inv.insert(tok.clone(), move plist)
+                inv.push_entry(tok.clone(), pos)
             }
         }
         for pos in 0..idxs.len() {
