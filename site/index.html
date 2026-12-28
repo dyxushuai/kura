@@ -21,6 +21,9 @@
   <meta name="twitter:title" content="kura: Local Markdown Memory, Wiki, and Agent Instruction Sync">
   <meta name="twitter:description" content="Local-first Markdown wiki, scoped memory, and CLAUDE.md/AGENTS.md sync with CSR search and pure-Blood GGUF vectors in one native binary.">
   <meta name="twitter:image" content="https://dyxushuai.github.io/kura/og-image.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -32,7 +35,7 @@
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS",
         "softwareVersion": "0.5.4",
-        "dateModified": "2026-12-27",
+        "dateModified": "2026-12-28",
         "programmingLanguage": "Blood",
         "license": "https://spdx.org/licenses/MIT.html",
         "codeRepository": "https://github.com/dyxushuai/kura",
@@ -165,114 +168,227 @@
   </script>
   <style>
     :root {
-      --bg: #090d16;
-      --surface: #101726;
-      --surface-2: #151e31;
-      --border: #1f2b42;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-ink: #061320;
-      --ok: #34d399;
-      --code-bg: #070b13;
-      --glow: rgba(56, 189, 248, 0.14);
-      --nav-bg: rgba(9, 13, 22, 0.84);
-      --fs-h2: 1.4rem;
-      --fs-body: 0.98rem;
+      --bg: #07080b;
+      --surface: #0d1016;
+      --surface-2: #141821;
+      --surface-code: #090b10;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f3f4f6;
+      --muted: #9da3b0;
+      --accent: #ff5d38;
+      --accent-soft: rgba(255, 93, 56, 0.14);
+      --accent-line: rgba(255, 93, 56, 0.45);
+      --accent-ink: #0b0c10;
+      --ok: #22c55e;
+      --ok-ink: #052010;
+      --grid-line: rgba(255, 255, 255, 0.035);
+      --aura-1: rgba(255, 93, 56, 0.18);
+      --aura-2: rgba(56, 84, 148, 0.16);
+      --nav-bg: rgba(7, 8, 11, 0.82);
+      --svg-node: #10141c;
+      --svg-dim: rgba(255, 255, 255, 0.16);
+      --font-sans: "Space Grotesk", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --fs-h2: clamp(1.65rem, 2.8vw, 2.2rem);
+      --fs-body: 1rem;
       --fs-sm: 0.875rem;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
     }
+
     @media (prefers-color-scheme: light) {
       :root {
-        --bg: #f8fafc;
+        --bg: #f7f7f4;
         --surface: #ffffff;
-        --surface-2: #f1f5f9;
-        --border: #cbd5e1;
-        --text: #0f172a;
-        --muted: #475569;
-        --accent: #0284c7;
+        --surface-2: #efefea;
+        --surface-code: #f1f1ec;
+        --border: rgba(17, 18, 21, 0.11);
+        --border-strong: rgba(17, 18, 21, 0.22);
+        --text: #111215;
+        --muted: #525663;
+        --accent: #cf3818;
+        --accent-soft: rgba(207, 56, 24, 0.09);
+        --accent-line: rgba(207, 56, 24, 0.45);
         --accent-ink: #ffffff;
-        --ok: #059669;
-        --code-bg: #f1f5f9;
-        --glow: rgba(2, 132, 199, 0.1);
-        --nav-bg: rgba(248, 250, 252, 0.88);
+        --ok: #15803d;
+        --ok-ink: #ffffff;
+        --grid-line: rgba(17, 18, 21, 0.045);
+        --aura-1: rgba(207, 56, 24, 0.11);
+        --aura-2: rgba(34, 60, 120, 0.07);
+        --nav-bg: rgba(247, 247, 244, 0.86);
+        --svg-node: #ffffff;
+        --svg-dim: rgba(17, 18, 21, 0.18);
       }
     }
+
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
+    html { scroll-behavior: smooth; overflow-x: clip; }
     body {
       margin: 0;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: var(--font-sans);
       font-size: var(--fs-body);
-      background: radial-gradient(900px 420px at 50% -120px, var(--glow), transparent 70%), var(--bg);
-      color: var(--text);
       line-height: 1.6;
+      background-color: var(--bg);
+      color: var(--text);
       -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+      max-width: 100%;
     }
-    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-    a { color: var(--accent); text-decoration: none; transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1); }
-    a:hover { opacity: 0.82; text-decoration: underline; }
-    .container { max-width: 1000px; margin: 0 auto; padding: 0 1.25rem; }
 
-    /* Single-line top navigation */
+    code, pre, .mono { font-family: var(--font-mono); }
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      transition: opacity 160ms var(--ease), color 160ms var(--ease);
+    }
+    a:hover { opacity: 0.82; text-decoration: underline; text-underline-offset: 3px; }
+
+    .container {
+      width: 100%;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 0 1.5rem;
+    }
+
+    /* Sticky header: borderless at y=0, frosted once scrolled */
     .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 20;
+      position: fixed;
+      inset: 0 0 auto 0;
+      z-index: 40;
+      background: transparent;
+      border-bottom: 1px solid transparent;
+      transition: background-color 220ms var(--ease), border-color 220ms var(--ease), backdrop-filter 220ms var(--ease);
+    }
+    .topbar.scrolled {
       background: var(--nav-bg);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-      border-bottom: 1px solid var(--border);
+      border-bottom-color: var(--border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
     }
     .topbar-inner {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 1rem;
-      height: 58px;
+      gap: 1.25rem;
+      height: 68px;
     }
-    .brand { display: flex; align-items: baseline; gap: 0.65rem; min-width: 0; flex-shrink: 0; }
-    .brand-name { font-size: 1.25rem; font-weight: 800; letter-spacing: -0.03em; color: var(--text); text-decoration: none; }
-    .brand-name:hover { text-decoration: none; opacity: 1; }
-    .nav-meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-sm); color: var(--muted); white-space: nowrap; }
-    .nav-links { display: flex; align-items: center; gap: 1.15rem; font-size: var(--fs-sm); font-weight: 500; overflow-x: auto; scrollbar-width: none; }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+      min-width: 0;
+      flex-shrink: 0;
+    }
+    .brand-name {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-size: 1.375rem;
+      font-weight: 700;
+      letter-spacing: -0.04em;
+      color: var(--text);
+      text-decoration: none;
+    }
+    .brand-name:hover { opacity: 1; text-decoration: none; }
+    .brand-seal {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      background: var(--accent);
+      display: inline-block;
+      transform: rotate(45deg);
+    }
+    .nav-meta {
+      font-family: var(--font-mono);
+      font-size: var(--fs-sm);
+      color: var(--muted);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.5rem;
+      font-size: var(--fs-sm);
+      font-weight: 500;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
     .nav-links::-webkit-scrollbar { display: none; }
-    .nav-links a { color: var(--muted); white-space: nowrap; }
-    .nav-links a:hover { color: var(--text); opacity: 1; text-decoration: none; }
+    .nav-links a {
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .nav-links a:hover {
+      color: var(--text);
+      opacity: 1;
+      text-decoration: none;
+    }
 
-    /* Centered hero with interactive command bar */
+    /* Hero takeover bleeding to y=0 */
+    .hero-wrap {
+      position: relative;
+      padding: 8.2rem 0 4.75rem;
+      overflow: hidden;
+      background:
+        radial-gradient(880px 480px at 50% -6%, var(--aura-1), transparent 68%),
+        radial-gradient(760px 520px at 84% 18%, var(--aura-2), transparent 65%),
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: auto, auto, 56px 56px, 56px 56px;
+      background-position: center top, center top, center top, center top;
+    }
+    .hero-wrap::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0 0;
+      height: 140px;
+      background: linear-gradient(to bottom, transparent, var(--bg));
+      pointer-events: none;
+    }
     .hero {
-      padding: 4rem 0 3.25rem;
+      position: relative;
+      z-index: 1;
       text-align: center;
     }
     .hero h1 {
-      font-size: clamp(2.15rem, 5vw, 3.6rem);
-      line-height: 1.08;
-      letter-spacing: -0.035em;
-      font-weight: 800;
-      margin: 0 auto 1rem;
-      max-width: 22ch;
+      font-size: clamp(2.8rem, 6.6vw, 5.3rem);
+      line-height: 0.96;
+      letter-spacing: -0.045em;
+      font-weight: 700;
+      margin: 0 auto 1.45rem;
+      max-width: 15ch;
+      color: var(--text);
     }
     .hero-sub {
       color: var(--muted);
-      margin: 0 auto 1.9rem;
-      max-width: 58ch;
       font-size: var(--fs-body);
+      line-height: 1.65;
+      margin: 0 auto 2.35rem;
+      max-width: 54ch;
     }
 
-    /* Segmented command / snippet box */
-    .cmd-box, .agent-box {
+    /* Shared workbench & tab controls */
+    .workbench {
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
       overflow: hidden;
       text-align: left;
+      box-shadow: 0 24px 64px -28px rgba(0, 0, 0, 0.55);
     }
-    .cmd-box { max-width: 960px; margin: 0 auto; }
+    @media (prefers-color-scheme: light) {
+      .workbench { box-shadow: 0 24px 56px -30px rgba(17, 18, 21, 0.16); }
+    }
+    .hero-workbench {
+      max-width: 1040px;
+      margin: 0 auto;
+    }
     .tab-bar {
       display: flex;
       align-items: center;
       gap: 0.25rem;
-      padding: 0.45rem 0.6rem;
+      padding: 0.5rem 0.65rem;
       background: var(--surface-2);
       border-bottom: 1px solid var(--border);
       overflow-x: auto;
@@ -284,55 +400,59 @@
       border: 1px solid transparent;
       background: transparent;
       color: var(--muted);
-      font: inherit;
+      font-family: var(--font-sans);
       font-size: var(--fs-sm);
       font-weight: 600;
-      padding: 0.36rem 0.78rem;
-      border-radius: 7px;
+      padding: 0.42rem 0.9rem;
+      border-radius: 8px;
       cursor: pointer;
       white-space: nowrap;
-      transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      transition: background-color 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease);
     }
     .tab-btn:hover { color: var(--text); }
+    .tab-btn:focus-visible, .pillar-btn:focus-visible, .copy-btn:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
     .tab-btn[aria-selected="true"] {
       background: var(--surface);
       color: var(--text);
-      border-color: var(--border);
+      border-color: var(--border-strong);
     }
     .cmd-row {
       display: flex;
       align-items: center;
-      gap: 0.75rem;
-      padding: 0.9rem 1rem;
-      background: var(--code-bg);
+      gap: 0.9rem;
+      padding: 1rem 1.15rem;
+      background: var(--surface-code);
     }
     .cmd-row code {
       flex: 1;
       min-width: 0;
       overflow-x: auto;
       white-space: nowrap;
-      font-size: 0.83rem;
+      font-size: 0.8125rem;
       color: var(--text);
       scrollbar-width: none;
     }
     .cmd-row code::-webkit-scrollbar { display: none; }
-    .cmd-panel[hidden] { display: none; }
-    .agent-panel[hidden] { display: none; }
+    .cmd-panel[hidden], .agent-panel[hidden], .pillar-panel[hidden] { display: none; }
     .agent-pre {
-      position: relative;
       display: flex;
       align-items: flex-start;
-      gap: 0.75rem;
-      padding: 1rem;
-      background: var(--code-bg);
+      gap: 0.9rem;
+      padding: 1.1rem 1.15rem;
+      background: var(--surface-code);
     }
     .agent-pre pre {
       flex: 1;
       min-width: 0;
       margin: 0;
       overflow-x: auto;
-      font-size: var(--fs-sm);
-      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 0.8125rem;
+      line-height: 1.6;
       color: var(--text);
     }
     .copy-btn {
@@ -341,257 +461,709 @@
       background: var(--accent);
       color: var(--accent-ink);
       border: 1px solid var(--accent);
-      border-radius: 7px;
-      padding: 0.42rem 0.9rem;
-      font: inherit;
+      border-radius: 8px;
+      padding: 0.45rem 1.05rem;
+      font-family: var(--font-sans);
       font-size: var(--fs-sm);
       font-weight: 700;
       cursor: pointer;
-      transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      transition: background-color 160ms var(--ease), border-color 160ms var(--ease), opacity 160ms var(--ease), transform 140ms var(--ease);
     }
     .copy-btn:hover { opacity: 0.9; }
-    .copy-btn.copied { background: var(--ok); border-color: var(--ok); color: #052016; }
+    .copy-btn:active { transform: scale(0.98); }
+    .copy-btn.copied { background: var(--ok); border-color: var(--ok); color: var(--ok-ink); }
+
     .hero-note {
-      margin: 0.95rem auto 0;
+      margin: 1.2rem auto 0;
       font-size: var(--fs-sm);
       color: var(--muted);
       max-width: 65ch;
     }
 
-    /* Sections */
-    section { padding: 3rem 0; border-top: 1px solid var(--border); }
-    h2 {
+    /* Section rhythm */
+    .band {
+      padding: 5.25rem 0;
+      border-top: 1px solid var(--border);
+      scroll-margin-top: 76px;
+    }
+    .why-grid > *, .agents-layout > *, .stratum > * { min-width: 0; }
+    .band-header {
+      margin-bottom: 2.5rem;
+      max-width: 65ch;
+    }
+    .band h2 {
       font-size: var(--fs-h2);
-      letter-spacing: -0.02em;
+      line-height: 1.12;
+      letter-spacing: -0.03em;
       font-weight: 700;
       margin: 0 0 0.75rem;
     }
-    .section-desc { color: var(--muted); margin: 0 0 1.4rem; max-width: 65ch; }
+    .section-desc {
+      color: var(--muted);
+      font-size: var(--fs-body);
+      margin: 0;
+      max-width: 62ch;
+    }
 
-    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
-    .layer-card {
+    /* Section 2: Interactive selling-point stage */
+    .why-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
+      gap: 2.25rem;
+      align-items: start;
+    }
+    .pillar-list {
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid var(--border);
+    }
+    .pillar-btn {
+      appearance: none;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 0;
+      border-bottom: 1px solid var(--border);
+      padding: 1.35rem 0.75rem 1.35rem 1.15rem;
+      position: relative;
+      cursor: pointer;
+      color: var(--muted);
+      transition: background-color 180ms var(--ease), color 180ms var(--ease);
+    }
+    .pillar-btn::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--accent);
+      transform: scaleY(0);
+      transform-origin: center;
+      transition: transform 220ms var(--ease);
+    }
+    .pillar-btn:hover { color: var(--text); background: var(--surface); }
+    .pillar-btn[aria-selected="true"] {
+      color: var(--text);
+      background: linear-gradient(90deg, var(--accent-soft), transparent 72%);
+    }
+    .pillar-btn[aria-selected="true"]::before { transform: scaleY(1); }
+    .pillar-title {
+      display: block;
+      font-family: var(--font-sans);
+      font-size: var(--fs-body);
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: inherit;
+      margin-bottom: 0.35rem;
+    }
+    .pillar-copy {
+      display: block;
+      font-family: var(--font-sans);
+      font-size: var(--fs-body);
+      line-height: 1.55;
+      color: var(--muted);
+      font-weight: 400;
+    }
+
+    .stage-panel {
       background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      overflow: hidden;
+    }
+    .stage-svg-wrap {
+      padding: 1.5rem 1.25rem 1rem;
+      background:
+        radial-gradient(520px 260px at 50% 0%, var(--accent-soft), transparent 70%),
+        var(--surface);
+    }
+    .arch-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .svg-box {
+      fill: var(--svg-node);
+      stroke: var(--svg-dim);
+      stroke-width: 1.25;
+      transition: stroke 220ms var(--ease), fill 220ms var(--ease);
+    }
+    .svg-wire {
+      fill: none;
+      stroke: var(--svg-dim);
+      stroke-width: 1.5;
+      stroke-linecap: round;
+      transition: stroke 220ms var(--ease), opacity 220ms var(--ease);
+    }
+    .svg-title {
+      fill: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .svg-sub {
+      fill: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .arch-node.active .svg-box {
+      stroke: var(--accent);
+      fill: var(--surface-2);
+    }
+    .arch-wire.active .svg-wire {
+      stroke: var(--accent);
+      stroke-width: 2;
+    }
+    .stage-console {
+      border-top: 1px solid var(--border);
+      background: var(--surface-code);
+      padding: 1.15rem 1.35rem;
+    }
+    .stage-console pre {
+      margin: 0;
+      font-size: var(--fs-sm);
+      line-height: 1.6;
+      color: var(--text);
+      overflow-x: auto;
+      font-variant-numeric: tabular-nums;
+    }
+    .stage-console .muted-line { color: var(--muted); }
+    .stage-console .accent-line { color: var(--accent); }
+
+    /* Section 3: Stepped architectural strata */
+    .strata {
+      border-top: 1px solid var(--border);
+    }
+    .stratum {
+      display: grid;
+      grid-template-columns: 160px minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 1.5rem 2rem;
+      align-items: baseline;
+      padding: 2.15rem 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .stratum-key {
+      font-family: var(--font-mono);
+      font-size: var(--fs-sm);
+      font-weight: 600;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+    .stratum h3 {
+      margin: 0 0 0.45rem;
+      font-size: var(--fs-body);
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+    .stratum p {
+      margin: 0;
+      font-size: var(--fs-body);
+      color: var(--muted);
+      max-width: 52ch;
+    }
+    .stratum-code {
+      background: var(--surface-code);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 1.2rem;
+      padding: 0.85rem 1rem;
+      font-family: var(--font-mono);
+      font-size: var(--fs-sm);
+      line-height: 1.55;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre;
     }
-    .layer-card h3 { margin: 0 0 0.35rem; font-size: var(--fs-body); font-weight: 700; color: var(--text); }
-    .layer-meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-sm); color: var(--accent); margin: 0 0 0.55rem; }
-    .layer-card p { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
 
-    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; margin-top: 1.25rem; }
-    table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; background: var(--surface); }
-    th, td { padding: 0.65rem 0.85rem; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    /* Section 4: Performance meters & table */
+    .meters {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.5rem 2.75rem;
+      margin-bottom: 2.5rem;
+      padding: 1.75rem 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+    .meter-item { display: flex; flex-direction: column; gap: 0.45rem; }
+    .meter-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .meter-label {
+      font-size: var(--fs-body);
+      font-weight: 600;
+      color: var(--text);
+    }
+    .meter-val {
+      font-family: var(--font-mono);
+      font-size: var(--fs-sm);
+      font-weight: 600;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .meter-track {
+      height: 6px;
+      background: var(--surface-2);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+      transform-origin: left center;
+      transition: transform 650ms var(--ease);
+    }
+    .meter-note {
+      font-size: var(--fs-sm);
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--fs-sm);
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 0.8rem 1rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
     tr:last-child td { border-bottom: 0; }
-    th { background: var(--surface-2); font-weight: 600; color: var(--text); white-space: nowrap; }
+    th {
+      background: var(--surface-2);
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+    }
     td { color: var(--muted); }
     td strong, td code { color: var(--text); }
+    .bench-table td:nth-child(3) { white-space: nowrap; }
 
-    details {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 0.85rem 1rem;
-      margin-bottom: 0.65rem;
+    /* Section 5: Agents */
+    .agents-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+      gap: 2rem;
+      align-items: start;
     }
-    summary { cursor: pointer; font-weight: 600; font-size: var(--fs-body); color: var(--text); }
-    details p { margin: 0.6rem 0 0; color: var(--muted); font-size: var(--fs-sm); max-width: 65ch; }
+    .preset-table { margin-top: 0; }
 
+    /* Section 6: FAQ */
+    .faq-list { border-top: 1px solid var(--border); }
+    details {
+      border-bottom: 1px solid var(--border);
+      padding: 1.15rem 0;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: var(--fs-body);
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::after {
+      content: "+";
+      font-family: var(--font-mono);
+      font-size: var(--fs-body);
+      color: var(--accent);
+      flex-shrink: 0;
+      transition: transform 180ms var(--ease);
+    }
+    details[open] summary::after { transform: rotate(45deg); }
+    details p {
+      margin: 0.7rem 0 0;
+      color: var(--muted);
+      font-size: var(--fs-body);
+      max-width: 65ch;
+    }
+
+    /* Docs index & footer */
     .links-grid {
       list-style: none;
       padding: 0;
       margin: 0;
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 0.6rem 1.2rem;
-      font-size: var(--fs-sm);
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.85rem 1.5rem;
+      font-size: var(--fs-body);
     }
+    .links-grid a { color: var(--text); }
+    .links-grid a:hover { color: var(--accent); }
+
     footer {
       border-top: 1px solid var(--border);
-      padding: 2rem 0 3rem;
+      padding: 2.25rem 0 3.25rem;
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
-      gap: 0.75rem;
+      gap: 0.75rem 1.5rem;
       font-size: var(--fs-sm);
       color: var(--muted);
     }
 
-    @media (max-width: 760px) {
-      .nav-meta { display: none; }
-      .nav-links { gap: 0.85rem; }
-      .nav-links .hide-sm { display: none; }
-      .hero { padding: 2.75rem 0 2.25rem; }
-      .grid-3 { grid-template-columns: 1fr; }
-      .cmd-row { flex-wrap: wrap; }
-      .cmd-row code { white-space: normal; word-break: break-word; line-height: 1.5; }
+    /* Subtle reveal animation (never hides content without JS) */
+    .js-ready [data-reveal] {
+      opacity: 0;
+      transform: translateY(14px);
+      transition: opacity 420ms var(--ease), transform 420ms var(--ease);
+    }
+    .js-ready [data-reveal].in-view {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 960px) {
+      .why-grid, .agents-layout { grid-template-columns: 1fr; }
+      .stratum { grid-template-columns: 1fr; gap: 0.65rem; padding: 1.75rem 0; }
+      .links-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 720px) {
+      .container { padding: 0 1.1rem; }
+      .nav-meta, .nav-links .hide-sm { display: none; }
+      .nav-links { gap: 1rem; }
+      .hero-wrap { padding: 6.4rem 0 3.25rem; }
+      .hero h1 { font-size: clamp(2.35rem, 11vw, 3.2rem); }
+      .band { padding: 3.5rem 0; }
+      .meters { grid-template-columns: 1fr; gap: 1.25rem; }
+      .links-grid { grid-template-columns: 1fr; }
+      .tab-btn { padding: 0.38rem 0.65rem; }
+      .cmd-row, .agent-pre { flex-wrap: wrap; }
+      .cmd-row code { white-space: normal; word-break: break-word; line-height: 1.55; }
       .copy-btn { width: 100%; }
     }
+
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
-      a, .tab-btn, .copy-btn { transition: none; }
+      a, .topbar, .tab-btn, .copy-btn, .pillar-btn, .pillar-btn::before, .svg-box, .svg-wire, .meter-fill, summary::after, .js-ready [data-reveal] {
+        transition: none;
+      }
+      .js-ready [data-reveal] { opacity: 1; transform: none; }
     }
   </style>
 </head>
 <body>
-  <header class="topbar">
+  <header class="topbar" id="topbar">
     <div class="container topbar-inner">
       <div class="brand">
-        <a class="brand-name" href="#">kura</a>
+        <a class="brand-name" href="#"><span class="brand-seal" aria-hidden="true"></span>kura</a>
         <span class="nav-meta">v0.5.4 | Blood 0.0.25 | MIT</span>
       </div>
       <nav class="nav-links" aria-label="Primary">
-        <a class="hide-sm" href="#install">Install</a>
+        <a class="hide-sm" href="#why">Why kura</a>
         <a class="hide-sm" href="#layers">Layers</a>
+        <a href="#benchmarks">Performance</a>
         <a href="#agents">Agents</a>
-        <a href="#benchmarks">Benchmarks</a>
         <a class="hide-sm" href="#faq">FAQ</a>
         <a href="https://github.com/dyxushuai/kura">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <main class="container">
-    <section class="hero" id="install" style="border-top:0;">
-      <h1>Shared Markdown memory for every coding agent.</h1>
-      <p class="hero-sub">One native binary giving Claude Code, Codex, Cursor, and six other agents persistent L0/L1/L2 Markdown context over Streamable HTTP MCP.</p>
+  <main>
+    <div class="hero-wrap">
+      <section class="hero container" id="install" aria-label="Install kura">
+        <h1>Shared Markdown memory for every coding agent.</h1>
+        <p class="hero-sub">One native binary for L0 rules, L1 memory, and L2 wiki with local GGUF vectors and HTTP MCP. Zero Docker, Python, or black-box databases.</p>
 
-      <div class="cmd-box" id="hero-cmd-box">
-        <div class="tab-bar" role="tablist" aria-label="Install method">
-          <button class="tab-btn" type="button" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="true">Agent prompt</button>
-          <button class="tab-btn" type="button" role="tab" id="tab-shell" aria-controls="panel-shell" aria-selected="false">Shell install</button>
-          <button class="tab-btn" type="button" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false">Source</button>
-        </div>
+        <div class="workbench hero-workbench" id="hero-cmd-box">
+          <div class="tab-bar" role="tablist" aria-label="Install method">
+            <button class="tab-btn" type="button" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="true">Agent prompt</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-shell" aria-controls="panel-shell" aria-selected="false">Shell install</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false">Source</button>
+          </div>
 
-        <div class="cmd-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent">
-          <div class="cmd-row">
-            <code id="cmd-agent">Install and configure kura on this machine by following https://dyxushuai.github.io/kura/install.md</code>
-            <button class="copy-btn" type="button" data-copy-target="cmd-agent">Copy</button>
+          <div class="cmd-panel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent">
+            <div class="cmd-row">
+              <code id="cmd-agent">Install and configure kura on this machine by following https://dyxushuai.github.io/kura/install.md</code>
+              <button class="copy-btn" type="button" data-copy-target="cmd-agent">Copy</button>
+            </div>
+          </div>
+
+          <div class="cmd-panel" id="panel-shell" role="tabpanel" aria-labelledby="tab-shell" hidden>
+            <div class="cmd-row">
+              <code id="cmd-shell">curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh -s -- --setup --root ~/wiki</code>
+              <button class="copy-btn" type="button" data-copy-target="cmd-shell">Copy</button>
+            </div>
+          </div>
+
+          <div class="cmd-panel" id="panel-source" role="tabpanel" aria-labelledby="tab-source" hidden>
+            <div class="cmd-row">
+              <code id="cmd-source">blood pkg fetch && blood build kura_cli.main --release --opt 3 --lto thin -o ./kura && install -m 0755 ./kura ~/.local/bin/kura</code>
+              <button class="copy-btn" type="button" data-copy-target="cmd-source">Copy</button>
+            </div>
           </div>
         </div>
 
-        <div class="cmd-panel" id="panel-shell" role="tabpanel" aria-labelledby="tab-shell" hidden>
-          <div class="cmd-row">
-            <code id="cmd-shell">curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh -s -- --setup --root ~/wiki</code>
-            <button class="copy-btn" type="button" data-copy-target="cmd-shell">Copy</button>
-          </div>
+        <p class="hero-note">Paste into Claude Code, Codex, Cursor, or any MCP agent, or read the full playbook in <a href="install.md">install.md</a>, <a href="llms.txt">llms.txt</a>, and <a href="https://github.com/dyxushuai/kura">GitHub</a>.</p>
+      </section>
+    </div>
+
+    <section class="band container" id="why" aria-labelledby="why-heading" data-reveal>
+      <div class="band-header">
+        <h2 id="why-heading">Built to replace fragile memory stacks</h2>
+        <p class="section-desc">Most agent memory tools force a choice between heavy container stacks and plain folders with no retrieval or write safety. kura puts search, local embeddings, and concurrency boundaries inside one file.</p>
+      </div>
+
+      <div class="why-grid" id="pillar-explorer">
+        <div class="pillar-list" role="tablist" aria-orientation="vertical" aria-label="Core advantages">
+          <button class="pillar-btn" type="button" role="tab" id="ptab-binary" aria-controls="ppanel-binary" aria-selected="true" data-mode="binary">
+            <span class="pillar-title">One binary, zero daemon stack</span>
+            <span class="pillar-copy">11 MiB native executable with no Docker, Python, or Node runtime. Plain UTF-8 Markdown stays in Git while .cache/ can be deleted and rebuilt anytime.</span>
+          </button>
+          <button class="pillar-btn" type="button" role="tab" id="ptab-search" aria-controls="ppanel-search" aria-selected="false" data-mode="search">
+            <span class="pillar-title">Offline GGUF inference and sub-ms search</span>
+            <span class="pillar-copy">In-memory CSR with Block-Max WAND pairs with pure-Blood AVX2 BERT/XLM-R embeddings, scaling smoothly across Flat, BBQ, and IVF-Flat vector indexes.</span>
+          </button>
+          <button class="pillar-btn" type="button" role="tab" id="ptab-safety" aria-controls="ppanel-safety" aria-selected="false" data-mode="safety">
+            <span class="pillar-title">Deterministic safety before writes land</span>
+            <span class="pillar-copy">Pre-write secret scanning, flock with O_NOFOLLOW, SHA-256 compare-and-swap conflicts with diffs, and atomic vector-space swaps prevent silent corruption.</span>
+          </button>
+          <button class="pillar-btn" type="button" role="tab" id="ptab-verify" aria-controls="ppanel-verify" aria-selected="false" data-mode="verify">
+            <span class="pillar-title">Formally checked concurrency and recovery</span>
+            <span class="pillar-copy">Exhaustive state-machine and liveness checks cover cache generations, atomic swaps, and singleflight leases alongside property tests and native fuzzers.</span>
+          </button>
         </div>
 
-        <div class="cmd-panel" id="panel-source" role="tabpanel" aria-labelledby="tab-source" hidden>
-          <div class="cmd-row">
-            <code id="cmd-source">blood pkg fetch && blood build kura_cli.main --release --opt 3 --lto thin -o ./kura && install -m 0755 ./kura ~/.local/bin/kura</code>
-            <button class="copy-btn" type="button" data-copy-target="cmd-source">Copy</button>
+        <div class="stage-panel">
+          <div class="stage-svg-wrap">
+            <svg class="arch-svg" viewBox="0 0 600 320" role="img" aria-label="Interactive kura architecture blueprint">
+              <defs>
+                <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" opacity="0.35"></path>
+                </marker>
+              </defs>
+
+              <!-- Wires -->
+              <g class="arch-wire" data-groups="binary,search,safety,verify">
+                <path class="svg-wire" d="M 154 74 L 220 74"></path>
+              </g>
+              <g class="arch-wire" data-groups="binary,safety,verify">
+                <path class="svg-wire" d="M 380 74 L 446 74"></path>
+              </g>
+              <g class="arch-wire" data-groups="search">
+                <path class="svg-wire" d="M 300 108 L 300 144"></path>
+                <path class="svg-wire" d="M 220 178 L 154 178"></path>
+                <path class="svg-wire" d="M 380 178 L 446 178"></path>
+              </g>
+              <g class="arch-wire" data-groups="binary,safety">
+                <path class="svg-wire" d="M 520 108 L 520 226 L 380 256"></path>
+                <path class="svg-wire" d="M 220 256 L 154 256"></path>
+              </g>
+              <g class="arch-wire" data-groups="verify">
+                <path class="svg-wire" d="M 300 212 L 300 226"></path>
+                <path class="svg-wire" d="M 520 212 L 520 226 L 380 256"></path>
+              </g>
+
+              <!-- Row 1: Entry & Guard -->
+              <g class="arch-node" data-groups="binary,search,safety,verify">
+                <rect class="svg-box" x="18" y="40" width="136" height="68" rx="10"></rect>
+                <text class="svg-title" x="86" y="69" text-anchor="middle">9 Coding Agents</text>
+                <text class="svg-sub" x="86" y="88" text-anchor="middle">/mcp + REST + CLI</text>
+              </g>
+
+              <g class="arch-node" data-groups="binary,search,safety,verify">
+                <rect class="svg-box" x="220" y="40" width="160" height="68" rx="10"></rect>
+                <text class="svg-title" x="300" y="69" text-anchor="middle">kura Binary</text>
+                <text class="svg-sub" x="300" y="88" text-anchor="middle">11 MiB native</text>
+              </g>
+
+              <g class="arch-node" data-groups="binary,safety,verify">
+                <rect class="svg-box" x="446" y="40" width="136" height="68" rx="10"></rect>
+                <text class="svg-title" x="514" y="69" text-anchor="middle">Write Gate</text>
+                <text class="svg-sub" x="514" y="88" text-anchor="middle">flock + CAS + scan</text>
+              </g>
+
+              <!-- Row 2: Hybrid Engine -->
+              <g class="arch-node" data-groups="search">
+                <rect class="svg-box" x="18" y="144" width="136" height="68" rx="10"></rect>
+                <text class="svg-title" x="86" y="173" text-anchor="middle">CSR + BM25+</text>
+                <text class="svg-sub" x="86" y="192" text-anchor="middle">Block-Max WAND</text>
+              </g>
+
+              <g class="arch-node" data-groups="search,verify">
+                <rect class="svg-box" x="220" y="144" width="160" height="68" rx="10"></rect>
+                <text class="svg-title" x="300" y="173" text-anchor="middle">Hybrid RRF Core</text>
+                <text class="svg-sub" x="300" y="192" text-anchor="middle">LRU + strict gate</text>
+              </g>
+
+              <g class="arch-node" data-groups="search,verify">
+                <rect class="svg-box" x="446" y="144" width="136" height="68" rx="10"></rect>
+                <text class="svg-title" x="514" y="173" text-anchor="middle">GGUF + i8 Vec</text>
+                <text class="svg-sub" x="514" y="192" text-anchor="middle">Flat / BBQ / IVF</text>
+              </g>
+
+              <!-- Row 3: Truth & Proofs -->
+              <g class="arch-node" data-groups="binary,safety">
+                <rect class="svg-box" x="18" y="226" width="136" height="60" rx="10"></rect>
+                <text class="svg-title" x="86" y="253" text-anchor="middle">.cache/ Derived</text>
+                <text class="svg-sub" x="86" y="271" text-anchor="middle">WAL SQLite</text>
+              </g>
+
+              <g class="arch-node" data-groups="binary,safety,verify">
+                <rect class="svg-box" x="220" y="226" width="160" height="60" rx="10"></rect>
+                <text class="svg-title" x="300" y="253" text-anchor="middle">Markdown Source</text>
+                <text class="svg-sub" x="300" y="271" text-anchor="middle">L0 / L1 / L2 in Git</text>
+              </g>
+
+              <g class="arch-node" data-groups="verify">
+                <rect class="svg-box" x="446" y="226" width="136" height="60" rx="10"></rect>
+                <text class="svg-title" x="514" y="253" text-anchor="middle">Formal Models</text>
+                <text class="svg-sub" x="514" y="271" text-anchor="middle">CAS + liveness</text>
+              </g>
+            </svg>
+          </div>
+
+          <div class="stage-console">
+            <div class="pillar-panel" id="ppanel-binary" role="tabpanel" aria-labelledby="ptab-binary">
+              <pre><span class="muted-line"># Live kura-serve footprint</span>
+binary size      <span class="accent-line">11 MiB</span>   (zero runtime dependencies)
+daemon RSS base  ~22-30 MiB (no model loaded)
+daemon RSS full  <span class="accent-line">171 MiB</span>  (incl. 120 MiB GGUF snapshot + 21 MiB layers)
+source of truth  plain UTF-8 Markdown tracked in Git</pre>
+            </div>
+            <div class="pillar-panel" id="ppanel-search" role="tabpanel" aria-labelledby="ptab-search" hidden>
+              <pre><span class="muted-line"># Pure-Blood local inference and retrieval</span>
+hot /mcp recall   <span class="accent-line">2.25 ms p50</span> (query vector LRU, ~10 KB JSON)
+cold /mcp recall  10-25 ms    (live GGUF embed + L1/L2 hybrid RRF)
+batch32 GGUF      <span class="accent-line">510 texts/s</span> (cos=1.0000000 vs single-thread)
+vector scaling    Flat (&lt;8K) -> BBQ (8K-65K) -> IVF-Flat (&gt;=65,536)</pre>
+            </div>
+            <div class="pillar-panel" id="ppanel-safety" role="tabpanel" aria-labelledby="ptab-safety" hidden>
+              <pre><span class="muted-line"># Write boundary invariants</span>
+secret scan       blocks API keys and tokens before disk write
+concurrency       exclusive flock (O_NOFOLLOW) + expected_sha256 CAS
+conflict response <span class="accent-line">HTTP 409</span> with unified diff (disk untouched)
+vector isolation  sha256 space key + atomic replace transaction</pre>
+            </div>
+            <div class="pillar-panel" id="ppanel-verify" role="tabpanel" aria-labelledby="ptab-verify" hidden>
+              <pre><span class="muted-line"># Automated correctness coverage</span>
+state machines    http cache gen CAS, atomic vec swap, backrun lease
+liveness proof    LeadsTo progress strictly tied to claimed hint
+regression suite  <span class="accent-line">property tests</span> for historical bug fixes
+native fuzzers    GGUF parser, path confinement, frontmatter tokenizer</pre>
+            </div>
           </div>
         </div>
       </div>
-
-      <p class="hero-note">Paste into Claude Code, Codex, Cursor, or any MCP agent, or read the full playbook in <a href="install.md">install.md</a>, <a href="llms.txt">llms.txt</a>, and <a href="https://github.com/dyxushuai/kura">GitHub</a>.</p>
     </section>
 
-    <section id="layers" aria-labelledby="layers-heading">
-      <h2 id="layers-heading">Three layers of Markdown knowledge</h2>
-      <p class="section-desc">Plain UTF-8 Markdown stays the sole source of truth. Disposable SQLite caches and in-memory indexes live under <code>.cache/</code>.</p>
-      <div class="grid-3">
-        <article class="layer-card">
-          <h3>Always-on rules</h3>
-          <p class="layer-meta">L0 soul</p>
-          <p>Standing instructions in <code>soul.md</code> synced across nine coding agent presets with drift checks and trim proposals.</p>
+    <section class="band container" id="layers" aria-labelledby="layers-heading" data-reveal>
+      <div class="band-header">
+        <h2 id="layers-heading">Three layers of plain Markdown</h2>
+        <p class="section-desc">Everything stays readable in Obsidian, VS Code, or Git diffs. Deleting <code>.cache/</code> is always safe because SQLite caches and CSR indexes rebuild from disk.</p>
+      </div>
+
+      <div class="strata">
+        <article class="stratum">
+          <div class="stratum-key">L0 soul</div>
+          <div>
+            <h3>Always-on standing instructions</h3>
+            <p>Maintain one <code>soul.md</code> and sync managed instruction blocks into nine coding agent presets with drift checks and budget-aware trim proposals.</p>
+          </div>
+          <div class="stratum-code">soul.md
+  -> ~/.claude/CLAUDE.md
+  -> ~/.codex/AGENTS.md
+  -> ~/.cursor/rules/kura-soul.mdc</div>
         </article>
-        <article class="layer-card">
-          <h3>Scoped working memory</h3>
-          <p class="layer-meta">L1 memory</p>
-          <p>Typed facts, rules, and procedures scoped to global, project, or agent context with safe concurrent writes and wiki promotion.</p>
+
+        <article class="stratum">
+          <div class="stratum-key">L1 memory</div>
+          <div>
+            <h3>Scoped working memory</h3>
+            <p>Store typed facts, rules, and procedures scoped to global, project, or agent context with soft budgets, hard DoS byte caps, and promotion into wiki pages.</p>
+          </div>
+          <div class="stratum-code">memories/&lt;scope&gt;/&lt;id&gt;.md
+  kind: fact | rule | procedure
+  state: active | candidate
+  guard: flock + expected_sha256</div>
         </article>
-        <article class="layer-card">
-          <h3>Compiled reference wiki</h3>
-          <p class="layer-meta">L2 wiki</p>
-          <p>Linked Markdown pages indexed in memory with BM25+ and optional offline GGUF or HTTP hybrid vector search.</p>
+
+        <article class="stratum">
+          <div class="stratum-key">L2 wiki</div>
+          <div>
+            <h3>Compiled reference knowledge</h3>
+            <p>Keep linked long-form Markdown pages indexed in memory with BM25+, strict concept-coverage abstention, and optional offline GGUF or HTTP hybrid vector fusion.</p>
+          </div>
+          <div class="stratum-code">&lt;domain&gt;/&lt;slug&gt;.md
+  lex: CSR + Block-Max WAND
+  vec: i8 AVX2 (Flat / BBQ / IVF)
+  fuse: Reciprocal Rank Fusion</div>
         </article>
       </div>
     </section>
 
-    <section id="agents" aria-labelledby="agents-heading">
-      <h2 id="agents-heading">Connect your coding agent</h2>
-      <p class="section-desc">Start one <code>kura serve</code> daemon on <code>127.0.0.1:7331</code> and point every local MCP client at <code>http://127.0.0.1:7331/mcp</code>. Local CLI commands discover the daemon automatically (bypass with <code>--local</code>).</p>
+    <section class="band container" id="benchmarks" aria-labelledby="bench-heading" data-reveal>
+      <div class="band-header">
+        <h2 id="bench-heading">Speed and footprint measured on real workloads</h2>
+        <p class="section-desc">Measured on Linux. Full tables and reproduction commands live in <a href="https://github.com/dyxushuai/kura/blob/main/bench/README.md">bench/README.md</a>.</p>
+      </div>
 
-      <div class="agent-box" id="agent-mcp-box">
-        <div class="tab-bar" role="tablist" aria-label="MCP client configuration">
-          <button class="tab-btn" type="button" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="true">Claude Code</button>
-          <button class="tab-btn" type="button" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="false">Codex CLI</button>
-          <button class="tab-btn" type="button" role="tab" id="tab-cursor" aria-controls="panel-cursor" aria-selected="false">Cursor</button>
-          <button class="tab-btn" type="button" role="tab" id="tab-other" aria-controls="panel-other" aria-selected="false">Other MCP</button>
+      <div class="meters">
+        <div class="meter-item">
+          <div class="meter-top">
+            <span class="meter-label">Single native binary</span>
+            <span class="meter-val">11 MiB</span>
+          </div>
+          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.14);"></div></div>
+          <p class="meter-note">Zero external runtime dependencies. Base daemon RSS ~22-30 MiB.</p>
         </div>
 
-        <div class="agent-panel" id="panel-claude" role="tabpanel" aria-labelledby="tab-claude">
-          <div class="agent-pre">
-            <pre><code id="mcp-claude">claude mcp add --transport http --scope user wiki http://127.0.0.1:7331/mcp</code></pre>
-            <button class="copy-btn" type="button" data-copy-target="mcp-claude">Copy</button>
+        <div class="meter-item">
+          <div class="meter-top">
+            <span class="meter-label">Hot /mcp recall latency</span>
+            <span class="meter-val">2.25 ms p50</span>
           </div>
+          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.22);"></div></div>
+          <p class="meter-note">Cached query vector, full L1/L2 hybrid response (~10 KB JSON).</p>
         </div>
 
-        <div class="agent-panel" id="panel-codex" role="tabpanel" aria-labelledby="tab-codex" hidden>
-          <div class="agent-pre">
-            <pre><code id="mcp-codex"># ~/.codex/config.toml
-[mcp_servers.wiki]
-url = "http://127.0.0.1:7331/mcp"</code></pre>
-            <button class="copy-btn" type="button" data-copy-target="mcp-codex">Copy</button>
+        <div class="meter-item">
+          <div class="meter-top">
+            <span class="meter-label">Cold /mcp recall with local GGUF</span>
+            <span class="meter-val">10-25 ms</span>
           </div>
+          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.42);"></div></div>
+          <p class="meter-note">Live multilingual BERT embedding + retrieval, ~510 texts/s batch.</p>
         </div>
 
-        <div class="agent-panel" id="panel-cursor" role="tabpanel" aria-labelledby="tab-cursor" hidden>
-          <div class="agent-pre">
-            <pre><code id="mcp-cursor">{
-  "mcpServers": {
-    "wiki": {
-      "url": "http://127.0.0.1:7331/mcp"
-    }
-  }
-}</code></pre>
-            <button class="copy-btn" type="button" data-copy-target="mcp-cursor">Copy</button>
+        <div class="meter-item">
+          <div class="meter-top">
+            <span class="meter-label">Scale 25K hybrid search</span>
+            <span class="meter-val">0.439 ms p50</span>
           </div>
-        </div>
-
-        <div class="agent-panel" id="panel-other" role="tabpanel" aria-labelledby="tab-other" hidden>
-          <div class="agent-pre">
-            <pre><code id="mcp-other">{
-  "name": "wiki",
-  "type": "http",
-  "url": "http://127.0.0.1:7331/mcp"
-}</code></pre>
-            <button class="copy-btn" type="button" data-copy-target="mcp-other">Copy</button>
-          </div>
+          <div class="meter-track"><div class="meter-fill" style="transform: scaleX(0.97);"></div></div>
+          <p class="meter-note">0.97 vector Recall@10 vs 0.42 Lucene and 0.20 LanceDB references.</p>
         </div>
       </div>
 
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>Preset</th><th>Target file</th><th>Sync mode</th></tr>
-          </thead>
-          <tbody>
-            <tr><td><code>claude</code></td><td><code>~/.claude/CLAUDE.md</code></td><td><code>fence</code></td></tr>
-            <tr><td><code>codex</code></td><td><code>~/.codex/AGENTS.md</code></td><td><code>fence</code></td></tr>
-            <tr><td><code>agy</code></td><td><code>~/.gemini/GEMINI.md</code></td><td><code>fence</code></td></tr>
-            <tr><td><code>pi</code></td><td><code>~/.pi/agent/AGENTS.md</code></td><td><code>fence</code></td></tr>
-            <tr><td><code>opencode</code></td><td><code>~/.config/opencode/AGENTS.md</code></td><td><code>fence</code></td></tr>
-            <tr><td><code>cursor</code></td><td><code>~/.cursor/rules/kura-soul.mdc</code></td><td><code>replace</code></td></tr>
-            <tr><td><code>copilot</code></td><td><code>~/.copilot/copilot-instructions.md</code></td><td><code>fence</code></td></tr>
-            <tr><td><code>droid</code></td><td><code>~/.factory/AGENTS.md</code></td><td><code>fence</code></td></tr>
-            <tr><td><code>goose</code></td><td><code>~/.config/goose/.goosehints</code></td><td><code>fence</code></td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="benchmarks" aria-labelledby="bench-heading">
-      <h2 id="bench-heading">Benchmarks</h2>
-      <p class="section-desc">Measured on Linux. Full tables and reproduction commands in <a href="https://github.com/dyxushuai/kura/blob/main/bench/README.md">bench/README.md</a>.</p>
-      <div class="table-wrap">
+      <div class="table-wrap bench-table">
         <table>
           <thead>
             <tr><th>Suite</th><th>Metric</th><th>kura result</th><th>Reference or note</th></tr>
           </thead>
           <tbody>
+            <tr><td>Live daemon v0.5.4</td><td>/health and /mcp recall p50</td><td><strong>0.33 / 2.25 ms</strong></td><td>10-25 ms cold w/ local GGUF; 171 MiB RSS incl. 120 MiB model</td></tr>
             <tr><td>NFCorpus (3,633 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.017 / 0.052 / 0.119 ms</strong></td><td>0.3271 / 0.3502 nDCG@10; 66.1 MB RSS</td></tr>
             <tr><td>SciFact (5,183 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.116 / 0.067 / 0.305 ms</strong></td><td>0.6804 / 0.7021 nDCG@10; c8 vec 71,798 QPS</td></tr>
             <tr><td>Scale 25K (25,000 docs)</td><td>Lex / Vec / Hybrid p50</td><td><strong>0.090 / 0.211 / 0.439 ms</strong></td><td>Vec R@10 0.97 vs 0.42 Lucene / 0.20 LanceDB; 56k lex QPS</td></tr>
@@ -605,44 +1177,127 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
       </div>
     </section>
 
-    <section id="faq" aria-labelledby="faq-heading">
-      <h2 id="faq-heading">Frequently asked questions</h2>
-      <details open>
-        <summary>What is kura?</summary>
-        <p>kura is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood 0.0.25 with zero external runtime dependencies.</p>
-      </details>
-      <details>
-        <summary>How do I share persistent memory across Claude Code, Codex, and Cursor?</summary>
-        <p>Start one kura serve process on 127.0.0.1:7331 and point each client at http://127.0.0.1:7331/mcp. All connected agents share the same Markdown memories, wiki pages, and immutable read snapshots.</p>
-      </details>
-      <details>
-        <summary>How does kura sync CLAUDE.md, AGENTS.md, and Cursor rules?</summary>
-        <p>kura soul renders soul.md and optional per-agent overrides into nine built-in presets including claude, codex, agy, pi, opencode, cursor, copilot, droid, and goose. Fence mode updates only managed markers while replace mode writes Cursor .mdc files with frontmatter.</p>
-      </details>
-      <details>
-        <summary>Does kura require Docker, Python, Node.js, or an external vector database?</summary>
-        <p>No. The runtime is a single native binary with WAL-backed SQLite metadata caches and in-memory CSR indexing under .cache/. Optional dense vector fusion runs either offline in pure Blood via --embed-gguf / KURA_EMBED_GGUF or against an HTTP server via KURA_EMBED_URL.</p>
-      </details>
-      <details>
-        <summary>Can kura run multilingual dense embeddings completely offline without Python?</summary>
-        <p>Yes. kura includes a pure-Blood GGUF v3 BERT and XLM-R inference engine with AVX2 kernels. Point kura embed local, kura embed sync, or kura serve --embed-gguf at a local quantized GGUF model to enable hybrid RRF vector search with zero network calls and zero Python runtime.</p>
-      </details>
-      <details>
-        <summary>How does kura prevent concurrent AI agents from corrupting Markdown files?</summary>
-        <p>Mutating writes acquire an exclusive flock opened with O_NOFOLLOW and enforce expected_sha256 compare-and-swap. Conflicts leave disk untouched, return HTTP 409, and include a unified diff.</p>
-      </details>
-      <details>
-        <summary>What is the difference between strict mode and recall mode?</summary>
-        <p>Strict mode is the default and applies concept-coverage gates to drop weak partial matches. Recall mode disables that cutoff to return low-confidence candidates for exploration.</p>
-      </details>
-      <details>
-        <summary>Can I edit kura files in Obsidian or VS Code and track them in Git?</summary>
-        <p>Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite metadata caches and in-memory CSR indexes from disk on the next query.</p>
-      </details>
+    <section class="band container" id="agents" aria-labelledby="agents-heading" data-reveal>
+      <div class="band-header">
+        <h2 id="agents-heading">One local server for nine coding agents</h2>
+        <p class="section-desc">Start one <code>kura serve</code> daemon on <code>127.0.0.1:7331</code> and point every local MCP client at <code>http://127.0.0.1:7331/mcp</code>. Local CLI commands discover the daemon automatically (bypass with <code>--local</code>).</p>
+      </div>
+
+      <div class="agents-layout">
+        <div class="workbench" id="agent-mcp-box">
+          <div class="tab-bar" role="tablist" aria-label="MCP client configuration">
+            <button class="tab-btn" type="button" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="true">Claude Code</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="false">Codex CLI</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-cursor" aria-controls="panel-cursor" aria-selected="false">Cursor</button>
+            <button class="tab-btn" type="button" role="tab" id="tab-other" aria-controls="panel-other" aria-selected="false">Other MCP</button>
+          </div>
+
+          <div class="agent-panel" id="panel-claude" role="tabpanel" aria-labelledby="tab-claude">
+            <div class="agent-pre">
+              <pre><code id="mcp-claude">claude mcp add --transport http --scope user wiki http://127.0.0.1:7331/mcp</code></pre>
+              <button class="copy-btn" type="button" data-copy-target="mcp-claude">Copy</button>
+            </div>
+          </div>
+
+          <div class="agent-panel" id="panel-codex" role="tabpanel" aria-labelledby="tab-codex" hidden>
+            <div class="agent-pre">
+              <pre><code id="mcp-codex"># ~/.codex/config.toml
+[mcp_servers.wiki]
+url = "http://127.0.0.1:7331/mcp"</code></pre>
+              <button class="copy-btn" type="button" data-copy-target="mcp-codex">Copy</button>
+            </div>
+          </div>
+
+          <div class="agent-panel" id="panel-cursor" role="tabpanel" aria-labelledby="tab-cursor" hidden>
+            <div class="agent-pre">
+              <pre><code id="mcp-cursor">{
+  "mcpServers": {
+    "wiki": {
+      "url": "http://127.0.0.1:7331/mcp"
+    }
+  }
+}</code></pre>
+              <button class="copy-btn" type="button" data-copy-target="mcp-cursor">Copy</button>
+            </div>
+          </div>
+
+          <div class="agent-panel" id="panel-other" role="tabpanel" aria-labelledby="tab-other" hidden>
+            <div class="agent-pre">
+              <pre><code id="mcp-other">{
+  "name": "wiki",
+  "type": "http",
+  "url": "http://127.0.0.1:7331/mcp"
+}</code></pre>
+              <button class="copy-btn" type="button" data-copy-target="mcp-other">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap preset-table">
+          <table>
+            <thead>
+              <tr><th>Preset</th><th>Target file</th><th>Sync mode</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>claude</code></td><td><code>~/.claude/CLAUDE.md</code></td><td><code>fence</code></td></tr>
+              <tr><td><code>codex</code></td><td><code>~/.codex/AGENTS.md</code></td><td><code>fence</code></td></tr>
+              <tr><td><code>agy</code></td><td><code>~/.gemini/GEMINI.md</code></td><td><code>fence</code></td></tr>
+              <tr><td><code>pi</code></td><td><code>~/.pi/agent/AGENTS.md</code></td><td><code>fence</code></td></tr>
+              <tr><td><code>opencode</code></td><td><code>~/.config/opencode/AGENTS.md</code></td><td><code>fence</code></td></tr>
+              <tr><td><code>cursor</code></td><td><code>~/.cursor/rules/kura-soul.mdc</code></td><td><code>replace</code></td></tr>
+              <tr><td><code>copilot</code></td><td><code>~/.copilot/copilot-instructions.md</code></td><td><code>fence</code></td></tr>
+              <tr><td><code>droid</code></td><td><code>~/.factory/AGENTS.md</code></td><td><code>fence</code></td></tr>
+              <tr><td><code>goose</code></td><td><code>~/.config/goose/.goosehints</code></td><td><code>fence</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
-    <section id="docs" aria-labelledby="docs-heading">
-      <h2 id="docs-heading">Documentation and machine-readable context</h2>
+    <section class="band container" id="faq" aria-labelledby="faq-heading" data-reveal>
+      <div class="band-header">
+        <h2 id="faq-heading">Frequently asked questions</h2>
+      </div>
+      <div class="faq-list">
+        <details open>
+          <summary>What is kura?</summary>
+          <p>kura is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager for AI coding agents. It compiles to one native binary written in Blood 0.0.25 with zero external runtime dependencies.</p>
+        </details>
+        <details>
+          <summary>How do I share persistent memory across Claude Code, Codex, and Cursor?</summary>
+          <p>Start one kura serve process on 127.0.0.1:7331 and point each client at http://127.0.0.1:7331/mcp. All connected agents share the same Markdown memories, wiki pages, and immutable read snapshots.</p>
+        </details>
+        <details>
+          <summary>How does kura sync CLAUDE.md, AGENTS.md, and Cursor rules?</summary>
+          <p>kura soul renders soul.md and optional per-agent overrides into nine built-in presets including claude, codex, agy, pi, opencode, cursor, copilot, droid, and goose. Fence mode updates only managed markers while replace mode writes Cursor .mdc files with frontmatter.</p>
+        </details>
+        <details>
+          <summary>Does kura require Docker, Python, Node.js, or an external vector database?</summary>
+          <p>No. The runtime is a single native binary with WAL-backed SQLite metadata caches and in-memory CSR indexing under .cache/. Optional dense vector fusion runs either offline in pure Blood via --embed-gguf / KURA_EMBED_GGUF or against an HTTP server via KURA_EMBED_URL.</p>
+        </details>
+        <details>
+          <summary>Can kura run multilingual dense embeddings completely offline without Python?</summary>
+          <p>Yes. kura includes a pure-Blood GGUF v3 BERT and XLM-R inference engine with AVX2 kernels. Point kura embed local, kura embed sync, or kura serve --embed-gguf at a local quantized GGUF model to enable hybrid RRF vector search with zero network calls and zero Python runtime.</p>
+        </details>
+        <details>
+          <summary>How does kura prevent concurrent AI agents from corrupting Markdown files?</summary>
+          <p>Mutating writes acquire an exclusive flock opened with O_NOFOLLOW and enforce expected_sha256 compare-and-swap. Conflicts leave disk untouched, return HTTP 409, and include a unified diff.</p>
+        </details>
+        <details>
+          <summary>What is the difference between strict mode and recall mode?</summary>
+          <p>Strict mode is the default and applies concept-coverage gates to drop weak partial matches. Recall mode disables that cutoff to return low-confidence candidates for exploration.</p>
+        </details>
+        <details>
+          <summary>Can I edit kura files in Obsidian or VS Code and track them in Git?</summary>
+          <p>Yes. Plain UTF-8 Markdown files are the sole source of truth. Deleting .cache/ is safe because kura rebuilds SQLite metadata caches and in-memory CSR indexes from disk on the next query.</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="band container" id="docs" aria-labelledby="docs-heading" data-reveal>
+      <div class="band-header">
+        <h2 id="docs-heading">Documentation and machine-readable context</h2>
+      </div>
       <ul class="links-grid">
         <li><a href="install.md">Agent install guide (install.md)</a></li>
         <li><a href="llms.txt">llms.txt (LLM index)</a></li>
@@ -668,7 +1323,18 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
 
   <script>
     (function () {
-      function wireTabs(containerId) {
+      document.documentElement.classList.add("js-ready");
+
+      var topbar = document.getElementById("topbar");
+      function syncHeader() {
+        if (!topbar) return;
+        if (window.scrollY > 18) topbar.classList.add("scrolled");
+        else topbar.classList.remove("scrolled");
+      }
+      syncHeader();
+      window.addEventListener("scroll", syncHeader, { passive: true });
+
+      function wireTabs(containerId, onActivate) {
         var box = document.getElementById(containerId);
         if (!box) return;
         var tabs = Array.prototype.slice.call(box.querySelectorAll('[role="tab"]'));
@@ -679,21 +1345,39 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
             var panel = document.getElementById(t.getAttribute("aria-controls"));
             if (panel) panel.hidden = !active;
           });
+          if (onActivate) onActivate(btn);
         }
         tabs.forEach(function (btn, idx) {
           btn.addEventListener("click", function () { activate(btn); });
           btn.addEventListener("keydown", function (e) {
-            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            var forward = e.key === "ArrowRight" || e.key === "ArrowDown";
+            var backward = e.key === "ArrowLeft" || e.key === "ArrowUp";
+            if (forward || backward) {
               e.preventDefault();
-              var next = (idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+              var next = (idx + (forward ? 1 : -1) + tabs.length) % tabs.length;
               activate(tabs[next]);
               tabs[next].focus();
             }
           });
         });
+        if (tabs[0] && onActivate) onActivate(tabs[0]);
       }
+
+      function highlightDiagram(mode) {
+        var els = document.querySelectorAll(".arch-node, .arch-wire");
+        els.forEach(function (el) {
+          var groups = (el.getAttribute("data-groups") || "").split(",");
+          if (groups.indexOf(mode) !== -1) el.classList.add("active");
+          else el.classList.remove("active");
+        });
+      }
+
       wireTabs("hero-cmd-box");
       wireTabs("agent-mcp-box");
+      wireTabs("pillar-explorer", function (btn) {
+        var mode = btn.getAttribute("data-mode");
+        if (mode) highlightDiagram(mode);
+      });
 
       function copyText(text) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -732,6 +1416,21 @@ url = "http://127.0.0.1:7331/mcp"</code></pre>
           });
         });
       });
+
+      var reveals = Array.prototype.slice.call(document.querySelectorAll("[data-reveal]"));
+      if ("IntersectionObserver" in window) {
+        var io = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            if (entry.isIntersecting) {
+              entry.target.classList.add("in-view");
+              io.unobserve(entry.target);
+            }
+          });
+        }, { threshold: 0.08, rootMargin: "0px 0px -24px 0px" });
+        reveals.forEach(function (el) { io.observe(el); });
+      } else {
+        reveals.forEach(function (el) { el.classList.add("in-view"); });
+      }
     })();
   </script>
 </body>
