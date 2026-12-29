@@ -218,6 +218,14 @@ pub fn L1MemIndex.scope_warnings(idx: L1MemIndex, opts: MemorySearchOptions) -> 
         idx.scope_counts_active.lookup(sc) ?? 0u32
     }
     if cnt == 0u32 {
+        if !opts.include_candidates {
+            let ac = idx.scope_counts_ac.lookup(sc) ?? 0u32
+            let active = idx.scope_counts_active.lookup(sc) ?? 0u32
+            if ac > active {
+                let cand = ac - active
+                return ["no active memories in scope '${sc}' (${cand} pending candidate(s); pass include_candidates=true or run memory_list(state=\"candidate\") to review)"]
+            }
+        }
         ["no memories in scope '${sc}' (returned global matches only; verify host/owner/repo from git remote or omit project)"]
     } else { [] }
 }

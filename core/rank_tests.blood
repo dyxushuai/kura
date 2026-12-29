@@ -341,3 +341,47 @@ test "l1_zero_hit_scope_hint suggests matching project scope on unscoped zero-hi
         assert scoped.results.len() == 1
     }
 }
+
+test "scope_warnings distinguishes candidate-only project scope from empty scope" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = init_wiki("cand-warn", "Candidate Warn")
+        let _ = save_memory("cand-warn", SaveMemoryRequest {
+            scope: "project:github.com/dyxushuai/concord-blood", kind: "fact",
+            candidate: true, origin: "inferred",
+            text: "concord-blood replay persistence invariant", why: "test",
+        })
+        let hidden = search_memories("cand-warn", "concord-blood", MemorySearchOptions { project: "github.com/dyxushuai/concord-blood", top: 5 }, IndexOptions {})
+        assert hidden.results.len() == 0 && hidden.warnings.len() == 1
+        assert hidden.warnings[0].contains("no active memories in scope 'project:github.com/dyxushuai/concord-blood'")
+        assert hidden.warnings[0].contains("1 pending candidate(s)")
+        assert hidden.warnings[0].contains("include_candidates=true")
+
+        let shown = search_memories("cand-warn", "concord-blood", MemorySearchOptions { project: "github.com/dyxushuai/concord-blood", include_candidates: true, top: 5 }, IndexOptions {})
+        assert shown.results.len() == 1 && shown.warnings.len() == 0
+
+        let empty = search_memories("cand-warn", "concord-blood", MemorySearchOptions { project: "github.com/dyxushuai/empty-repo", top: 5 }, IndexOptions {})
+        assert empty.warnings.len() == 1
+        assert empty.warnings[0].contains("no memories in scope 'project:github.com/dyxushuai/empty-repo'")
+    }
+}
+
+test "l1_zero_hit_scope_hint surfaces candidate-only project scope on unscoped zero-hit" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let _ = init_wiki("cand-hint", "Candidate Hint")
+        let _ = save_memory("cand-hint", SaveMemoryRequest {
+            scope: "project:github.com/dyxushuai/concord-blood", kind: "fact",
+            candidate: true, origin: "inferred",
+            text: "concord-blood replay persistence invariant", why: "test",
+        })
+        let resp = search_memories("cand-hint", "concord-blood replay", MemorySearchOptions { top: 5 }, IndexOptions {})
+        assert resp.results.len() == 0 && resp.warnings.len() > 0
+        assert resp.warnings[0].contains("candidate-only scope(s)")
+        assert resp.warnings[0].contains("project:github.com/dyxushuai/concord-blood")
+        assert resp.warnings[0].contains("include_candidates=true")
+
+        let rc = recall_context("cand-hint", RecallRequest {
+            query: "concord-blood", project: "concord-blood", include_candidates: true, budget_bytes: 2048,
+        })
+        assert rc.ok && rc.memories.len() >= 1
+    }
+}

@@ -42,10 +42,10 @@ pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOpt
     let q_low = ascii_lower(query.trim())
     let q_toks: Set<str> = Set.new()
     for t in tokenize(query) { q_toks.insert(t.clone()) }
-    let matched: Vec<str> = []
-    for sc in idx.scope_counts_active.keys_view() {
+    let matched_active: Vec<str> = []
+    let matched_cand: Vec<str> = []
+    for sc in idx.scope_counts_ac.keys_view() {
         if !sc.starts_with("project:") { continue }
-        let repo = sc
         let qb: [u8] = sc
         let last_slash: u64 = 0
         for i in 0..qb.len { if qb[i] == 47u8 { last_slash = i + 1 } }
@@ -54,9 +54,15 @@ pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOpt
         let seg = ascii_lower(sc[seg_start..sc.len()].clone())
         if seg.len() < 3 { continue }
         if q_toks.contains(seg) || (seg.contains("-") && q_low.contains(seg)) || contains_word_ci_ascii(q_low, seg) {
-            matched.push(repo.clone())
+            if (idx.scope_counts_active.lookup(sc) ?? 0u32) > 0u32 || opts.include_candidates {
+                matched_active.push(sc.clone())
+            } else {
+                matched_cand.push(sc.clone())
+            }
         }
     }
+    let use_cand = matched_active.len() == 0
+    let matched = if use_cand { matched_cand } else { matched_active }
     if matched.len() == 0 { return [] }
     matched.sort()
     let lim = std.num.min(matched.len(), 3)
@@ -65,7 +71,11 @@ pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOpt
         if i > 0 { out.push_str(", ") }
         out.push_str(matched[i])
     }
-    ["no global match; query matches known scope(s): ${out.to_str() ?? ""} (pass project=\"...\" or all_scopes=true)"]
+    if use_cand {
+        ["no global match; query matches candidate-only scope(s): ${out.to_str() ?? ""} (pass project=\"...\" with include_candidates=true, or review candidates)"]
+    } else {
+        ["no global match; query matches known scope(s): ${out.to_str() ?? ""} (pass project=\"...\" or all_scopes=true)"]
+    }
 }
 
 pub fn fuse_rrf_rank_mode(
