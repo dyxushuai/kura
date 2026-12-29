@@ -1,4 +1,7 @@
 /// Cohesive SIMD normalization guard, scoring, heap, cursor, and reason-formatting helpers for L2MemIndex.
+// Kernel: 32B/step AVX2 scan for numeric normalization triggers (thousands comma, degree sign).
+// Reference: core/kernel_budget_tests.blood#ref_has_num_norm_scalar
+// Test: core/kernel_budget_tests.blood#SIMD num_norm and phrase matcher satisfy zero-alloc @budget
 namespace kura_core
 
 @derive(Copy)

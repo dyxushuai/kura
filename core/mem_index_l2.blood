@@ -99,7 +99,7 @@ priv fn add_u32_vec_map(mut m: Map<str, Vec<u32>>, key: str, val: u32) {
 }
 
 priv fn add_packed_tf(mut tfs: Map<u32, u32>, mut order: Vec<u32>, tid: u32, shift: u32) {
-    let cur = tfs.get(tid) ?? 0u32
+    let cur = tfs.lookup(tid) ?? 0u32
     if cur == 0u32 {
         order.push(tid)
     }
@@ -277,7 +277,7 @@ pub fn build_l2_from_docs_with_stats(
         for tid in doc_terms {
             let ti = tid.to_u64()
             term_docs[ti].push(d_u32)
-            term_tfs[ti].push(doc_tfs.get(tid) ?? 0u32)
+            term_tfs[ti].push(doc_tfs.lookup(tid) ?? 0u32)
         }
     }
     let (avg_t, avg_m, avg_b, avg_u, avgdl) = match avg_lens {
@@ -315,7 +315,7 @@ pub fn build_l2_from_docs_with_stats(
     let blk_max_doc: Vec<u32> = []; let blk_max_impact: Vec<f32> = []
     for ti in 0..n_terms {
         let dlist = term_docs[ti]; let tflist = term_tfs[ti]; let post_len = dlist.len()
-        let eff_df = (base_live_df.get(term_strs[ti]) ?? 0u64) + post_len
+        let eff_df = (base_live_df.lookup(term_strs[ti]) ?? 0u64) + post_len
         let idf = lucene_idf(corpus_n_docs, eff_df).to_f32()
         let df_c = if eff_df > corpus_n_docs { corpus_n_docs } else { eff_df }
         let ratio = ((corpus_n_docs - df_c).to_f64() + 0.5) / (df_c.to_f64() + 0.5)

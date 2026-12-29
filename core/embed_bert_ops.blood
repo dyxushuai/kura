@@ -1,4 +1,7 @@
 /// Zero-trap BIR-proved AVX2 SIMD kernels for quantized BERT/XLM-R forward pass (zero-copy over GGUF mmap bytes).
+// Kernel: AVX2 f32->i16 dynamic quantization and 2x4 VPMADDWD quantized BERT matmul.
+// Reference: core/formal_verify_tests.blood#formal_diff_linear_i8_simd_matches_scalar_i64
+// Test: core/kernel_budget_tests.blood#SIMD BERT dyn_quantize and linear_i8_simd_w satisfy zero-alloc @budget
 namespace kura_core
 
 priv const ROUND_MAGIC_F32: f32 = 12582912.0f32

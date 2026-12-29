@@ -1,4 +1,7 @@
 /// Contiguous zero-padded i8 vector matrix with std.simd AVX2 VPMADDWD dot products, BBQ prefilter, and top-K heap.
+// Kernel: AVX2 VPMADDWD 1-way/4-way i8 dot product over 32-byte padded vectors.
+// Reference: core/kernel_budget_tests.blood#ref_dot_i8_scalar
+// Test: core/kernel_budget_tests.blood#SIMD dot1 and dot4 match scalar reference under zero-alloc @budget
 namespace kura_core
 
 pub struct FlatVecIndex {

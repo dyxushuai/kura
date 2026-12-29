@@ -129,7 +129,8 @@ pub fn strip_fenced_code(markdown: str) -> str {
 
 priv fn is_unverified_heading(trimmed: str) -> bool {
     if !trimmed.starts_with("## ") { return false }
-    let rest = trimmed[3..trimmed.len()].trim()
+    let rest_raw: view str = trimmed[3..trimmed.len()]
+    let rest = rest_raw.trim()
     let low = ascii_lower(rest)
     rest.starts_with("尚未验证") || low.starts_with("unverified gaps") || low.starts_with("unverified  gaps")
 }

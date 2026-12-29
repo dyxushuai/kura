@@ -248,7 +248,8 @@ priv fn parse_flow_list(raw: str) -> (Vec<str>, str) {
     if b.len < 2 || b[0] != 91u8 || b[b.len - 1] != 93u8 {
         return ([], "malformed flow list")
     }
-    let inner = s[1..(b.len - 1)].trim()
+    let inner_raw: view str = s[1..(b.len - 1)]
+    let inner = inner_raw.trim()
     let out: Vec<str> = []
     if inner.len() == 0 { return (out, "") }
     let ib: [u8] = inner
@@ -274,7 +275,8 @@ priv fn parse_flow_list(raw: str) -> (Vec<str>, str) {
             }
         }
         if ch == 44u8 {
-            let part = inner[start..i].trim()
+            let part_raw: view str = inner[start..i]
+            let part = part_raw.trim()
             if part.len() == 0 && !at_end { return ([], "empty flow list item") }
             if part.len() > 0 {
                 let (val, err) = unquote_scalar(part)
@@ -351,10 +353,12 @@ pub fn parse_frontmatter(text: str) -> FmResult {
         let .Ok(colon) = (try line.find(":")) else {
             return fm_err("frontmatter line ${i + 1}: expected 'key: value'")
         }
-        let key = line[0..colon].trim()
+        let key_raw: view str = line[0..colon]
+        let key = key_raw.trim()
         if key.len() == 0 { return fm_err("frontmatter line ${i + 1}: empty key") }
         if values.contains(key) { return fm_err("frontmatter line ${i + 1}: duplicate key '$key'") }
-        let rest = line[(colon + 1)..line.len()].trim()
+        let rest_raw: view str = line[(colon + 1)..line.len()]
+        let rest = rest_raw.trim()
         if rest.len() == 0 {
             active_list_key = key.clone()
             keys.push(key)

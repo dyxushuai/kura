@@ -1,4 +1,7 @@
 /// Zero-alloc SIMD phrase matching, compiled bigram masks, binary-search cursor skip, and exact boosts for L2MemIndex.
+// Kernel: 32B/step AVX2 case-insensitive ASCII word-boundary phrase matcher.
+// Reference: core/kernel_budget_tests.blood#ref_contains_word_ci_scalar
+// Test: core/kernel_budget_tests.blood#SIMD num_norm and phrase matcher satisfy zero-alloc @budget
 namespace kura_core
 
 pub struct TermCursor {
@@ -150,8 +153,8 @@ pub fn compile_phrase_specs(idx: L2MemIndex, q_phrases: Vec<str>, cursors: Vec<T
             out.push(PhraseSpec { text: ph.clone(), req_mask: 0u64, impossible: false })
             continue
         }
-        let w1 = ph[0..sp_pos].clone()
-        let w2 = ph[(sp_pos + 1)..pb.len].clone()
+        let w1: view str = ph[0..sp_pos]
+        let w2: view str = ph[(sp_pos + 1)..pb.len]
         let (b1, imp1) = resolve_phrase_word_bit(idx, w1, cursors)
         let (b2, imp2) = resolve_phrase_word_bit(idx, w2, cursors)
         if imp1 || imp2 {
