@@ -349,7 +349,7 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
     let (st, idx) = if rebuild {
         let cur_sigs = kura_core.scan_domain_sigs(root)
         if cur_sigs.len() >= 128 {
-            parallel_sync_rebuild(root, move cur_sigs, ParallelRebuildOpts { no_cache, optimize, write_idx, check_idx })
+            parallel_sync_rebuild(root, move cur_sigs, ParallelRebuildOptions { no_cache, optimize, write_idx, check_idx })
         } else {
             (kura_core.sync_index_only(root, kura_core.IndexOptions { rebuild, in_memory: no_cache, optimize }), kura_core.sync_index(root, !write_idx))
         }

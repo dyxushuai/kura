@@ -34,7 +34,7 @@ pub struct PhraseSpec {
 /// Zero-alloc case-insensitive ASCII word-boundary matcher (SIMD 32B/step for pure ASCII alpha/sep needles).
 /// When `doc_has_num_norm` is false, skips scanning `haystack` for thousands-comma / degree-sign triggers.
 @overflow(wrap)
-pub fn contains_word_ci_fast_known(haystack: str, needle_low: str, doc_has_num_norm: bool) -> bool {
+pub fn contains_word_ci_known(haystack: str, needle_low: str, doc_has_num_norm: bool) -> bool {
     let nb: [u8] = needle_low
     let nlen = nb.len
     if nlen == 0 { return false }
@@ -108,14 +108,14 @@ pub fn contains_word_ci_fast_known(haystack: str, needle_low: str, doc_has_num_n
 }
 
 /// Zero-alloc word-boundary matcher that checks `haystack_has_num_norm` automatically when digits appear.
-pub fn contains_word_ci_fast(haystack: str, needle_low: str) -> bool {
+pub fn contains_word_ci_ascii(haystack: str, needle_low: str) -> bool {
     let nb: [u8] = needle_low
     let has_digit = for k in 0..nb.len {
         let c = nb[k]
         if c >= 48u8 && c <= 57u8 { break true }
     } else { false }
     let has_nn = if has_digit { haystack_has_num_norm(haystack) } else { false }
-    contains_word_ci_fast_known(haystack, needle_low, has_nn)
+    contains_word_ci_known(haystack, needle_low, has_nn)
 }
 
 priv fn is_pure_alnum_word(w: str) -> bool {
@@ -181,7 +181,7 @@ pub fn count_phrase_hits_needed(
         if sp.impossible { continue }
         if sp.req_mask != 0u64 && (hit_mask & sp.req_mask) != sp.req_mask { continue }
         rem -= 1
-        if contains_word_ci_fast_known(title, sp.text, doc_has_num_norm) || contains_word_ci_fast_known(body, sp.text, doc_has_num_norm) {
+        if contains_word_ci_known(title, sp.text, doc_has_num_norm) || contains_word_ci_known(body, sp.text, doc_has_num_norm) {
             hits += 1
             if hits >= 3 { break }
         } else if need_hits > 0 && hits + rem < need_hits {
@@ -310,7 +310,7 @@ pub fn l2_exact_boost_for_doc(idx: L2MemIndex, di: u64, q_norm: str, q_hex: Vec<
             if q_norm.len() >= 5 && is_ascii_word_alias(q_norm) && al.starts_with(q_norm) && ab < 10.0f32 {
                 ab = if idx.is_entity[di] == 1u8 { 12.0f32 } else { 10.0f32 }
                 strong = true; acode = 32u8
-            } else if al.len() >= 2 && (if is_ascii_word_alias(al) { contains_word_ci_fast(q_norm, al) } else { q_norm.contains(al) }) {
+            } else if al.len() >= 2 && (if is_ascii_word_alias(al) { contains_word_ci_ascii(q_norm, al) } else { q_norm.contains(al) }) {
                 let bv: f32 = if idx.is_entity[di] == 1u8 {
                     if q_norm.len().to_f64() > 2.5 * al.len().to_f64() { 8.0f32 } else { 12.0f32 }
                 } else if n_c < 3 {

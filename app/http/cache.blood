@@ -314,7 +314,7 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
 
 pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core.MemorySearchOptions, query_vec: [f64], expected_space: str = "") -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
     let as_of_days = kura_core.today_utc_date().to_epoch_days()
-    let (eff_opts, extra_warns) = match kura_core.resolve_search_project_opts(c.root, opts) {
+    let (eff_opts, extra_warns) = match kura_core.resolve_search_project_options(c.root, opts) {
         .Ok(p) => p,
         .Err(msg) => return kura_core.MemorySearchResponse { query: query.clone(), index: kura_core.IndexSyncStats { mode: "error", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg }, results: [] },
     }

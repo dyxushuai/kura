@@ -61,7 +61,7 @@ pub fn haystack_has_num_norm(hb: [u8]) -> bool {
 
 /// Zero-alloc case-insensitive ASCII substring matcher (32B/step AVX2 SIMD for pure ASCII).
 @overflow(wrap)
-pub fn contains_ci_substr_fast(haystack: str, needle_low: str) -> bool {
+pub fn contains_ci_substr(haystack: str, needle_low: str) -> bool {
     let nb: [u8] = needle_low
     let nlen = nb.len
     if nlen == 0 { return false }

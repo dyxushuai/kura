@@ -121,7 +121,7 @@ pub fn best_snippet(body: str, high_q: Vec<str>) -> str {
             if t.len() == 0 || t.starts_with("#") { continue }
             let h: u64 = 0
             for term in high_q {
-                if contains_ci_substr_fast(t, term) { h += 1 }
+                if contains_ci_substr(t, term) { h += 1 }
             }
             if h > best_hits {
                 best_hits = h

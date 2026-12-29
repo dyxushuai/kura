@@ -27,23 +27,23 @@ PERSONAL_TOKENS = (
 )
 LEGACY_ROTATION_NAME = "kura-telemetry." + "prev.jsonl"
 RECALL_OWNER_ALLOW = {
-    "core/memory_bridge.blood",
-    "core/vector_rank.blood",
+    "core/memory/bridge.blood",
+    "core/vector/rank.blood",
 }
 VECTOR_SYNC_ALLOWED_FNS = {"sync_one_kind", "sync_embeddings"}
 HOT_ZERO_COPY_FILES = {
-    "app/embed_local.blood",
-    "core/mem_index_l1.blood",
-    "core/mem_index_l2.blood",
-    "core/mem_index_l2_query.blood",
-    "core/mem_index_l2_delta.blood",
-    "core/mem_index_l2_hybrid.blood",
-    "core/vector_rank.blood",
-    "core/memory_index.blood",
+    "app/embed/local.blood",
+    "core/mem_index/l1.blood",
+    "core/mem_index/l2.blood",
+    "core/mem_index/l2_query.blood",
+    "core/mem_index/l2_delta.blood",
+    "core/mem_index/l2_hybrid.blood",
+    "core/vector/rank.blood",
+    "core/memory/index.blood",
     "core/maintain.blood",
     "core/maintain_mentions.blood",
     "core/validate.blood",
-    "core/validate_sources.blood",
+    "core/validate/sources.blood",
 }
 JSON_VALUE_RE = re.compile(r"std\.json\.Value\b|\bValue\.parse\b|\bdecode_value\b")
 
@@ -146,7 +146,7 @@ def _check_embed_client_funs(rel: str, text: str, today: dt.date, errors: list[s
 
 
 BLOOD_TRAPS = (
-    ("i8x32.sdot", "core_or_app", "std.simd.i8x32.sdot is not a hardware intrinsic in Blood 0.0.25; use std.simd.i16x16.madd + i16x16.widen_i8 in core/vec_simd.blood"),
+    ("i8x32.sdot", "core_or_app", "std.simd.i8x32.sdot is not a hardware intrinsic in Blood 0.0.25; use std.simd.i16x16.madd + i16x16.widen_i8 in core/vector/simd.blood"),
     ("PRAGMA temp_store", "core_nontest", "bsqlite rejects PRAGMA temp_store at runtime"),
     ("VALUES('rebuild')", "core_nontest", "bsqlite rejects FTS5 rebuild command at runtime (legacy FTS5 removed in 67575f0)"),
     ("SELECT COUNT(*) FROM docs", "core_nontest", "full-table COUNT(*) scans docs; read meta('doc_count') in core/index.blood"),
@@ -258,7 +258,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                 and not exc_ok
             ):
                 errors.append(
-                    f"[single_recall_owner] {rel}:{idx}: direct recall assembly outside core/memory_bridge.blood; "
+                    f"[single_recall_owner] {rel}:{idx}: direct recall assembly outside core/memory/bridge.blood; "
                     "use kura_core.prepare_recall_plan + kura_core.assemble_recall_response"
                 )
 
@@ -267,7 +267,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                 if "upsert_vector_batch(" in ln and not exc_ok:
                     errors.append(
                         f"[vector_space_boundary] {rel}:{idx}: raw upsert_vector_batch( in app/; "
-                        "use kura_core.upsert_vector_batch_in_space from core/vector_space.blood"
+                        "use kura_core.upsert_vector_batch_in_space from core/vector/space.blood"
                     )
 
             # 8. blood_runtime_traps
@@ -283,13 +283,13 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                 rel.startswith("core/")
                 and rel.endswith(".blood")
                 and not is_test
-                and rel != "core/vector_rank.blood"
+                and rel != "core/vector/rank.blood"
                 and "cos < 0.65" in ln
                 and not exc_ok
             ):
                 errors.append(
                     f"[single_vec_cos_threshold] {rel}:{idx}: hardcoded 'cos < 0.65'; "
-                    "use effective_vec_cos_threshold(..., DEFAULT_VEC_COS_THRESHOLD) from core/vector_rank.blood"
+                    "use effective_vec_cos_threshold(..., DEFAULT_VEC_COS_THRESHOLD) from core/vector/rank.blood"
                 )
 
             # 11. single_sqlite_open_boundary
@@ -329,11 +329,11 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
             _check_embed_client_funs(rel, text, today, errors)
 
         # 10. no_syscalls_under_cache_mutex
-        if rel in ("app/http_cache.blood", "app/http_cache_l2.blood"):
+        if rel in ("app/http/cache.blood", "app/http/cache_l2.blood"):
             _check_cache_mutex_syscalls(rel, text, today, errors)
 
         # 4. http_get_readonly
-        if rel in ("app/http_server.blood", "app/http_search.blood"):
+        if rel in ("app/http/server.blood", "app/http/search.blood"):
             res = _extract_blood_fn_body(text, "handle_api_search")
             if res is not None:
                 start_ln, body = res

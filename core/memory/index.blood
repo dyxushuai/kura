@@ -88,7 +88,7 @@ pub fn merge_unique_warnings(base: Vec<str>, extra: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn resolve_search_project_opts(root: str, opts: MemorySearchOptions) -> Result<(MemorySearchOptions, Vec<str>), str> needs { std.sys.Fs } {
+pub fn resolve_search_project_options(root: str, opts: MemorySearchOptions) -> Result<(MemorySearchOptions, Vec<str>), str> needs { std.sys.Fs } {
     if opts.project.trim().len() == 0 { return .Ok((opts.clone(), [])) }
     match resolve_project_key_in_root(root, opts.project) {
         .Canonical(_) => .Ok((opts.clone(), [])),
@@ -247,7 +247,7 @@ pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs 
 }
 
 pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opts: IndexOptions) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
-    let (eff_opts, extra_warns) = match resolve_search_project_opts(root, opts) {
+    let (eff_opts, extra_warns) = match resolve_search_project_options(root, opts) {
         .Ok(p) => p,
         .Err(msg) => return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] },
     }

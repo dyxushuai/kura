@@ -32,7 +32,7 @@ pub fn is_valid_confidence(s: str) -> bool {
 
 pub fn is_kebab_md(name: str) -> bool {
     if !name.ends_with(".md") || name.len() <= 3 { return false }
-    let stem = name[0..(name.len() - 3)].clone()
+    let stem: view str = name[0..(name.len() - 3)]
     let b: [u8] = stem
     if b.len == 0 || b[0] == 45u8 || b[b.len - 1] == 45u8 { return false }
     let prev_dash = false
@@ -200,7 +200,8 @@ pub fn extract_ref_links(cleaned: str) -> Vec<str> {
         if !t.starts_with("[") { continue }
         let .Ok(close) = (try t.find("]:")) else { continue }
         if close <= 1 { continue }
-        let rest = t[(close + 2)..t.len()].trim()
+        let rest_raw: view str = t[(close + 2)..t.len()]
+        let rest = rest_raw.trim()
         if rest.len() == 0 { continue }
         let rb: [u8] = rest
         let end: u64 = 0

@@ -113,7 +113,7 @@ priv struct MemErrPayload {
 }
 
 pub fn encode_save_memory_outcome(move out: SaveMemoryOutcome) -> (str, bool) {
-    let ec = classify_mem_save_err(out)
+    let ec = classify_mem_save_error(out)
     match out {
         .Saved { id, path, old_sha256, new_sha256, created, diff, warnings } => (
             std.json.encode(MemSavedPayload { status: "ok", id: move id, path: move path, old_sha256: move old_sha256, new_sha256: move new_sha256, created, diff: move diff, warnings: move warnings }),

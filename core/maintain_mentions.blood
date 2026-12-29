@@ -71,7 +71,7 @@ priv fn record_mention_hit(dom_pages: Vec<str>, src: str, out_s_opt: Option<view
     if !dup { per_tgt.push_entry(ti, entry.1.clone()) }
 }
 
-pub fn scan_unlinked_mentions_fast(
+pub fn scan_unlinked_mentions(
     dom_pages: Vec<str>, status_by_rel: Map<str, str>, aliases_by_rel: Map<str, Vec<str>>,
     outbound_by_rel: Map<str, Set<str>>, ver_text_by_rel: Map<str, str>, mut actions: Vec<ActionItem>,
 ) {

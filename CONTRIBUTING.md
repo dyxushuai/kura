@@ -31,7 +31,7 @@ Run `blood test --fuzz 3s -k fuzz_` after touching GGUF parsing, tokenization, f
 
 - Keep every `.blood` and `.py` file at or below 500 lines.
 - Keep `core/` and `app/` at zero `blood lint` findings.
-- Keep `kura_core` free of network calls and runtime environment access (`caps: [.Clock, .Fs, .Stdio]`; `test_caps` adds `.Env`). Pure-Blood GGUF parsing and BERT/XLM-R math live in `core/embed_*.blood`; CLI, HTTP, `KURA_EMBED_GGUF` / `KURA_EMBED_URL` env lookup, and `KuraEmbedder` runtime layers live in `app/`.
+- Keep `kura_core` free of network calls and runtime environment access (`caps: [.Clock, .Fs, .Stdio]`; `test_caps` adds `.Env`). Pure-Blood GGUF parsing and BERT/XLM-R math live in `core/embed/*.blood`; CLI, HTTP, `KURA_EMBED_GGUF` / `KURA_EMBED_URL` env lookup, and `KuraEmbedder` runtime layers live in `app/`.
 - Use synthetic test fixtures only. Do not commit personal knowledge base data, real credentials, or hardcoded user home paths.
 - Use straight ASCII punctuation in Markdown and comments. Do not add em dashes or en dashes.
 - Write Conventional Commit subjects in imperative English at 72 characters or fewer, for example `fix(vector): reject unkeyed legacy store`.

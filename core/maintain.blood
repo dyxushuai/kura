@@ -149,7 +149,7 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
             }
         }
     }
-    scan_unlinked_mentions_fast(dom_pages, status_by_rel, aliases_by_rel, outbound_by_rel, ver_text_by_rel, mut actions)
+    scan_unlinked_mentions(dom_pages, status_by_rel, aliases_by_rel, outbound_by_rel, ver_text_by_rel, mut actions)
     let src_dir = join_rel(root, "sources")
     if fs_exists(src_dir) {
         let dirs = try { std.sys.Fs.list(src_dir)? } catch { std.sys.IoError { .. } => [] }

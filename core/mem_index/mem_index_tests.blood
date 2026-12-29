@@ -112,7 +112,7 @@ test "contains_word_ci_fast matches contains_word_ci(norm_text) across ASCII and
         ("AlphaBot is running", "alpha", false),
     ]
     for c in cases {
-        let fast = contains_word_ci_fast(c.0, c.1)
+        let fast = contains_word_ci_ascii(c.0, c.1)
         let ref_v = contains_word_ci(norm_text(c.0), c.1)
         assert fast == ref_v && fast == c.2
     }
@@ -238,7 +238,7 @@ test "Wave 6: digit-word SIMD guard, alnum phrase masks, and unit_qw/low-signal 
         ("cluster071 is different", "cluster07", false),
     ]
     for c in dcases {
-        let fast = contains_word_ci_fast(c.0, c.1)
+        let fast = contains_word_ci_ascii(c.0, c.1)
         let ref_v = contains_word_ci(norm_text(c.0), c.1)
         assert fast == ref_v && fast == c.2
     }

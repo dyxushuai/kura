@@ -10,7 +10,7 @@ Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
 - Scopes: `global`, `project:<host/owner/repo>` (short repo names are rejected), `project:dir:<abs>`, and `agent:<name>`.
 - Retrieval: `strict` mode (default) applies concept-coverage abstention; `recall` mode returns low-confidence candidates.
 - Concurrency: advisory `flock` opened with `O_NOFOLLOW` plus `expected_sha256` compare-and-swap returning unified diff on conflict (`HTTP 409`).
-- Core engine (`kura_core`) declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`). Optional HTTP embeddings live only in `kura_cli` (`KURA_EMBED_URL`), while optional zero-network pure-Blood GGUF BERT/XLM-R inference runs in `core/embed_*.blood` + `app/embed_local.blood` (`--embed-gguf`, `KURA_EMBED_GGUF`, `kura embed local`).
+- Core engine (`kura_core`) declares no network capabilities (`caps: [.Clock, .Fs, .Stdio]`). Optional HTTP embeddings live only in `kura_cli` (`KURA_EMBED_URL`), while optional zero-network pure-Blood GGUF BERT/XLM-R inference runs in `core/embed/*.blood` + `app/embed/local.blood` (`--embed-gguf`, `KURA_EMBED_GGUF`, `kura embed local`).
 - Verification: `core/formal_verify_tests.blood` (7 state-machine and differential BMW/SIMD proofs), `core/prop_bug_tests.blood` (19 bug-regression property tests and 3 native fuzz targets), `scripts/export_bert_gguf.py`, and `scripts/verify_embedded_gguf.py`.
 - Nine built-in `kura soul` presets: `claude`, `codex`, `agy`, `pi`, `opencode`, `cursor`, `copilot`, `droid`, `goose`.
 

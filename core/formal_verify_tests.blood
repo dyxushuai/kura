@@ -1,7 +1,7 @@
 /// Exhaustive state-machine proofs (pkg/verify) and differential oracle checks for kura_core.
 namespace kura_core
 
-// --- Model 1: VectorSpaceModel (mirrors core/vector_space.blood isolation contract) ---
+// --- Model 1: VectorSpaceModel (mirrors core/vector/space.blood isolation contract) ---
 
 @derive(Copy, std.Eq, std.Hash)
 priv struct VsState {
@@ -82,7 +82,7 @@ test "formal_vector_space_isolation_and_mutant_caught" {
     bad_exp.verdict.assert_violated()
 }
 
-// --- Model 2: MemoryCasPromoteModel (mirrors core/memory_bridge.blood promote + CAS + cache) ---
+// --- Model 2: MemoryCasPromoteModel (mirrors core/memory/bridge.blood promote + CAS + cache) ---
 
 @derive(Copy, std.Eq, std.Hash)
 priv struct MpState {

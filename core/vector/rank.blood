@@ -53,7 +53,7 @@ pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOpt
         if seg_start >= sc.len() { continue }
         let seg = ascii_lower(sc[seg_start..sc.len()].clone())
         if seg.len() < 3 { continue }
-        if q_toks.contains(seg) || (seg.contains("-") && q_low.contains(seg)) || contains_word_ci_fast(q_low, seg) {
+        if q_toks.contains(seg) || (seg.contains("-") && q_low.contains(seg)) || contains_word_ci_ascii(q_low, seg) {
             matched.push(repo.clone())
         }
     }
@@ -125,7 +125,7 @@ pub fn search_memories_hybrid(
     if query_vec.len == 0 || !has_vectors(root, "mem") {
         return search_memories(root, query, opts, idx_opts)
     }
-    let (eff_opts, extra_warns) = match resolve_search_project_opts(root, opts) {
+    let (eff_opts, extra_warns) = match resolve_search_project_options(root, opts) {
         .Ok(p) => p,
         .Err(msg) => return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] },
     }

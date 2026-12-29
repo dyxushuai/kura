@@ -1,7 +1,7 @@
 /// Additional pkg/verify formal models and differential oracles for kura_core.
 namespace kura_core
 
-// --- Model 4: AtomicVectorSpaceSwap (mirrors core/vector_space.blood replace_vector_space_atomic) ---
+// --- Model 4: AtomicVectorSpaceSwap (mirrors core/vector/space.blood replace_vector_space_atomic) ---
 
 @derive(Copy, std.Eq, std.Hash)
 priv struct SwapState {

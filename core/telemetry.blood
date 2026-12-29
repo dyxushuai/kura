@@ -139,7 +139,7 @@ pub fn record_write_telemetry(root: str, transport: str, out: WriteOutcome, star
     record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "wiki_write", transport: transport.clone(), status, ok, elapsed_ms: elapsed_ms_since(start_ns) })
 }
 
-pub fn classify_mem_save_err(out: SaveMemoryOutcome) -> str {
+pub fn classify_mem_save_error(out: SaveMemoryOutcome) -> str {
     match out {
         .Saved { .. } => "",
         .SimilarExists { .. } => "similar_exists",
@@ -165,7 +165,7 @@ pub fn classify_mem_save_err(out: SaveMemoryOutcome) -> str {
 
 pub fn record_mem_save_telemetry(root: str, transport: str, scope: str, out: SaveMemoryOutcome, start_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
     let ids: Vec<str> = []
-    let err_code = classify_mem_save_err(out)
+    let err_code = classify_mem_save_error(out)
     let (status, ok) = match out { .Saved { id, .. } => { ids.push(id.clone()); ("ok", true) }, .SimilarExists { .. } => ("similar_exists", false), .Conflict { .. } => ("conflict", false), .Invalid { .. } => ("invalid", false), .IoError { .. } => ("io_error", false) }
     record_telemetry(root, TelemetryEvent { ts_ms: now_epoch_ms(), op: "memory_save", transport: transport.clone(), scope: scrub_scope_field(scope), status, ok, error_code: err_code, top_ids: ids, elapsed_ms: elapsed_ms_since(start_ns) })
 }

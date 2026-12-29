@@ -116,7 +116,7 @@ priv fn find_soul_fence(text: str) -> Result<FenceSpan, str> {
         let lend = pos
         while lend < b.len && b[lend] != 10u8 { lend += 1 }
         let after = if lend < b.len { lend + 1 } else { lend }
-        let line = text[lstart..lend].clone()
+        let line: view str = text[lstart..lend]
         if line_matches_marker(line, SOUL_FENCE_BEGIN) {
             begin_count += 1
             if begin_count == 1 {
@@ -155,7 +155,7 @@ priv fn has_soul_marker_line(text: str) -> bool {
         let lstart = pos
         let lend = pos
         while lend < b.len && b[lend] != 10u8 { lend += 1 }
-        let line = text[lstart..lend].clone()
+        let line: view str = text[lstart..lend]
         if line_matches_marker(line, SOUL_FENCE_BEGIN) || line_matches_marker(line, SOUL_FENCE_END) {
             return true
         }
@@ -481,11 +481,11 @@ pub fn validate_soul_files_with_policy(root: str, check_secrets: bool, policy: S
 }
 
 /// Validate `soul.md` and `soul/*.md` files using `<root>/kura.json` or default char budget.
-pub fn validate_soul_files_opts(root: str, check_secrets: bool, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+pub fn validate_soul_files_with_options(root: str, check_secrets: bool, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
     validate_soul_files_with_policy(root, check_secrets, soul_policy_from_limits(load_kura_limits_or_default(root).soul), mut errors, mut warnings)
 }
 
 /// Fail-closed standalone validator for `soul.md` and `soul/*.md`.
 pub fn validate_soul_files(root: str, mut errors: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs } {
-    validate_soul_files_opts(root, true, mut errors, mut warnings)
+    validate_soul_files_with_options(root, true, mut errors, mut warnings)
 }

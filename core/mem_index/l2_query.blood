@@ -236,7 +236,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         for pair in idx.alias_list {
             let al = pair.0
             if (q_norm.len() >= 5 && is_ascii_word_alias(q_norm) && al.starts_with(q_norm))
-                || (al.len() >= 2 && (if is_ascii_word_alias(al) { contains_word_ci_fast(q_norm, al) } else { q_norm.contains(al) }))
+                || (al.len() >= 2 && (if is_ascii_word_alias(al) { contains_word_ci_ascii(q_norm, al) } else { q_norm.contains(al) }))
                 || (q_norm.len() >= 3 && al.contains(q_norm))
             { exact_docs.insert(pair.1) }
         }

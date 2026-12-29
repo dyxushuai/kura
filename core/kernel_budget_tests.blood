@@ -91,7 +91,7 @@ priv fn budget_has_num_norm(hb: [u8]) -> bool {
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn budget_contains_word_ci(haystack: str, needle_low: str, has_nn: bool) -> bool {
-    contains_word_ci_fast_known(haystack, needle_low, has_nn)
+    contains_word_ci_known(haystack, needle_low, has_nn)
 }
 
 priv fn kb_push_f32_le(mut out: std.bytes.Bytes, v: f32) {

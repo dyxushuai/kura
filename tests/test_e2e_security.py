@@ -261,7 +261,8 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 encoding="utf-8",
             )
             # 4. http_get_readonly
-            (fake / "app" / "http_server.blood").write_text(
+            (fake / "app" / "http").mkdir(parents=True, exist_ok=True)
+            (fake / "app" / "http" / "server.blood").write_text(
                 "priv fn handle_api_search() {\n  let x = IndexOptions { rebuild: true, in_memory: true }\n}\n",
                 encoding="utf-8",
             )
@@ -286,7 +287,7 @@ class KuraSecurityE2ETests(unittest.TestCase):
             (fake / "core" / "bad_traps.blood").write_text(
                 f"fn g() {{ {sdot}(1); {pragma_ts}; {cnt_sql}; {tasks_ns}; if {cos_lit} {{}} }}\n", encoding="utf-8"
             )
-            (fake / "app" / "http_cache.blood").write_text(
+            (fake / "app" / "http" / "cache.blood").write_text(
                 "fn h() { with_mutex<L2SnapSlot, ()>(c.l2, { slot => stat_dir_paths_match(a, b) }) }\n", encoding="utf-8"
             )
             run_cmd(["git", "init", "-q", str(fake)])

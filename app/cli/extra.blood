@@ -147,9 +147,9 @@ priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys
 }
 
 @derive(Copy)
-pub struct ParallelRebuildOpts { pub no_cache: bool, pub optimize: bool, pub write_idx: bool, pub check_idx: bool }
+pub struct ParallelRebuildOptions { pub no_cache: bool, pub optimize: bool, pub write_idx: bool, pub check_idx: bool }
 
-pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r_opts: ParallelRebuildOpts) -> (kura_core.IndexSyncStats, kura_core.SyncIndexResult) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r_opts: ParallelRebuildOptions) -> (kura_core.IndexSyncStats, kura_core.SyncIndexResult) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let no_cache = r_opts.no_cache
     let optimize = r_opts.optimize
     let write_idx = r_opts.write_idx
