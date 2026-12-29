@@ -94,10 +94,13 @@ test "semantic lint singleflight lease saves report and rejects secrets or stale
         let _ = kura_core.init_wiki(root, "Semantic Lint Test")
         let bh = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
         defer bh.release()
-        assert bh.try_claim_semantic_lint_hint_at(10_000_000_000u64) is .None
-        let .Some(hint) = bh.try_claim_semantic_lint_hint_at(70_000_000_000u64) else { assert false; return }
+        let t0: u64 = 10_000_000_000u64
+        let t1: u64 = t0 + 21_600_000_000_000u64
+        assert bh.try_claim_semantic_lint_hint_at(t0) is .None
+        assert bh.try_claim_semantic_lint_hint_at(t0 + 60_000_000_000u64) is .None
+        let .Some(hint) = bh.try_claim_semantic_lint_hint_at(t1) else { assert false; return }
         assert hint.contains("wiki_semantic_lint_requested fingerprint=") && hint.contains("wiki_maintain(lint_bundle=true)")
-        assert bh.try_claim_semantic_lint_hint_at(71_000_000_000u64) is .None
+        assert bh.try_claim_semantic_lint_hint_at(t1 + 1_000_000_000u64) is .None
 
         let fp = kura_core.compute_wiki_fingerprint_root(root)
         let fake_tok = "ghp"
@@ -112,8 +115,8 @@ test "semantic lint singleflight lease saves report and rejects secrets or stale
 
         let bh2 = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
         defer bh2.release()
-        assert bh2.try_claim_semantic_lint_hint_at(10_000_000_000u64) is .None
-        assert bh2.try_claim_semantic_lint_hint_at(70_000_000_000u64) is .None
+        assert bh2.try_claim_semantic_lint_hint_at(t0) is .None
+        assert bh2.try_claim_semantic_lint_hint_at(t1) is .None
     }
 }
 

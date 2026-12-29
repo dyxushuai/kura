@@ -255,7 +255,7 @@ pub fn SoulBackrunHandle.try_claim_candidate_triage_hint(h: SoulBackrunHandle, c
 
 pub fn SoulBackrunHandle.try_claim_semantic_lint_hint_at(h: SoulBackrunHandle, now: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if !h.cfg.enabled || h.cfg.root.len() == 0 { return .None }
-    let cool_ns = if h.cfg.cooldown_secs > 0u64 { h.cfg.cooldown_secs * 1_000_000_000u64 } else { SEMANTIC_LINT_COOLDOWN_NS }
+    let cool_ns = std.num.max(SEMANTIC_LINT_COOLDOWN_NS, h.cfg.cooldown_secs * 1_000_000_000u64)
     let won = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(h.next_sem_hint_ns, |a: std.sync.Atomic<u64>| -> bool {
         let cur = a.load(std.sync.Ordering.Acquire)
         if cur == 0u64 {
