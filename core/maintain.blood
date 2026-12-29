@@ -270,39 +270,30 @@ pub fn save_semantic_lint_report(root: str, raw_report: str, expected_fp: str) -
         return sem_err(cur_fp, "stale semantic_fingerprint (expected ${cur_fp})")
     }
     let cache_dir = join_rel(root, ".cache"); let hist_dir = join_rel(cache_dir, "maintenance")
-    try { std.sys.Fs.make_dir_all(hist_dir)? } catch { std.sys.IoError { .. } => return sem_err(cur_fp, "failed to create .cache/maintenance") }
     let as_of_date = today_utc_date(); let as_of = as_of_date.format(); let days = as_of_date.to_epoch_days()
     let body = "${clean}\n"
     let hist_rel = ".cache/maintenance/semantic-${as_of}.md"
-    let targets: Vec<(str, str)> = [
-        (join_rel(root, SEMANTIC_LINT_LATEST_REL), body.clone()),
-        (join_rel(root, hist_rel), body.clone()),
-        (join_rel(root, SEMANTIC_LINT_STATE_REL), "${cur_fp}\n${days}\n"),
-    ]
-    for t in targets {
-        try { std.sys.Fs.write_atomic(t.0, t.1)? } catch { std.sys.IoError { .. } => return sem_err(cur_fp, "failed to write ${t.0}") }
-    }
+    let md_opts = SafeWriteOptions { max_bytes: MAX_SEMANTIC_REPORT_BYTES + 2u64, scan_secrets: true, create_parents: true }
+    let st_opts = SafeWriteOptions { max_bytes: 256u64, scan_secrets: false, create_parents: true }
+    if write_safe_text_atomic(root, SEMANTIC_LINT_LATEST_REL, body, md_opts) is .Err(msg) { return sem_err(cur_fp, msg) }
+    if write_safe_text_atomic(root, hist_rel, body, md_opts) is .Err(msg) { return sem_err(cur_fp, msg) }
+    if write_safe_text_atomic(root, SEMANTIC_LINT_STATE_REL, "${cur_fp}\n${days}\n", st_opts) is .Err(msg) { return sem_err(cur_fp, msg) }
     if prune_hist_ext(hist_dir, "semantic-", ".md") is .Err(msg) { return sem_err(cur_fp, msg) }
     SemanticLintSubmitResp { ok: true, path: SEMANTIC_LINT_LATEST_REL, history_path: hist_rel, fingerprint: cur_fp, bytes_written: body.len(), err: "" }
 }
 
 pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str> needs { std.sys.Fs } {
     let cache_dir = join_rel(root, ".cache"); let hist_dir = join_rel(cache_dir, "maintenance")
-    try { std.sys.Fs.make_dir_all(hist_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to create .cache/maintenance") }
     let md_text = render_maintain_markdown(rep); let json_text = "${std.json.encode(rep)}\n"
-    let latest_md = join_rel(cache_dir, "kura-maintenance-latest.md")
-    let targets: Vec<(str, str)> = [
-        (latest_md.clone(), md_text.clone()),
-        (join_rel(cache_dir, "kura-maintenance-latest.json"), json_text.clone()),
-        (join_rel(hist_dir, "kura-${rep.as_of}.md"), md_text),
-        (join_rel(hist_dir, "kura-${rep.as_of}.json"), json_text),
-    ]
-    for t in targets {
-        try { std.sys.Fs.write_atomic(t.0, t.1)? } catch { std.sys.IoError { .. } => return .Err("failed to write ${t.0}") }
-    }
+    let latest_rel = ".cache/kura-maintenance-latest.md"
+    let rep_opts = SafeWriteOptions { scan_secrets: false, create_parents: true }
+    let _ = write_safe_text_atomic(root, latest_rel, md_text, rep_opts)?
+    let _ = write_safe_text_atomic(root, ".cache/kura-maintenance-latest.json", json_text, rep_opts)?
+    let _ = write_safe_text_atomic(root, ".cache/maintenance/kura-${rep.as_of}.md", md_text, rep_opts)?
+    let _ = write_safe_text_atomic(root, ".cache/maintenance/kura-${rep.as_of}.json", json_text, rep_opts)?
     if prune_hist_ext(hist_dir, "kura-", ".md") is .Err(msg) { return .Err(msg) }
     if prune_hist_ext(hist_dir, "kura-", ".json") is .Err(msg) { return .Err(msg) }
-    .Ok(latest_md)
+    .Ok(join_rel(root, latest_rel))
 }
 
 pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudgetPolicy, as_of_date: IsoDate) -> MaintainReport needs { std.sys.Fs } {

@@ -248,29 +248,12 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
             let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
             let res = inbox_drop(root, InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "agent" }); .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
         },
-        "wiki_validate" => {
-            let .Ok(args) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
-            let rep = validate_wiki(root, ValidateOptions { strict_graph: args.strict_graph ?? true, stale_days: args.stale_days ?? 90 }); .Ok((tool_json(std.json.encode(rep), !rep.ok), false, false))
-        },
         "wiki_sync_index" => {
             let .Ok(args) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
             let fts = sync_index_only(root, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: args.optimize ?? false })
             let idx = sync_index(root, args.check_index_md ?? true)
             let is_err = !idx.ok || fts.mode == "error"
             .Ok((tool_json(std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err), true, false))
-        },
-        "wiki_maintain" => {
-            let .Ok(args) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
-            if args.semantic_report is .Some(rep_txt) {
-                let sr = save_semantic_lint_report(root, rep_txt, args.semantic_fingerprint ?? "")
-                return .Ok((tool_json(std.json.encode(sr), !sr.ok), false, false))
-            }
-            let rep = run_maintain(root, MaintainOptions { stale_days: args.stale_days ?? 90, inbox_warn_days: args.inbox_warn_days ?? 7, optimize: args.optimize ?? false, rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false })
-            if args.lint_bundle ?? false {
-                let b = build_semantic_lint_bundle(root, rep, args.max_bundle_bytes ?? 48000u64)
-                return .Ok((tool_json(std.json.encode(MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok), false, false))
-            }
-            .Ok((tool_json(std.json.encode(rep), !rep.ok), true, true))
         },
         "wiki_list" => {
             let .Ok(args) = (try { std.json.decode<ListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
@@ -417,6 +400,8 @@ pub enum HttpMcpDispatch {
     MemForget { id: jsonrpc.Id, mem_id: str, expected_sha256: str },
     MemPromote { id: jsonrpc.Id, req: PromoteMemoryRequest },
     SoulProposeTrim { id: jsonrpc.Id, base_sha256: str, content: str },
+    WikiValidate { id: jsonrpc.Id, opts: ValidateOptions },
+    WikiMaintain { id: jsonrpc.Id, opts: MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str },
     Mutated { outcome: McpOutcome, inv_l2: bool, inv_l1: bool },
 }
 
@@ -470,6 +455,25 @@ pub fn mcp_handle_http(root: str, telemetry_enabled: bool, raw: [u8]) -> HttpMcp
                 return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("invalid soul_propose_trim arguments"))))
             }
             .SoulProposeTrim { id: req.id, base_sha256: a.base_sha256, content: a.content }
+        },
+        "wiki_validate" => {
+            let .Ok(a) = (try { std.json.decode<ValidateArgs>(args_json)? }) else {
+                return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments"))))
+            }
+            .WikiValidate { id: req.id, opts: ValidateOptions { strict_graph: a.strict_graph ?? true, stale_days: a.stale_days ?? 90 } }
+        },
+        "wiki_maintain" => {
+            let .Ok(a) = (try { std.json.decode<MaintainArgs>(args_json)? }) else {
+                return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments"))))
+            }
+            .WikiMaintain {
+                id: req.id,
+                opts: MaintainOptions { stale_days: a.stale_days ?? 90, inbox_warn_days: a.inbox_warn_days ?? 7, optimize: a.optimize ?? false, rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false },
+                lint_bundle: a.lint_bundle ?? false,
+                max_bundle_bytes: a.max_bundle_bytes ?? 48000u64,
+                semantic_report: a.semantic_report,
+                semantic_fingerprint: a.semantic_fingerprint ?? "",
+            }
         },
         _ => {
             let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }

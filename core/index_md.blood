@@ -92,12 +92,12 @@ priv fn read_index_state(root: str) -> Result<(str, bool, str), SyncIndexResult>
     .Ok((abs, true, txt))
 }
 
-priv fn apply_index_update(abs: str, current: str, next_text: str, count: u64, label: str, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs } {
+priv fn apply_index_update(root: str, current: str, next_text: str, count: u64, label: str, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs } {
     let in_sync = current == next_text
     let diff_text = if in_sync || action == .CheckNoDiff { "" } else { diff.format_unified(current, next_text, "index.md (disk)", label, 3).to_str() ?? "" }
     if action == .Write && !in_sync {
-        try { std.sys.Fs.write_atomic(abs, next_text)? } catch {
-            std.sys.IoError { .. } => return SyncIndexResult { ok: false, in_sync: false, pages: count, updated: upd.clone(), diff_text, err: "failed to write index.md" },
+        if write_safe_text_atomic(root, "index.md", next_text, SafeWriteOptions { scan_secrets: false, create_parents: false }) is .Err(_) {
+            return SyncIndexResult { ok: false, in_sync: false, pages: count, updated: upd.clone(), diff_text, err: "failed to write index.md" }
         }
         return SyncIndexResult { ok: true, in_sync: true, pages: count, updated: upd.clone(), diff_text, err: "" }
     }
@@ -161,13 +161,13 @@ priv fn find_catalog_marker_span(text: str) -> Option<(u64, u64)> {
     .None
 }
 
-priv fn sync_curated_with_entries(abs: str, current: str, entries: Vec<CatalogEntry>, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs } {
+priv fn sync_curated_with_entries(root: str, current: str, entries: Vec<CatalogEntry>, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs } {
     let count = entries.len()
     if find_catalog_marker_span(current) is .Some((after_start, e_pos)) {
         let doc = std.bytes.Bytes.new()
         doc.push_str(current[0..after_start]); doc.push_byte(10u8)
         doc.push_str(format_catalog_sections(entries)); doc.push_str(current[e_pos..current.len()])
-        return apply_index_update(abs, current, doc.to_str() ?? current.clone(), count, "index.md (catalog)", upd, action)
+        return apply_index_update(root, current, doc.to_str() ?? current.clone(), count, "index.md (catalog)", upd, action)
     }
     let missing = find_missing_curated_entries(current, entries)
     if missing.len() == 0 { return SyncIndexResult { ok: true, in_sync: true, pages: count, updated: upd.clone(), diff_text: "", err: "" } }
@@ -181,9 +181,9 @@ priv fn sync_index_entries_unlocked(root: str, entries: Vec<CatalogEntry>, upd: 
     let (abs, exists, current) = match read_index_state(root) { .Ok(v) => v, .Err(e) => return e }
     if is_generated_index(exists, current) {
         let cur_cmp = if exists { current } else { "" }
-        return apply_index_update(abs, cur_cmp, build_generated_index_md(entries, upd), entries.len(), "index.md (generated)", upd, action)
+        return apply_index_update(root, cur_cmp, build_generated_index_md(entries, upd), entries.len(), "index.md (generated)", upd, action)
     }
-    sync_curated_with_entries(abs, current, entries, upd, action)
+    sync_curated_with_entries(root, current, entries, upd, action)
 }
 
 priv fn sync_index_action_unlocked(root: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs, std.sys.Clock } {
@@ -268,5 +268,5 @@ pub fn sync_index_after_page_write_unlocked(root: str, rel: str, content: str) -
     if hdr_upd_changed { out.push_str(current[0..u_start]); out.push_str(hdr_upd); out.push_str(current[u_end..l_start]) }
     else { out.push_str(current[0..l_start]) }
     out.push_str(want_line); out.push_str(current[l_end..current.len()])
-    apply_index_update(abs, current, out.to_str() ?? current.clone(), 0, "index.md (generated)", hdr_upd, .Write)
+    apply_index_update(root, current, out.to_str() ?? current.clone(), 0, "index.md (generated)", hdr_upd, .Write)
 }

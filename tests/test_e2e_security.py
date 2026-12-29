@@ -288,7 +288,9 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 f"fn g() {{ {sdot}(1); {pragma_ts}; {cnt_sql}; {tasks_ns}; if {cos_lit} {{}} }}\n", encoding="utf-8"
             )
             (fake / "app" / "http" / "cache.blood").write_text(
-                "fn h() { with_mutex<L2SnapSlot, ()>(c.l2, { slot => stat_dir_paths_match(a, b) }) }\n", encoding="utf-8"
+                "fn h() { with_mutex<L2SnapSlot, ()>(c.l2, { slot => stat_dir_paths_match(a, b) }) }\n"
+                "fn w() { let _ = std.sys.Fs.write_atomic(\"x\", \"y\"); let _ = kura_core.validate_wiki(r, o) }\n",
+                encoding="utf-8",
             )
             run_cmd(["git", "init", "-q", str(fake)])
             bad_res = run_cmd([sys.executable, str(script), "--root", str(fake), "--today", "2026-12-26"])
@@ -306,6 +308,8 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 "[blood_runtime_traps]",
                 "[single_vec_cos_threshold]",
                 "[no_syscalls_under_cache_mutex]",
+                "[single_safe_write_boundary]",
+                "[single_service_facade]",
             ):
                 self.assertIn(rule, out, f"missing {rule} in:\n{out}")
             self.assertIn("scripts/bad_install.sh", out)

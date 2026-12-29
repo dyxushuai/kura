@@ -46,7 +46,7 @@ priv fn write_if_missing(root: str, rel: str, content: str, mut created: Vec<str
     if has_symlink_component(root, rel) { return .Err("${rel}: symlink rejected") }
     let abs = join_rel(root, rel)
     if fs_exists(abs) { skipped.push(rel.clone()); return .Ok(()) }
-    try { std.sys.Fs.write_atomic(abs, content)? } catch { std.sys.IoError { .. } => return .Err("failed to write ${rel}") }
+    let _ = write_safe_text_atomic(root, rel, content, SafeWriteOptions { scan_secrets: false, create_parents: false })?
     created.push(rel.clone()); .Ok(())
 }
 
@@ -122,7 +122,7 @@ pub fn append_log_entry(root: str, req: LogAppendRequest) -> LogAppendResult nee
     if req.details.len() == 0 { out.push_str("- Logged via kura.\n") }
     else { for raw_d in req.details { let clean = sanitize_single_line(raw_d, ""); if clean.len() > 0 { out.push_str("- ${clean}\n") } } }
     let next_bytes = out.to_str() ?? ""
-    let wr_ok = try { std.sys.Fs.write_atomic(abs, next_bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let wr_ok = write_safe_text_atomic(root, "log.md", next_bytes, SafeWriteOptions { scan_secrets: true, create_parents: false }) is .Ok(_)
     let _ = close_lock_fd(move lock_fd)
     if !wr_ok { return log_err("failed to write log.md") }
     LogAppendResult { ok: true, path: "log.md", heading, sha256: sha256_hex(next_bytes), err: "" }

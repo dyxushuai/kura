@@ -50,12 +50,7 @@ priv fn handle_api_validate(req: http.Request, root: str, br_cfg: SoulBackrunCon
     let pairs = query_form(req)
     let strict = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "strict_graph") ?? "true")
     let sd_opt: Option<i64> = match http.Form.get_cloned(pairs.view_of(), "stale_days") { .Some(s) => try { std.num.parse_i64(s)? }, .None => .Some(90i64) }
-    let (pol, cfg_err) = load_policy_with_err(root, br_cfg)
-    let rep = kura_core.validate_wiki_at_policy(root, kura_core.ValidateOptions { strict_graph: strict, stale_days: sd_opt ?? 90i64 }, pol, kura_core.today_utc_date())
-    if cfg_err.len() > 0 {
-        rep.errors.push("soul config error: ${cfg_err}")
-        rep.ok = false
-    }
+    let rep = svc_validate(root, br_cfg, kura_core.ValidateOptions { strict_graph: strict, stale_days: sd_opt ?? 90i64 })
     json_raw_resp(200u16, std.json.encode(rep))
 }
 
@@ -64,16 +59,10 @@ priv fn handle_api_maintain(req: http.Request, root: str, cache: KuraHttpCache, 
     let args = if raw.len() == 0 { MaintainApiArgs {} } else {
         match (try { std.json.decode<MaintainApiArgs>(raw)? }) { .Ok(a) => a, .Err(_) => return json_err_resp(400u16, "invalid maintain JSON body") }
     }
-    let (pol, cfg_err) = load_policy_with_err(root, br_cfg)
-    let rep = kura_core.run_maintain_with_policy(root, kura_core.MaintainOptions {
+    let rep = svc_maintain(root, cache, br_cfg, kura_core.MaintainOptions {
         stale_days: args.stale_days ?? 90i64, inbox_warn_days: args.inbox_warn_days ?? 7i64,
         optimize: args.optimize ?? false, rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false,
-    }, pol)
-    if cfg_err.len() > 0 {
-        rep.hard_errors.push("soul config error: ${cfg_err}")
-        rep.ok = false
-    }
-    cache.invalidate_l2(); cache.invalidate_l1()
+    })
     json_raw_resp(200u16, std.json.encode(rep))
 }
 

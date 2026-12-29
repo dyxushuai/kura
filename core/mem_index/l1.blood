@@ -1,6 +1,17 @@
 /// Compiled immutable in-memory CSR inverted index and hybrid RRF search for L1 memories.
 namespace kura_core
 
+@derive(Copy)
+pub struct ScopeCounts {
+    pub active: u32 = 0u32,
+    pub candidate: u32 = 0u32,
+    pub archived: u32 = 0u32,
+}
+
+pub fn ScopeCounts.visible(c: ScopeCounts, opts: MemorySearchOptions) -> u32 {
+    c.active + (if opts.include_candidates { c.candidate } else { 0u32 }) + (if opts.include_archived { c.archived } else { 0u32 })
+}
+
 pub struct L1MemIndex {
     pub n_docs: u64,
     pub avgdl: f32,
@@ -20,10 +31,7 @@ pub struct L1MemIndex {
     pub state_w: Vec<f32>,
     pub kind_boost: Vec<f32>,
     pub state_flag: Vec<u8>,
-    pub scope_counts_active: Map<str, u32>,
-    pub scope_counts_ac: Map<str, u32>,
-    pub scope_counts_aa: Map<str, u32>,
-    pub scope_counts_all: Map<str, u32>,
+    pub scope_counts: Map<str, ScopeCounts>,
     pub candidate_count: u64 = 0,
     pub oldest_candidate_obs_days: i64 = -1i64,
 
@@ -84,9 +92,7 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
     let kind_boost: Vec<f32> = Vec.with_capacity(n_docs)
     let state_flag: Vec<u8> = Vec.with_capacity(n_docs)
 
-    let sc_active: Map<str, u32> = Map.new()
-    let sc_ac: Map<str, u32> = Map.new()
-    let sc_aa: Map<str, u32> = Map.new(); let sc_all: Map<str, u32> = Map.new()
+    let sc_counts: Map<str, ScopeCounts> = Map.new()
     let cand_count: u64 = 0; let oldest_cand: i64 = -1i64
 
     let term_to_id: Map<str, u32> = Map.new()
@@ -114,16 +120,14 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
         let t_txt = cell_str(r, 12)
         let tc = cell_i64(r, 13)
 
-        bump_scope_count(mut sc_all, sc)
+        let prev_sc = sc_counts.lookup(sc) ?? ScopeCounts {}
         if st == "active" {
-            bump_scope_count(mut sc_active, sc)
-            bump_scope_count(mut sc_ac, sc)
-            bump_scope_count(mut sc_aa, sc)
+            sc_counts.insert(sc.clone(), ScopeCounts { active: prev_sc.active + 1u32, ..prev_sc })
         } else if st == "candidate" {
-            bump_scope_count(mut sc_ac, sc)
+            sc_counts.insert(sc.clone(), ScopeCounts { candidate: prev_sc.candidate + 1u32, ..prev_sc })
             cand_count += 1
         } else if st == "archived" || st == "superseded" {
-            bump_scope_count(mut sc_aa, sc)
+            sc_counts.insert(sc.clone(), ScopeCounts { archived: prev_sc.archived + 1u32, ..prev_sc })
         }
 
         let obs_day = match validate_iso_date(obs) { .Some(od) => od.to_epoch_days(), .None => -1i64 }
@@ -192,8 +196,7 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
     L1MemIndex {
         n_docs, avgdl, mem_ids, paths, scopes, kinds, states, observed_ats, updateds,
         whys, wiki_targets, text_bodies, obs_days, has_cjk, norm_dl, state_w, kind_boost,
-        state_flag, scope_counts_active: sc_active, scope_counts_ac: sc_ac,
-        scope_counts_aa: sc_aa, scope_counts_all: sc_all,
+        state_flag, scope_counts: sc_counts,
         candidate_count: cand_count, oldest_candidate_obs_days: oldest_cand,
         term_to_id, term_df, term_post_start, term_post_len, post_doc, post_tf_packed,
     }
@@ -208,26 +211,19 @@ pub fn L1MemIndex.scope_warnings(idx: L1MemIndex, opts: MemorySearchOptions) -> 
     if opts.all_scopes || opts.project.trim().len() == 0 { return [] }
     let .Ok(pk) = normalize_project_key(opts.project) else { return [] }
     let sc = "project:${pk}"
-    let cnt = if opts.include_candidates && opts.include_archived {
-        idx.scope_counts_all.lookup(sc) ?? 0u32
-    } else if opts.include_candidates {
-        idx.scope_counts_ac.lookup(sc) ?? 0u32
-    } else if opts.include_archived {
-        idx.scope_counts_aa.lookup(sc) ?? 0u32
-    } else {
-        idx.scope_counts_active.lookup(sc) ?? 0u32
-    }
-    if cnt == 0u32 {
-        if !opts.include_candidates {
-            let ac = idx.scope_counts_ac.lookup(sc) ?? 0u32
-            let active = idx.scope_counts_active.lookup(sc) ?? 0u32
-            if ac > active {
-                let cand = ac - active
-                return ["no active memories in scope '${sc}' (${cand} pending candidate(s); pass include_candidates=true or run memory_list(state=\"candidate\") to review)"]
-            }
+    let c = idx.scope_counts.lookup(sc) ?? ScopeCounts {}
+    if c.visible(opts) == 0u32 {
+        if !opts.include_candidates && c.candidate > 0u32 {
+            return ["no active memories in scope '${sc}' (${c.candidate} pending candidate(s); pass include_candidates=true or run memory_list(state=\"candidate\") to review)"]
         }
         ["no memories in scope '${sc}' (returned global matches only; verify host/owner/repo from git remote or omit project)"]
     } else { [] }
+}
+
+pub fn L1MemIndex.search_with_warnings(idx: L1MemIndex, query: str, opts: MemorySearchOptions, as_of_days: i64) -> (Vec<MemorySearchHit>, Vec<str>) {
+    let hits = idx.search(query, opts, as_of_days)
+    let ws = merge_unique_warnings(idx.scope_warnings(opts), l1_zero_hit_scope_hint(idx, query, opts, hits.len()))
+    (hits, ws)
 }
 
 priv fn l1_digits_only(s: str) -> bool {

@@ -75,14 +75,18 @@ test "candidate triage singleflight lease enforces threshold and cooldown" {
     provide { std.sys.Host } {
         let bh = SoulBackrunHandle.new(SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
         defer bh.release()
-        assert bh.try_claim_candidate_triage_hint(0u64, 0i64) is .None
-        assert bh.try_claim_candidate_triage_hint(4u64, 7i64) is .None
-        let .Some(h1) = bh.try_claim_candidate_triage_hint(5u64, 0i64) else { assert false; return }
+        let t0: u64 = 10_000_000_000u64
+        let t1: u64 = t0 + 1_800_000_000_000u64
+        assert bh.try_claim_candidate_triage_hint_at(t0, 0u64, 0i64) is .None
+        assert bh.try_claim_candidate_triage_hint_at(t0, 4u64, 7i64) is .None
+        let .Some(h1) = bh.try_claim_candidate_triage_hint_at(t0, 5u64, 0i64) else { assert false; return }
         assert h1.contains("memory_consolidate_requested pending_candidates=5")
-        assert bh.try_claim_candidate_triage_hint(10u64, 20i64) is .None
+        assert bh.try_claim_candidate_triage_hint_at(t0 + 60_000_000_000u64, 10u64, 20i64) is .None
+        assert bh.try_claim_candidate_triage_hint_at(t1, 10u64, 20i64) is .Some(_)
+        assert bh.snapshot().candidate_prompts_issued == 2u64
         let bh_age = SoulBackrunHandle.new(SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
         defer bh_age.release()
-        assert bh_age.try_claim_candidate_triage_hint(1u64, 8i64) is .Some(_)
+        assert bh_age.try_claim_candidate_triage_hint_at(t0, 1u64, 8i64) is .Some(_)
     }
 }
 
@@ -101,6 +105,7 @@ test "semantic lint singleflight lease saves report and rejects secrets or stale
         let .Some(hint) = bh.try_claim_semantic_lint_hint_at(t1) else { assert false; return }
         assert hint.contains("wiki_semantic_lint_requested fingerprint=") && hint.contains("wiki_maintain(lint_bundle=true)")
         assert bh.try_claim_semantic_lint_hint_at(t1 + 1_000_000_000u64) is .None
+        assert bh.snapshot().semantic_prompts_issued == 1u64
 
         let fp = kura_core.compute_wiki_fingerprint_root(root)
         let fake_tok = "ghp"
@@ -181,6 +186,14 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
             assert rm.status == 200u16
             let mb = rm.body_text()?
             assert mb.contains("\"ok\":false") && mb.contains("soul config error")
+            let mv = http.call_req(http.TestReq.post("/mcp").bearer("tok").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\",\"arguments\":{\"strict_graph\":false}}}"))
+            assert mv.status == 200u16
+            let mvb = mv.body_text()?
+            assert mvb.contains("soul config error") && mvb.contains("\\\"ok\\\":false")
+            let mm = http.call_req(http.TestReq.post("/mcp").bearer("tok").body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_maintain\",\"arguments\":{}}}"))
+            assert mm.status == 200u16
+            let mmb = mm.body_text()?
+            assert mmb.contains("soul config error") && mmb.contains("\\\"ok\\\":false")
         }
 
         // Symlinked parent ancestor above root still writes/removes discovery and reads proposal cleanly.

@@ -18,6 +18,8 @@ pub struct SoulBackrunStatus {
     pub mode: str,
     pub lease_active: bool,
     pub prompts_issued: u64,
+    pub candidate_prompts_issued: u64 = 0u64,
+    pub semantic_prompts_issued: u64 = 0u64,
     pub submissions: u64,
     pub last_run_at: str,
     pub last_ok: bool,
@@ -25,6 +27,59 @@ pub struct SoulBackrunStatus {
     pub proposal_ready: bool,
     pub proposal_path: str,
     pub last_err: str,
+}
+
+pub struct SingleflightLease {
+    priv next_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv issued: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub floor_ns: u64,
+    pub defer_boot: bool,
+}
+
+pub fn SingleflightLease.new(floor_ns: u64, defer_boot: bool) -> SingleflightLease {
+    SingleflightLease {
+        next_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        issued: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        floor_ns,
+        defer_boot,
+    }
+}
+
+pub fn SingleflightLease.share(l: SingleflightLease) -> SingleflightLease {
+    SingleflightLease {
+        next_ns: std.sync.Shared.share(l.next_ns),
+        issued: std.sync.Shared.share(l.issued),
+        floor_ns: l.floor_ns,
+        defer_boot: l.defer_boot,
+    }
+}
+
+pub fn SingleflightLease.release(move l: SingleflightLease) {
+    let SingleflightLease { next_ns, issued, floor_ns: _, defer_boot: _ } = move l
+    std.sync.Shared.release(move next_ns)
+    std.sync.Shared.release(move issued)
+}
+
+pub fn SingleflightLease.issued_count(l: SingleflightLease) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(l.issued, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+}
+
+pub fn SingleflightLease.try_claim_at(l: SingleflightLease, now: u64, configured_cool_ns: u64) -> bool {
+    let cool_ns = std.num.max(l.floor_ns, configured_cool_ns)
+    let defer_boot = l.defer_boot
+    let won = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(l.next_ns, |a: std.sync.Atomic<u64>| -> bool {
+        let cur = a.load(std.sync.Ordering.Acquire)
+        if cur == 0u64 && defer_boot {
+            let _ = a.compare_exchange(0u64, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            return false
+        }
+        if now < cur { return false }
+        a.compare_exchange(cur, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
+    })
+    if won {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(l.issued, |a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+    }
+    won
 }
 
 @derive(std.Json)
@@ -62,7 +117,10 @@ pub fn clone_backrun_config(c: SoulBackrunConfig) -> SoulBackrunConfig {
 pub fn clone_backrun_status(s: SoulBackrunStatus) -> SoulBackrunStatus {
     SoulBackrunStatus {
         enabled: s.enabled, mode: s.mode.clone(), lease_active: s.lease_active,
-        prompts_issued: s.prompts_issued, submissions: s.submissions,
+        prompts_issued: s.prompts_issued,
+        candidate_prompts_issued: s.candidate_prompts_issued,
+        semantic_prompts_issued: s.semantic_prompts_issued,
+        submissions: s.submissions,
         last_run_at: s.last_run_at.clone(), last_ok: s.last_ok,
         last_base_sha256: s.last_base_sha256.clone(), proposal_ready: s.proposal_ready,
         proposal_path: s.proposal_path.clone(), last_err: s.last_err.clone(),
@@ -72,7 +130,9 @@ pub fn clone_backrun_status(s: SoulBackrunStatus) -> SoulBackrunStatus {
 pub fn initial_backrun_status(enabled: bool, prop_path: str) -> SoulBackrunStatus {
     SoulBackrunStatus {
         enabled, mode: if enabled { "caller_prompt" } else { "disabled" },
-        lease_active: false, prompts_issued: 0u64, submissions: 0u64,
+        lease_active: false, prompts_issued: 0u64,
+        candidate_prompts_issued: 0u64, semantic_prompts_issued: 0u64,
+        submissions: 0u64,
         last_run_at: "", last_ok: true, last_base_sha256: "",
         proposal_ready: false, proposal_path: prop_path.clone(), last_err: "",
     }
@@ -84,8 +144,8 @@ pub struct SoulBackrunHandle {
     priv last_check_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv lease_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv next_allowed_ns: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv next_cand_hint_ns: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv next_sem_hint_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv cand_lease: SingleflightLease,
+    priv sem_lease: SingleflightLease,
     priv status: std.sync.Shared<std.sync.Mutex<SoulBackrunStatus>>,
 }
 
@@ -97,8 +157,8 @@ pub fn SoulBackrunHandle.new(cfg: SoulBackrunConfig) -> SoulBackrunHandle {
         last_check_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         lease_until_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         next_allowed_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
-        next_cand_hint_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
-        next_sem_hint_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        cand_lease: SingleflightLease.new(CAND_TRIAGE_COOLDOWN_NS, false),
+        sem_lease: SingleflightLease.new(SEMANTIC_LINT_COOLDOWN_NS, true),
         status: std.sync.Shared.new_mutex<SoulBackrunStatus>(initial_backrun_status(cfg.enabled, ppath)),
     }
 }
@@ -110,20 +170,20 @@ pub fn SoulBackrunHandle.share(h: SoulBackrunHandle) -> SoulBackrunHandle {
         last_check_ns: std.sync.Shared.share(h.last_check_ns),
         lease_until_ns: std.sync.Shared.share(h.lease_until_ns),
         next_allowed_ns: std.sync.Shared.share(h.next_allowed_ns),
-        next_cand_hint_ns: std.sync.Shared.share(h.next_cand_hint_ns),
-        next_sem_hint_ns: std.sync.Shared.share(h.next_sem_hint_ns),
+        cand_lease: h.cand_lease.share(),
+        sem_lease: h.sem_lease.share(),
         status: std.sync.Shared.share(h.status),
     }
 }
 
 pub fn SoulBackrunHandle.release(move h: SoulBackrunHandle) {
-    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, next_cand_hint_ns, next_sem_hint_ns, status } = move h
+    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, cand_lease, sem_lease, status } = move h
     std.sync.Shared.release(move in_flight)
     std.sync.Shared.release(move last_check_ns)
     std.sync.Shared.release(move lease_until_ns)
     std.sync.Shared.release(move next_allowed_ns)
-    std.sync.Shared.release(move next_cand_hint_ns)
-    std.sync.Shared.release(move next_sem_hint_ns)
+    cand_lease.release()
+    sem_lease.release()
     std.sync.Shared.release_mutex(move status)
 }
 
@@ -134,6 +194,8 @@ pub fn SoulBackrunHandle.snapshot(h: SoulBackrunHandle) -> SoulBackrunStatus nee
     let lease_until = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.lease_until_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
     let out = std.sync.Shared.with_mutex<SoulBackrunStatus, SoulBackrunStatus>(h.status, |mut s: SoulBackrunStatus| -> SoulBackrunStatus { clone_backrun_status(s) })
     out.lease_active = now < lease_until
+    out.candidate_prompts_issued = h.cand_lease.issued_count()
+    out.semantic_prompts_issued = h.sem_lease.issued_count()
     out
 }
 
@@ -224,49 +286,34 @@ pub fn validate_and_write_proposal(root: str, fp: str, raw_content: str) -> Resu
     let clean = raw_content.trim()
     if clean.len() == 0 { return .Err("soul trim proposal content must not be empty") }
     if clean.len() > MAX_PROPOSAL_BYTES { return .Err("soul trim proposal exceeded ${MAX_PROPOSAL_BYTES} bytes") }
-    if kura_core.has_symlink_component(root, ".cache") { return .Err("symlink rejected: .cache") }
-    check_rel_regular_or_missing(root, PROPOSAL_REL)?
-    let mk_ok = try { std.sys.Fs.make_dir_all(kura_core.join_rel(root, ".cache"))?; true } catch { std.sys.IoError { .. } => false }
-    if !mk_ok { return .Err("failed to create .cache directory") }
-    let prop_path = kura_core.join_rel(root, PROPOSAL_REL)
     let body = "${PROPOSAL_HDR_PREFIX}${fp}${PROPOSAL_HDR_SUFFIX}\n\n${clean}\n"
-    let wr_ok = try { std.sys.Fs.write_atomic(prop_path, body)?; true } catch { std.sys.IoError { .. } => false }
-    if !wr_ok { return .Err("failed to write proposal file") }
-    .Ok(body.len())
+    let wr = kura_core.write_safe_text_atomic(root, PROPOSAL_REL, body, kura_core.SafeWriteOptions {
+        max_bytes: MAX_PROPOSAL_BYTES + 256u64, scan_secrets: true, create_parents: true,
+    })
+    match wr {
+        .Ok(n) => .Ok(n),
+        .Err(msg) => .Err(msg),
+    }
 }
 
 priv fn clear_in_flight(h: SoulBackrunHandle) {
     std.sync.Shared.with<std.sync.Atomic<u8>, ()>(h.in_flight, |a: std.sync.Atomic<u8>| { a.store(0u8, std.sync.Ordering.Release) })
 }
 
-pub fn SoulBackrunHandle.try_claim_candidate_triage_hint(h: SoulBackrunHandle, cand_count: u64, oldest_age_days: i64) -> Option<str> needs { std.sys.Clock } {
+pub fn SoulBackrunHandle.try_claim_candidate_triage_hint_at(h: SoulBackrunHandle, now: u64, cand_count: u64, oldest_age_days: i64) -> Option<str> {
     if !h.cfg.enabled || cand_count == 0u64 { return .None }
     if cand_count < CAND_TRIAGE_MIN_COUNT && oldest_age_days <= CAND_TRIAGE_STALE_DAYS { return .None }
-    let now = std.sys.Clock.now()
-    let cool_ns = if h.cfg.cooldown_secs > 0u64 { h.cfg.cooldown_secs * 1_000_000_000u64 } else { CAND_TRIAGE_COOLDOWN_NS }
-    let won = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(h.next_cand_hint_ns, |a: std.sync.Atomic<u64>| -> bool {
-        let cur = a.load(std.sync.Ordering.Acquire)
-        if now < cur { return false }
-        a.compare_exchange(cur, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
-    })
-    if !won { return .None }
+    if !h.cand_lease.try_claim_at(now, h.cfg.cooldown_secs * 1_000_000_000u64) { return .None }
     .Some("[kura:memory_consolidate_requested pending_candidates=${cand_count}] ${cand_count} L1 candidate memories are excluded from default recall (oldest ${oldest_age_days}d). You hold the singleflight consolidation lease. When convenient without disrupting the user's task: call memory_list(state=\"candidate\") to review - activate durable rules/facts via memory_save(id=..., candidate=false, expected_sha256=...), merge duplicates, or archive stale drafts via memory_forget.")
+}
+
+pub fn SoulBackrunHandle.try_claim_candidate_triage_hint(h: SoulBackrunHandle, cand_count: u64, oldest_age_days: i64) -> Option<str> needs { std.sys.Clock } {
+    h.try_claim_candidate_triage_hint_at(std.sys.Clock.now(), cand_count, oldest_age_days)
 }
 
 pub fn SoulBackrunHandle.try_claim_semantic_lint_hint_at(h: SoulBackrunHandle, now: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if !h.cfg.enabled || h.cfg.root.len() == 0 { return .None }
-    let cool_ns = std.num.max(SEMANTIC_LINT_COOLDOWN_NS, h.cfg.cooldown_secs * 1_000_000_000u64)
-    let won = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(h.next_sem_hint_ns, |a: std.sync.Atomic<u64>| -> bool {
-        let cur = a.load(std.sync.Ordering.Acquire)
-        if cur == 0u64 {
-            // Defer the first weekly semantic lint prompt by one cooldown after server boot.
-            let _ = a.compare_exchange(0u64, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-            return false
-        }
-        if now < cur { return false }
-        a.compare_exchange(cur, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
-    })
-    if !won { return .None }
+    if !h.sem_lease.try_claim_at(now, h.cfg.cooldown_secs * 1_000_000_000u64) { return .None }
     let (last_fp, last_days) = kura_core.read_semantic_lint_state(h.cfg.root)
     let today_days = kura_core.today_utc_date().to_epoch_days()
     if last_days > 0i64 && today_days < last_days + SEMANTIC_LINT_PERIOD_DAYS { return .None }

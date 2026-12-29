@@ -323,6 +323,23 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                         f"[no_hot_map_get_clone] {rel}:{idx}: Map.get( clones in hot zero-copy module; "
                         "use get_view or push_entry"
                     )
+                if rel not in ("core/safe_io.blood", "core/soul.blood", "app/cli/soul.blood") and "std.sys.Fs.write_atomic(" in ln:
+                    errors.append(
+                        f"[single_safe_write_boundary] {rel}:{idx}: raw std.sys.Fs.write_atomic( outside core/safe_io.blood; "
+                        "use write_safe_text_atomic or write_safe_bytes_atomic"
+                    )
+                if rel.startswith("app/http/") and any(
+                    call in ln for call in (
+                        "kura_core.validate_wiki(",
+                        "kura_core.validate_wiki_at_policy(",
+                        "kura_core.run_maintain(",
+                        "kura_core.run_maintain_with_policy(",
+                    )
+                ):
+                    errors.append(
+                        f"[single_service_facade] {rel}:{idx}: direct validate/maintain call in app/http/; "
+                        "route through svc_validate / svc_maintain in app/service.blood"
+                    )
 
         # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in app/)
         if rel.startswith("app/") and rel.endswith(".blood") and not is_test:

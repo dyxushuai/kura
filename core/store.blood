@@ -307,8 +307,7 @@ pub fn restore_file_snapshot(root: str, snap: FileSnapshot) -> Result<(), str> n
     }
     let abs = join_rel(root, snap.rel)
     if snap.exists {
-        let wr = try { std.sys.Fs.write_atomic(abs, snap.bytes.view_of())? }
-        if wr is .Err(_) { return .Err("failed to restore ${snap.rel}") }
+        let _ = write_safe_bytes_atomic(root, snap.rel, snap.bytes.view_of(), false)?
         return .Ok(())
     }
     let rm_res = try { std.sys.Fs.remove(abs)? }
@@ -389,15 +388,9 @@ priv fn write_page_cas_unlocked_inner(root: str, req: WriteRequest, pre_check: O
     let d = diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? ""
     let idx_synced = false
     if !req.dry_run {
-        if is_create {
-            let parent = path_parent_rel(abs)
-            if parent.len() > 0 {
-                let mk = try { std.sys.Fs.make_dir_all(parent)? }
-                if mk is .Err(_) { return WriteOutcome.IoError { path: rel, message: "failed to create parent directory" } }
-            }
+        if write_safe_text_atomic(root, rel, req.content, SafeWriteOptions { scan_secrets: false, create_parents: is_create }) is .Err(msg) {
+            return WriteOutcome.IoError { path: rel, message: msg }
         }
-        let wr = try { std.sys.Fs.write_atomic(abs, req.content)? }
-        if wr is .Err(_) { return WriteOutcome.IoError { path: rel, message: "atomic write failed" } }
         if req.sync_index && is_domain_rel(rel) {
             let sres = sync_index_after_page_write_unlocked(root, rel, req.content)
             idx_synced = sres.ok && sres.in_sync

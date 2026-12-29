@@ -56,6 +56,24 @@ priv fn test_mcp_outcome(root: str, tel_on: bool, raw: [u8]) -> McpOutcome needs
             mcp_reply_json(id, std.json.encode(res), !res.ok)
         },
         .SoulProposeTrim { id, .. } => mcp_reply_json(id, "{\"ok\":false,\"err\":\"requires http daemon\"}", true),
+        .WikiValidate { id, opts } => {
+            let rep = validate_wiki(root, opts)
+            mcp_reply_json(id, std.json.encode(rep), !rep.ok)
+        },
+        .WikiMaintain { id, opts, lint_bundle, max_bundle_bytes, semantic_report, semantic_fingerprint } => {
+            if semantic_report is .Some(rep_txt) {
+                let sr = save_semantic_lint_report(root, rep_txt, semantic_fingerprint)
+                mcp_reply_json(id, std.json.encode(sr), !sr.ok)
+            } else {
+                let rep = run_maintain(root, opts)
+                if lint_bundle {
+                    let b = build_semantic_lint_bundle(root, rep, max_bundle_bytes)
+                    mcp_reply_json(id, std.json.encode(MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
+                } else {
+                    mcp_reply_json(id, std.json.encode(rep), !rep.ok)
+                }
+            }
+        },
     }
 }
 

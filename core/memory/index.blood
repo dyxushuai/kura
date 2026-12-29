@@ -246,6 +246,16 @@ pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs 
     }
 }
 
+priv fn run_l1_search_on_db(
+    mut db: bsqlite.Database, root: str, mode: str, db_path: str, as_of_days: i64, query: str,
+    eff_opts: MemorySearchOptions, idx_opts: IndexOptions,
+) -> (IndexSyncStats, Vec<MemorySearchHit>, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = sync_mem_db(mut db, root, mode, db_path, idx_opts)?
+    let mi = build_l1_mem_index(mut db)?
+    let (hits, ws) = mi.search_with_warnings(query, eff_opts, as_of_days)
+    (st, hits, ws)
+}
+
 pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opts: IndexOptions) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
     let (eff_opts, extra_warns) = match resolve_search_project_options(root, opts) {
         .Ok(p) => p,
@@ -255,13 +265,7 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
     if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
         let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
         if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
-            let run_res = try {
-                let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
-                let mi = build_l1_mem_index(mut db)?
-                let hits = mi.search(query, eff_opts, as_of_days)
-                let ws = merge_unique_warnings(mi.scope_warnings(eff_opts), l1_zero_hit_scope_hint(mi, query, eff_opts, hits.len()))
-                (st, hits, ws)
-            }
+            let run_res = try { run_l1_search_on_db(mut db, root, "disk", db_path, as_of_days, query, eff_opts, idx_opts)? }
             bsqlite.Database.close(move db)
             if run_res is .Ok((stats, hits, warns)) {
                 return MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: merge_unique_warnings(extra_warns, warns) }
@@ -270,13 +274,7 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
     }
     match (try { bsqlite.Database.open_memory_rw()? }) {
         .Ok(mdb) => {
-            let run_res = try {
-                let st = sync_mem_db(mut mdb, root, "memory", ":memory:", idx_opts)?
-                let mi = build_l1_mem_index(mut mdb)?
-                let hits = mi.search(query, eff_opts, as_of_days)
-                let ws = merge_unique_warnings(mi.scope_warnings(eff_opts), l1_zero_hit_scope_hint(mi, query, eff_opts, hits.len()))
-                (st, hits, ws)
-            }
+            let run_res = try { run_l1_search_on_db(mut mdb, root, "memory", ":memory:", as_of_days, query, eff_opts, idx_opts)? }
             bsqlite.Database.close(move mdb)
             match run_res {
                 .Ok((stats, hits, warns)) => MemorySearchResponse { query: query.clone(), index: stats, results: hits, warnings: merge_unique_warnings(extra_warns, warns) },

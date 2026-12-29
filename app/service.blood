@@ -137,3 +137,34 @@ pub fn svc_recall(
     }
     res
 }
+
+pub fn svc_validate(
+    root: str,
+    br_cfg: SoulBackrunConfig,
+    opts: kura_core.ValidateOptions,
+) -> kura_core.ValidateReport needs { std.sys.Fs, std.sys.Clock } {
+    let (pol, cfg_err) = load_policy_with_err(root, br_cfg)
+    let rep = kura_core.validate_wiki_at_policy(root, opts, pol, kura_core.today_utc_date())
+    if cfg_err.len() > 0 {
+        rep.errors.push("soul config error: ${cfg_err}")
+        rep.ok = false
+    }
+    rep
+}
+
+pub fn svc_maintain(
+    root: str,
+    cache: KuraHttpCache,
+    br_cfg: SoulBackrunConfig,
+    opts: kura_core.MaintainOptions,
+) -> kura_core.MaintainReport needs { std.sys.Fs, std.sys.Clock } {
+    let (pol, cfg_err) = load_policy_with_err(root, br_cfg)
+    let rep = kura_core.run_maintain_with_policy(root, opts, pol)
+    if cfg_err.len() > 0 {
+        rep.hard_errors.push("soul config error: ${cfg_err}")
+        rep.ok = false
+    }
+    cache.invalidate_l2()
+    cache.invalidate_l1()
+    rep
+}

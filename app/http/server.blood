@@ -242,6 +242,24 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
             let (st, resp) = backrun.submit_proposal(base_sha256, content)
             kura_core.mcp_reply_json(id, std.json.encode(resp), st >= 400u16)
         },
+        .WikiValidate { id, opts } => {
+            let rep = svc_validate(root, backrun.cfg, opts)
+            kura_core.mcp_reply_json(id, std.json.encode(rep), !rep.ok)
+        },
+        .WikiMaintain { id, opts, lint_bundle, max_bundle_bytes, semantic_report, semantic_fingerprint } => {
+            if semantic_report is .Some(rep_txt) {
+                let sr = kura_core.save_semantic_lint_report(root, rep_txt, semantic_fingerprint)
+                kura_core.mcp_reply_json(id, std.json.encode(sr), !sr.ok)
+            } else {
+                let rep = svc_maintain(root, cache, backrun.cfg, opts)
+                if lint_bundle {
+                    let b = kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes)
+                    kura_core.mcp_reply_json(id, std.json.encode(kura_core.MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
+                } else {
+                    kura_core.mcp_reply_json(id, std.json.encode(rep), !rep.ok)
+                }
+            }
+        },
     }
     format_mcp_http_resp(move outcome, wants_sse)
 }

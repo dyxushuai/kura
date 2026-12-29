@@ -44,8 +44,10 @@ pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOpt
     for t in tokenize(query) { q_toks.insert(t.clone()) }
     let matched_active: Vec<str> = []
     let matched_cand: Vec<str> = []
-    for sc in idx.scope_counts_ac.keys_view() {
+    for sc in idx.scope_counts.keys_view() {
         if !sc.starts_with("project:") { continue }
+        let c = idx.scope_counts.lookup(sc) ?? ScopeCounts {}
+        if c.active == 0u32 && c.candidate == 0u32 { continue }
         let qb: [u8] = sc
         let last_slash: u64 = 0
         for i in 0..qb.len { if qb[i] == 47u8 { last_slash = i + 1 } }
@@ -54,7 +56,7 @@ pub fn l1_zero_hit_scope_hint(idx: L1MemIndex, query: str, opts: MemorySearchOpt
         let seg = ascii_lower(sc[seg_start..sc.len()].clone())
         if seg.len() < 3 { continue }
         if q_toks.contains(seg) || (seg.contains("-") && q_low.contains(seg)) || contains_word_ci_ascii(q_low, seg) {
-            if (idx.scope_counts_active.lookup(sc) ?? 0u32) > 0u32 || opts.include_candidates {
+            if c.active > 0u32 || opts.include_candidates {
                 matched_active.push(sc.clone())
             } else {
                 matched_cand.push(sc.clone())

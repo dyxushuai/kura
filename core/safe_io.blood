@@ -1,7 +1,58 @@
-/// Centralized safe SQLite RW opening with symlink checks, busy timeout, and WAL mode.
+/// Centralized safe SQLite RW opening and atomic file writes with symlink, size, and secret guards.
 namespace kura_core
 
 pub const SQLITE_BUSY_TIMEOUT_NS: i64 = 5_000_000_000i64
+
+@derive(Copy)
+pub struct SafeWriteOptions {
+    pub max_bytes: u64 = 0u64,
+    pub scan_secrets: bool = true,
+    pub create_parents: bool = true,
+}
+
+priv fn ensure_safe_write_target(root: str, rel: str, create_parents: bool) -> Result<str, str> needs { std.sys.Fs } {
+    if rel.len() == 0 { return .Err("empty relative write path rejected") }
+    if has_symlink_component(root, rel) { return .Err("symlink path rejected: ${rel}") }
+    let parent_rel = path_parent_rel(rel)
+    if parent_rel.len() > 0 && has_symlink_component(root, parent_rel) {
+        return .Err("symlink path rejected: ${parent_rel}")
+    }
+    let abs = join_rel(root, rel)
+    if fs_exists(abs) && !is_regular_file_nofollow(root, rel) {
+        return .Err("non-regular target rejected: ${rel}")
+    }
+    if create_parents && parent_rel.len() > 0 {
+        try { std.sys.Fs.make_dir_all(join_rel(root, parent_rel))? } catch {
+            std.sys.IoError { .. } => return .Err("failed to create parent directory: ${parent_rel}"),
+        }
+    }
+    .Ok(abs)
+}
+
+/// Safely write UTF-8 text atomically under `root/rel` with symlink, regular-file, secret, and size guards.
+pub fn write_safe_text_atomic(root: str, rel: str, content: str, opts: SafeWriteOptions) -> Result<u64, str> needs { std.sys.Fs } {
+    if opts.scan_secrets {
+        let hits = scan_secrets_in_text(content)
+        if hits.len() > 0 { return .Err("secret detected in ${rel} (${hits[0]})") }
+    }
+    if opts.max_bytes > 0u64 && content.len() > opts.max_bytes {
+        return .Err("${rel} exceeded ${opts.max_bytes} bytes")
+    }
+    let abs = ensure_safe_write_target(root, rel, opts.create_parents)?
+    try { std.sys.Fs.write_atomic(abs, content)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write ${rel}"),
+    }
+    .Ok(content.len())
+}
+
+/// Safely write raw bytes atomically under `root/rel` with symlink and regular-file guards.
+pub fn write_safe_bytes_atomic(root: str, rel: str, data: [u8], create_parents: bool) -> Result<u64, str> needs { std.sys.Fs } {
+    let abs = ensure_safe_write_target(root, rel, create_parents)?
+    try { std.sys.Fs.write_atomic(abs, data)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to write ${rel}"),
+    }
+    .Ok(data.len)
+}
 
 /// Opens an absolute SQLite path read-write with `SQLITE_BUSY_TIMEOUT_NS` and WAL mode.
 pub fn open_kura_db_path_rw(db_path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {

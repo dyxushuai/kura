@@ -257,15 +257,7 @@ priv fn validate_memory_payload(root: str, limits: MemoryLimits, kind_val: Memor
 }
 
 priv fn write_memory_file_atomic(root: str, rel: str, md: str) -> Result<(), str> needs { std.sys.Fs } {
-    if has_symlink_component(root, rel) { return .Err("memory path contains a symlink: ${rel}") }
-    let abs = join_rel(root, rel)
-    let parent = path_parent_rel(abs)
-    try { std.sys.Fs.make_dir_all(parent)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to create memory directory"),
-    }
-    try { std.sys.Fs.write_atomic(abs, md)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to write memory file"),
-    }
+    let _ = write_safe_text_atomic(root, rel, md, SafeWriteOptions { scan_secrets: false, create_parents: true })?
     .Ok(())
 }
 

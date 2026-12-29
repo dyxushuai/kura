@@ -27,18 +27,15 @@ pub fn write_serve_discovery(cfg: HttpServerConfig, bound_port: u16) -> str need
     } else {
         return ""
     }
-    if kura_core.has_symlink_component(cfg.root, ".cache") { return "" }
-    if check_rel_regular_or_missing(cfg.root, DISCOVERY_REL) is .Err(_) { return "" }
-    let cache_dir = kura_core.join_rel(cfg.root, ".cache")
-    let disc_path = kura_core.join_rel(cfg.root, DISCOVERY_REL)
-    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
     let root_key = canonical_root_key(cfg.root)
     let payload = std.json.encode(ServeDiscovery {
         pid: std.sys.Process.pid(), url: serve_url.clone(), root: root_key.clone(),
         root_sha256: kura_core.sha256_hex(root_key), auth_required: cfg.token.len() > 0,
     })
-    let ok = try { std.sys.Fs.write_atomic(disc_path, "${payload}\n")?; true } catch { std.sys.IoError { .. } => false }
-    if ok { serve_url } else { "" }
+    match kura_core.write_safe_text_atomic(cfg.root, DISCOVERY_REL, "${payload}\n", kura_core.SafeWriteOptions { scan_secrets: false, create_parents: true }) {
+        .Ok(_) => serve_url,
+        .Err(_) => "",
+    }
 }
 
 pub fn remove_serve_discovery(root: str, expected_pid: u32, expected_url: str) needs { std.sys.Fs } {
