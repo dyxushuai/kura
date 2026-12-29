@@ -5,6 +5,8 @@ priv const BACKRUN_CHECK_GAP_NS: u64 = 10_000_000_000u64
 priv const CAND_TRIAGE_COOLDOWN_NS: u64 = 1_800_000_000_000u64
 priv const CAND_TRIAGE_MIN_COUNT: u64 = 5u64
 priv const CAND_TRIAGE_STALE_DAYS: i64 = 7i64
+priv const SEMANTIC_LINT_PERIOD_DAYS: i64 = 7i64
+priv const SEMANTIC_LINT_COOLDOWN_NS: u64 = 21_600_000_000_000u64
 priv const MAX_PROPOSAL_BYTES: u64 = 262_144u64
 pub const PROPOSAL_REL: str = ".cache/soul-trim-proposal.md"
 priv const PROPOSAL_HDR_PREFIX: str = "<!-- kura-proposal: base_sha256="
@@ -83,6 +85,7 @@ pub struct SoulBackrunHandle {
     priv lease_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv next_allowed_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv next_cand_hint_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv next_sem_hint_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv status: std.sync.Shared<std.sync.Mutex<SoulBackrunStatus>>,
 }
 
@@ -95,6 +98,7 @@ pub fn SoulBackrunHandle.new(cfg: SoulBackrunConfig) -> SoulBackrunHandle {
         lease_until_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         next_allowed_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         next_cand_hint_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        next_sem_hint_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         status: std.sync.Shared.new_mutex<SoulBackrunStatus>(initial_backrun_status(cfg.enabled, ppath)),
     }
 }
@@ -107,17 +111,19 @@ pub fn SoulBackrunHandle.share(h: SoulBackrunHandle) -> SoulBackrunHandle {
         lease_until_ns: std.sync.Shared.share(h.lease_until_ns),
         next_allowed_ns: std.sync.Shared.share(h.next_allowed_ns),
         next_cand_hint_ns: std.sync.Shared.share(h.next_cand_hint_ns),
+        next_sem_hint_ns: std.sync.Shared.share(h.next_sem_hint_ns),
         status: std.sync.Shared.share(h.status),
     }
 }
 
 pub fn SoulBackrunHandle.release(move h: SoulBackrunHandle) {
-    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, next_cand_hint_ns, status } = move h
+    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, next_cand_hint_ns, next_sem_hint_ns, status } = move h
     std.sync.Shared.release(move in_flight)
     std.sync.Shared.release(move last_check_ns)
     std.sync.Shared.release(move lease_until_ns)
     std.sync.Shared.release(move next_allowed_ns)
     std.sync.Shared.release(move next_cand_hint_ns)
+    std.sync.Shared.release(move next_sem_hint_ns)
     std.sync.Shared.release_mutex(move status)
 }
 
@@ -245,6 +251,32 @@ pub fn SoulBackrunHandle.try_claim_candidate_triage_hint(h: SoulBackrunHandle, c
     })
     if !won { return .None }
     .Some("[kura:memory_consolidate_requested pending_candidates=${cand_count}] ${cand_count} L1 candidate memories are excluded from default recall (oldest ${oldest_age_days}d). You hold the singleflight consolidation lease. When convenient without disrupting the user's task: call memory_list(state=\"candidate\") to review - activate durable rules/facts via memory_save(id=..., candidate=false, expected_sha256=...), merge duplicates, or archive stale drafts via memory_forget.")
+}
+
+pub fn SoulBackrunHandle.try_claim_semantic_lint_hint_at(h: SoulBackrunHandle, now: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !h.cfg.enabled || h.cfg.root.len() == 0 { return .None }
+    let cool_ns = if h.cfg.cooldown_secs > 0u64 { h.cfg.cooldown_secs * 1_000_000_000u64 } else { SEMANTIC_LINT_COOLDOWN_NS }
+    let won = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(h.next_sem_hint_ns, |a: std.sync.Atomic<u64>| -> bool {
+        let cur = a.load(std.sync.Ordering.Acquire)
+        if cur == 0u64 {
+            // Defer the first weekly semantic lint prompt by one cooldown after server boot.
+            let _ = a.compare_exchange(0u64, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            return false
+        }
+        if now < cur { return false }
+        a.compare_exchange(cur, now + cool_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
+    })
+    if !won { return .None }
+    let (last_fp, last_days) = kura_core.read_semantic_lint_state(h.cfg.root)
+    let today_days = kura_core.today_utc_date().to_epoch_days()
+    if last_days > 0i64 && today_days < last_days + SEMANTIC_LINT_PERIOD_DAYS { return .None }
+    let cur_fp = kura_core.compute_wiki_fingerprint_root(h.cfg.root)
+    if cur_fp.len() == 0 || cur_fp == last_fp { return .None }
+    .Some("[kura:wiki_semantic_lint_requested fingerprint=${cur_fp}] Weekly L2 wiki semantic lint is due (wiki changed since last audit). You hold the singleflight lease. When convenient without disrupting the user's task: call wiki_maintain(lint_bundle=true) to read the compact bundle, audit for (1) cross-page contradictions, (2) inbox compile suggestions, (3) stale/unlinked entities, and (4) P0/P1/P2 priorities, then save the Markdown report via wiki_maintain(semantic_report=..., semantic_fingerprint=\"${cur_fp}\"). Never modify wiki pages directly during this audit.")
+}
+
+pub fn SoulBackrunHandle.try_claim_semantic_lint_hint(h: SoulBackrunHandle) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    h.try_claim_semantic_lint_hint_at(std.sys.Clock.now())
 }
 
 pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {

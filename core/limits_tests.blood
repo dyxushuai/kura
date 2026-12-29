@@ -59,7 +59,7 @@ test "L1 memory soft warn passes while hard byte cap rejects and kura.json overr
         let hard_txt = repeat_str("x", 16500u64)
         assert save_memory("lim_m", SaveMemoryRequest { scope: "global", kind: "fact", text: hard_txt }) is .Invalid { .. }
 
-        let rep = validate_wiki_at("lim_m", ValidateOptions {}, IsoDate { year: 2026, month: 12, day: 27 })
+        let rep = validate_wiki_at("lim_m", ValidateOptions {}, today_utc_date())
         assert rep.ok
         let saw_l1 = false
         for w in rep.warnings { if w.contains("L1 budget") { saw_l1 = true } }

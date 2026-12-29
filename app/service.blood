@@ -119,10 +119,13 @@ pub fn svc_recall(
     if res.ok {
         if backrun.try_claim_prompt_hint() is .Some(hint) {
             res = kura_core.with_recall_warnings(res, [hint])
-        }
-        let (cand_cnt, cand_age) = cache.candidate_backlog()
-        if backrun.try_claim_candidate_triage_hint(cand_cnt, cand_age) is .Some(chint) {
-            res = kura_core.with_recall_warnings(res, [chint])
+        } else {
+            let (cand_cnt, cand_age) = cache.candidate_backlog()
+            if backrun.try_claim_candidate_triage_hint(cand_cnt, cand_age) is .Some(chint) {
+                res = kura_core.with_recall_warnings(res, [chint])
+            } else if backrun.try_claim_semantic_lint_hint() is .Some(shint) {
+                res = kura_core.with_recall_warnings(res, [shint])
+            }
         }
     }
     if cache.telemetry_enabled {

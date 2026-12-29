@@ -159,6 +159,13 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         assert (test_mcp_outcome(root, true, "[]")) is .BadRequest
         assert (test_mcp_outcome(root, true, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"ping\"}")) is .Reply
 
+        // 14. wiki_maintain supports lint_bundle and semantic_report
+        let .Some(r_mb) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_maintain\",\"arguments\":{\"lint_bundle\":true}}}") else { assert false }
+        assert r_mb.contains("\\\"bundle\\\"") && r_mb.contains("\\\"fingerprint\\\"") && r_mb.contains("\\\"as_of\\\"")
+        let cur_fp = compute_wiki_fingerprint_root(root)
+        let .Some(r_ms) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_maintain\",\"arguments\":{\"semantic_report\":\"# Audit OK\",\"semantic_fingerprint\":\"${cur_fp}\"}}}") else { assert false }
+        assert r_ms.contains("\\\"ok\\\":true") && r_ms.contains("semantic-lint-latest.md") && r_ms.contains("\"isError\":false")
+
         // 14. Default telemetry_enabled=true emitted telemetry; telemetry_enabled=false writes no telemetry file
         assert fs_exists(join_rel(root, TELEMETRY_REL))
         let tmp2 = std.r#test.TempDir.with_prefix("kura-mcp-notel-")?

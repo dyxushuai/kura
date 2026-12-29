@@ -164,7 +164,7 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
     }
 }
 
-priv fn compute_wiki_fingerprint(root: str, dom_pages: Vec<str>) -> str needs { std.sys.Fs } {
+pub fn compute_wiki_fingerprint(root: str, dom_pages: Vec<str>) -> str needs { std.sys.Fs } {
     let paths: Vec<str> = []
     if fs_exists(join_rel(root, "index.md")) { paths.push("index.md") }
     if fs_exists(join_rel(root, "log.md")) { paths.push("log.md") }
@@ -184,12 +184,39 @@ priv fn compute_wiki_fingerprint(root: str, dom_pages: Vec<str>) -> str needs { 
     if full.len() >= 16 { full[0..16].clone() } else { full }
 }
 
-priv fn prune_hist_ext(hist_dir: str, ext: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn compute_wiki_fingerprint_root(root: str) -> str needs { std.sys.Fs } {
+    compute_wiki_fingerprint(root, list_domain_md_rel(root))
+}
+
+pub const SEMANTIC_LINT_LATEST_REL: str = ".cache/semantic-lint-latest.md"
+pub const SEMANTIC_LINT_STATE_REL: str = ".cache/semantic-lint.state"
+priv const MAX_SEMANTIC_REPORT_BYTES: u64 = 262_144u64
+
+@derive(std.Json)
+pub struct SemanticLintSubmitResp {
+    pub ok: bool,
+    pub path: str,
+    pub history_path: str,
+    pub fingerprint: str,
+    pub bytes_written: u64,
+    pub err: str,
+}
+
+@derive(std.Json)
+pub struct MaintainBundleResp {
+    pub ok: bool,
+    pub as_of: str,
+    pub fingerprint: str,
+    pub bundle: str,
+}
+
+priv fn prune_hist_ext(hist_dir: str, prefix: str, ext: str) -> Result<(), str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(hist_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to list .cache/maintenance") }
-    let matched: Vec<str> = []; let want_len: u64 = 15 + ext.len()
+    let plen = prefix.len()
+    let matched: Vec<str> = []; let want_len: u64 = plen + 10 + ext.len()
     for e in entries {
-        if e.kind is .File && e.name.len() == want_len && e.name.starts_with("kura-") && e.name.ends_with(ext) {
-            if validate_iso_date(e.name[5..15].clone()) is .Some(_) { matched.push(e.name.clone()) }
+        if e.kind is .File && e.name.len() == want_len && e.name.starts_with(prefix) && e.name.ends_with(ext) {
+            if validate_iso_date(e.name[plen..(plen + 10)].clone()) is .Some(_) { matched.push(e.name.clone()) }
         }
     }
     if matched.len() <= 30 { return .Ok(()) }
@@ -199,6 +226,64 @@ priv fn prune_hist_ext(hist_dir: str, ext: str) -> Result<(), str> needs { std.s
         try { std.sys.Fs.remove(rm_path)? } catch { std.sys.IoError { .. } => return .Err("failed to prune old report ${rm_path}") }
     }
     .Ok(())
+}
+
+/// Read `(fingerprint, epoch_days)` from `.cache/semantic-lint.state` (backward-compatible with 1-line files).
+pub fn read_semantic_lint_state(root: str) -> (str, i64) needs { std.sys.Fs } {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, SEMANTIC_LINT_STATE_REL) {
+        return ("", 0i64)
+    }
+    let abs = join_rel(root, SEMANTIC_LINT_STATE_REL)
+    if !fs_exists(abs) { return ("", 0i64) }
+    let txt = try { std.sys.Fs.read_text(abs)? } catch { std.sys.IoError { .. } => return ("", 0i64), std.Malformed { .. } => return ("", 0i64) }
+    let fp = ""; let days: i64 = 0i64; let idx: u64 = 0
+    for ln in txt.lines() {
+        let t = ln.trim()
+        if idx == 0 { fp = t }
+        else if idx == 1 && t.len() > 0 {
+            let pd: Option<i64> = try { std.num.parse_i64(t)? }
+            days = pd ?? 0i64
+        }
+        idx += 1
+    }
+    (fp, days)
+}
+
+priv fn sem_err(fp: str, msg: str) -> SemanticLintSubmitResp {
+    SemanticLintSubmitResp { ok: false, path: SEMANTIC_LINT_LATEST_REL, history_path: "", fingerprint: fp.clone(), bytes_written: 0u64, err: msg.clone() }
+}
+
+/// Validate and atomically save a semantic lint Markdown report plus state fingerprint and UTC epoch day.
+pub fn save_semantic_lint_report(root: str, raw_report: str, expected_fp: str) -> SemanticLintSubmitResp needs { std.sys.Fs, std.sys.Clock } {
+    let sec = scan_secrets_in_text(raw_report)
+    if sec.len() > 0 { return sem_err("", "secret detected in semantic lint report (${sec[0]})") }
+    let clean = raw_report.trim()
+    if clean.len() == 0 { return sem_err("", "semantic lint report must not be empty") }
+    if clean.len() > MAX_SEMANTIC_REPORT_BYTES { return sem_err("", "semantic lint report exceeded ${MAX_SEMANTIC_REPORT_BYTES} bytes") }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/maintenance")
+        || has_symlink_component(root, SEMANTIC_LINT_LATEST_REL) || has_symlink_component(root, SEMANTIC_LINT_STATE_REL) {
+        return sem_err("", "symlink rejected under .cache")
+    }
+    let cur_fp = compute_wiki_fingerprint_root(root)
+    let want_fp = expected_fp.trim()
+    if want_fp.len() > 0 && want_fp != cur_fp {
+        return sem_err(cur_fp, "stale semantic_fingerprint (expected ${cur_fp})")
+    }
+    let cache_dir = join_rel(root, ".cache"); let hist_dir = join_rel(cache_dir, "maintenance")
+    try { std.sys.Fs.make_dir_all(hist_dir)? } catch { std.sys.IoError { .. } => return sem_err(cur_fp, "failed to create .cache/maintenance") }
+    let as_of_date = today_utc_date(); let as_of = as_of_date.format(); let days = as_of_date.to_epoch_days()
+    let body = "${clean}\n"
+    let hist_rel = ".cache/maintenance/semantic-${as_of}.md"
+    let targets: Vec<(str, str)> = [
+        (join_rel(root, SEMANTIC_LINT_LATEST_REL), body.clone()),
+        (join_rel(root, hist_rel), body.clone()),
+        (join_rel(root, SEMANTIC_LINT_STATE_REL), "${cur_fp}\n${days}\n"),
+    ]
+    for t in targets {
+        try { std.sys.Fs.write_atomic(t.0, t.1)? } catch { std.sys.IoError { .. } => return sem_err(cur_fp, "failed to write ${t.0}") }
+    }
+    if prune_hist_ext(hist_dir, "semantic-", ".md") is .Err(msg) { return sem_err(cur_fp, msg) }
+    SemanticLintSubmitResp { ok: true, path: SEMANTIC_LINT_LATEST_REL, history_path: hist_rel, fingerprint: cur_fp, bytes_written: body.len(), err: "" }
 }
 
 pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str> needs { std.sys.Fs } {
@@ -215,8 +300,8 @@ pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str
     for t in targets {
         try { std.sys.Fs.write_atomic(t.0, t.1)? } catch { std.sys.IoError { .. } => return .Err("failed to write ${t.0}") }
     }
-    if prune_hist_ext(hist_dir, ".md") is .Err(msg) { return .Err(msg) }
-    if prune_hist_ext(hist_dir, ".json") is .Err(msg) { return .Err(msg) }
+    if prune_hist_ext(hist_dir, "kura-", ".md") is .Err(msg) { return .Err(msg) }
+    if prune_hist_ext(hist_dir, "kura-", ".json") is .Err(msg) { return .Err(msg) }
     .Ok(latest_md)
 }
 

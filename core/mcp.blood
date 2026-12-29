@@ -35,10 +35,12 @@ priv struct SyncIndexArgs {
     optimize: Option<bool> = .None, check_index_md: Option<bool> = .None,
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct MaintainArgs {
     stale_days: Option<i64> = .None, inbox_warn_days: Option<i64> = .None,
     optimize: Option<bool> = .None, rebuild: Option<bool> = .None, no_cache: Option<bool> = .None,
+    lint_bundle: Option<bool> = .None, max_bundle_bytes: Option<u64> = .None,
+    semantic_report: Option<str> = .None, semantic_fingerprint: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -175,7 +177,7 @@ priv fn tools_list_json() -> str {
     out.push_str("{\"name\":\"wiki_inbox_drop\",\"description\":\"Write a collision-free timestamped staging note into inbox/.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}},\"required\":[\"slug\",\"content\"]},${wr}},")
     out.push_str("{\"name\":\"wiki_validate\",\"description\":\"Validate schema, bi-temporal dates, active-wallet uniqueness, manifests, links, log.md, atomicity, and secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"strict_graph\":{\"type\":\"boolean\"},\"stale_days\":{\"type\":\"integer\"}}},${ro}},")
     out.push_str("{\"name\":\"wiki_sync_index\",\"description\":\"Incrementally sync/optimize the SQLite metadata cache and CSR index and optionally verify or regenerate index.md.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"optimize\":{\"type\":\"boolean\"},\"check_index_md\":{\"type\":\"boolean\"}}},${mt}},")
-    out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance (validation, index sync, inbox backlog, unlinked mentions, superseded links, unreferenced sources, scaling health).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"}}},${mt}},")
+    out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance, return a compact semantic lint bundle (lint_bundle=true), or save a semantic lint report (semantic_report).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"lint_bundle\":{\"type\":\"boolean\"},\"max_bundle_bytes\":{\"type\":\"integer\"},\"semantic_report\":{\"type\":\"string\"},\"semantic_fingerprint\":{\"type\":\"string\"}}},${mt}},")
     out.push_str("{\"name\":\"wiki_list\",\"description\":\"List domain wiki pages with optional domain, kind, and status filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"domain\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}}},${ro}},")
     out.push_str("{\"name\":\"wiki_log_append\",\"description\":\"Append a validated operation entry (ingest, query, or lint) to log.md under the exclusive write lock.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"verb\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"verb\",\"summary\"]},${wr}},")
     out.push_str("{\"name\":\"soul_propose_trim\",\"description\":\"Submit a compressed L0 soul proposal to .cache/soul-trim-proposal.md (proposal-only; never overwrites soul.md). Validates base_sha256 against current soul state and rejects secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"base_sha256\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"base_sha256\",\"content\"]},${wr}}")
@@ -259,7 +261,15 @@ priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, 
         },
         "wiki_maintain" => {
             let .Ok(args) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
+            if args.semantic_report is .Some(rep_txt) {
+                let sr = save_semantic_lint_report(root, rep_txt, args.semantic_fingerprint ?? "")
+                return .Ok((tool_json(std.json.encode(sr), !sr.ok), false, false))
+            }
             let rep = run_maintain(root, MaintainOptions { stale_days: args.stale_days ?? 90, inbox_warn_days: args.inbox_warn_days ?? 7, optimize: args.optimize ?? false, rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false })
+            if args.lint_bundle ?? false {
+                let b = build_semantic_lint_bundle(root, rep, args.max_bundle_bytes ?? 48000u64)
+                return .Ok((tool_json(std.json.encode(MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok), false, false))
+            }
             .Ok((tool_json(std.json.encode(rep), !rep.ok), true, true))
         },
         "wiki_list" => {

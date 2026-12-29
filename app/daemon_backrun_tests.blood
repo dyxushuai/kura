@@ -86,6 +86,37 @@ test "candidate triage singleflight lease enforces threshold and cooldown" {
     }
 }
 
+test "semantic lint singleflight lease saves report and rejects secrets or stale fp" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-semlint-lease-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = kura_core.init_wiki(root, "Semantic Lint Test")
+        let bh = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
+        defer bh.release()
+        assert bh.try_claim_semantic_lint_hint_at(10_000_000_000u64) is .None
+        let .Some(hint) = bh.try_claim_semantic_lint_hint_at(70_000_000_000u64) else { assert false; return }
+        assert hint.contains("wiki_semantic_lint_requested fingerprint=") && hint.contains("wiki_maintain(lint_bundle=true)")
+        assert bh.try_claim_semantic_lint_hint_at(71_000_000_000u64) is .None
+
+        let fp = kura_core.compute_wiki_fingerprint_root(root)
+        let fake_tok = "ghp"
+        let bad_sec = kura_core.save_semantic_lint_report(root, "leaked ${fake_tok}_123456789012345678901234567890123456", fp)
+        assert !bad_sec.ok && bad_sec.err.contains("secret detected")
+        let bad_fp = kura_core.save_semantic_lint_report(root, "# Report\nClean.", "0000000000000000")
+        assert !bad_fp.ok && bad_fp.err.contains("stale semantic_fingerprint")
+        let ok_res = kura_core.save_semantic_lint_report(root, "# Semantic Lint\n无", fp)
+        assert ok_res.ok && ok_res.fingerprint == fp
+        let (sfp, sdays) = kura_core.read_semantic_lint_state(root)
+        assert sfp == fp && sdays > 0i64
+
+        let bh2 = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
+        defer bh2.release()
+        assert bh2.try_claim_semantic_lint_hint_at(10_000_000_000u64) is .None
+        assert bh2.try_claim_semantic_lint_hint_at(70_000_000_000u64) is .None
+    }
+}
+
 test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt soul.json" {
     assert is_loopback_http_url("http://127.0.0.1:7331")
     assert is_loopback_http_url("http://localhost:7331")
