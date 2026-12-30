@@ -102,8 +102,11 @@ priv fn embed_x0_batch_parallel(
     std.sync.Shared.release_atomic(move next_idx)
     std.sync.Shared.release(move shared_items)
     let out: Vec<Vec<f64>> = Vec.filled(n, [])
-    for b in batches {
-        for p in b { out[p.0] = p.1.clone() }
+    for b in mut batches {
+        while b.len() > 0 {
+            let .Ok((idx, v)) = (try { b.pop()? }) else { break }
+            out[idx] = move v
+        }
     }
     out
 }

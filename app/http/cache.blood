@@ -91,14 +91,14 @@ priv fn qvec_lru_key(space_hash: str, query: str) -> str {
     "${space_hash}\n${nq}"
 }
 
-priv fn move_lru_to_back(mut entries: Vec<QVecLruEntry>, idx: u64, key: str, vec: Vec<f64>) {
+priv fn rotate_lru_to_back(mut entries: Vec<QVecLruEntry>, idx: u64) {
     let n = entries.len()
-    let out: Vec<QVecLruEntry> = Vec.with_capacity(n)
-    for j in 0..n {
-        if j != idx { out.push(QVecLruEntry { key: entries[j].key.clone(), vec: entries[j].vec.clone() }) }
+    if idx + 1 >= n { return }
+    let j = idx
+    while j + 1 < n {
+        entries.swap(j, j + 1)
+        j += 1
     }
-    out.push(QVecLruEntry { key: key.clone(), vec: vec.clone() })
-    entries = move out
 }
 
 pub fn KuraHttpCache.lookup_qvec(c: KuraHttpCache, space_hash: str, query: str) -> Option<Vec<f64>> {
@@ -109,9 +109,7 @@ pub fn KuraHttpCache.lookup_qvec(c: KuraHttpCache, space_hash: str, query: str) 
         for i in 0..n {
             if entries[i].key == key {
                 let v = entries[i].vec.clone()
-                if i + 1 < n {
-                    move_lru_to_back(mut entries, i, key, v)
-                }
+                rotate_lru_to_back(mut entries, i)
                 return .Some(v)
             }
         }
@@ -126,14 +124,16 @@ pub fn KuraHttpCache.put_qvec(c: KuraHttpCache, space_hash: str, query: str, vec
         let n = entries.len()
         for i in 0..n {
             if entries[i].key == key {
-                move_lru_to_back(mut entries, i, key, vec.clone())
+                entries[i].vec = vec.clone()
+                rotate_lru_to_back(mut entries, i)
                 return
             }
         }
         if n >= QVEC_LRU_MAX {
-            move_lru_to_back(mut entries, 0, key, vec.clone())
+            entries[0] = QVecLruEntry { key: move key, vec: vec.clone() }
+            rotate_lru_to_back(mut entries, 0)
         } else {
-            entries.push(QVecLruEntry { key, vec: vec.clone() })
+            entries.push(QVecLruEntry { key: move key, vec: vec.clone() })
         }
     })
 }

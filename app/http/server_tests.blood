@@ -415,17 +415,38 @@ test "KuraHttpCache embed circuit breaker trips for 30s and resets cleanly" {
     release_http_cache(move cache)
 }
 
-test "KuraHttpCache query vector LRU normalizes keys, isolates spaces, and evicts oldest" {
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_rotate_lru(mut entries: Vec<QVecLruEntry>, idx: u64) {
+    rotate_lru_to_back(mut entries, idx)
+}
+
+test "KuraHttpCache query vector LRU normalizes keys, isolates spaces, promotes hits/updates, and rotates zero-alloc" {
     let cache = KuraHttpCache.new("qvec-lru-test", false)
     cache.put_qvec("sha256:a", "  Alpha  ", [1.0, 0.0])
     assert cache.lookup_qvec("sha256:a", "alpha") is .Some(v) && v[0] == 1.0
     assert cache.lookup_qvec("sha256:b", "alpha") is .None
+    cache.put_qvec("sha256:a", "alpha", [9.0, 0.0])
+    assert cache.lookup_qvec("sha256:a", "alpha") is .Some(uv) && uv[0] == 9.0
     for i in 0..QVEC_LRU_MAX {
         cache.put_qvec("sha256:a", "q${i}", [i.to_f64(), 1.0])
     }
     assert cache.lookup_qvec("sha256:a", "alpha") is .None
-    assert cache.lookup_qvec("sha256:a", "q${QVEC_LRU_MAX - 1}") is .Some(_)
+    assert cache.lookup_qvec("sha256:a", "q0") is .Some(_)
+    cache.put_qvec("sha256:a", "fresh", [42.0, 0.0])
+    assert cache.lookup_qvec("sha256:a", "q0") is .Some(_)
+    assert cache.lookup_qvec("sha256:a", "q1") is .None
+    assert cache.lookup_qvec("sha256:a", "fresh") is .Some(fv) && fv[0] == 42.0
     release_http_cache(move cache)
+
+    let entries: Vec<QVecLruEntry> = Vec.with_capacity(QVEC_LRU_MAX)
+    for i in 0..QVEC_LRU_MAX {
+        let v: Vec<f64> = Vec.filled(384, i.to_f64())
+        entries.push(QVecLruEntry { key: "k${i}", vec: move v })
+    }
+    budget_rotate_lru(mut entries, 0)
+    assert entries[0].key == "k1"
+    assert entries[QVEC_LRU_MAX - 1].key == "k0"
+    assert entries[QVEC_LRU_MAX - 1].vec[0] == 0.0
 }
 
 test "KuraHttpCache has_cached_vectors_for_space reuses loaded L2 snapshot metadata" {
