@@ -4,24 +4,19 @@ namespace kura_cli
 pub const DEFAULT_FRESHNESS_NS: u64 = 5_000_000_000u64
 pub const LARGE_CORPUS_STAT_COALESCE_NS: u64 = 200_000_000u64
 pub const SMALL_CORPUS_STRICT_STAT: u64 = 256
-pub const QVEC_LRU_MAX: u64 = 256
-
-pub struct QVecLruEntry {
-    pub key: str,
-    pub vec: Vec<f64>,
+pub struct DirSigSnap {
+    pub paths: Vec<str>,
+    pub sigs: Vec<kura_core.DbStatSig>,
 }
 
 pub struct L1SnapSlot {
     pub snap: Option<std.sync.Shared<L1ReadSnap>>,
-    pub dir_paths: Vec<str>,
-    pub dir_sigs: Vec<kura_core.DbStatSig>,
+    pub dirs: std.sync.Shared<DirSigSnap>,
     pub gen: u64,
 }
 
 pub struct L1ReadSnap {
     pub sigs: Vec<kura_core.FileSig>,
-    pub dir_paths: Vec<str>,
-    pub dir_sigs: Vec<kura_core.DbStatSig>,
     pub db_sig: kura_core.DbStatSig,
     pub wal_sig: kura_core.DbStatSig,
     pub user_ver: i64,
@@ -43,19 +38,18 @@ pub struct KuraHttpCache {
     pub l1: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>,
     pub l2_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
     pub l1_sync_lock: std.sync.Shared<std.sync.Mutex<()>>,
-    pub embed_open_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
-    pub qvec_lru: std.sync.Shared<std.sync.Mutex<Vec<QVecLruEntry>>>,
+    pub embed_cache: QueryEmbedCache,
 }
 
 pub fn KuraHttpCache.new(root: str, telemetry_enabled: bool) -> KuraHttpCache {
+    let empty_dirs = std.sync.Shared.new<DirSigSnap>(DirSigSnap { paths: [], sigs: [] })
     KuraHttpCache {
         root: root.clone(), telemetry_enabled, freshness_ns: DEFAULT_FRESHNESS_NS,
         l2: std.sync.Shared.new_mutex<L2SnapSlot>(empty_l2_slot()),
-        l1: std.sync.Shared.new_mutex<L1SnapSlot>(L1SnapSlot { snap: .None, dir_paths: [], dir_sigs: [], gen: 0u64 }),
+        l1: std.sync.Shared.new_mutex<L1SnapSlot>(L1SnapSlot { snap: .None, dirs: move empty_dirs, gen: 0u64 }),
         l2_sync_lock: std.sync.Shared.new_mutex<()>(()),
         l1_sync_lock: std.sync.Shared.new_mutex<()>(()),
-        embed_open_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
-        qvec_lru: std.sync.Shared.new_mutex<Vec<QVecLruEntry>>([]),
+        embed_cache: QueryEmbedCache.new(),
     }
 }
 
@@ -64,78 +58,32 @@ pub fn KuraHttpCache.share(c: KuraHttpCache) -> KuraHttpCache {
         root: c.root.clone(), telemetry_enabled: c.telemetry_enabled, freshness_ns: c.freshness_ns,
         l2: std.sync.Shared.share(c.l2), l1: std.sync.Shared.share(c.l1),
         l2_sync_lock: std.sync.Shared.share(c.l2_sync_lock), l1_sync_lock: std.sync.Shared.share(c.l1_sync_lock),
-        embed_open_until_ns: std.sync.Shared.share(c.embed_open_until_ns),
-        qvec_lru: std.sync.Shared.share(c.qvec_lru),
+        embed_cache: c.embed_cache.share(),
     }
 }
 
 pub fn release_http_cache(move c: KuraHttpCache) {
-    let KuraHttpCache { root: _, telemetry_enabled: _, freshness_ns: _, l2, l1, l2_sync_lock, l1_sync_lock, embed_open_until_ns, qvec_lru } = move c
+    let KuraHttpCache { root: _, telemetry_enabled: _, freshness_ns: _, l2, l1, l2_sync_lock, l1_sync_lock, embed_cache } = move c
     std.sync.Shared.release_mutex_with<L2SnapSlot>(move l2, { move slot =>
         let L2SnapSlot { snap, .. } = move slot
         match move snap { .Some(s) => std.sync.Shared.release(move s), .None => () }
     })
     std.sync.Shared.release_mutex_with<L1SnapSlot>(move l1, { move slot =>
-        let L1SnapSlot { snap, .. } = move slot
+        let L1SnapSlot { snap, dirs, gen: _ } = move slot
         match snap { .Some(s) => std.sync.Shared.release(move s), .None => () }
+        std.sync.Shared.release(move dirs)
     })
     std.sync.Shared.release_mutex(move l2_sync_lock)
     std.sync.Shared.release_mutex(move l1_sync_lock)
-    std.sync.Shared.release_atomic(move embed_open_until_ns)
-    std.sync.Shared.release_mutex(move qvec_lru)
-}
-
-priv fn qvec_lru_key(space_hash: str, query: str) -> str {
-    let nq = kura_core.norm_text(query.trim())
-    if space_hash.len() == 0 || nq.len() == 0 { return "" }
-    "${space_hash}\n${nq}"
-}
-
-priv fn rotate_lru_to_back(mut entries: Vec<QVecLruEntry>, idx: u64) {
-    let n = entries.len()
-    if idx + 1 >= n { return }
-    let j = idx
-    while j + 1 < n {
-        entries.swap(j, j + 1)
-        j += 1
-    }
+    release_query_embed_cache(move embed_cache)
 }
 
 pub fn KuraHttpCache.lookup_qvec(c: KuraHttpCache, space_hash: str, query: str) -> Option<Vec<f64>> {
-    let key = qvec_lru_key(space_hash, query)
-    if key.len() == 0 { return .None }
-    std.sync.Shared.with_mutex<Vec<QVecLruEntry>, Option<Vec<f64>>>(c.qvec_lru, { mut entries =>
-        let n = entries.len()
-        for i in 0..n {
-            if entries[i].key == key {
-                let v = entries[i].vec.clone()
-                rotate_lru_to_back(mut entries, i)
-                return .Some(v)
-            }
-        }
-        .None
-    })
+    c.embed_cache.lookup(space_hash, query)
 }
 
 pub fn KuraHttpCache.put_qvec(c: KuraHttpCache, space_hash: str, query: str, vec: Vec<f64>) {
-    let key = qvec_lru_key(space_hash, query)
-    if key.len() == 0 || vec.len() == 0 { return }
-    std.sync.Shared.with_mutex<Vec<QVecLruEntry>, ()>(c.qvec_lru, { mut entries =>
-        let n = entries.len()
-        for i in 0..n {
-            if entries[i].key == key {
-                entries[i].vec = vec.clone()
-                rotate_lru_to_back(mut entries, i)
-                return
-            }
-        }
-        if n >= QVEC_LRU_MAX {
-            entries[0] = QVecLruEntry { key: move key, vec: vec.clone() }
-            rotate_lru_to_back(mut entries, 0)
-        } else {
-            entries.push(QVecLruEntry { key: move key, vec: vec.clone() })
-        }
-    })
+    c.embed_cache.put(space_hash, query, vec)
 }
 
 priv fn snap_vec_ready(root: str, loaded: bool, n_vecs: u64, vsk: str, vdb: kura_core.DbStatSig, vwal: kura_core.DbStatSig, space_hash: str) -> Option<bool> needs { std.sys.Fs } {
@@ -184,19 +132,16 @@ pub fn KuraHttpCache.has_cached_vectors_for_space(c: KuraHttpCache, kind: str, s
     else { .None }
 }
 
-pub const EMBED_CIRCUIT_COOLDOWN_NS: u64 = 30_000_000_000u64
-
 pub fn KuraHttpCache.embed_circuit_open(c: KuraHttpCache, now_ns: u64) -> bool {
-    let until = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(c.embed_open_until_ns, { a => a.load(std.sync.Ordering.Acquire) })
-    now_ns < until
+    c.embed_cache.circuit_open(now_ns)
 }
 
 pub fn KuraHttpCache.trip_embed_circuit(c: KuraHttpCache, now_ns: u64) {
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(c.embed_open_until_ns, { a => a.store(now_ns + EMBED_CIRCUIT_COOLDOWN_NS, std.sync.Ordering.Release) })
+    c.embed_cache.trip_circuit(now_ns)
 }
 
 pub fn KuraHttpCache.reset_embed_circuit(c: KuraHttpCache) {
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(c.embed_open_until_ns, { a => a.store(0u64, std.sync.Ordering.Release) })
+    c.embed_cache.reset_circuit()
 }
 
 priv fn share_l1_snap(slot: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>) -> Option<std.sync.Shared<L1ReadSnap>> {
@@ -205,24 +150,28 @@ priv fn share_l1_snap(slot: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>) -> Opti
     })
 }
 
-priv fn share_l1_snap_with_dirs(slot: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>) -> Option<(std.sync.Shared<L1ReadSnap>, Vec<str>, Vec<kura_core.DbStatSig>)> {
-    std.sync.Shared.with_mutex<L1SnapSlot, Option<(std.sync.Shared<L1ReadSnap>, Vec<str>, Vec<kura_core.DbStatSig>)>>(slot, { cur =>
-        if cur.snap is .Some(s) { .Some((std.sync.Shared.share(s), cur.dir_paths.clone(), cur.dir_sigs.clone())) } else { .None }
+priv fn share_l1_snap_with_dirs(slot: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>) -> Option<(std.sync.Shared<L1ReadSnap>, std.sync.Shared<DirSigSnap>)> {
+    std.sync.Shared.with_mutex<L1SnapSlot, Option<(std.sync.Shared<L1ReadSnap>, std.sync.Shared<DirSigSnap>)>>(slot, { cur =>
+        if cur.snap is .Some(s) { .Some((std.sync.Shared.share(s), std.sync.Shared.share(cur.dirs))) } else { .None }
     })
 }
 
-priv fn replace_l1_snap(slot: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>, move next: Option<std.sync.Shared<L1ReadSnap>>, dir_paths: Vec<str>, dir_sigs: Vec<kura_core.DbStatSig>, bump_gen: bool, expect_gen: Option<u64>) {
-    let old = std.sync.Shared.with_mutex<L1SnapSlot, Option<std.sync.Shared<L1ReadSnap>>>(slot, { mut cur =>
-        if expect_gen is .Some(g) { if cur.gen != g { return move next } }
+priv fn replace_l1_snap(slot: std.sync.Shared<std.sync.Mutex<L1SnapSlot>>, move next: Option<std.sync.Shared<L1ReadSnap>>, move next_dirs: std.sync.Shared<DirSigSnap>, bump_gen: bool, expect_gen: Option<u64>) {
+    let (old_snap, old_dirs) = std.sync.Shared.with_mutex<L1SnapSlot, (Option<std.sync.Shared<L1ReadSnap>>, std.sync.Shared<DirSigSnap>)>(slot, { mut cur =>
+        if expect_gen is .Some(g) { if cur.gen != g { return (move next, move next_dirs) } }
         if bump_gen { cur.gen += 1u64 }
-        cur.dir_paths = dir_paths.clone()
-        cur.dir_sigs = dir_sigs.clone()
-        std.mem.replace(mut cur.snap, move next)
+        let od = std.mem.replace(mut cur.dirs, move next_dirs)
+        let os = std.mem.replace(mut cur.snap, move next)
+        (os, move od)
     })
-    match old { .Some(s) => std.sync.Shared.release(move s), .None => () }
+    match old_snap { .Some(s) => std.sync.Shared.release(move s), .None => () }
+    std.sync.Shared.release(move old_dirs)
 }
 
-pub fn KuraHttpCache.invalidate_l1(c: KuraHttpCache) { replace_l1_snap(c.l1, .None, [], [], true, .None) }
+pub fn KuraHttpCache.invalidate_l1(c: KuraHttpCache) {
+    let empty_dirs = std.sync.Shared.new<DirSigSnap>(DirSigSnap { paths: [], sigs: [] })
+    replace_l1_snap(c.l1, .None, move empty_dirs, true, .None)
+}
 
 pub fn vec_sigs_stat(root: str) -> (kura_core.DbStatSig, kura_core.DbStatSig, bool) needs { std.sys.Fs } {
     if kura_core.has_symlink_component(root, ".cache") || kura_core.has_symlink_component(root, ".cache/kura-vectors.sqlite") {
@@ -233,13 +182,14 @@ pub fn vec_sigs_stat(root: str) -> (kura_core.DbStatSig, kura_core.DbStatSig, bo
 }
 
 priv fn l1_snap_fresh_o1(
-    root: str, s: L1ReadSnap, dir_paths: Vec<str>, dir_sigs: Vec<kura_core.DbStatSig>,
+    root: str, s: L1ReadSnap, dirs: std.sync.Shared<DirSigSnap>,
     cur_db: kura_core.DbStatSig, cur_wal: kura_core.DbStatSig,
     need_vecs: bool, cur_vdb: kura_core.DbStatSig, cur_vwal: kura_core.DbStatSig,
     now_ns: u64, freshness_ns: u64,
 ) -> bool needs { std.sys.Fs } {
     if !cur_db.exists || cur_db != s.db_sig || cur_wal != s.wal_sig { return false }
-    if !kura_core.stat_dir_paths_match(dir_paths, dir_sigs) { return false }
+    let dirs_ok = std.sync.Shared.with<DirSigSnap, bool>(dirs, { d => kura_core.stat_dir_paths_match(d.paths, d.sigs) })
+    if !dirs_ok { return false }
     if need_vecs && (!s.vecs_loaded || kura_core.sig_changed(cur_vdb, s.vec_db_sig) || kura_core.sig_changed(cur_vwal, s.vec_wal_sig)) {
         return false
     }
@@ -272,12 +222,15 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
                         && (!load_vecs || (s.vecs_loaded && !kura_core.sig_changed(cur_vdb, s.vec_db_sig) && !kura_core.sig_changed(cur_vwal, s.vec_wal_sig)))
                 })
                 if ok {
-                    std.sync.Shared.with_mutex<L1SnapSlot, ()>(c.l1, { mut slot =>
+                    let next_dirs = std.sync.Shared.new<DirSigSnap>(DirSigSnap { paths: cur_dir_paths.clone(), sigs: cur_dirs.clone() })
+                    let old_dirs = std.sync.Shared.with_mutex<L1SnapSlot, std.sync.Shared<DirSigSnap>>(c.l1, { mut slot =>
                         if slot.gen == gen0 && slot.snap is .Some(_) {
-                            slot.dir_paths = cur_dir_paths.clone()
-                            slot.dir_sigs = cur_dirs.clone()
+                            std.mem.replace(mut slot.dirs, move next_dirs)
+                        } else {
+                            move next_dirs
                         }
                     })
+                    std.sync.Shared.release(move old_dirs)
                     .Some(move prev)
                 } else { std.sync.Shared.release(move prev); .None }
             },
@@ -301,13 +254,14 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
             skipped: st.total, deleted: 0, optimized: false, db_bytes: st.db_bytes, err: "",
         }
         let new_snap = std.sync.Shared.new(L1ReadSnap {
-            sigs: cur_sigs, dir_paths: cur_dir_paths.clone(), dir_sigs: cur_dirs.clone(),
+            sigs: cur_sigs,
             db_sig: kura_core.stat_file_sig(db_path), wal_sig: kura_core.stat_file_sig("${db_path}-wal"),
             user_ver: uv, last_full_scan_ns: std.sync.Atomic.new(now_ns), stats: cached_stats,
             mem_idx: move mem_idx, vecs_loaded: load_vecs, vec_space_key,
             vec_db_sig: cur_vdb, vec_wal_sig: cur_vwal, vec_idx: move vec_idx,
         })
-        replace_l1_snap(c.l1, .Some(std.sync.Shared.share(new_snap)), cur_dir_paths, cur_dirs, false, .Some(gen0))
+        let next_dirs = std.sync.Shared.new<DirSigSnap>(DirSigSnap { paths: cur_dir_paths, sigs: cur_dirs })
+        replace_l1_snap(c.l1, .Some(std.sync.Shared.share(new_snap)), move next_dirs, false, .Some(gen0))
         (.Some(move new_snap), .Some(st))
     })
 }
@@ -326,9 +280,9 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
     let db_path = kura_core.join_rel(kura_core.join_rel(c.root, ".cache"), "kura-memory.sqlite")
     let need_vecs = query_vec.len > 0; let now_ns = std.perf.now_ns(); let cur_db = kura_core.stat_file_sig(db_path); let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
     let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
-    if share_l1_snap_with_dirs(c.l1) is .Some((snap, dp, ds)) {
+    if share_l1_snap_with_dirs(c.l1) is .Some((snap, dirs)) {
         let r = std.sync.Shared.with<L1ReadSnap, Option<kura_core.MemorySearchResponse>>(snap, { s =>
-            if !l1_snap_fresh_o1(c.root, s, dp, ds, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns, c.freshness_ns) { .None }
+            if !l1_snap_fresh_o1(c.root, s, dirs, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns, c.freshness_ns) { .None }
             else {
                 let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
                 let use_qv = if mismatch { [] } else { query_vec }
@@ -341,6 +295,7 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
             }
         })
         std.sync.Shared.release(move snap)
+        std.sync.Shared.release(move dirs)
         if r is .Some(resp) { return resp }
     }
     let (miss_snap, miss_stats) = refresh_l1_snap(c, db_path, need_vecs, now_ns)

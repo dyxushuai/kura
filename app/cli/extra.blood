@@ -133,7 +133,7 @@ priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys
     let res = if embed_gguf.len() > 0 && embed_url.len() == 0 {
         match open_local_gguf(embed_gguf) {
             .Ok(h) => {
-                let r = provide { LocalGgufEmbedder(h.model, h.mmap, h.cache, h.model_name, h.model_url) } { sync_embeddings(root, kind, "") }
+                let r = provide { LocalGgufEmbedder(h.model, h.mmap, h.model_name, h.model_url) } { sync_embeddings(root, kind, "") }
                 release_local_gguf(move h)
                 r
             },

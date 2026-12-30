@@ -1,0 +1,101 @@
+/// Shared bounded query-vector LRU cache and embedder circuit breaker.
+namespace kura_cli
+
+pub const QVEC_LRU_MAX: u64 = 256
+pub const EMBED_CIRCUIT_COOLDOWN_NS: u64 = 30_000_000_000u64
+
+pub struct QVecLruEntry {
+    pub key: str,
+    pub vec: Vec<f64>,
+}
+
+pub struct QueryEmbedCache {
+    pub embed_open_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub qvec_lru: std.sync.Shared<std.sync.Mutex<Vec<QVecLruEntry>>>,
+}
+
+pub fn QueryEmbedCache.new() -> QueryEmbedCache {
+    QueryEmbedCache {
+        embed_open_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
+        qvec_lru: std.sync.Shared.new_mutex<Vec<QVecLruEntry>>([]),
+    }
+}
+
+pub fn QueryEmbedCache.share(c: QueryEmbedCache) -> QueryEmbedCache {
+    QueryEmbedCache {
+        embed_open_until_ns: std.sync.Shared.share(c.embed_open_until_ns),
+        qvec_lru: std.sync.Shared.share(c.qvec_lru),
+    }
+}
+
+pub fn release_query_embed_cache(move c: QueryEmbedCache) {
+    let QueryEmbedCache { embed_open_until_ns, qvec_lru } = move c
+    std.sync.Shared.release_atomic(move embed_open_until_ns)
+    std.sync.Shared.release_mutex(move qvec_lru)
+}
+
+priv fn qvec_lru_key(space_hash: str, query: str) -> str {
+    let nq = kura_core.norm_text(query.trim())
+    if space_hash.len() == 0 || nq.len() == 0 { return "" }
+    "${space_hash}\n${nq}"
+}
+
+priv fn rotate_lru_to_back(mut entries: Vec<QVecLruEntry>, idx: u64) {
+    let n = entries.len()
+    if idx + 1 >= n { return }
+    let j = idx
+    while j + 1 < n {
+        entries.swap(j, j + 1)
+        j += 1
+    }
+}
+
+pub fn QueryEmbedCache.lookup(c: QueryEmbedCache, space_hash: str, query: str) -> Option<Vec<f64>> {
+    let key = qvec_lru_key(space_hash, query)
+    if key.len() == 0 { return .None }
+    std.sync.Shared.with_mutex<Vec<QVecLruEntry>, Option<Vec<f64>>>(c.qvec_lru, { mut entries =>
+        let n = entries.len()
+        for i in 0..n {
+            if entries[i].key == key {
+                let v = entries[i].vec.clone()
+                rotate_lru_to_back(mut entries, i)
+                return .Some(v)
+            }
+        }
+        .None
+    })
+}
+
+pub fn QueryEmbedCache.put(c: QueryEmbedCache, space_hash: str, query: str, vec: Vec<f64>) {
+    let key = qvec_lru_key(space_hash, query)
+    if key.len() == 0 || vec.len() == 0 { return }
+    std.sync.Shared.with_mutex<Vec<QVecLruEntry>, ()>(c.qvec_lru, { mut entries =>
+        let n = entries.len()
+        for i in 0..n {
+            if entries[i].key == key {
+                entries[i].vec = vec.clone()
+                rotate_lru_to_back(mut entries, i)
+                return
+            }
+        }
+        if n >= QVEC_LRU_MAX {
+            entries[0] = QVecLruEntry { key: move key, vec: vec.clone() }
+            rotate_lru_to_back(mut entries, 0)
+        } else {
+            entries.push(QVecLruEntry { key: move key, vec: vec.clone() })
+        }
+    })
+}
+
+pub fn QueryEmbedCache.circuit_open(c: QueryEmbedCache, now_ns: u64) -> bool {
+    let until = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(c.embed_open_until_ns, { a => a.load(std.sync.Ordering.Acquire) })
+    now_ns < until
+}
+
+pub fn QueryEmbedCache.trip_circuit(c: QueryEmbedCache, now_ns: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(c.embed_open_until_ns, { a => a.store(now_ns + EMBED_CIRCUIT_COOLDOWN_NS, std.sync.Ordering.Release) })
+}
+
+pub fn QueryEmbedCache.reset_circuit(c: QueryEmbedCache) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(c.embed_open_until_ns, { a => a.store(0u64, std.sync.Ordering.Release) })
+}

@@ -125,6 +125,27 @@ test "semantic lint singleflight lease saves report and rejects secrets or stale
     }
 }
 
+test "claim_next_recall_hint enforces soul > candidate > semantic priority and single hint per call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-lease-prio-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = kura_core.init_wiki(root, "Priority Test")
+        std.sys.write_text(kura_core.join_rel(root, "soul.md"), "# Soul\n012345678901234567890123456789012345678901234567890123456789\n")?
+        let bh = SoulBackrunHandle.new(SoulBackrunConfig {
+            root: root.clone(), env_warn_chars: .Some(10u64), enabled: true, cooldown_secs: 600u64, lease_secs: 120u64,
+        })
+        defer bh.release()
+        let .Some(h1) = bh.claim_next_recall_hint(10u64, 15i64) else { assert false; return }
+        assert h1.contains("soul_propose_trim")
+        let .Some(h2) = bh.claim_next_recall_hint(10u64, 15i64) else { assert false; return }
+        assert h2.contains("memory_consolidate_requested pending_candidates=10")
+        assert bh.claim_next_recall_hint(10u64, 15i64) is .None
+        assert bh.snapshot().prompts_issued == 1u64
+        assert bh.snapshot().candidate_prompts_issued == 1u64
+    }
+}
+
 test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt soul.json" {
     assert is_loopback_http_url("http://127.0.0.1:7331")
     assert is_loopback_http_url("http://localhost:7331")

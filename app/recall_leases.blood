@@ -64,6 +64,17 @@ pub fn SingleflightLease.issued_count(l: SingleflightLease) -> u64 {
     std.sync.Shared.with<std.sync.Atomic<u64>, u64>(l.issued, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
 }
 
+pub fn SingleflightLease.is_cooling_at(l: SingleflightLease, now: u64) -> bool {
+    let cur = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(l.next_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+    now < cur
+}
+
+pub fn SingleflightLease.record_claim_at(l: SingleflightLease, now: u64, configured_cool_ns: u64) {
+    let cool_ns = std.num.max(l.floor_ns, configured_cool_ns)
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(l.next_ns, |a: std.sync.Atomic<u64>| { a.store(now + cool_ns, std.sync.Ordering.Release) })
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(l.issued, |a: std.sync.Atomic<u64>| { let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+}
+
 pub fn SingleflightLease.try_claim_at(l: SingleflightLease, now: u64, configured_cool_ns: u64) -> bool {
     let cool_ns = std.num.max(l.floor_ns, configured_cool_ns)
     let defer_boot = l.defer_boot
@@ -143,7 +154,7 @@ pub struct SoulBackrunHandle {
     priv in_flight: std.sync.Shared<std.sync.Atomic<u8>>,
     priv last_check_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     priv lease_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv next_allowed_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv soul_lease: SingleflightLease,
     priv cand_lease: SingleflightLease,
     priv sem_lease: SingleflightLease,
     priv status: std.sync.Shared<std.sync.Mutex<SoulBackrunStatus>>,
@@ -156,7 +167,7 @@ pub fn SoulBackrunHandle.new(cfg: SoulBackrunConfig) -> SoulBackrunHandle {
         in_flight: std.sync.Shared.new<std.sync.Atomic<u8>>(std.sync.Atomic.new<u8>(0u8)),
         last_check_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         lease_until_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
-        next_allowed_ns: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        soul_lease: SingleflightLease.new(0u64, false),
         cand_lease: SingleflightLease.new(CAND_TRIAGE_COOLDOWN_NS, false),
         sem_lease: SingleflightLease.new(SEMANTIC_LINT_COOLDOWN_NS, true),
         status: std.sync.Shared.new_mutex<SoulBackrunStatus>(initial_backrun_status(cfg.enabled, ppath)),
@@ -169,7 +180,7 @@ pub fn SoulBackrunHandle.share(h: SoulBackrunHandle) -> SoulBackrunHandle {
         in_flight: std.sync.Shared.share(h.in_flight),
         last_check_ns: std.sync.Shared.share(h.last_check_ns),
         lease_until_ns: std.sync.Shared.share(h.lease_until_ns),
-        next_allowed_ns: std.sync.Shared.share(h.next_allowed_ns),
+        soul_lease: h.soul_lease.share(),
         cand_lease: h.cand_lease.share(),
         sem_lease: h.sem_lease.share(),
         status: std.sync.Shared.share(h.status),
@@ -177,11 +188,11 @@ pub fn SoulBackrunHandle.share(h: SoulBackrunHandle) -> SoulBackrunHandle {
 }
 
 pub fn SoulBackrunHandle.release(move h: SoulBackrunHandle) {
-    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, next_allowed_ns, cand_lease, sem_lease, status } = move h
+    let SoulBackrunHandle { cfg: _, in_flight, last_check_ns, lease_until_ns, soul_lease, cand_lease, sem_lease, status } = move h
     std.sync.Shared.release(move in_flight)
     std.sync.Shared.release(move last_check_ns)
     std.sync.Shared.release(move lease_until_ns)
-    std.sync.Shared.release(move next_allowed_ns)
+    soul_lease.release()
     cand_lease.release()
     sem_lease.release()
     std.sync.Shared.release_mutex(move status)
@@ -326,14 +337,19 @@ pub fn SoulBackrunHandle.try_claim_semantic_lint_hint(h: SoulBackrunHandle) -> O
     h.try_claim_semantic_lint_hint_at(std.sys.Clock.now())
 }
 
+pub fn SoulBackrunHandle.claim_next_recall_hint(h: SoulBackrunHandle, cand_count: u64, oldest_cand_age: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if h.try_claim_prompt_hint() is .Some(hint) { return .Some(hint) }
+    if h.try_claim_candidate_triage_hint(cand_count, oldest_cand_age) is .Some(chint) { return .Some(chint) }
+    h.try_claim_semantic_lint_hint()
+}
+
 pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if !h.cfg.enabled || h.cfg.root.len() == 0 { return .None }
     let now = std.sys.Clock.now()
     let cool_secs = std.num.max(h.cfg.lease_secs, h.cfg.cooldown_secs)
     let cool_ns = cool_secs * 1_000_000_000u64
     let gap_ns = std.num.min(BACKRUN_CHECK_GAP_NS, cool_ns)
-    let next_ok = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
-    if now < next_ok { return .None }
+    if h.soul_lease.is_cooling_at(now) { return .None }
     let last_chk = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.last_check_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
     if gap_ns > 0u64 && last_chk > 0u64 && now < last_chk + gap_ns { return .None }
     let won = std.sync.Shared.with<std.sync.Atomic<u8>, bool>(h.in_flight, |a: std.sync.Atomic<u8>| -> bool {
@@ -341,8 +357,7 @@ pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<s
     })
     if !won { return .None }
     defer clear_in_flight(h)
-    let next_ok2 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
-    if now < next_ok2 { return .None }
+    if h.soul_lease.is_cooling_at(now) { return .None }
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.last_check_ns, |a: std.sync.Atomic<u64>| { a.store(now, std.sync.Ordering.Release) })
     let .Some((fp, overflow, breakdown, has_overrides)) = compute_soul_state(h.cfg.root, h.cfg.soul_config_path, h.cfg.env_warn_chars) else { return .None }
     if !overflow {
@@ -371,7 +386,7 @@ pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<s
     }
     let lease_ns = h.cfg.lease_secs * 1_000_000_000u64
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.lease_until_ns, |a: std.sync.Atomic<u64>| { a.store(now + lease_ns, std.sync.Ordering.Release) })
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.next_allowed_ns, |a: std.sync.Atomic<u64>| { a.store(now + cool_ns, std.sync.Ordering.Release) })
+    h.soul_lease.record_claim_at(now, cool_ns)
     let stamp = kura_core.utc_compact_stamp()
     std.sync.Shared.with_mutex<SoulBackrunStatus, ()>(h.status, |mut st: SoulBackrunStatus| {
         st.prompts_issued += 1u64

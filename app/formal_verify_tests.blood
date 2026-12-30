@@ -444,11 +444,11 @@ test "local_gguf_survives_file_unlink_and_replace" {
         // Overwrite the on-disk GGUF with corrupt bytes after open_local_gguf returns.
         let .Ok(_) = (try std.sys.Fs.write(path, std.bytes.of_str("OVERWRITTEN-GARBAGE"))) else { assert false; return }
 
-        let r1 = local_gguf_embed_batch_inner(h.model, h.mmap, h.cache, [texts[0].clone()])
+        let r1 = local_gguf_embed_batch_inner(h.model, h.mmap, [texts[0].clone()])
         let .Ok(v1) = r1 else { assert false; return }
         assert v1.len() == 1 && fv_vec_close(v1[0].view_of(), refs[0].view_of())
 
-        let r4 = local_gguf_embed_batch_inner(h.model, h.mmap, h.cache, [texts[1].clone(), texts[2].clone(), texts[3].clone(), texts[4].clone()])
+        let r4 = local_gguf_embed_batch_inner(h.model, h.mmap, [texts[1].clone(), texts[2].clone(), texts[3].clone(), texts[4].clone()])
         let .Ok(v4) = r4 else { assert false; return }
         assert v4.len() == 4
         for j in 0..4u64 {
