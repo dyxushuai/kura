@@ -1,11 +1,5 @@
-/// Streamable HTTP MCP (JSON-RPC 2.0) dispatcher reusing pkg/jsonrpc and typed std.Json payloads.
+/// Streamable HTTP MCP (JSON-RPC 2.0) dispatcher layered on pure-Blood pkg/mcp and pkg/jsonrpc.
 namespace kura_core
-
-@derive(std.Json)
-priv struct McpTextContent { r#type: str = "text", text: str }
-
-@derive(std.Json)
-priv struct McpToolResult { content: Vec<McpTextContent>, isError: bool }
 
 @derive(std.Json)
 priv struct SearchArgs {
@@ -52,31 +46,6 @@ priv struct LogAppendArgs { verb: str, summary: str, details: Option<Vec<str>> =
 @derive(std.Json)
 priv struct ProposeTrimArgs { base_sha256: str, content: str }
 
-@derive(std.Json)
-priv struct McpResourceEntry {
-    uri: str,
-    name: str,
-    description: str,
-    mimeType: str = "text/markdown",
-}
-
-@derive(std.Json)
-priv struct McpResourcesList {
-    resources: Vec<McpResourceEntry>,
-}
-
-@derive(std.Json)
-priv struct McpResourceContent {
-    uri: str,
-    mimeType: str = "text/markdown",
-    text: str,
-}
-
-@derive(std.Json)
-priv struct McpResourceRead {
-    contents: Vec<McpResourceContent>,
-}
-
 pub enum McpOutcome {
     Reply(str),
     Accepted,
@@ -121,19 +90,6 @@ priv struct SyncPayload {
     index_md_in_sync: bool,
     index_md_pages: u64,
     index_md_diff: str,
-}
-
-priv fn tool_json(text: str, is_error: bool) -> str {
-    let base = std.json.encode(McpToolResult {
-        content: [McpTextContent { text: text.clone() }],
-        isError: is_error,
-    })
-    let tr = text.trim()
-    if tr.starts_with("{") && tr.ends_with("}") && base.ends_with("}") {
-        "${base[0..base.len() - 1]},\"structuredContent\":${tr}}"
-    } else {
-        base
-    }
 }
 
 priv fn json_raw_field(obj_json: str, key: str) -> Option<str> {
@@ -232,83 +188,97 @@ priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
     raw[start..end]
 }
 
-priv fn handle_non_tool_request(root: str, req: jsonrpc.Request) -> str needs { std.sys.Fs } {
-    match req.method {
-        "initialize" => {
-            let requested = json_str_field(req.params ?? "", "protocolVersion") ?? "2025-06-18"
-            let negotiated = match requested {
-                "2024-11-05" => "2024-11-05",
-                "2025-03-26" => "2025-03-26",
-                "2025-06-18" => "2025-06-18",
-                "2025-11-25" => "2025-11-25",
-                _ => "2025-06-18",
-            }
-            encode_resp_ok(req.id, "{\"protocolVersion\":\"${negotiated}\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"kura\",\"version\":\"${version()}\"}}")
-        },
-        "ping" => encode_resp_ok(req.id, "{}"),
-        "tools/list" => encode_resp_ok(req.id, tools_list_json()),
-        "resources/list" => {
-            let entries: Vec<McpResourceEntry> = [
-                McpResourceEntry { uri: "kura://index", name: "index", description: "Global wiki index (index.md)" },
-                McpResourceEntry { uri: "kura://log", name: "log", description: "Append-only operation log (log.md)" },
-                McpResourceEntry { uri: "kura://memories", name: "memories", description: "Active L1 memories catalog" },
-            ]
-            if fs_exists(join_rel(root, "soul.md")) && is_regular_file_nofollow(root, "soul.md") {
-                entries.push(McpResourceEntry { uri: "kura://soul", name: "soul", description: "Always-on L0 soul rules (soul.md)" })
-            }
-            for p in list_pages(root, ListOptions {}).pages {
-                entries.push(McpResourceEntry { uri: "kura://page/${p.id}", name: p.id.clone(), description: p.title.clone() })
-            }
-            encode_resp_ok(req.id, std.json.encode(McpResourcesList { resources: entries }))
-        },
-        "resources/read" => {
-            let .Some(uri) = json_str_field(req.params ?? "", "uri") else {
-                return encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing resource uri"))
-            }
-            if uri == "kura://memories" {
-                return encode_resp_ok(req.id, std.json.encode(McpResourceRead {
-                    contents: [McpResourceContent { uri, text: render_memories_resource(root) }],
-                }))
-            }
-            if uri == "kura://soul" || uri.starts_with("kura://soul/") {
-                let agent_part = if uri == "kura://soul" {
-                    ""
-                } else {
-                    uri[12..uri.len()].clone()
-                }
-                if agent_part.len() > 0 && !is_valid_soul_agent(agent_part) {
-                    return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
-                }
-                match render_soul_for_agent(root, agent_part) {
-                    .Ok(stxt) => return encode_resp_ok(req.id, std.json.encode(McpResourceRead {
-                        contents: [McpResourceContent { uri, text: stxt }],
-                    })),
-                    .Err(_) => return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found")),
-                }
-            }
-            let target = if uri == "kura://index" {
-                "index.md"
-            } else if uri == "kura://log" {
-                "log.md"
-            } else if uri.starts_with("kura://page/") {
-                let id_part = uri[12..uri.len()].clone()
-                if id_part.len() == 0 || id_part.contains("/") || id_part.contains("..") {
-                    return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
-                }
-                id_part
-            } else {
-                return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
-            }
-            let r = read_page(root, target)
-            if !r.ok {
-                return encode_resp_err(req.id, jsonrpc.RpcError.new(-32002i32, "resource not found"))
-            }
-            encode_resp_ok(req.id, std.json.encode(McpResourceRead {
-                contents: [McpResourceContent { uri, text: r.content }],
-            }))
-        },
-        _ => encode_resp_err(req.id, jsonrpc.RpcError.method_not_found_name(req.method)),
+priv fn list_mcp_resources(root: str) -> Vec<mcp.Resource> needs { std.sys.Fs } {
+    let items: Vec<mcp.Resource> = [
+        mcp.Resource { uri: "kura://index", name: "index", description: .Some("Global wiki index (index.md)"), mime_type: .Some("text/markdown") },
+        mcp.Resource { uri: "kura://log", name: "log", description: .Some("Append-only operation log (log.md)"), mime_type: .Some("text/markdown") },
+        mcp.Resource { uri: "kura://memories", name: "memories", description: .Some("Active L1 memories catalog"), mime_type: .Some("text/markdown") },
+    ]
+    if fs_exists(join_rel(root, "soul.md")) && is_regular_file_nofollow(root, "soul.md") {
+        items.push(mcp.Resource { uri: "kura://soul", name: "soul", description: .Some("Always-on L0 soul rules (soul.md)"), mime_type: .Some("text/markdown") })
     }
+    for p in list_pages(root, ListOptions {}).pages {
+        items.push(mcp.Resource { uri: "kura://page/${p.id}", name: p.id.clone(), description: .Some(p.title.clone()), mime_type: .Some("text/markdown") })
+    }
+    items
+}
+
+priv fn read_mcp_resource(root: str, uri: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs } {
+    if uri == "kura://memories" {
+        return .Ok(render_memories_resource(root))
+    }
+    if uri == "kura://soul" || uri.starts_with("kura://soul/") {
+        let agent_part = if uri == "kura://soul" { "" } else { uri[12..uri.len()].clone() }
+        if agent_part.len() > 0 && !is_valid_soul_agent(agent_part) {
+            return .Err(mcp.resource_not_found(uri))
+        }
+        return match render_soul_for_agent(root, agent_part) {
+            .Ok(stxt) => .Ok(stxt),
+            .Err(_) => .Err(mcp.resource_not_found(uri)),
+        }
+    }
+    let target = if uri == "kura://index" {
+        "index.md"
+    } else if uri == "kura://log" {
+        "log.md"
+    } else if uri.starts_with("kura://page/") {
+        let id_part = uri[12..uri.len()].clone()
+        if id_part.len() == 0 || id_part.contains("/") || id_part.contains("..") {
+            return .Err(mcp.resource_not_found(uri))
+        }
+        id_part
+    } else {
+        return .Err(mcp.resource_not_found(uri))
+    }
+    let r = read_page(root, target)
+    if !r.ok { return .Err(mcp.resource_not_found(uri)) }
+    .Ok(r.content)
+}
+
+priv fn make_tool_result(move payload: str, is_error: bool) -> mcp.Tool.Result {
+    let tr = payload.trim()
+    let structured: Option<mcp.JsonValue> = if tr.starts_with("{") && tr.ends_with("}") {
+        match (try { mcp.JsonValue.parse(tr)? }) {
+            .Ok(obj) => .Some(obj),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    mcp.Tool.Result {
+        content: [.Text(payload)],
+        structured,
+        status: if is_error { .Error } else { .Ok },
+    }
+}
+
+priv fn is_modern_request(req: jsonrpc.Request) -> bool {
+    if req.method == "server/discover" { return true }
+    match json_raw_field(req.params ?? "", "_meta") {
+        .Some(m) => json_raw_field(m, "io.modelcontextprotocol/protocolVersion") is .Some(_),
+        .None => false,
+    }
+}
+
+priv fn is_native_initialize(req: jsonrpc.Request) -> bool {
+    if req.method != "initialize" { return false }
+    let pj = req.params ?? ""
+    if json_raw_field(pj, "clientInfo") is .None { return false }
+    if json_raw_field(pj, "capabilities") is .None { return false }
+    let requested = json_str_field(pj, "protocolVersion") ?? ""
+    requested == "2025-06-18" || requested == "2025-11-25"
+}
+
+priv fn lenient_initialize_reply(req: jsonrpc.Request) -> str {
+    let requested = json_str_field(req.params ?? "", "protocolVersion") ?? "2025-06-18"
+    let negotiated = match requested {
+        "2024-11-05" => "2024-11-05",
+        "2025-03-26" => "2025-03-26",
+        "2025-06-18" => "2025-06-18",
+        "2025-11-25" => "2025-11-25",
+        _ => "2025-06-18",
+    }
+    encode_resp_ok(req.id, "{\"protocolVersion\":\"${negotiated}\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"kura\",\"version\":\"${version()}\"}}")
 }
 
 priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
@@ -331,12 +301,103 @@ priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
     }
 }
 
-pub fn mcp_reply_json(id: jsonrpc.Id, payload: str, is_error: bool) -> McpOutcome {
-    McpOutcome.Reply(encode_resp_ok(id, tool_json(payload, is_error)))
-}
-
-priv fn mcp_err_reply(id: jsonrpc.Id, err: jsonrpc.RpcError) -> McpOutcome {
-    McpOutcome.Reply(encode_resp_err(id, err))
+priv fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock, McpBackend } {
+    let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
+    match tname {
+        "wiki_search" => match mcp_parse_wiki_search(args_json) {
+            .Ok((query, opts, idx_opts)) => {
+                let resp = McpBackend.wiki_search(query, opts, idx_opts)
+                .Ok((std.json.encode(resp), resp.index.mode == "error"))
+            },
+            .Err(e) => .Err(e),
+        },
+        "memory_search" => match mcp_parse_mem_search(args_json) {
+            .Ok((query, opts, scope_log)) => {
+                let resp = McpBackend.mem_search(query, scope_log, opts)
+                .Ok((std.json.encode(resp), resp.index.mode == "error"))
+            },
+            .Err(e) => .Err(e),
+        },
+        "kura_recall" => match mcp_parse_recall(root, args_json) {
+            .Ok(r) => {
+                let res = McpBackend.recall(r)
+                .Ok((std.json.encode(res), !res.ok))
+            },
+            .Err(e) => .Err(e),
+        },
+        "wiki_read" => {
+            let .Ok(a) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
+            let r = read_page(root, a.target)
+            .Ok((std.json.encode(r), !r.ok))
+        },
+        "wiki_write" => match mcp_parse_wiki_write(args_json) {
+            .Ok(wr) => .Ok(encode_write_outcome_mcp(McpBackend.wiki_write(wr))),
+            .Err(e) => .Err(e),
+        },
+        "wiki_inbox_drop" => {
+            let .Ok(a) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
+            let res = inbox_drop(root, InboxDropRequest { slug: a.slug, content: a.content, agent: a.agent ?? "agent" })
+            .Ok((std.json.encode(res), !res.ok))
+        },
+        "wiki_sync_index" => {
+            let .Ok(a) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
+            let fts = sync_index_only(root, IndexOptions { rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false, optimize: a.optimize ?? false })
+            let idx = sync_index(root, a.check_index_md ?? true)
+            McpBackend.on_mutated(true, false)
+            let is_err = !idx.ok || fts.mode == "error"
+            .Ok((std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err))
+        },
+        "wiki_list" => {
+            let .Ok(a) = (try { std.json.decode<ListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
+            let res = list_pages(root, ListOptions { domain: a.domain ?? "", kind: a.kind ?? "", status: a.status ?? "" })
+            .Ok((std.json.encode(res), !res.ok))
+        },
+        "wiki_log_append" => {
+            let .Ok(a) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
+            let res = append_log_entry(root, LogAppendRequest { verb: a.verb, summary: a.summary, details: a.details ?? [] })
+            .Ok((std.json.encode(res), !res.ok))
+        },
+        "wiki_validate" => {
+            let .Ok(a) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
+            let rep = McpBackend.wiki_validate(ValidateOptions { strict_graph: a.strict_graph ?? true, stale_days: a.stale_days ?? 90 })
+            .Ok((std.json.encode(rep), !rep.ok))
+        },
+        "wiki_maintain" => {
+            let .Ok(a) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
+            .Ok(McpBackend.wiki_maintain(
+                MaintainOptions { stale_days: a.stale_days ?? 90, inbox_warn_days: a.inbox_warn_days ?? 7, optimize: a.optimize ?? false, rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false },
+                a.lint_bundle ?? false, a.max_bundle_bytes ?? 48000u64, a.semantic_report, a.semantic_fingerprint ?? "",
+            ))
+        },
+        "memory_save" => match mcp_parse_mem_save(args_json) {
+            .Ok((scope_log, mr)) => .Ok(encode_save_memory_outcome(McpBackend.mem_save(scope_log, mr))),
+            .Err(e) => .Err(e),
+        },
+        "memory_forget" => match mcp_parse_mem_forget(args_json) {
+            .Ok((mid, exp)) => {
+                let res = McpBackend.mem_forget(mid, exp)
+                .Ok((std.json.encode(res), !res.ok))
+            },
+            .Err(e) => .Err(e),
+        },
+        "memory_list" => {
+            let .Ok(a) = (try { std.json.decode<MemListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_list arguments")) }
+            let res = list_memories(root, MemoryListOptions { scope: a.scope ?? "", project: a.project ?? "", agent: a.agent ?? "", kind: a.kind ?? "", state: a.state ?? "", include_inactive: a.include_inactive ?? false })
+            .Ok((std.json.encode(res), !res.ok))
+        },
+        "memory_promote" => match mcp_parse_mem_promote(args_json) {
+            .Ok(pr) => {
+                let res = McpBackend.mem_promote(pr)
+                .Ok((std.json.encode(res), !res.ok))
+            },
+            .Err(e) => .Err(e),
+        },
+        "soul_propose_trim" => {
+            let .Ok(a) = (try { std.json.decode<ProposeTrimArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid soul_propose_trim arguments")) }
+            .Ok(McpBackend.soul_propose_trim(a.base_sha256, a.content))
+        },
+        _ => .Err(jsonrpc.RpcError.method_not_found_name(tname)),
+    }
 }
 
 pub fn mcp_handle_bytes(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock, McpBackend } {
@@ -344,114 +405,46 @@ pub fn mcp_handle_bytes(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, 
         .Ok(r) => r,
         .Err(out) => return out,
     }
-    if req.method != "tools/call" { return .Reply(handle_non_tool_request(root, req)) }
-    let pj = req.params ?? ""
-    let .Some(tname) = json_str_field(pj, "name") else {
-        return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
+    if req.method == "initialize" && !is_native_initialize(req) {
+        return .Reply(lenient_initialize_reply(req))
     }
-    let raw_args = json_raw_field(pj, "arguments") ?? "{}"
-    let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
-    match tname {
-        "wiki_search" => match mcp_parse_wiki_search(args_json) {
-            .Ok((query, opts, idx_opts)) => {
-                let resp = McpBackend.wiki_search(query, opts, idx_opts)
-                mcp_reply_json(req.id, std.json.encode(resp), resp.index.mode == "error")
-            },
-            .Err(e) => mcp_err_reply(req.id, e),
-        },
-        "memory_search" => match mcp_parse_mem_search(args_json) {
-            .Ok((query, opts, scope_log)) => {
-                let resp = McpBackend.mem_search(query, scope_log, opts)
-                mcp_reply_json(req.id, std.json.encode(resp), resp.index.mode == "error")
-            },
-            .Err(e) => mcp_err_reply(req.id, e),
-        },
-        "kura_recall" => match mcp_parse_recall(root, args_json) {
-            .Ok(r) => {
-                let res = McpBackend.recall(r)
-                mcp_reply_json(req.id, std.json.encode(res), !res.ok)
-            },
-            .Err(e) => mcp_err_reply(req.id, e),
-        },
-        "wiki_read" => {
-            let .Ok(a) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
-            let r = read_page(root, a.target)
-            mcp_reply_json(req.id, std.json.encode(r), !r.ok)
-        },
-        "wiki_write" => match mcp_parse_wiki_write(args_json) {
-            .Ok(wr) => {
-                let (payload, is_err) = encode_write_outcome_mcp(McpBackend.wiki_write(wr))
-                mcp_reply_json(req.id, payload, is_err)
-            },
-            .Err(e) => mcp_err_reply(req.id, e),
-        },
-        "wiki_inbox_drop" => {
-            let .Ok(a) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
-            let res = inbox_drop(root, InboxDropRequest { slug: a.slug, content: a.content, agent: a.agent ?? "agent" })
-            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
-        },
-        "wiki_sync_index" => {
-            let .Ok(a) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
-            let fts = sync_index_only(root, IndexOptions { rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false, optimize: a.optimize ?? false })
-            let idx = sync_index(root, a.check_index_md ?? true)
-            McpBackend.on_mutated(true, false)
-            let is_err = !idx.ok || fts.mode == "error"
-            mcp_reply_json(req.id, std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err)
-        },
-        "wiki_list" => {
-            let .Ok(a) = (try { std.json.decode<ListArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
-            let res = list_pages(root, ListOptions { domain: a.domain ?? "", kind: a.kind ?? "", status: a.status ?? "" })
-            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
-        },
-        "wiki_log_append" => {
-            let .Ok(a) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
-            let res = append_log_entry(root, LogAppendRequest { verb: a.verb, summary: a.summary, details: a.details ?? [] })
-            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
-        },
-        "wiki_validate" => {
-            let .Ok(a) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
-            let rep = McpBackend.wiki_validate(ValidateOptions { strict_graph: a.strict_graph ?? true, stale_days: a.stale_days ?? 90 })
-            mcp_reply_json(req.id, std.json.encode(rep), !rep.ok)
-        },
-        "wiki_maintain" => {
-            let .Ok(a) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
-            let (payload, is_err) = McpBackend.wiki_maintain(
-                MaintainOptions { stale_days: a.stale_days ?? 90, inbox_warn_days: a.inbox_warn_days ?? 7, optimize: a.optimize ?? false, rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false },
-                a.lint_bundle ?? false, a.max_bundle_bytes ?? 48000u64, a.semantic_report, a.semantic_fingerprint ?? "",
-            )
-            mcp_reply_json(req.id, payload, is_err)
-        },
-        "memory_save" => match mcp_parse_mem_save(args_json) {
-            .Ok((scope_log, mr)) => {
-                let (payload, is_err) = encode_save_memory_outcome(McpBackend.mem_save(scope_log, mr))
-                mcp_reply_json(req.id, payload, is_err)
-            },
-            .Err(e) => mcp_err_reply(req.id, e),
-        },
-        "memory_forget" => match mcp_parse_mem_forget(args_json) {
-            .Ok((mid, exp)) => {
-                let res = McpBackend.mem_forget(mid, exp)
-                mcp_reply_json(req.id, std.json.encode(res), !res.ok)
-            },
-            .Err(e) => mcp_err_reply(req.id, e),
-        },
-        "memory_list" => {
-            let .Ok(a) = (try { std.json.decode<MemListArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid memory_list arguments")) }
-            let res = list_memories(root, MemoryListOptions { scope: a.scope ?? "", project: a.project ?? "", agent: a.agent ?? "", kind: a.kind ?? "", state: a.state ?? "", include_inactive: a.include_inactive ?? false })
-            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
-        },
-        "memory_promote" => match mcp_parse_mem_promote(args_json) {
-            .Ok(pr) => {
-                let res = McpBackend.mem_promote(pr)
-                mcp_reply_json(req.id, std.json.encode(res), !res.ok)
-            },
-            .Err(e) => mcp_err_reply(req.id, e),
-        },
-        "soul_propose_trim" => {
-            let .Ok(a) = (try { std.json.decode<ProposeTrimArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid soul_propose_trim arguments")) }
-            let (payload, is_err) = McpBackend.soul_propose_trim(a.base_sha256, a.content)
-            mcp_reply_json(req.id, payload, is_err)
-        },
-        _ => mcp_err_reply(req.id, jsonrpc.RpcError.method_not_found_name(tname)),
+    let is_modern = is_modern_request(req)
+    let .Ok(catalog) = build_kura_mcp_catalog() else {
+        return .Reply(encode_resp_err(req.id, jsonrpc.RpcError.internal_error("failed to build mcp catalog")))
     }
+    let cfg = mcp.Session.Config.new("kura", version())
+    let .Ok(session) = (try { mcp.Session.new(move cfg, move catalog)? }) else {
+        return .Reply(encode_resp_err(req.id, jsonrpc.RpcError.internal_error("failed to initialize mcp session")))
+    }
+    if req.method != "initialize" && !is_modern {
+        let _ = session.feed("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"kura-stateless\",\"version\":\"1\"}}}")
+        let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        let _ = session.take_outbound()
+    }
+    let trimmed = trim_ascii_ws(raw)
+    match session.feed(trimmed) {
+        .Some(.CallTool { call }) => match dispatch_mcp_tool(root, call.name, call.arguments_raw) {
+            .Ok((payload, is_err)) => { let _ = session.reply_tool(call.id, make_tool_result(move payload, is_err)) },
+            .Err(err) => { let _ = session.reply_error(call.id, move err) },
+        },
+        .Some(.ListResources { request }) => {
+            let _ = session.reply_resources(request.id, mcp.Page { items: list_mcp_resources(root) })
+        },
+        .Some(.ReadResource { request }) => match read_mcp_resource(root, request.uri) {
+            .Ok(text) => {
+                let res_id = request.id
+                let reply_res = try { session.reply_resource_contents(res_id, [.Text { uri: request.uri, mime_type: .Some("text/markdown"), text }])? }
+                if reply_res is .Err(e) {
+                    let _ = session.reply_error(res_id, jsonrpc.RpcError.internal_error(e.message))
+                }
+            },
+            .Err(err) => { let _ = session.reply_error(request.id, move err) },
+        },
+        _ => {},
+    }
+    let outs = session.take_outbound()
+    if outs.len() > 0 {
+        return .Reply(outs[0].bytes.to_str() ?? "")
+    }
+    .Accepted
 }

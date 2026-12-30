@@ -180,7 +180,7 @@ class TestKuraV053E2E(unittest.TestCase):
                 note = make_note_md("demo-a", "Demo A", "Alpha body.\n")
                 wr = _mcp_call(base, 5, "tools/call", {"name": "wiki_write", "arguments": {"path": "notes/demo-a.md", "content": note}})
                 self.assertEqual(json.loads(wr["result"]["content"][0]["text"]), wr["result"]["structuredContent"])
-                self.assertFalse(wr["result"]["isError"])
+                self.assertFalse(wr["result"].get("isError", False))
 
                 wl = _mcp_call(base, 6, "tools/call", {"name": "wiki_list", "arguments": {}})
                 self.assertEqual(json.loads(wl["result"]["content"][0]["text"]), wl["result"]["structuredContent"])

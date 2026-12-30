@@ -181,7 +181,7 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 esc = b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"\\u006eame":"wiki_read","\\u0061rguments":{"target":"alpha-trader"}}}'
                 st3, resp3 = client.send_raw_bytes(esc)
                 self.assertEqual(st3, 200)
-                self.assertFalse(resp3["result"]["isError"])
+                self.assertFalse(resp3["result"].get("isError", False))
                 self.assertIn("Alpha Trader", resp3["result"]["content"][0]["text"])
 
     def test_v7_cli_flags_sync_index_and_json_parity(self) -> None:

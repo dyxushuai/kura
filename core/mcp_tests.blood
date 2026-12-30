@@ -47,7 +47,7 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         // 4. wiki_write create -> wiki_read -> wiki_write stale conflict
         let doc_v1 = "---\\nid: demo-note\\ntitle: Demo v1\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [demo]\\n---\\n\\nHello wiki.\\n"
         let .Some(r_w1) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/demo-note.md\",\"content\":\"${doc_v1}\"}}}") else { assert false }
-        assert r_w1.contains("\\\"status\\\":\\\"ok\\\"") && r_w1.contains("\"isError\":false")
+        assert r_w1.contains("\\\"status\\\":\\\"ok\\\"") && !r_w1.contains("\"isError\":true")
 
         let .Some(r_rd) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_read\",\"arguments\":{\"target\":\"demo-note\"}}}") else { assert false }
         assert r_rd.contains("Demo v1") && r_rd.contains("sha256")
@@ -62,15 +62,17 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
 
         // 6. wiki_sync_index & wiki_search (including unchanged-disk skip on 2nd search)
         let .Some(r_sy) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_sync_index\",\"arguments\":{\"optimize\":true}}}") else { assert false }
-        assert r_sy.contains("\"isError\":false")
+        assert !r_sy.contains("\"isError\":true")
         let .Some(r_q1) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}") else { assert false }
         assert r_q1.contains("demo-note")
         let .Some(r_q2) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Demo v1\"}}}") else { assert false }
         assert r_q2.contains("demo-note") && r_q2.contains("\\\"mode\\\":\\\"disk\\\"") && r_q2.contains("\\\"indexed\\\":0")
 
-        // 6b. tools/call with null arguments normalizes to {}
-        let .Some(r_null) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\",\"arguments\":null}}") else { assert false }
-        assert r_null.contains("\"result\"") && r_null.contains("domain_pages")
+        // 6b. tools/call with omitted arguments normalizes to {}; null arguments rejected with -32602
+        let .Some(r_omit) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\"}}") else { assert false }
+        assert r_omit.contains("\"result\"") && r_omit.contains("domain_pages")
+        let .Some(r_null) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\",\"arguments\":null}}") else { assert false }
+        assert r_null.contains("-32602")
 
         // 7. malformed JSON returns -32700 Parse error, empty batch returns -32600 Invalid Request
         let .Some(r_bad) = test_mcp_line(root, true, "{bad json") else { assert false }
@@ -85,7 +87,7 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
 
         // 9. unicode-escaped parameter keys decode properly
         let .Some(r_esc) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"\\u006eame\":\"wiki_read\",\"\\u0061rguments\":{\"target\":\"demo-note\"}}}") else { assert false }
-        assert r_esc.contains("Demo v1") && r_esc.contains("\"isError\":false")
+        assert r_esc.contains("Demo v1") && !r_esc.contains("\"isError\":true")
 
         // 10. initialize reports kura version() and resources capability
         assert r_init.contains("\"version\":\"${version()}\"")
@@ -93,9 +95,9 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
 
         // 11. wiki_list and wiki_log_append tools
         let .Some(r_wl) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_list\",\"arguments\":{\"domain\":\"notes\"}}}") else { assert false }
-        assert r_wl.contains("demo-note") && r_wl.contains("\"isError\":false")
+        assert r_wl.contains("demo-note") && !r_wl.contains("\"isError\":true")
         let .Some(r_log) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_log_append\",\"arguments\":{\"verb\":\"lint\",\"summary\":\"mcp log entry\",\"details\":[\"ok\"]}}}") else { assert false }
-        assert r_log.contains("\\\"ok\\\":true") && r_log.contains("\"isError\":false")
+        assert r_log.contains("\\\"ok\\\":true") && !r_log.contains("\"isError\":true")
 
         // 12. resources/list and resources/read
         let .Some(r_rl) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"resources/list\"}") else { assert false }
@@ -119,7 +121,7 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         assert r_mb.contains("\\\"bundle\\\"") && r_mb.contains("\\\"fingerprint\\\"") && r_mb.contains("\\\"as_of\\\"")
         let cur_fp = compute_wiki_fingerprint_root(root)
         let .Some(r_ms) = test_mcp_line(root, true, "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_maintain\",\"arguments\":{\"semantic_report\":\"# Audit OK\",\"semantic_fingerprint\":\"${cur_fp}\"}}}") else { assert false }
-        assert r_ms.contains("\\\"ok\\\":true") && r_ms.contains("semantic-lint-latest.md") && r_ms.contains("\"isError\":false")
+        assert r_ms.contains("\\\"ok\\\":true") && r_ms.contains("semantic-lint-latest.md") && !r_ms.contains("\"isError\":true")
 
         // 14. Default telemetry_enabled=true emitted telemetry; telemetry_enabled=false writes no telemetry file
         assert fs_exists(join_rel(root, TELEMETRY_REL))
@@ -158,5 +160,45 @@ test "MCP 2025-06-18 annotations, structuredContent, wiki_search guards, and err
         assert sc_err && sc_raw.contains("\"error_code\":\"invalid_scope\"")
         let (wc_raw, wc_err) = encode_write_outcome_mcp(WriteOutcome.Conflict { path: "notes/a.md", expected_sha256: "a", current_sha256: "b", unified_diff: "", message: "cas" })
         assert wc_err && wc_raw.contains("\"error_code\":\"cas_conflict\"")
+    }
+}
+
+test "MCP pkg/mcp dual-era 2026-07-28 discover, tools/list, tools/call, and SEP-2164 resource errors" {
+    provide { std.sys.Host } {
+        let .Ok(cat) = build_kura_mcp_catalog() else { assert false; return }
+        assert cat.tools().len() == 16
+
+        let tmp = std.r#test.TempDir.with_prefix("kura-mcp-2026-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "MCP 2026 Test")
+
+        // 1. server/discover (2026-07-28)
+        let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let .Some(r_disc) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{${meta}}}") else { assert false }
+        assert r_disc.contains("2026-07-28") && r_disc.contains("kura")
+
+        // 2. 2026-07-28 tools/list carries resultType and ttlMs
+        let .Some(r_list) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{${meta}}}") else { assert false }
+        assert r_list.contains("resultType") && r_list.contains("ttlMs") && r_list.contains("wiki_search")
+
+        // 3. 2026-07-28 tools/call wiki_list returns structuredContent
+        let .Some(r_call) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_list\",\"arguments\":{},${meta}}}") else { assert false }
+        assert r_call.contains("\"structuredContent\":{") && !r_call.contains("\"isError\":true")
+
+        // 4. SEP-2164: missing resource maps to -32602 on 2026-07-28 vs -32002 on legacy
+        let .Some(r_miss_new) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/missing\",${meta}}}") else { assert false }
+        assert r_miss_new.contains("-32602")
+        let .Some(r_miss_old) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"kura://page/missing\"}}") else { assert false }
+        assert r_miss_old.contains("-32002")
+
+        // 5. Unsupported modern protocol version returns -32022
+        let bad_meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let .Some(r_bad_ver) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"server/discover\",\"params\":{${bad_meta}}}") else { assert false }
+        assert r_bad_ver.contains("-32022")
+
+        // 6. Legacy tools/call mentioning protocolVersion key in arguments is not misclassified as modern
+        let .Some(r_leg_meta) = test_mcp_line(root, false, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"io.modelcontextprotocol/protocolVersion\"}}}") else { assert false }
+        assert r_leg_meta.contains("\"structuredContent\"") && !r_leg_meta.contains("\"error\"")
     }
 }

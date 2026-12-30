@@ -326,7 +326,14 @@ test "memory_promote_cas_update_resume_and_index_sync_rollback" {
         }) else { assert false; return }
 
         // MCP schema exposes memory_expected_sha256 and forwards it (mismatch rejected).
-        assert memory_tools_schema_entries().contains("memory_expected_sha256")
+        let .Ok(cat) = build_kura_mcp_catalog() else { assert false; return }
+        let has_mem_sha = false
+        for t in cat.tools() {
+            if t.name == "memory_promote" && t.input_schema.as_str().contains("memory_expected_sha256") {
+                has_mem_sha = true
+            }
+        }
+        assert has_mem_sha
         let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_promote\",\"arguments\":{\"memory_id\":\"${mid}\",\"wiki_path\":\"notes/cas-resume.md\",\"wiki_content\":\"x\",\"memory_expected_sha256\":\"deadbeef\"}}}"
         let mcp_bad = provide { StatelessMcpBackend(root, false) } { mcp_handle_bytes(root, mcp_req) }
         let .Reply(mcp_bad_raw) = mcp_bad else { assert false; return }

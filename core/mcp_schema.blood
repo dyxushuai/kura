@@ -1,4 +1,4 @@
-/// Canonical MCP tool schemas derived from shared enum constants.
+/// Canonical MCP tool schemas and validated pkg/mcp Catalog derived from shared enum constants.
 namespace kura_core
 
 pub const SEARCH_MODE_ENUM: [str; 2] = ["strict", "recall"]
@@ -20,49 +20,86 @@ priv fn enum_prop(name: str, vals: [str]) -> str {
     out.to_str() ?? ""
 }
 
-pub fn memory_tools_schema_entries() -> str {
-    let proj_desc = "Optional project filter: host/owner/repo from git remote (e.g. github.com/owner/repo). Omit for global-only, org/multi-repo dirs, or when unsure. Only pass dir:/abs/path if memories were saved under that path."
-    let scope_desc = "Scope: global (default), project:<host/owner/repo>, project:dir:<abs>, or agent:<name>."
-    let p_prop = "\"project\":{\"type\":\"string\",\"description\":\"${proj_desc}\"}"
-    let s_prop = "\"scope\":{\"type\":\"string\",\"description\":\"${scope_desc}\"}"
-    let mode_prop = enum_prop("mode", SEARCH_MODE_ENUM)
-    let kind_prop = enum_prop("kind", MEMORY_KIND_ENUM)
-    let state_prop = enum_prop("state", MEMORY_STATE_ENUM)
-    let origin_prop = enum_prop("origin", MEMORY_ORIGIN_ENUM)
-    let ro = "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
-    let wr = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}"
-    let del = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}"
-    let out = std.bytes.Bytes.new()
-    out.push_str(",{\"name\":\"memory_search\",\"description\":\"Scoped search over L1 memories with active-state filtering and abstention.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},${kind_prop},\"include_candidates\":{\"type\":\"boolean\"},\"include_archived\":{\"type\":\"boolean\"},\"all_scopes\":{\"type\":\"boolean\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},${mode_prop}},\"required\":[\"query\"]},${ro}}")
-    out.push_str(",{\"name\":\"memory_save\",\"description\":\"Create or update a typed L1 memory under memories/ with secret scanning, configurable soft char warnings and hard byte caps (kura.json), scope normalization, similarity guard, and CAS.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},${s_prop},${kind_prop},\"why\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"wiki_target\":{\"type\":\"string\"},${origin_prop},\"candidate\":{\"type\":\"boolean\"},\"source_agent\":{\"type\":\"string\"},\"source_session\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"text\"]},${wr}}")
-    out.push_str(",{\"name\":\"memory_forget\",\"description\":\"Soft-archive an L1 memory by id with optional CAS check.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}},\"required\":[\"id\"]},${del}}")
-    out.push_str(",{\"name\":\"memory_list\",\"description\":\"List L1 memories with optional scope, project, agent, kind, and state filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${s_prop},${p_prop},\"agent\":{\"type\":\"string\"},${kind_prop},${state_prop},\"include_inactive\":{\"type\":\"boolean\"}}},${ro}}")
-    out.push_str(",{\"name\":\"memory_promote\",\"description\":\"Compile an L1 memory into an L2 wiki page and shrink the original memory into a typed wiki_pointer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"memory_id\":{\"type\":\"string\"},\"wiki_path\":{\"type\":\"string\"},\"wiki_content\":{\"type\":\"string\"},\"pointer_summary\":{\"type\":\"string\"},\"wiki_expected_sha256\":{\"type\":\"string\"},\"memory_expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"memory_id\",\"wiki_path\",\"wiki_content\"]},${wr}}")
-    out.push_str(",{\"name\":\"kura_recall\",\"description\":\"Budgeted unified recall returning matching L1 memories first, then L2 wiki hits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},\"budget_bytes\":{\"type\":\"integer\"},\"top_memories\":{\"type\":\"integer\"},\"top_wiki\":{\"type\":\"integer\"},\"include_candidates\":{\"type\":\"boolean\"},\"active_only_wiki\":{\"type\":\"boolean\"},${mode_prop}},\"required\":[\"query\"]},${ro}}")
-    out.to_str() ?? ""
+priv fn ann_ro() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
 }
 
-pub fn tools_list_json() -> str {
-    let ro = "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
-    let mt = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
-    let wr = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}"
-    let mode_prop = enum_prop("mode", SEARCH_MODE_ENUM)
-    let wiki_kind_prop = enum_prop("kind", WIKI_KIND_ENUM)
-    let wiki_status_prop = enum_prop("status", WIKI_STATUS_ENUM)
-    let verb_prop = enum_prop("verb", LOG_VERB_ENUM)
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"tools\":[")
-    out.push_str("{\"name\":\"wiki_search\",\"description\":\"Hybrid BM25+ CSR search and optional dense vector fusion across wiki pages (wallets, aliases, event_date, CJK/ASCII).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"active_only\":{\"type\":\"boolean\"},${mode_prop}},\"required\":[\"query\"]},${ro}},")
-    out.push_str("{\"name\":\"wiki_read\",\"description\":\"Read a wiki page by id or relative path and return its content, metadata, and exact SHA-256 for CAS writes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]},${ro}},")
-    out.push_str("{\"name\":\"wiki_write\",\"description\":\"Atomically create or update a wiki page using CAS optimistic locking (expected_sha256) with advisory flock, pre-publish validation, and deterministic index.md sync. Returns unified diff on conflict.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]},${wr}},")
-    out.push_str("{\"name\":\"wiki_inbox_drop\",\"description\":\"Write a collision-free timestamped staging note into inbox/.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}},\"required\":[\"slug\",\"content\"]},${wr}},")
-    out.push_str("{\"name\":\"wiki_validate\",\"description\":\"Validate schema, bi-temporal dates, active-wallet uniqueness, manifests, links, log.md, atomicity, and secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"strict_graph\":{\"type\":\"boolean\"},\"stale_days\":{\"type\":\"integer\"}}},${ro}},")
-    out.push_str("{\"name\":\"wiki_sync_index\",\"description\":\"Incrementally sync/optimize the SQLite metadata cache and CSR index and optionally verify or regenerate index.md.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"optimize\":{\"type\":\"boolean\"},\"check_index_md\":{\"type\":\"boolean\"}}},${mt}},")
-    out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance, return a compact semantic lint bundle (lint_bundle=true), or save a semantic lint report (semantic_report).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"lint_bundle\":{\"type\":\"boolean\"},\"max_bundle_bytes\":{\"type\":\"integer\"},\"semantic_report\":{\"type\":\"string\"},\"semantic_fingerprint\":{\"type\":\"string\"}}},${mt}},")
-    out.push_str("{\"name\":\"wiki_list\",\"description\":\"List domain wiki pages with optional domain, kind, and status filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"domain\":{\"type\":\"string\"},${wiki_kind_prop},${wiki_status_prop}}},${ro}},")
-    out.push_str("{\"name\":\"wiki_log_append\",\"description\":\"Append a validated operation entry (ingest, query, or lint) to log.md under the exclusive write lock.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${verb_prop},\"summary\":{\"type\":\"string\"},\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"verb\",\"summary\"]},${wr}},")
-    out.push_str("{\"name\":\"soul_propose_trim\",\"description\":\"Submit a compressed L0 soul proposal to .cache/soul-trim-proposal.md (proposal-only; never overwrites soul.md). Validates base_sha256 against current soul state and rejects secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"base_sha256\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"base_sha256\",\"content\"]},${wr}}")
-    out.push_str(memory_tools_schema_entries())
-    out.push_str("]}")
-    out.to_str() ?? "{\"tools\":[]}"
+priv fn ann_mt() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn ann_wr() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn ann_del() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn build_tool(
+    move name: str,
+    move desc: str,
+    schema_json: str,
+    move ann: mcp.Tool.Annotations,
+) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    mcp.Tool.new(move name, move desc, move schema).with_annotations(move ann)
+}
+
+pub fn build_kura_mcp_catalog() -> Result<mcp.Catalog, mcp.Error> {
+    try {
+        let proj_desc = "Optional project filter: host/owner/repo from git remote (e.g. github.com/owner/repo). Omit for global-only, org/multi-repo dirs, or when unsure. Only pass dir:/abs/path if memories were saved under that path."
+        let scope_desc = "Scope: global (default), project:<host/owner/repo>, project:dir:<abs>, or agent:<name>."
+        let p_prop = "\"project\":{\"type\":\"string\",\"description\":\"${proj_desc}\"}"
+        let s_prop = "\"scope\":{\"type\":\"string\",\"description\":\"${scope_desc}\"}"
+        let mode_prop = enum_prop("mode", SEARCH_MODE_ENUM)
+        let kind_prop = enum_prop("kind", MEMORY_KIND_ENUM)
+        let state_prop = enum_prop("state", MEMORY_STATE_ENUM)
+        let origin_prop = enum_prop("origin", MEMORY_ORIGIN_ENUM)
+        let wiki_kind_prop = enum_prop("kind", WIKI_KIND_ENUM)
+        let wiki_status_prop = enum_prop("status", WIKI_STATUS_ENUM)
+        let verb_prop = enum_prop("verb", LOG_VERB_ENUM)
+        let tools: Vec<mcp.Tool> = [
+            build_tool("wiki_search", "Hybrid BM25+ CSR search and optional dense vector fusion across wiki pages (wallets, aliases, event_date, CJK/ASCII).", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"active_only\":{\"type\":\"boolean\"},${mode_prop}},\"required\":[\"query\"]}", ann_ro())?,
+            build_tool("wiki_read", "Read a wiki page by id or relative path and return its content, metadata, and exact SHA-256 for CAS writes.", "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}", ann_ro())?,
+            build_tool("wiki_write", "Atomically create or update a wiki page using CAS optimistic locking (expected_sha256) with advisory flock, pre-publish validation, and deterministic index.md sync. Returns unified diff on conflict.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]}", ann_wr())?,
+            build_tool("wiki_inbox_drop", "Write a collision-free timestamped staging note into inbox/.", "{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}},\"required\":[\"slug\",\"content\"]}", ann_wr())?,
+            build_tool("wiki_validate", "Validate schema, bi-temporal dates, active-wallet uniqueness, manifests, links, log.md, atomicity, and secrets.", "{\"type\":\"object\",\"properties\":{\"strict_graph\":{\"type\":\"boolean\"},\"stale_days\":{\"type\":\"integer\"}}}", ann_ro())?,
+            build_tool("wiki_sync_index", "Incrementally sync/optimize the SQLite metadata cache and CSR index and optionally verify or regenerate index.md.", "{\"type\":\"object\",\"properties\":{\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"optimize\":{\"type\":\"boolean\"},\"check_index_md\":{\"type\":\"boolean\"}}}", ann_mt())?,
+            build_tool("wiki_maintain", "Run deterministic maintenance, return a compact semantic lint bundle (lint_bundle=true), or save a semantic lint report (semantic_report).", "{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"lint_bundle\":{\"type\":\"boolean\"},\"max_bundle_bytes\":{\"type\":\"integer\"},\"semantic_report\":{\"type\":\"string\"},\"semantic_fingerprint\":{\"type\":\"string\"}}}", ann_mt())?,
+            build_tool("wiki_list", "List domain wiki pages with optional domain, kind, and status filters.", "{\"type\":\"object\",\"properties\":{\"domain\":{\"type\":\"string\"},${wiki_kind_prop},${wiki_status_prop}}}", ann_ro())?,
+            build_tool("wiki_log_append", "Append a validated operation entry (ingest, query, or lint) to log.md under the exclusive write lock.", "{\"type\":\"object\",\"properties\":{${verb_prop},\"summary\":{\"type\":\"string\"},\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"verb\",\"summary\"]}", ann_wr())?,
+            build_tool("soul_propose_trim", "Submit a compressed L0 soul proposal to .cache/soul-trim-proposal.md (proposal-only; never overwrites soul.md). Validates base_sha256 against current soul state and rejects secrets.", "{\"type\":\"object\",\"properties\":{\"base_sha256\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"base_sha256\",\"content\"]}", ann_wr())?,
+            build_tool("memory_search", "Scoped search over L1 memories with active-state filtering and abstention.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},${kind_prop},\"include_candidates\":{\"type\":\"boolean\"},\"include_archived\":{\"type\":\"boolean\"},\"all_scopes\":{\"type\":\"boolean\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},${mode_prop}},\"required\":[\"query\"]}", ann_ro())?,
+            build_tool("memory_save", "Create or update a typed L1 memory under memories/ with secret scanning, configurable soft char warnings and hard byte caps (kura.json), scope normalization, similarity guard, and CAS.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},${s_prop},${kind_prop},\"why\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"wiki_target\":{\"type\":\"string\"},${origin_prop},\"candidate\":{\"type\":\"boolean\"},\"source_agent\":{\"type\":\"string\"},\"source_session\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}", ann_wr())?,
+            build_tool("memory_forget", "Soft-archive an L1 memory by id with optional CAS check.", "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}},\"required\":[\"id\"]}", ann_del())?,
+            build_tool("memory_list", "List L1 memories with optional scope, project, agent, kind, and state filters.", "{\"type\":\"object\",\"properties\":{${s_prop},${p_prop},\"agent\":{\"type\":\"string\"},${kind_prop},${state_prop},\"include_inactive\":{\"type\":\"boolean\"}}}", ann_ro())?,
+            build_tool("memory_promote", "Compile an L1 memory into an L2 wiki page and shrink the original memory into a typed wiki_pointer.", "{\"type\":\"object\",\"properties\":{\"memory_id\":{\"type\":\"string\"},\"wiki_path\":{\"type\":\"string\"},\"wiki_content\":{\"type\":\"string\"},\"pointer_summary\":{\"type\":\"string\"},\"wiki_expected_sha256\":{\"type\":\"string\"},\"memory_expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"memory_id\",\"wiki_path\",\"wiki_content\"]}", ann_wr())?,
+            build_tool("kura_recall", "Budgeted unified recall returning matching L1 memories first, then L2 wiki hits.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},${p_prop},\"agent\":{\"type\":\"string\"},\"budget_bytes\":{\"type\":\"integer\"},\"top_memories\":{\"type\":\"integer\"},\"top_wiki\":{\"type\":\"integer\"},\"include_candidates\":{\"type\":\"boolean\"},\"active_only_wiki\":{\"type\":\"boolean\"},${mode_prop}},\"required\":[\"query\"]}", ann_ro())?,
+        ]
+        mcp.Catalog.new(mcp.Catalog.Spec {
+            tools,
+            resources: .Dynamic,
+        })?
+    }
 }

@@ -83,16 +83,16 @@ class TestKuraE2E(unittest.TestCase):
                 self.assertFalse(err_omit)
                 self.assertTrue(p_omit["ok"])
 
-                _, p_null, err_null = client.call_tool("wiki_validate", arguments=None)
-                self.assertFalse(err_null)
-                self.assertTrue(p_null["ok"])
+                r_null, _, err_null = client.call_tool("wiki_validate", arguments=None)
+                self.assertTrue(err_null)
+                self.assertEqual(r_null["error"]["code"], -32602)
 
                 self.assertEqual(client.send_raw_line("{bad json")["error"]["code"], -32700)
                 self.assertEqual(client.send_raw_line('[{"jsonrpc":"2.0","id":1,"method":"ping"}]')["error"]["code"], -32600)
                 self.assertEqual(client.request("nonexistent/method")["error"]["code"], -32601)
                 r_ut, _, ut_err = client.call_tool("no_such_tool", {})
                 self.assertTrue(ut_err)
-                self.assertEqual(r_ut["error"]["code"], -32601)
+                self.assertEqual(r_ut["error"]["code"], -32602)
 
                 r_final = client.request("ping", req_id=99)
                 self.assertEqual(r_final["id"], 99)

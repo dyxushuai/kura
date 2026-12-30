@@ -394,7 +394,7 @@ class KuraSoulE2ETest(unittest.TestCase):
                 _, mcp_sec = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "leaked " + make_synthetic_pat_secret()}}})
                 self.assertTrue(mcp_sec["result"]["isError"])
                 _, mcp_ok = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "# Proposed Soul Trim\nTrimmed cleanly.\n"}}})
-                self.assertFalse(mcp_ok["result"]["isError"], msg=mcp_ok)
+                self.assertFalse(mcp_ok["result"].get("isError", False), msg=mcp_ok)
 
                 _, h2 = _req(f"{url}/health")
                 sb2 = h2.get("soul_backrun", {})
