@@ -35,15 +35,32 @@ def _http_req(
         return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read().decode("utf-8")
 
 
-def _mcp_call(base_url: str, req_id: int, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+def _mcp_call(
+    base_url: str,
+    req_id: int,
+    method: str,
+    params: dict[str, object] | None = None,
+    session_id: str | None = None,
+) -> dict[str, object]:
     payload: dict[str, object] = {"jsonrpc": "2.0", "id": req_id, "method": method}
-    if params is not None:
+    if session_id is None and method != "initialize":
+        p: dict[str, object] = dict(params or {})
+        p.setdefault("_meta", {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        })
+        payload["params"] = p
+    elif params is not None:
         payload["params"] = params
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if session_id:
+        hdrs["Mcp-Session-Id"] = session_id
     status, _, raw = _http_req(
         f"{base_url}/mcp",
         method="POST",
         body=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers=hdrs,
     )
     assert status == 200, f"unexpected HTTP {status}: {raw}"
     return json.loads(raw)
@@ -158,11 +175,27 @@ class TestKuraV053E2E(unittest.TestCase):
             self.assertEqual(run_cmd([str(self.bin), "init", "--root", str(root), "--title", "MCP 2025"]).returncode, 0)
             proc, base = _spawn_server([str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0"])
             try:
-                init_r = _mcp_call(base, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+                st_init, hdrs_init, raw_init = _http_req(
+                    f"{base}/mcp",
+                    method="POST",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+                )
+                self.assertEqual(st_init, 200, raw_init)
+                init_r = json.loads(raw_init)
+                sid = hdrs_init.get("mcp-session-id", "")
+                self.assertTrue(sid, hdrs_init)
                 self.assertEqual(init_r["result"]["protocolVersion"], "2025-06-18")
                 self.assertEqual(init_r["result"]["serverInfo"]["name"], "kura")
+                st_n, _, _ = _http_req(
+                    f"{base}/mcp",
+                    method="POST",
+                    body=b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                    headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": sid},
+                )
+                self.assertEqual(st_n, 202)
 
-                tl = _mcp_call(base, 2, "tools/list")
+                tl = _mcp_call(base, 2, "tools/list", session_id=sid)
                 tools = tl["result"]["tools"]
                 self.assertEqual(len(tools), 16)
                 by_name = {t["name"]: t for t in tools}
@@ -172,20 +205,20 @@ class TestKuraV053E2E(unittest.TestCase):
                 self.assertNotIn("no_cache", by_name["wiki_search"]["inputSchema"]["properties"])
                 self.assertTrue(by_name["memory_forget"]["annotations"]["destructiveHint"])
 
-                bad_rb = _mcp_call(base, 3, "tools/call", {"name": "wiki_search", "arguments": {"query": "x", "rebuild": True}})
+                bad_rb = _mcp_call(base, 3, "tools/call", {"name": "wiki_search", "arguments": {"query": "x", "rebuild": True}}, session_id=sid)
                 self.assertEqual(bad_rb["error"]["code"], -32602)
-                bad_nc = _mcp_call(base, 4, "tools/call", {"name": "wiki_search", "arguments": {"query": "x", "no_cache": True}})
+                bad_nc = _mcp_call(base, 4, "tools/call", {"name": "wiki_search", "arguments": {"query": "x", "no_cache": True}}, session_id=sid)
                 self.assertEqual(bad_nc["error"]["code"], -32602)
 
                 note = make_note_md("demo-a", "Demo A", "Alpha body.\n")
-                wr = _mcp_call(base, 5, "tools/call", {"name": "wiki_write", "arguments": {"path": "notes/demo-a.md", "content": note}})
+                wr = _mcp_call(base, 5, "tools/call", {"name": "wiki_write", "arguments": {"path": "notes/demo-a.md", "content": note}}, session_id=sid)
                 self.assertEqual(json.loads(wr["result"]["content"][0]["text"]), wr["result"]["structuredContent"])
                 self.assertFalse(wr["result"].get("isError", False))
 
-                wl = _mcp_call(base, 6, "tools/call", {"name": "wiki_list", "arguments": {}})
+                wl = _mcp_call(base, 6, "tools/call", {"name": "wiki_list", "arguments": {}}, session_id=sid)
                 self.assertEqual(json.loads(wl["result"]["content"][0]["text"]), wl["result"]["structuredContent"])
 
-                rc = _mcp_call(base, 7, "tools/call", {"name": "kura_recall", "arguments": {"query": "Alpha"}})
+                rc = _mcp_call(base, 7, "tools/call", {"name": "kura_recall", "arguments": {"query": "Alpha"}}, session_id=sid)
                 self.assertEqual(json.loads(rc["result"]["content"][0]["text"]), rc["result"]["structuredContent"])
 
                 cf = _mcp_call(base, 8, "tools/call", {"name": "wiki_write", "arguments": {"path": "notes/demo-a.md", "content": note, "expected_sha256": "0" * 64}})

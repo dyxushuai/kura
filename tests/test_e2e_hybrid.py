@@ -241,8 +241,16 @@ class TestKuraHybridVectorRetrieval(unittest.TestCase):
                 # MCP tool call with cache + hybrid search.
                 st, r_mcp = _http_json(f"{base}/mcp", method="POST", payload={
                     "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                    "params": {"name": "wiki_search", "arguments": {"query": "packet forwarding", "domain": "systems", "active_only": True}},
-                }, headers={"Accept": "application/json"})
+                    "params": {
+                        "name": "wiki_search",
+                        "arguments": {"query": "packet forwarding", "domain": "systems", "active_only": True},
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"},
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        },
+                    },
+                }, headers={"Accept": "application/json, text/event-stream"})
                 self.assertEqual(st, 200)
                 mcp_payload = json.loads(r_mcp["result"]["content"][0]["text"])
                 self.assertEqual([h["id"] for h in mcp_payload["results"]], ["mesh-net"])

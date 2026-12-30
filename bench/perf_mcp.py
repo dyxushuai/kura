@@ -15,26 +15,44 @@ from typing import Any
 import perf_corpus as pc
 
 
-def _http_mcp_post(conn: http.client.HTTPConnection, body_obj: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+def _http_mcp_post(
+    conn: http.client.HTTPConnection,
+    body_obj: dict[str, Any],
+    session_id: str | None = None,
+) -> tuple[int, dict[str, str], dict[str, Any]]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
     conn.request("POST", "/mcp", body=json.dumps(body_obj).encode("utf-8"), headers=headers)
     resp = conn.getresponse()
+    hdrs = {k.lower(): v for k, v in resp.getheaders()}
     raw = resp.read().decode("utf-8")
-    return resp.status, json.loads(raw) if raw else {}
+    return resp.status, hdrs, json.loads(raw) if raw else {}
 
 
-def _rpc_call(conn: http.client.HTTPConnection, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
-    st, data = _http_mcp_post(conn, {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+def _rpc_call(
+    conn: http.client.HTTPConnection,
+    req_id: int,
+    method: str,
+    params: dict[str, Any],
+    session_id: str | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    st, hdrs, data = _http_mcp_post(conn, {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}, session_id)
     if st != 200:
         raise RuntimeError(f"http mcp {method} failed with status {st}: {data!r}")
-    return data
+    return hdrs, data
 
 
-def _rpc_notify(conn: http.client.HTTPConnection, method: str, params: dict[str, Any] | None = None) -> None:
+def _rpc_notify(
+    conn: http.client.HTTPConnection,
+    method: str,
+    params: dict[str, Any] | None = None,
+    session_id: str | None = None,
+) -> None:
     msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
     if params is not None:
         msg["params"] = params
-    st, data = _http_mcp_post(conn, msg)
+    st, _, data = _http_mcp_post(conn, msg, session_id)
     if st != 202:
         raise RuntimeError(f"http mcp notify {method} failed with status {st}: {data!r}")
 
@@ -79,11 +97,17 @@ def measure_http_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: int
     rid = 1
 
     try:
-        init_r = _rpc_call(conn, rid, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+        init_hdrs, init_r = _rpc_call(
+            conn,
+            rid,
+            "initialize",
+            {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "perf", "version": "1"}},
+        )
         rid += 1
-        if "result" not in init_r:
-            raise RuntimeError(f"http mcp initialize failed: {init_r}")
-        _rpc_notify(conn, "notifications/initialized")
+        sid = init_hdrs.get("mcp-session-id", "")
+        if "result" not in init_r or not sid:
+            raise RuntimeError(f"http mcp initialize failed: {init_r} hdrs={init_hdrs}")
+        _rpc_notify(conn, "notifications/initialized", session_id=sid)
 
         # 6 warmup calls across wiki_search, memory_search, and kura_recall.
         for wi in range(2):
@@ -94,7 +118,7 @@ def measure_http_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: int
                 ("kura_recall", {"query": f"{pq['query']} {mq['query']}", "budget_bytes": 4096}),
             ]
             for name, args in warm_calls:
-                r = _rpc_call(conn, rid, "tools/call", {"name": name, "arguments": args})
+                _, r = _rpc_call(conn, rid, "tools/call", {"name": name, "arguments": args}, session_id=sid)
                 rid += 1
                 if _parse_tool_payload(r) is None:
                     raise RuntimeError(f"http mcp warmup {name} failed: {r}")
@@ -109,7 +133,7 @@ def measure_http_mcp(bin_path: str, root: Path, meta: dict[str, Any], scale: int
             for name, args in calls:
                 t0 = time.perf_counter()
                 try:
-                    resp = _rpc_call(conn, rid, "tools/call", {"name": name, "arguments": args})
+                    _, resp = _rpc_call(conn, rid, "tools/call", {"name": name, "arguments": args}, session_id=sid)
                 except RuntimeError:
                     rid += 1
                     errs[name] += 1

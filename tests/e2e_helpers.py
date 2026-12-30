@@ -218,6 +218,8 @@ class McpHttpClient:
         self.conn: http.client.HTTPConnection | None = None
         self.base_url = ""
         self._closed = False
+        self.session_id: str | None = None
+        self.protocol_version: str | None = None
 
     def __enter__(self) -> McpHttpClient:
         self.proc = subprocess.Popen(
@@ -244,27 +246,71 @@ class McpHttpClient:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def send_raw_bytes(self, data: bytes, *, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    def send_raw_bytes(
+        self,
+        data: bytes,
+        *,
+        headers: dict[str, str] | None = None,
+        use_session: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
         assert self.conn is not None
-        hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if use_session and self.session_id is not None:
+            hdrs["Mcp-Session-Id"] = self.session_id
+        if use_session and self.protocol_version is not None:
+            hdrs["MCP-Protocol-Version"] = self.protocol_version
         if headers:
             hdrs.update(headers)
         self.conn.request("POST", "/mcp", body=data, headers=hdrs)
         resp = self.conn.getresponse()
+        sid = resp.getheader("Mcp-Session-Id")
+        if sid:
+            self.session_id = sid
         raw = resp.read().decode("utf-8")
-        return resp.status, (json.loads(raw) if raw.strip() else {})
+        parsed = json.loads(raw) if raw.strip() else {}
+        res_obj = parsed.get("result")
+        if isinstance(res_obj, dict) and isinstance(res_obj.get("protocolVersion"), str):
+            self.protocol_version = res_obj["protocolVersion"]
+        return resp.status, parsed
 
-    def send_raw_line(self, line: str) -> dict[str, Any]:
-        _, parsed = self.send_raw_bytes(line.rstrip("\r\n").encode("utf-8"))
+    def ensure_session(self) -> None:
+        if self.session_id is not None:
+            return
+        r = self.request(
+            "initialize",
+            {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}},
+        )
+        if "result" not in r:
+            raise AssertionError(f"failed to initialize MCP session: {r}")
+        self.notify("notifications/initialized")
+
+    def send_raw_line(self, line: str, *, use_session: bool = True) -> dict[str, Any]:
+        _, parsed = self.send_raw_bytes(line.rstrip("\r\n").encode("utf-8"), use_session=use_session)
         return parsed
 
     def request(self, method: str, params: dict[str, Any] | None = None, req_id: int | None = None) -> dict[str, Any]:
+        is_modern = (method == "server/discover") or (
+            isinstance(params, dict)
+            and isinstance(params.get("_meta"), dict)
+            and "io.modelcontextprotocol/protocolVersion" in params["_meta"]
+        )
+        use_session = True
+        if method == "initialize":
+            params = dict(params or {})
+            params.setdefault("protocolVersion", "2025-11-25")
+            params.setdefault("capabilities", {})
+            params.setdefault("clientInfo", {"name": "e2e", "version": "1"})
+            use_session = False
+        elif is_modern:
+            use_session = False
+        elif self.session_id is None:
+            self.ensure_session()
         rid = self._next_id if req_id is None else req_id
         self._next_id = max(self._next_id, rid) + 1
         msg: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
         if params is not None:
             msg["params"] = params
-        return self.send_raw_line(json.dumps(msg))
+        return self.send_raw_line(json.dumps(msg), use_session=use_session)
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
@@ -281,6 +327,7 @@ class McpHttpClient:
         *,
         omit_arguments: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        self.ensure_session()
         params: dict[str, Any] = {"name": name}
         if not omit_arguments:
             params["arguments"] = arguments

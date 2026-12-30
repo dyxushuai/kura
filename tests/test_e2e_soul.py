@@ -388,12 +388,17 @@ class KuraSoulE2ETest(unittest.TestCase):
                 self.assertTrue(sb1.get("lease_active"))
                 self.assertEqual(sb1.get("prompts_issued"), 1)
 
-                # MCP soul_propose_trim: wrong base_sha256 and secret fail; valid succeeds.
-                _, mcp_stale = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": "deadbeef", "content": "# Trimmed\n"}}})
+                # MCP soul_propose_trim (2026-07-28 stateless): wrong base_sha256 and secret fail; valid succeeds.
+                meta26 = {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+                _, mcp_stale = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": "deadbeef", "content": "# Trimmed\n"}, "_meta": meta26}})
                 self.assertTrue(mcp_stale["result"]["isError"])
-                _, mcp_sec = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "leaked " + make_synthetic_pat_secret()}}})
+                _, mcp_sec = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "leaked " + make_synthetic_pat_secret()}, "_meta": meta26}})
                 self.assertTrue(mcp_sec["result"]["isError"])
-                _, mcp_ok = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "# Proposed Soul Trim\nTrimmed cleanly.\n"}}})
+                _, mcp_ok = _req(f"{url}/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "soul_propose_trim", "arguments": {"base_sha256": fp, "content": "# Proposed Soul Trim\nTrimmed cleanly.\n"}, "_meta": meta26}})
                 self.assertFalse(mcp_ok["result"].get("isError", False), msg=mcp_ok)
 
                 _, h2 = _req(f"{url}/health")

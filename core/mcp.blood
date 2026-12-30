@@ -188,7 +188,7 @@ priv fn trim_ascii_ws(raw: [u8]) -> [u8] {
     raw[start..end]
 }
 
-priv fn list_mcp_resources(root: str) -> Vec<mcp.Resource> needs { std.sys.Fs } {
+pub fn list_mcp_resources(root: str) -> Vec<mcp.Resource> needs { std.sys.Fs } {
     let items: Vec<mcp.Resource> = [
         mcp.Resource { uri: "kura://index", name: "index", description: .Some("Global wiki index (index.md)"), mime_type: .Some("text/markdown") },
         mcp.Resource { uri: "kura://log", name: "log", description: .Some("Append-only operation log (log.md)"), mime_type: .Some("text/markdown") },
@@ -203,7 +203,7 @@ priv fn list_mcp_resources(root: str) -> Vec<mcp.Resource> needs { std.sys.Fs } 
     items
 }
 
-priv fn read_mcp_resource(root: str, uri: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs } {
+pub fn read_mcp_resource(root: str, uri: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs } {
     if uri == "kura://memories" {
         return .Ok(render_memories_resource(root))
     }
@@ -235,7 +235,7 @@ priv fn read_mcp_resource(root: str, uri: str) -> Result<str, jsonrpc.RpcError> 
     .Ok(r.content)
 }
 
-priv fn make_tool_result(move payload: str, is_error: bool) -> mcp.Tool.Result {
+pub fn make_tool_result(move payload: str, is_error: bool) -> mcp.Tool.Result {
     let tr = payload.trim()
     let structured: Option<mcp.JsonValue> = if tr.starts_with("{") && tr.ends_with("}") {
         match (try { mcp.JsonValue.parse(tr)? }) {
@@ -301,7 +301,7 @@ priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
     }
 }
 
-priv fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock, McpBackend } {
+pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock, McpBackend } {
     let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
     match tname {
         "wiki_search" => match mcp_parse_wiki_search(args_json) {

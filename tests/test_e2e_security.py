@@ -178,6 +178,7 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 self.assertEqual(st2, 400)
                 self.assertEqual(r2["error"]["code"], -32600)
 
+                client.ensure_session()
                 esc = b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"\\u006eame":"wiki_read","\\u0061rguments":{"target":"alpha-trader"}}}'
                 st3, resp3 = client.send_raw_bytes(esc)
                 self.assertEqual(st3, 200)

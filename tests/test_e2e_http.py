@@ -114,36 +114,64 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
                 st, _, _ = _http_req(f"{base}/api/pages")
                 self.assertEqual(st, 401)
 
-                # Streamable HTTP MCP: initialize (JSON), ping (SSE), notification (202), GET (405), DELETE (204), bad JSON (400).
-                st, hdrs, body = _http_req(
+                # Streamable HTTP MCP: dual Accept, Mcp-Session-Id handshake, DELETE -> 404, 2026-07-28 discover, 406/415, bad JSON (400).
+                dual_hdr = {**auth, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+                st, _, _ = _http_req(
                     f"{base}/mcp", method="POST",
-                    body=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
                     headers={**auth, "Content-Type": "application/json", "Accept": "application/json"},
                 )
-                self.assertEqual(st, 200)
-                self.assertIn("application/json", hdrs.get("content-type", ""))
-                self.assertIn("resources", json.loads(body)["result"]["capabilities"])
+                self.assertEqual(st, 406)
+                st, _, _ = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b"plain",
+                    headers={**auth, "Content-Type": "text/plain", "Accept": "application/json, text/event-stream"},
+                )
+                self.assertEqual(st, 415)
 
                 st, hdrs, body = _http_req(
                     f"{base}/mcp", method="POST",
-                    body=b'{"jsonrpc":"2.0","id":2,"method":"ping"}',
-                    headers={**auth, "Content-Type": "application/json", "Accept": "text/event-stream"},
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}',
+                    headers=dual_hdr,
                 )
-                self.assertEqual(st, 200)
-                self.assertIn("text/event-stream", hdrs.get("content-type", ""))
-                self.assertTrue(body.startswith("event: message\ndata: "))
+                self.assertEqual(st, 200, body)
+                self.assertIn("application/json", hdrs.get("content-type", ""))
+                self.assertIn("resources", json.loads(body)["result"]["capabilities"])
+                sid = hdrs.get("mcp-session-id", "")
+                self.assertTrue(sid, hdrs)
+                sess_hdr = {**dual_hdr, "Mcp-Session-Id": sid}
 
                 st, _, _ = _http_req(
                     f"{base}/mcp", method="POST",
                     body=b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
-                    headers={**auth, "Content-Type": "application/json"},
+                    headers=sess_hdr,
                 )
                 self.assertEqual(st, 202)
-                self.assertEqual(_http_req(f"{base}/mcp", method="GET", headers=auth)[0], 405)
-                self.assertEqual(_http_req(f"{base}/mcp", method="DELETE", headers=auth)[0], 204)
-                st, _, body = _http_req(f"{base}/mcp", method="POST", body=b"[]", headers={**auth, "Content-Type": "application/json"})
+                st, hdrs, body = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","id":2,"method":"ping"}',
+                    headers=sess_hdr,
+                )
+                self.assertEqual(st, 200, body)
+                self.assertEqual(json.loads(body)["result"], {})
+                self.assertEqual(_http_req(f"{base}/mcp", method="GET", headers=auth)[0], 406)
+                st, _, body = _http_req(f"{base}/mcp", method="POST", body=b"[]", headers=dual_hdr)
                 self.assertEqual(st, 400)
                 self.assertEqual(json.loads(body)["error"]["code"], -32600)
+
+                # Modern 2026-07-28 server/discover works without Mcp-Session-Id.
+                meta26 = {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+                st, _, body = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 9, "method": "server/discover", "params": {"_meta": meta26}}).encode("utf-8"),
+                    headers=dual_hdr,
+                )
+                self.assertEqual(st, 200, body)
+                self.assertIn("2026-07-28", json.loads(body)["result"]["supportedVersions"])
 
                 # REST write (two notes so rare term has positive IDF) -> list -> search -> read -> resources/read -> log -> inbox.
                 doc = make_note_md("http-note", "HTTP Note", "UniqueTokenQuokka body.\n")
@@ -183,10 +211,18 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
                 st, _, body = _http_req(
                     f"{base}/mcp", method="POST",
                     body=b'{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"kura://page/http-note"}}',
-                    headers={**auth, "Content-Type": "application/json"},
+                    headers=sess_hdr,
                 )
-                self.assertEqual(st, 200)
+                self.assertEqual(st, 200, body)
                 self.assertIn("UniqueTokenQuokka", json.loads(body)["result"]["contents"][0]["text"])
+
+                self.assertEqual(_http_req(f"{base}/mcp", method="DELETE", headers={**auth, "Mcp-Session-Id": sid})[0], 204)
+                st, _, _ = _http_req(
+                    f"{base}/mcp", method="POST",
+                    body=b'{"jsonrpc":"2.0","id":4,"method":"ping"}',
+                    headers=sess_hdr,
+                )
+                self.assertEqual(st, 404)
 
                 st, _, body = _http_req(
                     f"{base}/api/log", method="POST",
@@ -207,16 +243,25 @@ class KuraHttpAndCatalogE2ETests(unittest.TestCase):
                 str(self.bin), "serve", "--root", str(root), "--port", "0",
             ])
             try:
+                disc_body = json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+                    "params": {"_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"},
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    }},
+                }).encode("utf-8")
+                dual_acc = "application/json, text/event-stream"
                 st, _, _ = _http_req(
                     f"{base}/mcp", method="POST",
-                    body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
-                    headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                    body=disc_body,
+                    headers={"Content-Type": "application/json", "Accept": dual_acc, "Origin": "https://evil.example"},
                 )
                 self.assertEqual(st, 403)
                 st, _, _ = _http_req(
                     f"{base}/mcp", method="POST",
-                    body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
-                    headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:1234"},
+                    body=disc_body,
+                    headers={"Content-Type": "application/json", "Accept": dual_acc, "Origin": "http://127.0.0.1:1234"},
                 )
                 self.assertEqual(st, 200)
             finally:

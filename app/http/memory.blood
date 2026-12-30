@@ -77,6 +77,7 @@ priv fn attach_localhost_cors(orig_opt: Option<str>, move resp: http.Response) -
         if is_allowed_localhost_origin(orig) {
             return resp
                 .with_header("Access-Control-Allow-Origin", orig)
+                .with_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version")
                 .with_header("Vary", "Origin")
         }
     }

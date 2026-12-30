@@ -61,14 +61,20 @@ class TestKuraE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kura-e2e-proto-") as td:
             root = seed_synthetic_wiki(Path(td) / "wiki")
             with McpHttpClient(self.kura_bin, root) as client:
-                for ver in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
-                    r = client.request("initialize", {"protocolVersion": ver, "capabilities": {}})
+                for ver in ("2025-06-18", "2025-11-25"):
+                    r = client.request("initialize", {"protocolVersion": ver, "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
                     self.assertEqual(r["result"]["protocolVersion"], ver)
                     self.assertEqual(r["result"]["serverInfo"]["name"], "kura")
-                r_fb = client.request("initialize", {"protocolVersion": "1999-01-01", "capabilities": {}})
-                self.assertEqual(r_fb["result"]["protocolVersion"], "2025-06-18")
+                r_fb = client.request("initialize", {"protocolVersion": "1999-01-01", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+                self.assertEqual(r_fb["result"]["protocolVersion"], "2025-11-25")
 
                 client.notify("notifications/initialized")
+                r_disc = client.request("server/discover", {"_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }})
+                self.assertIn("2026-07-28", r_disc["result"]["supportedVersions"])
                 r_ping = client.request("ping", req_id=42)
                 self.assertEqual(r_ping["id"], 42)
                 self.assertEqual(r_ping["result"], {})

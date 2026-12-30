@@ -161,7 +161,7 @@ class TestKuraObservabilityE2E(unittest.TestCase):
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=10.0) as resp:
@@ -204,7 +204,7 @@ class TestKuraObservabilityE2E(unittest.TestCase):
                 self.assertEqual(
                     self._post_json(
                         f"{base_url}/mcp",
-                        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "wiki_search", "arguments": {"query": "alpha"}}},
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "wiki_search", "arguments": {"query": "alpha"}, "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}}},
                     ),
                     200,
                 )
@@ -239,7 +239,7 @@ class TestKuraObservabilityE2E(unittest.TestCase):
                 self.assertEqual(
                     self._post_json(
                         f"{base_url2}/mcp",
-                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "kura_recall", "arguments": {"query": "alpha"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "kura_recall", "arguments": {"query": "alpha"}, "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}}},
                     ),
                     200,
                 )

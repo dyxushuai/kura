@@ -105,7 +105,7 @@ def measure_incremental_sync(bin_path: str, root: Path, meta: dict[str, Any], ti
 
 
 def _http_call(conn: http.client.HTTPConnection, method: str, path: str, body_obj: dict[str, Any] | None = None) -> tuple[int, dict[str, str], dict[str, Any]]:
-    headers = {"Content-Type": "application/json", "Accept": "application/json"} if body_obj is not None else {}
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"} if body_obj is not None else {}
     body = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
     conn.request(method, path, body=body, headers=headers)
     resp = conn.getresponse()
@@ -150,7 +150,7 @@ def measure_persistent_serve(bin_path: str, root: Path, meta: dict[str, Any], sc
                 ("get_api_search", "GET", f"/api/search?q={pq['query'].replace(' ', '+')}&top=5&min_score=0.0", None, lambda d: len(d.get("results", [])) > 0),
                 ("post_api_memory_search", "POST", "/api/memory/search", {"query": mq["query"], "all_scopes": True, "top": 8, "min_score": 0.0}, lambda d: len(d.get("results", [])) > 0),
                 ("post_api_recall", "POST", "/api/recall", {"query": f"{pq['query']} {mq['query']}", "budget_bytes": 4096}, lambda d: "used_bytes" in d),
-                ("post_mcp_tools_call", "POST", "/mcp", {"jsonrpc": "2.0", "id": idx + 100, "method": "tools/call", "params": {"name": "wiki_search", "arguments": {"query": pq["query"], "top": 5, "min_score": 0.0}}}, lambda d: "result" in d and not d["result"].get("isError", False)),
+                ("post_mcp_tools_call", "POST", "/mcp", {"jsonrpc": "2.0", "id": idx + 100, "method": "tools/call", "params": {"name": "wiki_search", "arguments": {"query": pq["query"], "top": 5, "min_score": 0.0}, "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "perf", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}}}, lambda d: "result" in d and not d["result"].get("isError", False)),
             ]
             for key, meth, path, payload, valid_fn in calls:
                 t0 = time.perf_counter()
