@@ -43,7 +43,7 @@ class TestInstallerScript(unittest.TestCase):
             root = Path(td) / "wiki"
             root.mkdir(parents=True, exist_ok=True)
             bad_ws = subprocess.run(
-                ["sh", str(self.script), "--dry-run", "--setup", "--version", "v0.5.4", "--root", "/tmp/my wiki"],
+                ["sh", str(self.script), "--dry-run", "--setup", "--version", "v0.5.5", "--root", "/tmp/my wiki"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -52,7 +52,7 @@ class TestInstallerScript(unittest.TestCase):
             self.assertIn("whitespace", bad_ws.stderr)
 
             dry = subprocess.run(
-                ["sh", str(self.script), "--dry-run", "--setup", "--version", "v0.5.4", "--root", str(root)],
+                ["sh", str(self.script), "--dry-run", "--setup", "--version", "v0.5.5", "--root", str(root)],
                 capture_output=True,
                 text=True,
                 check=False,
