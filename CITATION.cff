@@ -11,7 +11,7 @@ abstract: >-
   kura is a standalone local-first Markdown knowledge base, scoped persistent
   memory store, and shared agent instruction manager (CLAUDE.md, AGENTS.md,
   GEMINI.md, Cursor rules) for AI coding agents. Compiled to a single native
-  binary in Blood 0.0.26 with zero external runtime dependencies, it provides
+  binary in Blood 0.0.27 with zero external runtime dependencies, it provides
   CSR in-memory search (Block-Max WAND) backed by WAL-mode SQLite metadata
   caches, optional pure-Blood in-process GGUF BERT/XLM-R or HTTP i8 hybrid
   vector fusion (BBQ and IVF-Flat), formal and property/fuzz verification,

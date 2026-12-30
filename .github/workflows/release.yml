@@ -61,8 +61,8 @@ jobs:
       - name: Cache Blood toolchain
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ~/.blood/toolchains/v0.0.26
-          key: blood-0.0.26-linux-x86_64-48d855954083
+          path: ~/.blood/toolchains/v0.0.27
+          key: blood-0.0.27-linux-x86_64-cf8ed8424b7a
 
       - name: Cache Blood package store
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -72,10 +72,10 @@ jobs:
           restore-keys: |
             blood-cache-${{ runner.os }}-
 
-      - name: Install Blood 0.0.26
+      - name: Install Blood 0.0.27
         run: |
           set -euo pipefail
-          BLOOD_VER="0.0.26"
+          BLOOD_VER="0.0.27"
           BLOOD_DIR="$HOME/.blood/toolchains/v${BLOOD_VER}"
           if [ ! -x "${BLOOD_DIR}/blood" ]; then
             mkdir -p "${BLOOD_DIR}"
@@ -83,7 +83,7 @@ jobs:
             TMP_DIR="$(mktemp -d)"
             trap 'rm -f "${ARCHIVE}"; rm -rf "${TMP_DIR}"' EXIT
             curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-linux-x86_64.tar.gz" -o "${ARCHIVE}"
-            echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  ${ARCHIVE}" | sha256sum -c -
+            echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  ${ARCHIVE}" | sha256sum -c -
             tar -xzf "${ARCHIVE}" -C "${TMP_DIR}"
             SRC_DIR="${TMP_DIR}"
             if [ ! -x "${SRC_DIR}/blood" ]; then

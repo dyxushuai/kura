@@ -1,7 +1,7 @@
 /// Multi-shard SO_REUSEPORT HTTP reactor runner sharing immutable snapshots across OS worker threads.
 namespace kura_cli
 
-layer StaticEmbedder(url: str, model: str): KuraEmbedder needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+layer StaticEmbedder(url: str, model: str): KuraEmbedder needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     fn resolve_url(override_url: str) -> str {
         if override_url.trim().len() > 0 { override_url.trim() } else { url.clone() }
     }
@@ -60,7 +60,7 @@ priv fn run_secondary_shard(
     backrun: SoulBackrunHandle,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move emb: ShardEmbedder,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     match move emb {
         .Http { url, model } => {
             provide { StaticEmbedder(url, model) } {
@@ -88,7 +88,7 @@ priv fn serve_primary_with_embedder(
     cache: KuraHttpCache,
     backrun: SoulBackrunHandle,
     emb: ShardEmbedder,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     match emb {
         .Http { url, model } => provide { StaticEmbedder(url, model) } {
             serve_reactor_shared(primary, signals, serve_opts, cfg, cache, backrun)
@@ -109,7 +109,7 @@ priv fn spawn_extra_shards(
     primary: std.os.Fd,
     signals: std.sys.SignalWatcher,
     emb: ShardEmbedder,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, KuraEmbedder } {
     if extras.len_linear() == 0 {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
         return serve_primary_with_embedder(primary, signals, serve_opts, cfg, cache, backrun, emb)
@@ -171,7 +171,7 @@ pub fn serve_http_sharded(
     cfg: HttpServerConfig,
     cache: KuraHttpCache,
     backrun: SoulBackrunHandle,
-) -> (u8, u16, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, KuraEmbedder } {
+) -> (u8, u16, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, KuraEmbedder } {
     let want_shards: u64 = if std.os.target_os() != 2u8 {
         std.num.min(8, std.num.max(1, std.tasks.Tasks.width()))
     } else { 1 }

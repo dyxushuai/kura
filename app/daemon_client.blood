@@ -110,7 +110,7 @@ priv fn is_pre_send_err(e: http.ClientError) -> bool {
 }
 
 priv fn daemon_exec(url: str, is_post: bool, body: str, token: str, timeout: http.ClientTimeout) -> Result<(u16, str), DaemonErr>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
 {
     let req0 = if is_post { http.ClientRequest.post(url).with_json_body(body).with_timeout(timeout) } else { http.ClientRequest.get(url).with_timeout(timeout) }
     let req = if token.len() > 0 {
@@ -120,15 +120,15 @@ priv fn daemon_exec(url: str, is_post: bool, body: str, token: str, timeout: htt
     let resp = match res { .Ok(r) => move r, .Err(e) => return .Err(DaemonErr { pre_send: is_pre_send_err(e), msg: std.text.show(e) }) }
     match (try { resp.text()? }) { .Ok(t) => .Ok((resp.status, t)), .Err(e) => .Err(DaemonErr { pre_send: false, msg: std.text.show(e) }) }
 }
-pub fn daemon_get(conn: DaemonConn, path_and_query: str) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub fn daemon_get(conn: DaemonConn, path_and_query: str) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     match daemon_exec("${conn.url}${path_and_query}", false, "", conn.token, daemon_req_timeout()) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.msg) }
 }
-pub fn daemon_post(conn: DaemonConn, path: str, json_body: str) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub fn daemon_post(conn: DaemonConn, path: str, json_body: str) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     match daemon_exec("${conn.url}${path}", true, json_body, conn.token, daemon_req_timeout()) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.msg) }
 }
 
 pub fn discover_live_daemon(root: str, allow_daemon: bool) -> DaemonDiscovery
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
 {
     if !allow_daemon { return .Absent }
     let tok = match std.sys.Env.var("KURA_TOKEN") { .Some(v) => v.trim(), .None => "" }
@@ -164,7 +164,7 @@ pub fn discover_live_daemon(root: str, allow_daemon: bool) -> DaemonDiscovery
     }
     .Ready(DaemonConn { url, token: "" })
 }
-priv fn daemon_post_mut(root: str, allow_daemon: bool, path: str, json_body: str, timeout: http.ClientTimeout) -> Result<Option<(u16, str)>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn daemon_post_mut(root: str, allow_daemon: bool, path: str, json_body: str, timeout: http.ClientTimeout) -> Result<Option<(u16, str)>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let conn = match discover_live_daemon(root, allow_daemon) {
         .Absent => return .Ok(.None),
         .AuthRequired { reason, .. } => return .Err(reason),
@@ -177,7 +177,7 @@ priv fn daemon_post_mut(root: str, allow_daemon: bool, path: str, json_body: str
         .Err(e) => if e.pre_send { .Ok(.None) } else { .Err("request failed or timed out after send (result unknown; server may still be running): ${e.msg}") },
     }
 }
-priv fn try_daemon_search(root: str, allow_daemon: bool, p: DaemonSearchParams, as_json: bool) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn try_daemon_search(root: str, allow_daemon: bool, p: DaemonSearchParams, as_json: bool) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     if p.rebuild || p.no_cache || p.embed_url.len() > 0 || !p.tel_on { return .None }
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
     let body_in = std.json.encode(DcSearchReq { query: p.query.clone(), domain: p.domain.clone(), top: p.top, min_score: p.min_score, active_only: p.active_only, mode: p.mode.clone() })
@@ -196,7 +196,7 @@ priv fn try_daemon_search(root: str, allow_daemon: bool, p: DaemonSearchParams, 
 }
 
 priv fn try_daemon_read(root: str, allow_daemon: bool, target: str, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
     let .Ok((st, body)) = daemon_get(conn, "/api/page?target=${daemon_url_encode(target)}") else { return .None }
@@ -209,7 +209,7 @@ priv fn try_daemon_read(root: str, allow_daemon: bool, target: str, as_json: boo
 }
 
 priv fn try_daemon_list(root: str, allow_daemon: bool, domain: str, kind: str, status_f: str, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
     let .Ok((st, body)) = daemon_get(conn, "/api/pages?domain=${daemon_url_encode(domain)}&kind=${daemon_url_encode(kind)}&status=${daemon_url_encode(status_f)}") else { return .None }
@@ -221,7 +221,7 @@ priv fn try_daemon_list(root: str, allow_daemon: bool, domain: str, kind: str, s
 }
 
 priv fn try_daemon_write(root: str, allow_daemon: bool, p: DaemonWriteParams) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     if !p.tel_on { return .None }
     let body_in = std.json.encode(DcWriteReq { path: p.path.clone(), content: p.content.clone(), expected_sha256: opt_nonempty(p.expected_sha256), dry_run: p.dry_run, sync_index: p.sync_index })
@@ -252,7 +252,7 @@ priv fn try_daemon_write(root: str, allow_daemon: bool, p: DaemonWriteParams) ->
 }
 
 priv fn try_daemon_inbox(root: str, allow_daemon: bool, slug: str, content: str, agent: str) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/inbox", std.json.encode(DcInboxReq { slug: slug.clone(), content: content.clone(), agent: agent.clone() }), daemon_req_timeout()) {
         .Ok(.Some(v)) => v, .Ok(.None) => return .None,
@@ -264,7 +264,7 @@ priv fn try_daemon_inbox(root: str, allow_daemon: bool, slug: str, content: str,
 }
 
 priv fn try_daemon_log(root: str, allow_daemon: bool, verb: str, summary: str, details: Vec<str>, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/log", std.json.encode(DcLogReq { verb: verb.clone(), summary: summary.clone(), details: details.clone() }), daemon_req_timeout()) {
         .Ok(.Some(v)) => v, .Ok(.None) => return .None,
@@ -278,7 +278,7 @@ priv fn try_daemon_log(root: str, allow_daemon: bool, verb: str, summary: str, d
 }
 
 priv fn try_daemon_validate(root: str, allow_daemon: bool, strict: bool, stale_days: i64, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
     let sg = if strict { "true" } else { "false" }
@@ -298,7 +298,7 @@ priv fn try_daemon_validate(root: str, allow_daemon: bool, strict: bool, stale_d
 }
 
 priv fn try_daemon_maintain(root: str, allow_daemon: bool, p: DaemonMaintainParams, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let body_in = std.json.encode(DcMaintainReq { stale_days: p.stale_days, inbox_warn_days: p.inbox_warn_days, optimize: p.optimize, rebuild: p.rebuild, no_cache: p.no_cache })
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/maintain", body_in, daemon_maintain_timeout()) {
@@ -312,7 +312,7 @@ priv fn try_daemon_maintain(root: str, allow_daemon: bool, p: DaemonMaintainPara
 }
 
 priv fn try_daemon_stats(root: str, allow_daemon: bool, days: i64, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
     let .Ok((st, body)) = daemon_get(conn, "/api/stats?days=${days}") else { return .None }
@@ -323,7 +323,7 @@ priv fn try_daemon_stats(root: str, allow_daemon: bool, days: i64, as_json: bool
 }
 
 priv fn try_daemon_recall(root: str, allow_daemon: bool, req: DaemonRecallReq, embed_url: str, tel_on: bool, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     if embed_url.len() > 0 || !tel_on { return .None }
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
@@ -340,7 +340,7 @@ priv fn try_daemon_recall(root: str, allow_daemon: bool, req: DaemonRecallReq, e
 }
 
 priv fn try_daemon_memory_search(root: str, allow_daemon: bool, p: DaemonMemSearchParams, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     if p.embed_url.len() > 0 || !p.tel_on { return .None }
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
@@ -358,7 +358,7 @@ priv fn try_daemon_memory_search(root: str, allow_daemon: bool, p: DaemonMemSear
 }
 
 priv fn try_daemon_memory_list(root: str, allow_daemon: bool, p: DaemonMemListParams, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
     let inc = if p.include_inactive { "true" } else { "false" }
@@ -373,7 +373,7 @@ priv fn try_daemon_memory_list(root: str, allow_daemon: bool, p: DaemonMemListPa
 }
 
 priv fn try_daemon_memory_save(root: str, allow_daemon: bool, req: DaemonMemSaveReq, tel_on: bool, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     if req.dry_run || !tel_on { return .None }
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/save", std.json.encode(req), daemon_req_timeout()) {
@@ -386,7 +386,7 @@ priv fn try_daemon_memory_save(root: str, allow_daemon: bool, req: DaemonMemSave
 }
 
 priv fn try_daemon_memory_forget(root: str, allow_daemon: bool, id: str, expected_sha256: str, tel_on: bool, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     if !tel_on { return .None }
     let req_json = std.json.encode(DcMemForgetReq { id: id.clone(), expected_sha256: opt_nonempty(expected_sha256) })
@@ -402,7 +402,7 @@ priv fn try_daemon_memory_forget(root: str, allow_daemon: bool, id: str, expecte
 }
 
 priv fn try_daemon_memory_promote(root: str, allow_daemon: bool, req: DaemonMemPromoteReq, tel_on: bool, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     if req.dry_run || !tel_on { return .None }
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/promote", std.json.encode(req), daemon_req_timeout()) {

@@ -177,7 +177,7 @@ priv fn has_env_soul_config() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("KURA_SOUL_CONFIG") { .Some(v) => v.trim().len() > 0, .None => false }
 }
 
-priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--domain", "--embed-url", "--mode", "--top", "--min-score"],
         bool_flags: ["--active-only", "--rebuild", "--no-cache", "--no-telemetry", "--json"],
@@ -225,7 +225,7 @@ priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -
     0u8
 }
 
-priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     let .Some(f) = parse_cli_flags(args, 1, "read", FlagSpec { val_flags: ["--root"], bool_flags: ["--json"], allow_many_pos: true }) else { return 2u8 }
     let target = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
     if target.len() == 0 { write_stderr("read requires <id-or-path>"); return 2u8 }
@@ -241,7 +241,7 @@ priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { s
     0u8
 }
 
-priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--file", "--expected-sha256"],
         bool_flags: ["--dry-run", "--no-sync-index", "--no-telemetry"],
@@ -289,7 +289,7 @@ priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) ->
     }
 }
 
-priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     let .Some(f) = parse_cli_flags(args, 1, "inbox", FlagSpec { val_flags: ["--root", "--file", "--agent"], bool_flags: [], allow_many_pos: true }) else { return 2u8 }
     let slug = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
     let file_in = f.get_or("--file", "")
@@ -307,7 +307,7 @@ priv fn cmd_inbox(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { 
     0u8
 }
 
-priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     let .Some(f) = parse_cli_flags(args, 1, "validate", FlagSpec { val_flags: ["--root", "--stale-days", "--soul-warn-chars"], bool_flags: ["--strict-graph", "--no-strict-graph", "--json"] }) else { return 2u8 }
     let root = f.get_or("--root", root0)
     let .Some(stale_days) = f.get_i64("--stale-days", 90) else { return 2u8 }
@@ -368,7 +368,7 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
     if failed { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     let spec = FlagSpec {
         val_flags: ["--root", "--stale-days", "--inbox-warn-days", "--soul-warn-chars", "--max-bundle-bytes"],
         bool_flags: ["--optimize", "--rebuild", "--no-cache", "--write-report", "--lint-bundle", "--json"],
@@ -401,13 +401,13 @@ priv fn cmd_maintain(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn dispatch_list(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn dispatch_list(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     if allow_daemon && (parse_cli_flags(args, 1, "list", FlagSpec { val_flags: ["--root", "--domain", "--kind", "--status"], bool_flags: ["--json"] }) is .Some(f)) {
         if try_daemon_list(f.get_or("--root", root0), true, f.get_or("--domain", ""), f.get_or("--kind", ""), f.get_or("--status", ""), f.has("--json")) is .Some(rc) { return rc }
     }
     cmd_list(args, root0)
 }
-priv fn dispatch_log(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn dispatch_log(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     if allow_daemon && (parse_cli_flags(args, 1, "log", FlagSpec { val_flags: ["--root", "--verb", "--summary", "--detail"], bool_flags: ["--json"] }) is .Some(f)) {
         let verb = f.get_or("--verb", ""); let summary = f.get_or("--summary", "")
         if verb.len() > 0 && summary.len() > 0 {
@@ -416,7 +416,7 @@ priv fn dispatch_log(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
     }
     cmd_log(args, root0)
 }
-priv fn dispatch_stats(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+priv fn dispatch_stats(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     if allow_daemon && (parse_cli_flags(args, 1, "stats", FlagSpec { val_flags: ["--root", "--days"], bool_flags: ["--json"] }) is .Some(f)) {
         if f.get_i64("--days", 7i64) is .Some(days) {
             if try_daemon_stats(f.get_or("--root", root0), true, days, f.has("--json")) is .Some(rc) { return rc }
@@ -427,33 +427,35 @@ priv fn dispatch_stats(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 nee
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { LiveEmbedder } {
-            let (args, flag_no_tel, allow_daemon) = strip_leading_global_flags(std.os.args())
-            let tel_on = !flag_no_tel && telemetry_enabled_env()
-            let root = default_root()
-            if args.len() == 0 { print_usage(); return 0u8 }
-            match args[0] {
-                "--help" => { print_usage(); 0u8 },
-                "-h" => { print_usage(); 0u8 },
-                "--version" => { let _ = write_stdout("kura ${kura_core.version()}\n"); 0u8 },
-                "init" => cmd_init(args, root),
-                "list" => dispatch_list(args, root, allow_daemon),
-                "log" => dispatch_log(args, root, allow_daemon),
-                "search" => cmd_search(args, root, tel_on, allow_daemon),
-                "read" => cmd_read(args, root, allow_daemon),
-                "write" => cmd_write(args, root, tel_on, allow_daemon),
-                "inbox" => cmd_inbox(args, root, allow_daemon),
-                "validate" => cmd_validate(args, root, allow_daemon),
-                "sync-index" => cmd_sync_index(args, root),
-                "maintain" => cmd_maintain(args, root, allow_daemon),
-                "memory" => cmd_memory(args, root, tel_on, allow_daemon),
-                "soul" => cmd_soul(args, root),
-                "embed" => cmd_embed(args, root),
-                "recall" => cmd_recall(args, root, tel_on, allow_daemon),
-                "stats" => dispatch_stats(args, root, allow_daemon),
-                "serve" => cmd_serve(args, root, tel_on),
-                "bench-engine" => cmd_bench_engine(args, root),
-                _ => { write_stderr("unknown command: ${args[0]}"); print_usage(); 2u8 },
+        provide { tls.Unaudited } {
+            provide { LiveEmbedder } {
+                let (args, flag_no_tel, allow_daemon) = strip_leading_global_flags(std.os.args())
+                let tel_on = !flag_no_tel && telemetry_enabled_env()
+                let root = default_root()
+                if args.len() == 0 { print_usage(); return 0u8 }
+                match args[0] {
+                    "--help" => { print_usage(); 0u8 },
+                    "-h" => { print_usage(); 0u8 },
+                    "--version" => { let _ = write_stdout("kura ${kura_core.version()}\n"); 0u8 },
+                    "init" => cmd_init(args, root),
+                    "list" => dispatch_list(args, root, allow_daemon),
+                    "log" => dispatch_log(args, root, allow_daemon),
+                    "search" => cmd_search(args, root, tel_on, allow_daemon),
+                    "read" => cmd_read(args, root, allow_daemon),
+                    "write" => cmd_write(args, root, tel_on, allow_daemon),
+                    "inbox" => cmd_inbox(args, root, allow_daemon),
+                    "validate" => cmd_validate(args, root, allow_daemon),
+                    "sync-index" => cmd_sync_index(args, root),
+                    "maintain" => cmd_maintain(args, root, allow_daemon),
+                    "memory" => cmd_memory(args, root, tel_on, allow_daemon),
+                    "soul" => cmd_soul(args, root),
+                    "embed" => cmd_embed(args, root),
+                    "recall" => cmd_recall(args, root, tel_on, allow_daemon),
+                    "stats" => dispatch_stats(args, root, allow_daemon),
+                    "serve" => cmd_serve(args, root, tel_on),
+                    "bench-engine" => cmd_bench_engine(args, root),
+                    _ => { write_stderr("unknown command: ${args[0]}"); print_usage(); 2u8 },
+                }
             }
         }
     }
