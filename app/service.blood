@@ -1,6 +1,84 @@
 /// Thin HTTP/MCP service facade keeping cache invalidation, leases, embedding hooks, and telemetry in lockstep.
 namespace kura_cli
 
+pub fn svc_wiki_search(
+    root: str,
+    cache: KuraHttpCache,
+    transport: str,
+    query: str,
+    opts: kura_core.SearchOptions,
+    idx_opts: kura_core.IndexOptions,
+    query_vec: [f64],
+    expected_space: str = "",
+    extra_warns: Vec<str> = [],
+) -> kura_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let q_log = query.clone()
+    let resp = cache.search_wiki(query, opts, idx_opts, query_vec, expected_space)
+    if extra_warns.len() > 0 {
+        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, extra_warns) }
+    }
+    if cache.telemetry_enabled { kura_core.record_wiki_search_telemetry(root, transport, q_log, resp, t0) }
+    resp
+}
+
+pub layer DaemonMcpBackend(root: str, cache: KuraHttpCache, backrun: SoulBackrunHandle): kura_core.McpBackend needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse {
+        let has_emb = KuraEmbedder.resolve_url("").len() > 0
+        let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "doc", query, [], false) } else { ([], "", .None) }
+        let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+        svc_wiki_search(root, cache, "mcp", query, opts, idx_opts, qvec.view_of(), exp_sp, ew_list)
+    }
+    fn mem_search(query: str, scope_log: str, opts: kura_core.MemorySearchOptions) -> kura_core.MemorySearchResponse {
+        let has_emb = KuraEmbedder.resolve_url("").len() > 0
+        let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", query, [], false) } else { ([], "", .None) }
+        let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+        svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of(), exp_sp, ew_list)
+    }
+    fn recall(req: kura_core.RecallRequest) -> kura_core.RecallResponse {
+        let has_emb = KuraEmbedder.resolve_url("").len() > 0
+        let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", req.query, [], true) } else { ([], "", .None) }
+        let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+        svc_recall(root, cache, backrun, "mcp", req, qvec.view_of(), exp_sp, ew_list)
+    }
+    fn wiki_write(req: kura_core.WriteRequest) -> kura_core.WriteOutcome {
+        svc_wiki_write(root, cache, "mcp", req)
+    }
+    fn mem_save(scope_log: str, req: kura_core.SaveMemoryRequest) -> kura_core.SaveMemoryOutcome {
+        svc_mem_save(root, cache, "mcp", scope_log, req)
+    }
+    fn mem_forget(mem_id: str, expected_sha256: str) -> kura_core.ForgetMemoryResult {
+        svc_mem_forget(root, cache, "mcp", mem_id, expected_sha256)
+    }
+    fn mem_promote(req: kura_core.PromoteMemoryRequest) -> kura_core.PromoteMemoryResult {
+        svc_mem_promote(root, cache, "mcp", req)
+    }
+    fn wiki_validate(opts: kura_core.ValidateOptions) -> kura_core.ValidateReport {
+        svc_validate(root, backrun.cfg, opts)
+    }
+    fn wiki_maintain(opts: kura_core.MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool) {
+        if semantic_report is .Some(rep_txt) {
+            let sr = kura_core.save_semantic_lint_report(root, rep_txt, semantic_fingerprint)
+            return (std.json.encode(sr), !sr.ok)
+        }
+        let rep = svc_maintain(root, cache, backrun.cfg, opts)
+        if lint_bundle {
+            let b = kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes)
+            (std.json.encode(kura_core.MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
+        } else {
+            (std.json.encode(rep), !rep.ok)
+        }
+    }
+    fn soul_propose_trim(base_sha256: str, content: str) -> (str, bool) {
+        let (st, resp) = backrun.submit_proposal(base_sha256, content)
+        (std.json.encode(resp), st >= 400u16)
+    }
+    fn on_mutated(inv_l2: bool, inv_l1: bool) {
+        if inv_l2 { cache.invalidate_l2() }
+        if inv_l1 { cache.invalidate_l1() }
+    }
+}
+
 pub fn svc_mem_search(
     root: str,
     cache: KuraHttpCache,

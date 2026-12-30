@@ -327,12 +327,9 @@ test "memory_promote_cas_update_resume_and_index_sync_rollback" {
 
         // MCP schema exposes memory_expected_sha256 and forwards it (mismatch rejected).
         assert memory_tools_schema_entries().contains("memory_expected_sha256")
-        let mcp_bad = exec_memory_tool_stateless(
-            root, false, "memory_promote",
-            "{\"memory_id\":\"${mid}\",\"wiki_path\":\"notes/cas-resume.md\",\"wiki_content\":\"x\",\"memory_expected_sha256\":\"deadbeef\"}",
-            0u64,
-        )
-        let .Ok((mcp_bad_raw, _, _)) = mcp_bad else { assert false; return }
+        let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_promote\",\"arguments\":{\"memory_id\":\"${mid}\",\"wiki_path\":\"notes/cas-resume.md\",\"wiki_content\":\"x\",\"memory_expected_sha256\":\"deadbeef\"}}}"
+        let mcp_bad = provide { StatelessMcpBackend(root, false) } { mcp_handle_bytes(root, mcp_req) }
+        let .Reply(mcp_bad_raw) = mcp_bad else { assert false; return }
         assert mcp_bad_raw.contains("memory CAS conflict")
 
         // Retry with original wiki_expected_sha256=A resumes cleanly to B and syncs index.md.

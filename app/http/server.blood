@@ -189,77 +189,8 @@ priv fn handle_mcp_post(req: http.Request, root: str, cache: KuraHttpCache, back
     }
     let wants_sse = has_sse && !has_json && !has_any
     let raw_body = req.body_bytes()
-    let has_emb = KuraEmbedder.resolve_url("").len() > 0
-    let outcome = match kura_core.mcp_handle_http(root, cache.telemetry_enabled, raw_body) {
-        .Done(out) => out,
-        .Mutated { outcome: out, inv_l2, inv_l1 } => {
-            if inv_l2 { cache.invalidate_l2() }
-            if inv_l1 { cache.invalidate_l1() }
-            out
-        },
-        .WikiSearch { id, query, opts, idx_opts } => {
-            let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-            let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "doc", query, [], false) } else { ([], "", .None) }
-            let q_log = query.clone()
-            let resp = cache.search_wiki(query, opts, idx_opts, qvec.view_of(), exp_sp)
-            if emb_warn is .Some(ew) {
-                resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
-            }
-            if cache.telemetry_enabled { kura_core.record_wiki_search_telemetry(root, "mcp", q_log, resp, t0) }
-            kura_core.mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
-        },
-        .MemSearch { id, query, opts, scope_log } => {
-            let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", query, [], false) } else { ([], "", .None) }
-            let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
-            let resp = svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of(), exp_sp, ew_list)
-            kura_core.mcp_reply_json(id, std.json.encode(resp), resp.index.mode == "error")
-        },
-        .Recall { id, req: rreq } => {
-            let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", rreq.query, [], true) } else { ([], "", .None) }
-            let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
-            let res = svc_recall(root, cache, backrun, "mcp", rreq, qvec.view_of(), exp_sp, ew_list)
-            kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
-        },
-        .WikiWrite { id, req: wreq } => {
-            let out = svc_wiki_write(root, cache, "mcp", wreq)
-            let (raw, is_err) = kura_core.encode_write_outcome_mcp(out)
-            kura_core.mcp_reply_json(id, raw, is_err)
-        },
-        .MemSave { id, scope_log, req: mreq } => {
-            let out = svc_mem_save(root, cache, "mcp", scope_log, mreq)
-            let (payload, is_err) = kura_core.encode_save_memory_outcome(out)
-            kura_core.mcp_reply_json(id, payload, is_err)
-        },
-        .MemForget { id, mem_id, expected_sha256 } => {
-            let res = svc_mem_forget(root, cache, "mcp", mem_id, expected_sha256)
-            kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
-        },
-        .MemPromote { id, req: preq } => {
-            let res = svc_mem_promote(root, cache, "mcp", preq)
-            kura_core.mcp_reply_json(id, std.json.encode(res), !res.ok)
-        },
-        .SoulProposeTrim { id, base_sha256, content } => {
-            let (st, resp) = backrun.submit_proposal(base_sha256, content)
-            kura_core.mcp_reply_json(id, std.json.encode(resp), st >= 400u16)
-        },
-        .WikiValidate { id, opts } => {
-            let rep = svc_validate(root, backrun.cfg, opts)
-            kura_core.mcp_reply_json(id, std.json.encode(rep), !rep.ok)
-        },
-        .WikiMaintain { id, opts, lint_bundle, max_bundle_bytes, semantic_report, semantic_fingerprint } => {
-            if semantic_report is .Some(rep_txt) {
-                let sr = kura_core.save_semantic_lint_report(root, rep_txt, semantic_fingerprint)
-                kura_core.mcp_reply_json(id, std.json.encode(sr), !sr.ok)
-            } else {
-                let rep = svc_maintain(root, cache, backrun.cfg, opts)
-                if lint_bundle {
-                    let b = kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes)
-                    kura_core.mcp_reply_json(id, std.json.encode(kura_core.MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
-                } else {
-                    kura_core.mcp_reply_json(id, std.json.encode(rep), !rep.ok)
-                }
-            }
-        },
+    let outcome = provide { DaemonMcpBackend(root, cache, backrun) } {
+        kura_core.mcp_handle_bytes(root, raw_body)
     }
     format_mcp_http_resp(move outcome, wants_sse)
 }

@@ -334,11 +334,12 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                         "kura_core.validate_wiki_at_policy(",
                         "kura_core.run_maintain(",
                         "kura_core.run_maintain_with_policy(",
+                        "cache.search_wiki(",
                     )
                 ):
                     errors.append(
-                        f"[single_service_facade] {rel}:{idx}: direct validate/maintain call in app/http/; "
-                        "route through svc_validate / svc_maintain in app/service.blood"
+                        f"[single_service_facade] {rel}:{idx}: direct validate/maintain/search_wiki call in app/http/; "
+                        "route through svc_validate / svc_maintain / svc_wiki_search in app/service.blood"
                     )
 
         # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in app/)

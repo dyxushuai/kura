@@ -165,27 +165,6 @@ priv fn json_str_field(obj_json: str, key: str) -> Option<str> {
     }
 }
 
-priv fn tools_list_json() -> str {
-    let ro = "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
-    let mt = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
-    let wr = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}"
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"tools\":[")
-    out.push_str("{\"name\":\"wiki_search\",\"description\":\"Hybrid BM25+ CSR search and optional dense vector fusion across wiki pages (wallets, aliases, event_date, CJK/ASCII).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"active_only\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"]}},\"required\":[\"query\"]},${ro}},")
-    out.push_str("{\"name\":\"wiki_read\",\"description\":\"Read a wiki page by id or relative path and return its content, metadata, and exact SHA-256 for CAS writes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]},${ro}},")
-    out.push_str("{\"name\":\"wiki_write\",\"description\":\"Atomically create or update a wiki page using CAS optimistic locking (expected_sha256) with advisory flock, pre-publish validation, and deterministic index.md sync. Returns unified diff on conflict.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"sync_index\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"]},${wr}},")
-    out.push_str("{\"name\":\"wiki_inbox_drop\",\"description\":\"Write a collision-free timestamped staging note into inbox/.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slug\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}},\"required\":[\"slug\",\"content\"]},${wr}},")
-    out.push_str("{\"name\":\"wiki_validate\",\"description\":\"Validate schema, bi-temporal dates, active-wallet uniqueness, manifests, links, log.md, atomicity, and secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"strict_graph\":{\"type\":\"boolean\"},\"stale_days\":{\"type\":\"integer\"}}},${ro}},")
-    out.push_str("{\"name\":\"wiki_sync_index\",\"description\":\"Incrementally sync/optimize the SQLite metadata cache and CSR index and optionally verify or regenerate index.md.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"optimize\":{\"type\":\"boolean\"},\"check_index_md\":{\"type\":\"boolean\"}}},${mt}},")
-    out.push_str("{\"name\":\"wiki_maintain\",\"description\":\"Run deterministic maintenance, return a compact semantic lint bundle (lint_bundle=true), or save a semantic lint report (semantic_report).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stale_days\":{\"type\":\"integer\"},\"inbox_warn_days\":{\"type\":\"integer\"},\"optimize\":{\"type\":\"boolean\"},\"rebuild\":{\"type\":\"boolean\"},\"no_cache\":{\"type\":\"boolean\"},\"lint_bundle\":{\"type\":\"boolean\"},\"max_bundle_bytes\":{\"type\":\"integer\"},\"semantic_report\":{\"type\":\"string\"},\"semantic_fingerprint\":{\"type\":\"string\"}}},${mt}},")
-    out.push_str("{\"name\":\"wiki_list\",\"description\":\"List domain wiki pages with optional domain, kind, and status filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"domain\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"index\",\"entity\",\"concept\",\"case\",\"note\",\"reference\"]},\"status\":{\"type\":\"string\",\"enum\":[\"draft\",\"active\",\"stale\",\"superseded\"]}}},${ro}},")
-    out.push_str("{\"name\":\"wiki_log_append\",\"description\":\"Append a validated operation entry (ingest, query, or lint) to log.md under the exclusive write lock.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"ingest\",\"query\",\"lint\"]},\"summary\":{\"type\":\"string\"},\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"verb\",\"summary\"]},${wr}},")
-    out.push_str("{\"name\":\"soul_propose_trim\",\"description\":\"Submit a compressed L0 soul proposal to .cache/soul-trim-proposal.md (proposal-only; never overwrites soul.md). Validates base_sha256 against current soul state and rejects secrets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"base_sha256\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"base_sha256\",\"content\"]},${wr}}")
-    out.push_str(memory_tools_schema_entries())
-    out.push_str("]}")
-    out.to_str() ?? "{\"tools\":[]}"
-}
-
 priv fn mcp_parse_wiki_search(args_json: str) -> Result<(str, SearchOptions, IndexOptions), jsonrpc.RpcError> {
     let .Ok(args) = (try { std.json.decode<SearchArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_search arguments")) }
     if args.rebuild ?? false { return .Err(jsonrpc.RpcError.invalid_params("rebuild=true is not allowed on wiki_search; use wiki_sync_index or wiki_maintain")) }
@@ -226,44 +205,6 @@ pub fn encode_write_outcome_mcp(move out: WriteOutcome) -> (str, bool) {
         },
         .NotFound { path, message } => (std.json.encode(WriteErrPayload { status: "not_found", error_code: "not_found", path, errors: [message] }), true),
         .IoError { path, message } => (std.json.encode(WriteErrPayload { status: "io_error", error_code: "io_error", path, errors: [message] }), true),
-    }
-}
-
-priv fn exec_tool_stateless(root: str, tel_on: bool, name: str, args_json: str, t0: u64) -> Result<(str, bool, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
-    match name {
-        "wiki_read" => {
-            let .Ok(args) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
-            let r = read_page(root, args.target); .Ok((tool_json(std.json.encode(r), !r.ok), false, false))
-        },
-        "wiki_write" => {
-            let req = mcp_parse_wiki_write(args_json)?
-            let is_dry = req.dry_run
-            let out = write_page_cas(root, req)
-            if tel_on && !is_dry { record_write_telemetry(root, "mcp", out, t0) }
-            let mutated = (out is .Ok { .. }) && !is_dry
-            let (raw, is_err) = encode_write_outcome_mcp(out)
-            .Ok((tool_json(raw, is_err), mutated, false))
-        },
-        "wiki_inbox_drop" => {
-            let .Ok(args) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
-            let res = inbox_drop(root, InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "agent" }); .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
-        },
-        "wiki_sync_index" => {
-            let .Ok(args) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
-            let fts = sync_index_only(root, IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: args.optimize ?? false })
-            let idx = sync_index(root, args.check_index_md ?? true)
-            let is_err = !idx.ok || fts.mode == "error"
-            .Ok((tool_json(std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err), true, false))
-        },
-        "wiki_list" => {
-            let .Ok(args) = (try { std.json.decode<ListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
-            let res = list_pages(root, ListOptions { domain: args.domain ?? "", kind: args.kind ?? "", status: args.status ?? "" }); .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
-        },
-        "wiki_log_append" => {
-            let .Ok(args) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
-            let res = append_log_entry(root, LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] }); .Ok((tool_json(std.json.encode(res), !res.ok), false, false))
-        },
-        _ => exec_memory_tool_stateless(root, tel_on, name, args_json, t0),
     }
 }
 
@@ -390,100 +331,127 @@ priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
     }
 }
 
-pub enum HttpMcpDispatch {
-    Done(McpOutcome),
-    WikiSearch { id: jsonrpc.Id, query: str, opts: SearchOptions, idx_opts: IndexOptions },
-    MemSearch { id: jsonrpc.Id, query: str, opts: MemorySearchOptions, scope_log: str },
-    Recall { id: jsonrpc.Id, req: RecallRequest },
-    WikiWrite { id: jsonrpc.Id, req: WriteRequest },
-    MemSave { id: jsonrpc.Id, scope_log: str, req: SaveMemoryRequest },
-    MemForget { id: jsonrpc.Id, mem_id: str, expected_sha256: str },
-    MemPromote { id: jsonrpc.Id, req: PromoteMemoryRequest },
-    SoulProposeTrim { id: jsonrpc.Id, base_sha256: str, content: str },
-    WikiValidate { id: jsonrpc.Id, opts: ValidateOptions },
-    WikiMaintain { id: jsonrpc.Id, opts: MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str },
-    Mutated { outcome: McpOutcome, inv_l2: bool, inv_l1: bool },
-}
-
 pub fn mcp_reply_json(id: jsonrpc.Id, payload: str, is_error: bool) -> McpOutcome {
     McpOutcome.Reply(encode_resp_ok(id, tool_json(payload, is_error)))
 }
 
-pub fn mcp_handle_http(root: str, telemetry_enabled: bool, raw: [u8]) -> HttpMcpDispatch needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcp_err_reply(id: jsonrpc.Id, err: jsonrpc.RpcError) -> McpOutcome {
+    McpOutcome.Reply(encode_resp_err(id, err))
+}
+
+pub fn mcp_handle_bytes(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock, McpBackend } {
     let req = match parse_mcp_request(raw) {
         .Ok(r) => r,
-        .Err(out) => return .Done(out),
+        .Err(out) => return out,
     }
-    if req.method != "tools/call" { return .Done(.Reply(handle_non_tool_request(root, req))) }
+    if req.method != "tools/call" { return .Reply(handle_non_tool_request(root, req)) }
     let pj = req.params ?? ""
     let .Some(tname) = json_str_field(pj, "name") else {
-        return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))))
+        return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("missing tool name"))
     }
     let raw_args = json_raw_field(pj, "arguments") ?? "{}"
     let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
     match tname {
         "wiki_search" => match mcp_parse_wiki_search(args_json) {
-            .Ok((query, opts, idx_opts)) => .WikiSearch { id: req.id, query, opts, idx_opts },
-            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+            .Ok((query, opts, idx_opts)) => {
+                let resp = McpBackend.wiki_search(query, opts, idx_opts)
+                mcp_reply_json(req.id, std.json.encode(resp), resp.index.mode == "error")
+            },
+            .Err(e) => mcp_err_reply(req.id, e),
         },
         "memory_search" => match mcp_parse_mem_search(args_json) {
-            .Ok((query, opts, scope_log)) => .MemSearch { id: req.id, query, opts, scope_log },
-            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+            .Ok((query, opts, scope_log)) => {
+                let resp = McpBackend.mem_search(query, scope_log, opts)
+                mcp_reply_json(req.id, std.json.encode(resp), resp.index.mode == "error")
+            },
+            .Err(e) => mcp_err_reply(req.id, e),
         },
         "kura_recall" => match mcp_parse_recall(root, args_json) {
-            .Ok(r) => .Recall { id: req.id, req: r },
-            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+            .Ok(r) => {
+                let res = McpBackend.recall(r)
+                mcp_reply_json(req.id, std.json.encode(res), !res.ok)
+            },
+            .Err(e) => mcp_err_reply(req.id, e),
+        },
+        "wiki_read" => {
+            let .Ok(a) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
+            let r = read_page(root, a.target)
+            mcp_reply_json(req.id, std.json.encode(r), !r.ok)
         },
         "wiki_write" => match mcp_parse_wiki_write(args_json) {
-            .Ok(wr) => .WikiWrite { id: req.id, req: wr },
-            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+            .Ok(wr) => {
+                let (payload, is_err) = encode_write_outcome_mcp(McpBackend.wiki_write(wr))
+                mcp_reply_json(req.id, payload, is_err)
+            },
+            .Err(e) => mcp_err_reply(req.id, e),
         },
-        "memory_save" => match mcp_parse_mem_save(args_json) {
-            .Ok((scope_log, mr)) => .MemSave { id: req.id, scope_log, req: mr },
-            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        "wiki_inbox_drop" => {
+            let .Ok(a) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
+            let res = inbox_drop(root, InboxDropRequest { slug: a.slug, content: a.content, agent: a.agent ?? "agent" })
+            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
         },
-        "memory_forget" => match mcp_parse_mem_forget(args_json) {
-            .Ok((mid, exp)) => .MemForget { id: req.id, mem_id: mid, expected_sha256: exp },
-            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        "wiki_sync_index" => {
+            let .Ok(a) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
+            let fts = sync_index_only(root, IndexOptions { rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false, optimize: a.optimize ?? false })
+            let idx = sync_index(root, a.check_index_md ?? true)
+            McpBackend.on_mutated(true, false)
+            let is_err = !idx.ok || fts.mode == "error"
+            mcp_reply_json(req.id, std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err)
         },
-        "memory_promote" => match mcp_parse_mem_promote(args_json) {
-            .Ok(pr) => .MemPromote { id: req.id, req: pr },
-            .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
+        "wiki_list" => {
+            let .Ok(a) = (try { std.json.decode<ListArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
+            let res = list_pages(root, ListOptions { domain: a.domain ?? "", kind: a.kind ?? "", status: a.status ?? "" })
+            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
         },
-        "soul_propose_trim" => {
-            let .Ok(a) = (try { std.json.decode<ProposeTrimArgs>(args_json)? }) else {
-                return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("invalid soul_propose_trim arguments"))))
-            }
-            .SoulProposeTrim { id: req.id, base_sha256: a.base_sha256, content: a.content }
+        "wiki_log_append" => {
+            let .Ok(a) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
+            let res = append_log_entry(root, LogAppendRequest { verb: a.verb, summary: a.summary, details: a.details ?? [] })
+            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
         },
         "wiki_validate" => {
-            let .Ok(a) = (try { std.json.decode<ValidateArgs>(args_json)? }) else {
-                return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments"))))
-            }
-            .WikiValidate { id: req.id, opts: ValidateOptions { strict_graph: a.strict_graph ?? true, stale_days: a.stale_days ?? 90 } }
+            let .Ok(a) = (try { std.json.decode<ValidateArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_validate arguments")) }
+            let rep = McpBackend.wiki_validate(ValidateOptions { strict_graph: a.strict_graph ?? true, stale_days: a.stale_days ?? 90 })
+            mcp_reply_json(req.id, std.json.encode(rep), !rep.ok)
         },
         "wiki_maintain" => {
-            let .Ok(a) = (try { std.json.decode<MaintainArgs>(args_json)? }) else {
-                return .Done(.Reply(encode_resp_err(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments"))))
-            }
-            .WikiMaintain {
-                id: req.id,
-                opts: MaintainOptions { stale_days: a.stale_days ?? 90, inbox_warn_days: a.inbox_warn_days ?? 7, optimize: a.optimize ?? false, rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false },
-                lint_bundle: a.lint_bundle ?? false,
-                max_bundle_bytes: a.max_bundle_bytes ?? 48000u64,
-                semantic_report: a.semantic_report,
-                semantic_fingerprint: a.semantic_fingerprint ?? "",
-            }
+            let .Ok(a) = (try { std.json.decode<MaintainArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid wiki_maintain arguments")) }
+            let (payload, is_err) = McpBackend.wiki_maintain(
+                MaintainOptions { stale_days: a.stale_days ?? 90, inbox_warn_days: a.inbox_warn_days ?? 7, optimize: a.optimize ?? false, rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false },
+                a.lint_bundle ?? false, a.max_bundle_bytes ?? 48000u64, a.semantic_report, a.semantic_fingerprint ?? "",
+            )
+            mcp_reply_json(req.id, payload, is_err)
         },
-        _ => {
-            let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-            match exec_tool_stateless(root, telemetry_enabled, tname, args_json, t0) {
-                .Ok((raw_tool, inv_l2, inv_l1)) => {
-                    let out = McpOutcome.Reply(encode_resp_ok(req.id, raw_tool))
-                    if inv_l2 || inv_l1 { .Mutated { outcome: out, inv_l2, inv_l1 } } else { .Done(out) }
-                },
-                .Err(e) => .Done(.Reply(encode_resp_err(req.id, e))),
-            }
+        "memory_save" => match mcp_parse_mem_save(args_json) {
+            .Ok((scope_log, mr)) => {
+                let (payload, is_err) = encode_save_memory_outcome(McpBackend.mem_save(scope_log, mr))
+                mcp_reply_json(req.id, payload, is_err)
+            },
+            .Err(e) => mcp_err_reply(req.id, e),
         },
+        "memory_forget" => match mcp_parse_mem_forget(args_json) {
+            .Ok((mid, exp)) => {
+                let res = McpBackend.mem_forget(mid, exp)
+                mcp_reply_json(req.id, std.json.encode(res), !res.ok)
+            },
+            .Err(e) => mcp_err_reply(req.id, e),
+        },
+        "memory_list" => {
+            let .Ok(a) = (try { std.json.decode<MemListArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid memory_list arguments")) }
+            let res = list_memories(root, MemoryListOptions { scope: a.scope ?? "", project: a.project ?? "", agent: a.agent ?? "", kind: a.kind ?? "", state: a.state ?? "", include_inactive: a.include_inactive ?? false })
+            mcp_reply_json(req.id, std.json.encode(res), !res.ok)
+        },
+        "memory_promote" => match mcp_parse_mem_promote(args_json) {
+            .Ok(pr) => {
+                let res = McpBackend.mem_promote(pr)
+                mcp_reply_json(req.id, std.json.encode(res), !res.ok)
+            },
+            .Err(e) => mcp_err_reply(req.id, e),
+        },
+        "soul_propose_trim" => {
+            let .Ok(a) = (try { std.json.decode<ProposeTrimArgs>(args_json)? }) else { return mcp_err_reply(req.id, jsonrpc.RpcError.invalid_params("invalid soul_propose_trim arguments")) }
+            let (payload, is_err) = McpBackend.soul_propose_trim(a.base_sha256, a.content)
+            mcp_reply_json(req.id, payload, is_err)
+        },
+        _ => mcp_err_reply(req.id, jsonrpc.RpcError.method_not_found_name(tname)),
     }
 }

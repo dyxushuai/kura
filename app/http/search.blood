@@ -115,13 +115,10 @@ priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, te
     if parse_query_bool(http.Form.get_cloned(pairs.view_of(), "no_cache") ?? "") {
         return json_err_resp(400u16, "no_cache=true is not allowed on GET /api/search; use POST /api/maintain with {\"no_cache\": true}")
     }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "doc", q, [], false)
-    let resp = cache.search_wiki(q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of(), exp_sp)
-    if emb_warn is .Some(ew) {
-        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
-    }
-    if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let resp = svc_wiki_search(root, cache, "http", q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of(), exp_sp, ew_list)
+    let _ = tel_on
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
 
@@ -150,10 +147,10 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         .Ok(v) => v,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
     let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "doc", q, caller_vec, false)
-    let resp = cache.search_wiki(
-        q,
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let resp = svc_wiki_search(
+        root, cache, "http", q,
         kura_core.SearchOptions {
             domain: args.domain ?? "",
             top: std.num.min(args.top ?? 5, kura_core.MAX_SEARCH_TOP),
@@ -164,10 +161,8 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false },
         qvec.view_of(),
         exp_sp,
+        ew_list,
     )
-    if emb_warn is .Some(ew) {
-        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, [ew]) }
-    }
-    if tel_on { kura_core.record_wiki_search_telemetry(root, "http", q, resp, t0) }
+    let _ = tel_on
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
