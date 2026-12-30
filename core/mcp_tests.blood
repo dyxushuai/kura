@@ -106,6 +106,12 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         assert r_list.contains("wiki_inbox_drop") && r_list.contains("wiki_validate") && r_list.contains("wiki_sync_index") && r_list.contains("wiki_maintain")
         assert r_list.contains("soul_propose_trim")
         assert r_list.contains("github.com/owner/repo") && r_list.contains("project:dir:<abs>")
+        assert r_list.contains("\"kind\":{\"type\":\"string\",\"enum\":[\"profile\",\"preference\",\"rule\",\"fact\",\"procedure\",\"episode\",\"wiki_pointer\"]}")
+        assert r_list.contains("\"state\":{\"type\":\"string\",\"enum\":[\"candidate\",\"active\",\"superseded\",\"archived\"]}")
+        assert r_list.contains("\"origin\":{\"type\":\"string\",\"enum\":[\"agent\",\"inferred\"]}")
+        assert r_list.contains("\"status\":{\"type\":\"string\",\"enum\":[\"draft\",\"active\",\"stale\",\"superseded\"]}")
+        assert r_list.contains("\"verb\":{\"type\":\"string\",\"enum\":[\"ingest\",\"query\",\"lint\"]}")
+        assert (try { let _ = std.json.decode<std.json.Value>(r_list)?; true }) is .Ok(true)
 
         // 4. wiki_write create -> wiki_read -> wiki_write stale conflict
         let doc_v1 = "---\\nid: demo-note\\ntitle: Demo v1\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [demo]\\n---\\n\\nHello wiki.\\n"
