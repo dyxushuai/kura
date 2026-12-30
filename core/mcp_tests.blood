@@ -202,3 +202,139 @@ test "MCP pkg/mcp dual-era 2026-07-28 discover, tools/list, tools/call, and SEP-
         assert r_leg_meta.contains("\"structuredContent\"") && !r_leg_meta.contains("\"error\"")
     }
 }
+
+priv fn pump_client_stateless(root: str, mut client: mcp.client.Client) -> Vec<mcp.client.Event> needs { std.sys.Fs, std.sys.Clock } {
+    let events: Vec<mcp.client.Event> = []
+    for _ in 0..16 {
+        if !client.has_outbound() { break }
+        let frames = client.take_outbound()
+        for i in 0..frames.len() {
+            match test_mcp_outcome(root, false, frames[i].bytes.view_of()) {
+                .Reply(s) | .BadRequest(s) => {
+                    if client.feed(s) is .Some(ev) {
+                        events.push(ev)
+                    }
+                },
+                .Accepted => {},
+            }
+        }
+    }
+    events
+}
+
+test "MCP official mcp.client and mcp.testing interop (Auto 2026-07-28 and Legacy 2025-11-25)" {
+    provide { std.sys.Host } {
+        // 1. mcp.testing.Pair against Kura's validated Catalog
+        let .Ok(cat) = build_kura_mcp_catalog() else { assert false; return }
+        let server = mcp.Session.new(mcp.Session.Config.new("kura", version()), move cat)?
+        let p_client = mcp.client.Client.new(mcp.client.Client.Config {
+            client: mcp.Implementation { name: "pair-test", version: "1" },
+            mode: .Auto,
+        })?
+        let pair = mcp.testing.Pair.new(move p_client, move server)
+        assert pair.client.start()? is .Some
+        let p_boot = pair.pump()
+        assert p_boot.client_events.len() == 1
+        assert pair.client.protocol_version() == .Some("2026-07-28")
+        let _ = pair.client.list_tools_page()?
+        let p_tools = pair.pump()
+        assert p_tools.client_events.len() == 1
+        let .Response { response: .Tools { page: p_page }, .. } = p_tools.client_events[0] else {
+            assert false
+            return
+        }
+        assert p_page.tools.len() == 16 && p_page.skipped.len() == 0
+
+        let tmp = std.r#test.TempDir.with_prefix("kura-mcp-interop-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "MCP Interop Test")
+
+        // 2. Stateless mcp_handle_bytes with official mcp.client.Client (.Auto -> 2026-07-28)
+        let c_auto = mcp.client.Client.new(mcp.client.Client.Config {
+            client: mcp.Implementation { name: "kura-auto-test", version: "1" },
+            mode: .Auto,
+        })?
+        assert c_auto.start()? is .Some
+        let auto_boot = pump_client_stateless(root, mut c_auto)
+        assert auto_boot.len() == 1
+        assert c_auto.protocol_version() == .Some("2026-07-28")
+
+        let _ = c_auto.list_tools_page()?
+        let ev_tl = pump_client_stateless(root, mut c_auto)
+        assert ev_tl.len() == 1
+        let .Response { response: .Tools { page: tl_page }, .. } = ev_tl[0] else {
+            assert false
+            return
+        }
+        assert tl_page.tools.len() == 16 && tl_page.skipped.len() == 0 && tl_page.cache is .Some
+
+        let _ = c_auto.call_tool("wiki_list", .Some(mcp.JsonObject.parse("{}")?))?
+        let ev_tc = pump_client_stateless(root, mut c_auto)
+        assert ev_tc.len() == 1
+        let .Response { response: .CallTool { outcome: .Complete { result: tc_res } }, .. } = ev_tc[0] else {
+            assert false
+            return
+        }
+        assert !tc_res.is_error && tc_res.structured is .Some
+
+        let _ = c_auto.list_resources_page()?
+        let ev_rl = pump_client_stateless(root, mut c_auto)
+        assert ev_rl.len() == 1
+        let .Response { response: .Resources { page: rl_page }, .. } = ev_rl[0] else {
+            assert false
+            return
+        }
+        assert rl_page.resources.len() >= 3
+
+        let _ = c_auto.read_resource("kura://index")?
+        let ev_rr = pump_client_stateless(root, mut c_auto)
+        assert ev_rr.len() == 1
+        assert ev_rr[0] is .Response { response: .ReadResource { .. }, .. }
+
+        let _ = c_auto.read_resource("kura://page/missing")?
+        let ev_miss = pump_client_stateless(root, mut c_auto)
+        assert ev_miss.len() == 1
+        let .Failed { error: miss_err, .. } = ev_miss[0] else {
+            assert false
+            return
+        }
+        let .Protocol { code: miss_code, .. } = miss_err.kind else {
+            assert false
+            return
+        }
+        assert miss_code == -32602
+
+        // 3. Stateless mcp_handle_bytes with official mcp.client.Client (.Legacy -> 2025-11-25)
+        let c_leg = mcp.client.Client.new(mcp.client.Client.Config {
+            client: mcp.Implementation { name: "kura-leg-test", version: "1" },
+            mode: .Legacy,
+        })?
+        assert c_leg.start()? is .Some
+        let leg_boot = pump_client_stateless(root, mut c_leg)
+        assert leg_boot.len() == 1
+        assert c_leg.protocol_version() == .Some("2025-11-25")
+
+        let _ = c_leg.list_tools_page()?
+        let ev_ltl = pump_client_stateless(root, mut c_leg)
+        assert ev_ltl.len() == 1
+        let .Response { response: .Tools { page: ltl_page }, .. } = ev_ltl[0] else {
+            assert false
+            return
+        }
+        assert ltl_page.tools.len() == 16 && ltl_page.skipped.len() == 0
+
+        let _ = c_leg.read_resource("kura://page/missing")?
+        let ev_lmiss = pump_client_stateless(root, mut c_leg)
+        assert ev_lmiss.len() == 1
+        let .Failed { error: lmiss_err, .. } = ev_lmiss[0] else {
+            assert false
+            return
+        }
+        let .Protocol { code: lmiss_code, .. } = lmiss_err.kind else {
+            assert false
+            return
+        }
+        assert lmiss_code == -32002
+    }
+}

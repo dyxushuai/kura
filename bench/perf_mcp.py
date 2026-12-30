@@ -41,7 +41,7 @@ def _rpc_notify(conn: http.client.HTTPConnection, method: str, params: dict[str,
 
 def _parse_tool_payload(resp: dict[str, Any]) -> dict[str, Any] | None:
     res = resp.get("result")
-    if not isinstance(res, dict) or res.get("isError") is not False:
+    if not isinstance(res, dict) or bool(res.get("isError", False)):
         return None
     content = res.get("content")
     if not isinstance(content, list) or not content:
