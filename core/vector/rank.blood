@@ -217,6 +217,16 @@ pub fn pack_recall_response(
     RecallResponse { query: query.clone(), budget_bytes, used_bytes: used, truncated, memories: kept_mems, wiki_hits: kept_wiki }
 }
 
+pub fn with_recall_action(res: RecallResponse, action: RecallAction) -> RecallResponse {
+    let hint = action.hint.clone()
+    let updated = with_recall_warnings(res, [hint])
+    RecallResponse {
+        query: updated.query, budget_bytes: updated.budget_bytes, used_bytes: updated.used_bytes,
+        truncated: updated.truncated, memories: updated.memories, wiki_hits: updated.wiki_hits,
+        ok: updated.ok, err: updated.err, warnings: updated.warnings, next_action: .Some(action.clone()),
+    }
+}
+
 pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
     let plan = match prepare_recall_plan(root, req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
     let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec)

@@ -34,6 +34,7 @@ VECTOR_SYNC_ALLOWED_FNS = {"sync_one_kind", "sync_embeddings"}
 HOT_ZERO_COPY_FILES = {
     "app/embed/local.blood",
     "core/mem_index/l1.blood",
+    "core/mem_index/l1_search.blood",
     "core/mem_index/l2.blood",
     "core/mem_index/l2_query.blood",
     "core/mem_index/l2_delta.blood",

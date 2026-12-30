@@ -136,11 +136,14 @@ test "claim_next_recall_hint enforces soul > candidate > semantic priority and s
             root: root.clone(), env_warn_chars: .Some(10u64), enabled: true, cooldown_secs: 600u64, lease_secs: 120u64,
         })
         defer bh.release()
-        let .Some(h1) = bh.claim_next_recall_hint(10u64, 15i64) else { assert false; return }
-        assert h1.contains("soul_propose_trim")
-        let .Some(h2) = bh.claim_next_recall_hint(10u64, 15i64) else { assert false; return }
-        assert h2.contains("memory_consolidate_requested pending_candidates=10")
-        assert bh.claim_next_recall_hint(10u64, 15i64) is .None
+        let .Some(a1) = bh.claim_next_recall_action(10u64, 15i64) else { assert false; return }
+        assert a1.kind == "soul_trim" && a1.tool == "soul_propose_trim" && a1.hint.contains("soul_propose_trim")
+        let rr = kura_core.with_recall_action(kura_core.RecallResponse { query: "q", budget_bytes: 1024, used_bytes: 0, truncated: false, memories: [], wiki_hits: [] }, a1)
+        assert rr.next_action is .Some(na) && na.kind == "soul_trim"
+        assert rr.warnings.len() == 1 && rr.warnings[0].contains("soul_propose_trim")
+        let .Some(a2) = bh.claim_next_recall_action(10u64, 15i64) else { assert false; return }
+        assert a2.kind == "candidate_triage" && a2.hint.contains("memory_consolidate_requested pending_candidates=10")
+        assert bh.claim_next_recall_action(10u64, 15i64) is .None
         assert bh.snapshot().prompts_issued == 1u64
         assert bh.snapshot().candidate_prompts_issued == 1u64
     }

@@ -41,50 +41,6 @@ priv fn resolve_search_min_score(mode_raw: str, opt_ms: Option<f64>, default_str
     })
 }
 
-priv fn resolve_cached_query_vec_warn(
-    cache: KuraHttpCache,
-    root: str,
-    kind: str,
-    query: str,
-    caller_vec: Vec<f64>,
-    is_recall: bool,
-) -> (Vec<f64>, str, Option<str>)
-    needs { std.sys.Fs, KuraEmbedder }
-{
-    if caller_vec.len() > 0 { return (caller_vec.clone(), "", .None) }
-    let url = KuraEmbedder.resolve_url("")
-    if query.trim().len() == 0 || url.len() == 0 { return ([], "", .None) }
-    let space_hash = current_embed_space_hash("")
-    let check_kind = if is_recall { "all" } else { kind }
-    let ready = match cache.has_cached_vectors_for_space(check_kind, space_hash) {
-        .Some(b) => b,
-        .None => {
-            let sk = embed_space_key(url)
-            if is_recall { kura_core.has_vectors_for_space(root, "mem", sk) || kura_core.has_vectors_for_space(root, "doc", sk) }
-            else { kura_core.has_vectors_for_space(root, kind, sk) }
-        },
-    }
-    if !ready { return ([], "", .None) }
-    if cache.lookup_qvec(space_hash, query) is .Some(cv) {
-        return (cv, space_hash, .None)
-    }
-    let now_ns = std.perf.now_ns()
-    if cache.embed_circuit_open(now_ns) {
-        return ([], "", .Some("embedding circuit open; fallback to lexical"))
-    }
-    let (qvec, warn) = embed_single_query_warn(query, "")
-    if warn is .Some(_) {
-        cache.trip_embed_circuit(now_ns)
-        return ([], "", warn)
-    }
-    if qvec.len() > 0 {
-        cache.reset_embed_circuit()
-        cache.put_qvec(space_hash, query, qvec)
-        return (qvec, space_hash, .None)
-    }
-    ([], "", .None)
-}
-
 priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, tel_on: bool) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
 {
@@ -115,9 +71,7 @@ priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, te
     if parse_query_bool(http.Form.get_cloned(pairs.view_of(), "no_cache") ?? "") {
         return json_err_resp(400u16, "no_cache=true is not allowed on GET /api/search; use POST /api/maintain with {\"no_cache\": true}")
     }
-    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "doc", q, [], false)
-    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
-    let resp = svc_wiki_search(root, cache, "http", q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false }, qvec.view_of(), exp_sp, ew_list)
+    let resp = svc_wiki_search(root, cache, "http", q, kura_core.SearchOptions { domain, top, min_score, active_only, mode }, kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false })
     let _ = tel_on
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
@@ -147,8 +101,6 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
         .Ok(v) => v,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
-    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "doc", q, caller_vec, false)
-    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
     let resp = svc_wiki_search(
         root, cache, "http", q,
         kura_core.SearchOptions {
@@ -159,9 +111,7 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
             mode: mode_raw,
         },
         kura_core.IndexOptions { rebuild: false, in_memory: false, optimize: false },
-        qvec.view_of(),
-        exp_sp,
-        ew_list,
+        caller_vec,
     )
     let _ = tel_on
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))

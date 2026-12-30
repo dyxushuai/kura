@@ -39,6 +39,14 @@ pub struct RecallRequest {
 }
 
 @derive(std.Json)
+pub struct RecallAction {
+    pub kind: str,
+    pub tool: str,
+    pub reason: str,
+    pub hint: str,
+}
+
+@derive(std.Json)
 pub struct RecallResponse {
     pub query: str,
     pub budget_bytes: u64,
@@ -49,6 +57,7 @@ pub struct RecallResponse {
     pub ok: bool = true,
     pub err: str = "",
     pub warnings: Vec<str> = [],
+    pub next_action: Option<RecallAction> = .None,
 }
 
 pub struct RecallPlan {
@@ -66,7 +75,7 @@ pub fn with_recall_warnings(res: RecallResponse, warnings: Vec<str>) -> RecallRe
     RecallResponse {
         query: res.query.clone(), budget_bytes: res.budget_bytes, used_bytes: res.used_bytes,
         truncated: res.truncated, memories: res.memories.clone(), wiki_hits: res.wiki_hits.clone(),
-        ok: res.ok, err: res.err.clone(), warnings: out,
+        ok: res.ok, err: res.err.clone(), warnings: out, next_action: res.next_action.clone(),
     }
 }
 

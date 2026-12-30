@@ -337,10 +337,17 @@ pub fn SoulBackrunHandle.try_claim_semantic_lint_hint(h: SoulBackrunHandle) -> O
     h.try_claim_semantic_lint_hint_at(std.sys.Clock.now())
 }
 
-pub fn SoulBackrunHandle.claim_next_recall_hint(h: SoulBackrunHandle, cand_count: u64, oldest_cand_age: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    if h.try_claim_prompt_hint() is .Some(hint) { return .Some(hint) }
-    if h.try_claim_candidate_triage_hint(cand_count, oldest_cand_age) is .Some(chint) { return .Some(chint) }
-    h.try_claim_semantic_lint_hint()
+pub fn SoulBackrunHandle.claim_next_recall_action(h: SoulBackrunHandle, cand_count: u64, oldest_cand_age: i64) -> Option<kura_core.RecallAction> needs { std.sys.Fs, std.sys.Clock } {
+    if h.try_claim_prompt_hint() is .Some(hint) {
+        return .Some(kura_core.RecallAction { kind: "soul_trim", tool: "soul_propose_trim", reason: "soul_budget_exceeded", hint })
+    }
+    if h.try_claim_candidate_triage_hint(cand_count, oldest_cand_age) is .Some(hint) {
+        return .Some(kura_core.RecallAction { kind: "candidate_triage", tool: "memory_list", reason: "pending_candidates", hint })
+    }
+    if h.try_claim_semantic_lint_hint() is .Some(hint) {
+        return .Some(kura_core.RecallAction { kind: "semantic_lint", tool: "wiki_maintain", reason: "weekly_semantic_lint_due", hint })
+    }
+    .None
 }
 
 pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {

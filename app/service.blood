@@ -1,6 +1,50 @@
 /// Thin HTTP/MCP service facade keeping cache invalidation, leases, embedding hooks, and telemetry in lockstep.
 namespace kura_cli
 
+priv fn resolve_cached_query_vec_warn(
+    cache: KuraHttpCache,
+    root: str,
+    kind: str,
+    query: str,
+    caller_vec: Vec<f64>,
+    is_recall: bool,
+) -> (Vec<f64>, str, Option<str>)
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    if caller_vec.len() > 0 { return (caller_vec.clone(), "", .None) }
+    let url = KuraEmbedder.resolve_url("")
+    if query.trim().len() == 0 || url.len() == 0 { return ([], "", .None) }
+    let space_hash = current_embed_space_hash("")
+    let check_kind = if is_recall { "all" } else { kind }
+    let ready = match cache.has_cached_vectors_for_space(check_kind, space_hash) {
+        .Some(b) => b,
+        .None => {
+            let sk = embed_space_key(url)
+            if is_recall { kura_core.has_vectors_for_space(root, "mem", sk) || kura_core.has_vectors_for_space(root, "doc", sk) }
+            else { kura_core.has_vectors_for_space(root, kind, sk) }
+        },
+    }
+    if !ready { return ([], "", .None) }
+    if cache.lookup_qvec(space_hash, query) is .Some(cv) {
+        return (cv, space_hash, .None)
+    }
+    let now_ns = std.perf.now_ns()
+    if cache.embed_circuit_open(now_ns) {
+        return ([], "", .Some("embedding circuit open; fallback to lexical"))
+    }
+    let (qvec, warn) = embed_single_query_warn(query, "")
+    if warn is .Some(_) {
+        cache.trip_embed_circuit(now_ns)
+        return ([], "", warn)
+    }
+    if qvec.len() > 0 {
+        cache.reset_embed_circuit()
+        cache.put_qvec(space_hash, query, qvec)
+        return (qvec, space_hash, .None)
+    }
+    ([], "", .None)
+}
+
 pub fn svc_wiki_search(
     root: str,
     cache: KuraHttpCache,
@@ -8,15 +52,15 @@ pub fn svc_wiki_search(
     query: str,
     opts: kura_core.SearchOptions,
     idx_opts: kura_core.IndexOptions,
-    query_vec: [f64],
-    expected_space: str = "",
-    extra_warns: Vec<str> = [],
-) -> kura_core.SearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    caller_vec: Vec<f64> = [],
+) -> kura_core.SearchResponse needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let q_log = query.clone()
-    let resp = cache.search_wiki(query, opts, idx_opts, query_vec, expected_space)
-    if extra_warns.len() > 0 {
-        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, extra_warns) }
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "doc", query, caller_vec, false)
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let resp = cache.search_wiki(query, opts, idx_opts, qvec.view_of(), exp_sp)
+    if ew_list.len() > 0 {
+        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, ew_list) }
     }
     if cache.telemetry_enabled { kura_core.record_wiki_search_telemetry(root, transport, q_log, resp, t0) }
     resp
@@ -24,22 +68,13 @@ pub fn svc_wiki_search(
 
 pub layer DaemonMcpBackend(root: str, cache: KuraHttpCache, backrun: SoulBackrunHandle): kura_core.McpBackend needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse {
-        let has_emb = KuraEmbedder.resolve_url("").len() > 0
-        let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "doc", query, [], false) } else { ([], "", .None) }
-        let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
-        svc_wiki_search(root, cache, "mcp", query, opts, idx_opts, qvec.view_of(), exp_sp, ew_list)
+        svc_wiki_search(root, cache, "mcp", query, opts, idx_opts)
     }
     fn mem_search(query: str, scope_log: str, opts: kura_core.MemorySearchOptions) -> kura_core.MemorySearchResponse {
-        let has_emb = KuraEmbedder.resolve_url("").len() > 0
-        let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", query, [], false) } else { ([], "", .None) }
-        let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
-        svc_mem_search(root, cache, "mcp", query, scope_log, opts, qvec.view_of(), exp_sp, ew_list)
+        svc_mem_search(root, cache, "mcp", query, scope_log, opts)
     }
     fn recall(req: kura_core.RecallRequest) -> kura_core.RecallResponse {
-        let has_emb = KuraEmbedder.resolve_url("").len() > 0
-        let (qvec, exp_sp, emb_warn): (Vec<f64>, str, Option<str>) = if has_emb { resolve_cached_query_vec_warn(cache, root, "mem", req.query, [], true) } else { ([], "", .None) }
-        let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
-        svc_recall(root, cache, backrun, "mcp", req, qvec.view_of(), exp_sp, ew_list)
+        svc_recall(root, cache, backrun, "mcp", req)
     }
     fn wiki_write(req: kura_core.WriteRequest) -> kura_core.WriteOutcome {
         svc_wiki_write(root, cache, "mcp", req)
@@ -86,15 +121,15 @@ pub fn svc_mem_search(
     query: str,
     scope_log: str,
     opts: kura_core.MemorySearchOptions,
-    query_vec: [f64],
-    expected_space: str = "",
-    extra_warns: Vec<str> = [],
-) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    caller_vec: Vec<f64> = [],
+) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let q_log = query.clone()
-    let resp = cache.search_memory(query, opts, query_vec, expected_space)
-    if extra_warns.len() > 0 {
-        resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, extra_warns) }
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "mem", query, caller_vec, false)
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let resp = cache.search_memory(query, opts, qvec.view_of(), exp_sp)
+    if ew_list.len() > 0 {
+        resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, ew_list) }
     }
     if cache.telemetry_enabled {
         kura_core.record_memory_search_telemetry(
@@ -183,21 +218,21 @@ pub fn svc_recall(
     backrun: SoulBackrunHandle,
     transport: str,
     req: kura_core.RecallRequest,
-    query_vec: [f64],
-    expected_space: str = "",
-    extra_warns: Vec<str> = [],
-) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    caller_vec: Vec<f64> = [],
+) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     let t0 = if cache.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
     let q_log = req.query.clone()
     let p_log = req.project.clone()
-    let res = cache.recall(req, query_vec, expected_space)
-    if extra_warns.len() > 0 {
-        res = kura_core.with_recall_warnings(res, extra_warns)
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "mem", req.query, caller_vec, true)
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let res = cache.recall(req, qvec.view_of(), exp_sp)
+    if ew_list.len() > 0 {
+        res = kura_core.with_recall_warnings(res, ew_list)
     }
     if res.ok {
         let (cand_cnt, cand_age) = cache.candidate_backlog()
-        if backrun.claim_next_recall_hint(cand_cnt, cand_age) is .Some(hint) {
-            res = kura_core.with_recall_warnings(res, [hint])
+        if backrun.claim_next_recall_action(cand_cnt, cand_age) is .Some(action) {
+            res = kura_core.with_recall_action(res, action)
         }
     }
     if cache.telemetry_enabled {
