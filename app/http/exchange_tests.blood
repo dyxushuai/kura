@@ -116,7 +116,17 @@ test "KuraHttpExchange check_head enforces pre-body auth, host, origin, CORS, an
                 http.TestReq.post("/mcp").header("Origin", "https://evil.example").header("Accept", dual).body_json("{}"),
             )
             assert bad_orig.status == 403u16
+
+            let opt_evil_host = http.call_exchange(
+                http.TestReq.options("/mcp").header("Host", "evil.example").header("Origin", "http://localhost:3000"),
+            )
+            assert opt_evil_host.status == 403u16
+
+            let stats_big = http.call_exchange(http.TestReq.get("/api/stats?days=999999999999999"))
+            assert stats_big.status == 200u16
         }
+        let r503 = finalize_mcp_http_resp(http.Response.status(503u16))
+        assert r503.status == 503u16 && (r503.header("Retry-After") ?? "") == "5"
     }
 }
 

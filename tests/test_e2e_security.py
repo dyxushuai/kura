@@ -316,6 +316,110 @@ class KuraSecurityE2ETests(unittest.TestCase):
             self.assertIn("scripts/bad_install.sh", out)
             self.assertIn("core/too_long.blood", out)
 
+    def test_v10_http_security_overflow_and_mcp_delete_race(self) -> None:
+        import socket
+        import threading
+        with tempfile.TemporaryDirectory(prefix="kura-sec-hard-") as td:
+            root = seed_synthetic_wiki(Path(td) / "w")
+            proc = subprocess.Popen(
+                [str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            port = 0
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                if "listening on http://" in line:
+                    port = int(line.split("127.0.0.1:")[1].split("/")[0])
+                    break
+            self.assertGreater(port, 0)
+
+            def raw_http(payload: str) -> tuple[str, dict[str, str], bytes]:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(payload.encode("utf-8"))
+                    data = b""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                head, _, body = data.partition(b"\r\n\r\n")
+                lines = head.decode("latin1").splitlines()
+                status_line = lines[0] if lines else ""
+                hdrs: dict[str, str] = {}
+                for ln in lines[1:]:
+                    if ":" in ln:
+                        k, v = ln.split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                return status_line, hdrs, body
+
+            try:
+                # 1. Extreme days must not crash the server with integer_overflow trap.
+                st, _, _ = raw_http(f"GET /api/stats?days=999999999999999 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                self.assertTrue(st.startswith("HTTP/1.1 200"), st)
+                self.assertIsNone(proc.poll())
+
+                # 2. Duplicate Origin (good + evil) rejected with 403 and no ACAO reflection.
+                for req_head in (
+                    f"GET /api/pages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:3000\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n",
+                    f"OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:3000\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n",
+                ):
+                    st, hdrs, _ = raw_http(req_head)
+                    self.assertTrue(st.startswith("HTTP/1.1 403"), f"{req_head!r} -> {st}")
+                    self.assertNotIn("access-control-allow-origin", hdrs)
+
+                init_body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
+                st, hdrs, _ = raw_http(
+                    f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:3000\r\nOrigin: https://evil.com\r\n"
+                    f"Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {len(init_body)}\r\nConnection: close\r\n\r\n{init_body}"
+                )
+                self.assertTrue(st.startswith("HTTP/1.1 403"), st)
+                self.assertNotIn("access-control-allow-origin", hdrs)
+
+                # 3. OPTIONS /mcp rejects untrusted Host in unauthenticated mode.
+                st, hdrs, _ = raw_http("OPTIONS /mcp HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n")
+                self.assertTrue(st.startswith("HTTP/1.1 403"), st)
+                self.assertNotIn("access-control-allow-origin", hdrs)
+
+                # 4. Concurrent tools/call + DELETE /mcp must never return empty 200 OK.
+                empty_200 = 0
+                lock = threading.Lock()
+                for _ in range(40):
+                    st, hdrs, _ = raw_http(
+                        f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                        f"Accept: application/json, text/event-stream\r\nContent-Length: {len(init_body)}\r\nConnection: close\r\n\r\n{init_body}"
+                    )
+                    self.assertTrue(st.startswith("HTTP/1.1 200"), st)
+                    sid = hdrs["mcp-session-id"]
+                    call_body = '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wiki_search","arguments":{"query":"alpha"}}}'
+                    call_req = (
+                        f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMcp-Session-Id: {sid}\r\nMCP-Protocol-Version: 2025-11-25\r\n"
+                        f"Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {len(call_body)}\r\nConnection: close\r\n\r\n{call_body}"
+                    )
+                    del_req = (
+                        f"DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMcp-Session-Id: {sid}\r\n"
+                        f"MCP-Protocol-Version: 2025-11-25\r\nConnection: close\r\n\r\n"
+                    )
+                    def worker_call() -> None:
+                        nonlocal empty_200
+                        cst, _, cbody = raw_http(call_req)
+                        if cst.startswith("HTTP/1.1 200") and len(cbody.strip()) == 0:
+                            with lock:
+                                empty_200 += 1
+                    ts = [threading.Thread(target=worker_call) for _ in range(4)]
+                    td_th = threading.Thread(target=lambda: raw_http(del_req))
+                    for t in ts:
+                        t.start()
+                    td_th.start()
+                    for t in ts:
+                        t.join()
+                    td_th.join()
+                self.assertEqual(empty_200, 0)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

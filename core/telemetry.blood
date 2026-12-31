@@ -183,8 +183,14 @@ priv fn pct_sorted(sorted: Vec<f64>, p: f64) -> f64 {
     round3(sorted[std.num.min((p * (sorted.len() - 1).to_f64()).round().to_u64(), sorted.len() - 1)])
 }
 
+priv const MAX_TELEMETRY_DAYS: i64 = 365_000i64
+
 pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> TelemetryStats needs { std.sys.Fs } {
-    let cutoff = if days > 0i64 { now_ms - days * 86_400_000i64 } else { 0i64 }
+    let cutoff = if days > 0i64 {
+        let clamped = if days > MAX_TELEMETRY_DAYS { MAX_TELEMETRY_DAYS } else { days }
+        let span_ms = clamped * 86_400_000i64
+        if now_ms > span_ms { now_ms - span_ms } else { 0i64 }
+    } else { 0i64 }
     let total: u64 = 0; let s_calls: u64 = 0; let ok_s: u64 = 0; let z_calls: u64 = 0
     let trunc: u64 = 0; let fallbacks: u64 = 0; let emb_fb: u64 = 0; let w_sim: u64 = 0; let w_conf: u64 = 0; let w_inv: u64 = 0
     let op_c: Map<str, u64> = Map.new(); let op_e: Map<str, u64> = Map.new(); let op_z: Map<str, u64> = Map.new()

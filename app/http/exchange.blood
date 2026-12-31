@@ -85,11 +85,19 @@ pub fn register_exchange_routes(mut b: http.RouterBuilder, max_body: u64) fails 
 }
 
 pub fn check_exchange_head(req: http.Request, token: str) -> http.ExchangeHeadVerdict {
-    if http.unmatched_response(req) is .Some(_) || req.route_id == 1u32 || req.route_id == 5u32 {
+    if http.unmatched_response(req) is .Some(_) || req.route_id == 1u32 {
+        return http.ExchangeHeadVerdict.Proceed
+    }
+    if req.route_id == 5u32 {
+        if token.len() == 0 {
+            if check_localhost_host(req) is .Some(denied) {
+                return http.ExchangeHeadVerdict.Reply(move denied)
+            }
+        }
         return http.ExchangeHeadVerdict.Proceed
     }
     let is_mcp = req.route_id == 2u32 || req.route_id == 3u32 || req.route_id == 4u32
-    let cors_orig: Option<str> = if is_mcp { req.header("Origin") } else { .None }
+    let cors_orig: Option<str> = if is_mcp { validated_cors_origin(req) } else { .None }
     if check_http_guard(req, token) is .Some(denied) {
         return http.ExchangeHeadVerdict.Reply(if is_mcp { attach_localhost_cors(cors_orig, move denied) } else { move denied })
     }

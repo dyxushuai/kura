@@ -4,6 +4,8 @@ namespace kura_core
 pub const GGML_TYPE_F32: u32 = 0u32
 pub const GGML_TYPE_I8: u32 = 24u32
 pub const GGML_TYPE_I32: u32 = 26u32
+priv const MAX_BERT_LAYERS: u64 = 256u64
+priv const BERT_TENSORS_PER_LAYER: u64 = 22u64
 
 pub struct BertConfig {
     pub vocab_size: u64,
@@ -76,6 +78,17 @@ pub linear struct BertGgufModel {
     pub name: str,
 }
 
+priv fn validate_f32_span_finite(buf: [u8], sp: gguf.Span, tname: str) -> Result<(), str> {
+    let count = sp.len / 4u64
+    for i in 0..count {
+        let v = read_f32_le_bytes(buf, sp.offset + i * 4u64)
+        if !std.f32.is_finite(v) {
+            return .Err("non-finite f32 value in GGUF tensor: ${tname}")
+        }
+    }
+    .Ok(())
+}
+
 priv fn checked_tensor_span(
     buf: [u8],
     info: gguf.Info,
@@ -98,6 +111,12 @@ priv fn checked_tensor_span(
     if sp.offset > buf.len || sp.len > buf.len - sp.offset {
         return .Err("tensor ${tname} out of bounds")
     }
+    if want_type == GGML_TYPE_F32 {
+        if (sp.len % 4u64) != 0 {
+            return .Err("tensor ${tname} f32 byte length not divisible by 4")
+        }
+        validate_f32_span_finite(buf, sp, tname)?
+    }
     .Ok(sp)
 }
 
@@ -115,6 +134,9 @@ priv fn require_proj(
     in_dim: u64,
     out_dim: u64,
 ) -> Result<ProjSpans, str> {
+    if out_dim == 0 || in_dim == 0 || in_dim > buf.len / out_dim || out_dim > buf.len / 4u64 {
+        return .Err("projection ${prefix} dimensions exceed GGUF file size")
+    }
     let q_bytes = in_dim * out_dim
     let f_bytes = out_dim * 4
     let q_sp = checked_tensor_span(buf, info, "${prefix}.q", GGML_TYPE_I8, q_bytes)?
@@ -144,6 +166,9 @@ priv fn parse_tok_spans(buf: [u8], info: gguf.Info) -> Result<TokSpans, str> {
     let trie_bytes = require_u32_kv(buf, "kura.tok.charsmap_trie_bytes")?.to_u64()
     if vocab_len == 0 || max_piece_bytes == 0 {
         return .Err("invalid tokenizer dimensions in GGUF metadata")
+    }
+    if vocab_len >= buf.len / 4u64 || ht_mask >= buf.len / 4u64 {
+        return .Err("tokenizer table dimensions exceed GGUF file size")
     }
     let ht_size = ht_mask + 1
     if (ht_size & ht_mask) != 0 || ht_size < vocab_len {
@@ -231,6 +256,14 @@ pub fn parse_bert_gguf_view(buf: [u8]) -> Result<(BertConfig, TokSpans, EmbSpans
     }
     if max_seq_len == 0 || max_seq_len > max_pos {
         return .Err("bert.max_seq_len exceeds bert.context_length")
+    }
+    if n_layers > MAX_BERT_LAYERS || n_layers * BERT_TENSORS_PER_LAYER > info.tensor_count {
+        return .Err("bert.block_count exceeds supported limit or tensor count")
+    }
+    if vocab_size > buf.len || hidden > buf.len || max_pos > buf.len || ffn_dim > buf.len
+        || vocab_size > buf.len / hidden || max_pos > (buf.len / 4u64) / hidden
+    {
+        return .Err("BERT tensor dimensions exceed GGUF file size")
     }
     let cfg = BertConfig {
         vocab_size,

@@ -129,23 +129,84 @@ priv fn json_err_resp(status: u16, msg: str) -> http.Response {
     json_raw_resp(status, std.json.encode(HttpErrorPayload { ok: false, error_code: classify_http_err_code(status), error: msg.clone() }))
 }
 
+priv enum SingleHeader {
+    Absent,
+    One(str),
+    Invalid,
+}
+
+priv fn single_request_header(req: http.Request, target_lower: str) -> SingleHeader {
+    let rx = req.rx.view_of()
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let end = start.saturating_add(span.len.to_u64())
+    if end > rx.len() { return .Invalid }
+    let found: Option<str> = .None
+    let at = start
+    while at < end {
+        let line_end = http.line_end_of(rx, at, end)
+        if line_end == at { break }
+        let line = rx[at..line_end]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon >= line.len() { return .Invalid }
+        let name_opt = try { std.text.from_utf8_slice(line[0..colon])? }
+        let .Ok(name) = name_opt else { return .Invalid }
+        if kura_core.ascii_lower(name) == target_lower {
+            if found is .Some(_) { return .Invalid }
+            let val_opt = try { std.text.from_utf8_slice(line[colon + 1..line.len()])? }
+            let .Ok(raw_val) = val_opt else { return .Invalid }
+            found = .Some(raw_val.trim())
+        }
+        at = line_end
+        if at < end && rx[at] == 13u8 { at += 1 }
+        if at < end && rx[at] == 10u8 { at += 1 }
+    }
+    match found {
+        .Some(v) => .One(v),
+        .None => .Absent,
+    }
+}
+
+priv fn check_localhost_host(req: http.Request) -> Option<http.Response> {
+    match single_request_header(req, "host") {
+        .Invalid => return .Some(json_err_resp(403u16, "host not allowed")),
+        .One(host) => if !is_allowed_localhost_host(host) {
+            return .Some(json_err_resp(403u16, "host not allowed"))
+        },
+        .Absent => if req.header("Host") is .Some(host) {
+            if !is_allowed_localhost_host(host) {
+                return .Some(json_err_resp(403u16, "host not allowed"))
+            }
+        },
+    }
+    .None
+}
+
+priv fn validated_cors_origin(req: http.Request) -> Option<str> {
+    match single_request_header(req, "origin") {
+        .One(orig) => if is_allowed_localhost_origin(orig) { .Some(orig) } else { .None },
+        .Absent | .Invalid => .None,
+    }
+}
+
 priv fn check_http_guard(req: http.Request, token: str) -> Option<http.Response> {
     if token.len() > 0 {
         let got = req.bearer() ?? ""
         if got.len() == 0 || !std.crypto.ct_eq(got, token) {
             return .Some(json_err_resp(401u16, "unauthorized").with_header("WWW-Authenticate", "Bearer"))
         }
-        return .None
-    }
-    if req.header("Host") is .Some(host) {
-        if !is_allowed_localhost_host(host) {
-            return .Some(json_err_resp(403u16, "host not allowed"))
-        }
-    }
-    if req.header("Origin") is .Some(orig) {
-        if !is_allowed_localhost_origin(orig) {
+        if single_request_header(req, "origin") is .Invalid {
             return .Some(json_err_resp(403u16, "origin not allowed"))
         }
+        return .None
+    }
+    if check_localhost_host(req) is .Some(denied) { return .Some(denied) }
+    match single_request_header(req, "origin") {
+        .Invalid => return .Some(json_err_resp(403u16, "origin not allowed")),
+        .One(orig) => if !is_allowed_localhost_origin(orig) {
+            return .Some(json_err_resp(403u16, "origin not allowed"))
+        },
+        .Absent => (),
     }
     .None
 }
@@ -257,8 +318,10 @@ priv fn dispatch_http_route(
         }))
     }
     if req.route_id == 5u32 {
-        let .Some(orig) = req.header("Origin") else { return json_err_resp(403u16, "origin not allowed") }
-        if !is_allowed_localhost_origin(orig) { return json_err_resp(403u16, "origin not allowed") }
+        if token.len() == 0 {
+            if check_localhost_host(req) is .Some(denied) { return denied }
+        }
+        let .Some(orig) = validated_cors_origin(req) else { return json_err_resp(403u16, "origin not allowed") }
         return http.Response.no_content()
             .with_header("Access-Control-Allow-Origin", orig)
             .with_header("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS")
@@ -266,7 +329,7 @@ priv fn dispatch_http_route(
             .with_header("Vary", "Origin")
     }
     let is_mcp = req.route_id == 2u32 || req.route_id == 3u32 || req.route_id == 4u32
-    let cors_orig: Option<str> = if is_mcp { req.header("Origin") } else { .None }
+    let cors_orig: Option<str> = if is_mcp { validated_cors_origin(req) } else { .None }
     if check_http_guard(req, token) is .Some(denied) {
         return if is_mcp { attach_localhost_cors(cors_orig, move denied) } else { denied }
     }

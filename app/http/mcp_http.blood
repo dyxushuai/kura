@@ -90,6 +90,13 @@ priv fn exec_mcp_event(
     }
 }
 
+priv fn finalize_mcp_http_resp(move resp: http.Response) -> http.Response {
+    if resp.status == 503u16 {
+        return resp.with_header("Retry-After", "5")
+    }
+    resp
+}
+
 pub fn handle_mcp_http(
     req: http.Request,
     mcp_http: KuraMcpHttp,
@@ -121,37 +128,33 @@ pub fn handle_mcp_http(
         let work = exec_mcp_event(root, cache, backrun, ev)
         // Lock 2: queue reply and finalize buffered HTTP/SSE response.
         return std.sync.Shared.with_mutex<McpHttpState, http.Response>(mcp_http.state) { mut st =>
-            match move work {
+            let reply_status = match move work {
                 .Tool { res } => match move res {
-                    .Ok((payload, is_err)) => {
-                        let _ = st.server.reply_tool(sid, kura_core.make_tool_result(move payload, is_err))
-                    },
-                    .Err(err) => {
-                        let _ = st.server.reply_error(sid, move err)
-                    },
+                    .Ok((payload, is_err)) => st.server.reply_tool(sid, kura_core.make_tool_result(move payload, is_err)),
+                    .Err(err) => st.server.reply_error(sid, move err),
                 },
-                .ListResources { items } => {
-                    let _ = st.server.reply_resources(sid, mcp.Page { items })
-                },
+                .ListResources { items } => st.server.reply_resources(sid, mcp.Page { items }),
                 .ReadResource { uri, res } => match move res {
                     .Ok(text) => {
                         let reply_res = try {
                             st.server.reply_resource_contents(sid, [.Text { uri, mime_type: .Some("text/markdown"), text }])?
                         }
-                        if reply_res is .Err(e) {
-                            let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error(e.message))
+                        match reply_res {
+                            .Ok(rs) => rs,
+                            .Err(e) => st.server.reply_error(sid, jsonrpc.RpcError.internal_error(e.message)),
                         }
                     },
-                    .Err(err) => {
-                        let _ = st.server.reply_error(sid, move err)
-                    },
+                    .Err(err) => st.server.reply_error(sid, move err),
                 },
-                .None => {},
+                .None => mcp.ReplyStatus.Queued,
             }
-            st.server.finish_http_response(move response)
+            if reply_status != mcp.ReplyStatus.Queued {
+                return json_raw_resp(404u16, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Session not found\"},\"id\":null}")
+            }
+            finalize_mcp_http_resp(st.server.finish_http_response(move response))
         }
     }
     std.sync.Shared.with_mutex<McpHttpState, http.Response>(mcp_http.state) { mut st =>
-        st.server.finish_http_response(move response)
+        finalize_mcp_http_resp(st.server.finish_http_response(move response))
     }
 }

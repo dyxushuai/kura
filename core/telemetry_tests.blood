@@ -223,3 +223,18 @@ test "telemetry stats rolls up embed_fallbacks and top_error_codes" {
         assert st.top_error_codes.len() >= 1 && st.top_error_codes[0].query == "secret_detected" && st.top_error_codes[0].count == 2
     }
 }
+
+test "compute_telemetry_stats_at clamps extreme days without overflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-tel-ovf-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = init_wiki(root, "Overflow Tel")
+        let now = now_epoch_ms()
+        record_telemetry(root, TelemetryEvent { ts_ms: now, op: "wiki_search", transport: "http", hits: 1, elapsed_ms: 1.0 })
+        assert compute_telemetry_stats_at(root, 999_999_999_999_999i64, now).total_events == 1
+        assert compute_telemetry_stats_at(root, 9_223_372_036_854_775_807i64, now).total_events == 1
+        assert compute_telemetry_stats_at(root, -9_223_372_036_854_775_808i64, now).total_events == 1
+        assert compute_telemetry_stats_at(root, 0i64, now).total_events == 1
+    }
+}
