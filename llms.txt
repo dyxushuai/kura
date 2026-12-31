@@ -1,6 +1,6 @@
 # kura
 
-> Local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. Compiles to one native binary in Blood `0.0.28` with zero external runtime dependencies, CSR in-memory search (Block-Max WAND) backed by WAL-mode SQLite metadata caches, optional pure-Blood GGUF BERT/XLM-R or HTTP `i8` vector fusion, 16 MCP tools over Streamable HTTP `/mcp`, a local REST API, and a Daemon-First CLI (`--local` fallback).
+> Local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. Compiles to one native binary in Blood `0.0.29` with zero external runtime dependencies, CSR in-memory search (Block-Max WAND) backed by WAL-mode SQLite metadata caches, optional pure-Blood GGUF BERT/XLM-R or HTTP `i8` vector fusion, 16 MCP tools over Streamable HTTP `/mcp`, a local REST API, and a Daemon-First CLI (`--local` fallback).
 
 Base URL: https://raw.githubusercontent.com/dyxushuai/kura/main/
 
