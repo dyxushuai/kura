@@ -23,7 +23,7 @@ pub struct EmbedSyncResult {
     pub err: str = "",
 }
 
-pub service KuraEmbedder {
+pub shareable service KuraEmbedder {
     fn resolve_url(override_url: str) -> str;
     fn resolve_model() -> str;
     fn embed_batch(url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str>;
@@ -42,19 +42,12 @@ pub layer OfflineEmbedder: KuraEmbedder {
     }
 }
 
-pub layer LiveEmbedder: KuraEmbedder needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+pub layer LiveEmbedder(env_url: str, env_model: str): KuraEmbedder needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     fn resolve_url(override_url: str) -> str {
-        if override_url.trim().len() > 0 { return override_url.trim() }
-        if std.sys.Env.var("KURA_EMBED_URL") is .Some(v) {
-            if v.trim().len() > 0 { return v.trim() }
-        }
-        ""
+        if override_url.trim().len() > 0 { override_url.trim() } else { env_url.trim() }
     }
     fn resolve_model() -> str {
-        if std.sys.Env.var("KURA_EMBED_MODEL") is .Some(v) {
-            if v.trim().len() > 0 { return v.trim() }
-        }
-        ""
+        env_model.trim()
     }
     fn embed_batch(url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str> {
         embed_texts_live(url, texts)
@@ -71,8 +64,8 @@ pub fn current_embed_space_hash(url_override: str) -> str needs { KuraEmbedder }
     kura_core.hash_vector_space_key(embed_space_key(KuraEmbedder.resolve_url(url_override)))
 }
 
-pub fn embed_texts_live(embed_url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+pub fn embed_texts_with_client(embed_url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str>
+    needs { http.Client }
 {
     let url = embed_url.trim()
     if url.len() == 0 { return .Err("empty embed URL") }
@@ -86,12 +79,7 @@ pub fn embed_texts_live(embed_url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>
     let req = http.ClientRequest.post(url)
         .with_json_body(payload)
         .with_timeout(timeout)
-    let res = provide {
-        http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-    } {
-        try { http.Client.execute(req)? }
-    }
+    let res = try { http.Client.execute(req)? }
     let resp = match res {
         .Ok(r) => move r,
         .Err(e) => return .Err("embed HTTP error: ${std.text.show(e)}"),
@@ -107,6 +95,17 @@ pub fn embed_texts_live(embed_url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>
         return .Err("embed response length mismatch: got ${parsed.embeddings.len()}, expected ${texts.len()}")
     }
     .Ok(parsed.embeddings)
+}
+
+pub fn embed_texts_live(embed_url: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+{
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        embed_texts_with_client(embed_url, texts)
+    }
 }
 
 pub struct EmbedQueryReq {

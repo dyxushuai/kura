@@ -1,0 +1,232 @@
+/// Tests for C10K http.Exchange pre-body guards, WorkerPool shedding, BoundServer drain, and Client.Stub embedder.
+namespace kura_cli
+
+priv fn raw_http_roundtrip(port: u16, req: str) -> str needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+    } catch { e => Result.Err(e) }
+    let .Ok(fd) = move fd_res else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let sent: bool = try {
+        std.sys.Net.send(fd, req)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent { return "" }
+    let buf = std.bytes.Bytes.with_capacity(16_384u64)
+    for _ in 0..8u64 {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn wait_server_ready(h: http.ServerHandle) needs { std.sys.Clock } {
+    for _ in 0..200u64 {
+        if h.is_ready() { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "build_server_config and build_worker_config enforce C10K bounds" {
+    provide { std.tasks.PoolTasks } {
+        let s1 = build_server_config(http.LOOPBACK, 0u16, DEFAULT_HTTP_MAX_BODY, 1u64)
+        assert s1.max_conns == 1024u64
+        assert s1.tick_ms is .None
+        assert s1.drain_ms == 2_000u64
+        assert s1.config.idle_ms == 30_000u64
+        assert s1.config.read_progress_ms == 5_000u64
+        assert s1.config.write_ms == 15_000u64
+        assert s1.config.max_requests == 10_000u64
+        assert s1.config.queue_at_cap
+
+        let s8 = build_server_config(http.LOOPBACK, 7331u16, 1_048_576u64, 8u64)
+        assert s8.max_conns == 1024u64
+        let s64 = build_server_config(http.LOOPBACK, 7331u16, 1_048_576u64, 64u64)
+        assert s64.max_conns == 256u64
+        let s16 = build_server_config(http.LOOPBACK, 7331u16, 1_048_576u64, 16u64)
+        assert s16.max_conns == 512u64
+
+        let mw = http.WorkerPool.max_workers()
+        let w1 = build_worker_config(1u64)
+        assert w1.offload.max_in_flight == 64u64
+        assert w1.offload.retry_after_secs == .Some(1u64)
+        assert w1.workers <= mw
+
+        let w8 = build_worker_config(8u64)
+        assert w8.offload.max_in_flight == 64u64
+        assert w8.workers <= mw
+    }
+}
+
+test "KuraHttpExchange check_head enforces pre-body auth, host, origin, CORS, and 404" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let _ = kura_core.init_wiki("ex1", "Exchange Test")
+        let cache = KuraHttpCache.new("ex1", false)
+        let .Ok(mcp_http) = KuraMcpHttp.new("secret-tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
+        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: "ex1", enabled: false })
+        defer {
+            release_http_cache(move cache)
+            release_mcp_http(move mcp_http)
+            br.release()
+        }
+        let dual = "application/json, text/event-stream"
+        provide { OfflineEmbedder, KuraHttpExchange("ex1", "secret-tok", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, br) } {
+            let h = http.call_exchange(http.TestReq.get("/health"))
+            assert h.status == 200u16
+
+            let u = http.call_exchange(
+                http.TestReq.post("/mcp")
+                    .header("Origin", "http://localhost:3000")
+                    .header("Accept", dual)
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"),
+            )
+            assert u.status == 401u16
+            assert (u.header("WWW-Authenticate") ?? "") == "Bearer"
+            assert (u.header("Access-Control-Allow-Origin") ?? "") == "http://localhost:3000"
+
+            let opt = http.call_exchange(
+                http.TestReq.options("/mcp").header("Origin", "http://127.0.0.1:5173"),
+            )
+            assert opt.status == 204u16
+            assert (opt.header("Access-Control-Allow-Origin") ?? "") == "http://127.0.0.1:5173"
+
+            let nf = http.call_exchange(http.TestReq.get("/does-not-exist"))
+            assert nf.status == 404u16
+        }
+
+        let cache2 = KuraHttpCache.new("ex1", false)
+        let .Ok(mcp_open) = KuraMcpHttp.new("", DEFAULT_HTTP_MAX_BODY) else {
+            release_http_cache(move cache2)
+            assert false
+            return
+        }
+        let br2 = SoulBackrunHandle.new(SoulBackrunConfig { root: "ex1", enabled: false })
+        defer {
+            release_http_cache(move cache2)
+            release_mcp_http(move mcp_open)
+            br2.release()
+        }
+        provide { OfflineEmbedder, KuraHttpExchange("ex1", "", false, DEFAULT_HTTP_MAX_BODY, cache2, mcp_open, br2) } {
+            let bad_host = http.call_exchange(
+                http.TestReq.post("/mcp").header("Host", "evil.example").header("Accept", dual).body_json("{}"),
+            )
+            assert bad_host.status == 403u16
+
+            let bad_orig = http.call_exchange(
+                http.TestReq.post("/mcp").header("Origin", "https://evil.example").header("Accept", dual).body_json("{}"),
+            )
+            assert bad_orig.status == 403u16
+        }
+    }
+}
+
+test "embed_texts_with_client uses http.Client.Stub cleanly" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            http.Method.Post,
+            http.StubMatch.Url("http://127.0.0.1:8080/embed"),
+            200u16,
+            "{\"embeddings\":[[0.1,0.2]]}",
+        )
+        let ok = embed_texts_with_client("http://127.0.0.1:8080/embed", ["hello"])
+        assert ok is .Ok(vs) && vs.len() == 1 && vs[0].len() == 2
+        let mismatch = embed_texts_with_client("http://127.0.0.1:8080/embed", ["a", "b"])
+        assert mismatch is .Err(_)
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(
+            http.Method.Post,
+            http.StubMatch.Url("http://127.0.0.1:8080/embed"),
+            503u16,
+            "busy",
+        )
+        let err503 = embed_texts_with_client("http://127.0.0.1:8080/embed", ["hello"])
+        assert err503 is .Err(msg) && msg.contains("503")
+    }
+}
+
+test "BoundServer with WorkerPool serves requests, sheds at capacity, and shuts down cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OfflineEmbedder } {
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let root = "${tmp_base}/kura-bs-test-${std.sys.Process.pid()}"
+        let _ = kura_core.init_wiki(root, "BoundServer Test")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let cache = KuraHttpCache.new(root, false)
+        let .Ok(mcp_http) = KuraMcpHttp.new("", DEFAULT_HTTP_MAX_BODY) else {
+            release_http_cache(move cache)
+            assert false
+            return
+        }
+        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
+        defer {
+            release_http_cache(move cache)
+            release_mcp_http(move mcp_http)
+            br.release()
+        }
+
+        // 1. Normal WorkerPool serving /health and POST /mcp initialize + clean ServerHandle.shutdown().
+        let cfg1 = HttpServerConfig { root: root.clone(), token: "", telemetry_enabled: false, max_body_bytes: DEFAULT_HTTP_MAX_BODY }
+        let bs_cfg1 = build_server_config(http.LOOPBACK, 0u16, DEFAULT_HTTP_MAX_BODY, 1u64)
+        let bind1: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try {
+            Result.Ok(http.BoundServer.bind(move bs_cfg1)?)
+        } catch { e => Result.Err(e) }
+        let .Ok((bs1, sh1)) = move bind1 else { assert false; return }
+        let port1 = sh1.port()
+        let w_cfg1 = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 8u64, retry_after_secs: .Some(1u64) },
+            workers: 1u64,
+        }
+        let (health1, init1) = scope {
+            let t_cli: std.tasks.Task<(str, str), std.tasks.NoError> = fork {
+                let cli_sh = sh1.share()
+                defer { cli_sh.shutdown(); cli_sh.release() }
+                wait_server_ready(cli_sh)
+                let h = raw_http_roundtrip(port1, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+                let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                let m = raw_http_roundtrip(port1, req)
+                (h, m)
+            }
+            let rc1 = run_bound_exchange_shard_headless(move bs1, w_cfg1, cfg1, cache, mcp_http, br)
+            let pair = std.tasks.Task.join_ok<(str, str)>(move t_cli)
+            assert rc1 == 0u8
+            pair
+        }
+        sh1.release()
+        assert health1.starts_with("HTTP/1.1 200")
+        assert init1.starts_with("HTTP/1.1 200")
+
+        // 2. max_in_flight: 0 sheds BodyPlan.Worker (/mcp) with 503 + Retry-After: 2 while /health stays 200.
+        let bs_cfg2 = build_server_config(http.LOOPBACK, 0u16, DEFAULT_HTTP_MAX_BODY, 1u64)
+        let bind2: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try {
+            Result.Ok(http.BoundServer.bind(move bs_cfg2)?)
+        } catch { e => Result.Err(e) }
+        let .Ok((bs2, sh2)) = move bind2 else { assert false; return }
+        let port2 = sh2.port()
+        let w_cfg2 = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 0u64, retry_after_secs: .Some(2u64) },
+            workers: 1u64,
+        }
+        let (health2, shed2) = scope {
+            let t_cli: std.tasks.Task<(str, str), std.tasks.NoError> = fork {
+                let cli_sh = sh2.share()
+                defer { cli_sh.shutdown(); cli_sh.release() }
+                wait_server_ready(cli_sh)
+                let h = raw_http_roundtrip(port2, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+                let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                let m = raw_http_roundtrip(port2, req)
+                (h, m)
+            }
+            let rc2 = run_bound_exchange_shard_headless(move bs2, w_cfg2, cfg1, cache, mcp_http, br)
+            let pair = std.tasks.Task.join_ok<(str, str)>(move t_cli)
+            assert rc2 == 0u8
+            pair
+        }
+        sh2.release()
+        assert health2.starts_with("HTTP/1.1 200")
+        assert shed2.starts_with("HTTP/1.1 503")
+        assert shed2.contains("Retry-After: 2")
+    }
+}

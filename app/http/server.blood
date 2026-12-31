@@ -349,26 +349,6 @@ layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: K
     }
 }
 
-priv fn serve_reactor_shared(
-    listener: std.os.Fd, signals: std.sys.SignalWatcher, serve_opts: http.ServeOptions,
-    cfg: HttpServerConfig, cache: KuraHttpCache, mcp_http: KuraMcpHttp, backrun: SoulBackrunHandle,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
-    try {
-        provide { KuraHttpAppShared(cfg.root, cfg.token, cfg.telemetry_enabled, cache, mcp_http, backrun) } {
-            http.serve_on_signals(listener, signals, serve_opts, { _ => http.TickAction.Continue })?
-        }
-        0u8
-    } catch {
-        std.sys.IoError { .. } => { write_stderr("ERROR: HTTP server I/O failure"); 1u8 },
-        http.RouteConflict.Duplicate { .. } => { write_stderr("ERROR: duplicate HTTP route"); 1u8 },
-        http.RouteConflict.AmbiguousParam { .. } => { write_stderr("ERROR: ambiguous HTTP route parameter"); 1u8 },
-        http.RouteConflict.AmbiguousAffix { .. } => { write_stderr("ERROR: ambiguous HTTP route affix"); 1u8 },
-        http.RouteConflict.DuplicateRouteId { .. } => { write_stderr("ERROR: duplicate HTTP route id"); 1u8 },
-        http.RouteConflict.InvalidPattern { .. } => { write_stderr("ERROR: invalid HTTP route pattern"); 1u8 },
-        http.RouteConflict.BacktrackLimitExceeded { .. } => { write_stderr("ERROR: HTTP route backtrack limit exceeded"); 1u8 },
-    }
-}
-
 pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, KuraEmbedder } {
     let .Some(addr) = parse_ipv4_host(cfg.host) else { write_stderr("ERROR: invalid IPv4 --host address: ${cfg.host}"); return 2u8 }
     if !is_loopback_u32(addr) && cfg.token.len() == 0 && !cfg.allow_unauthenticated {
@@ -387,11 +367,6 @@ pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.
     }
     let backrun = SoulBackrunHandle.new(cfg.backrun)
     defer { release_http_cache(move cache); release_mcp_http(move mcp_http); backrun.release() }
-    let serve_opts = http.ServeOptions {
-        addr,
-        config: http.Config { max_body: cfg.max_body_bytes, max_head: 65_536, max_headers: 128 },
-        drain_ms: 2000,
-    }
-    let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, serve_opts, cfg, cache, mcp_http, backrun)
+    let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, cfg, cache, mcp_http, backrun)
     rc
 }

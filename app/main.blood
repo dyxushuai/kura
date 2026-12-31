@@ -428,7 +428,9 @@ priv fn dispatch_stats(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 nee
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { tls.Unaudited } {
-            provide { LiveEmbedder } {
+            let env_embed_url = std.sys.Env.var("KURA_EMBED_URL") ?? ""
+            let env_embed_model = std.sys.Env.var("KURA_EMBED_MODEL") ?? ""
+            provide { LiveEmbedder(env_embed_url, env_embed_model) } {
                 let (args, flag_no_tel, allow_daemon) = strip_leading_global_flags(std.os.args())
                 let tel_on = !flag_no_tel && telemetry_enabled_env()
                 let root = default_root()

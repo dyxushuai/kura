@@ -1,0 +1,297 @@
+/// C10K http.Exchange adapter with pre-body head guards, per-shard WorkerPool offload, and BoundServer lifecycle.
+namespace kura_cli
+
+pub fn build_server_config(addr: u32, port: u16, max_body: u64, shard_count: u64) -> http.ServerConfig {
+    let sc = std.num.max(1u64, shard_count)
+    let per_shard = std.num.max(256u64, std.num.min(1024u64, 8192u64 / sc))
+    http.ServerConfig {
+        addr,
+        port,
+        reuseport: false,
+        config: http.Config {
+            max_body,
+            max_head: 65_536u64,
+            max_headers: 128u64,
+            idle_ms: 30_000u64,
+            read_progress_ms: 5_000u64,
+            write_ms: 15_000u64,
+            max_requests: 10_000u64,
+            queue_at_cap: true,
+        },
+        max_conns: per_shard,
+        tick_ms: .None,
+        drain_ms: 2_000u64,
+    }
+}
+
+pub fn build_worker_config(shard_count: u64) -> http.WorkerConfig needs { std.tasks.Tasks } {
+    let sc = std.num.max(1u64, shard_count)
+    let cl = std.tasks.Tasks.carrier_limit()
+    let mw = http.WorkerPool.max_workers()
+    let reserve = 2u64 * sc + 2u64
+    let workers = if cl <= reserve || mw == 0u64 {
+        0u64
+    } else {
+        let avail = cl - reserve
+        let per_shard_budget = std.num.max(1u64, avail / sc)
+        let target = std.num.max(1u64, std.num.min(4u64, 16u64 / sc))
+        std.num.min(mw, std.num.min(target, per_shard_budget))
+    }
+    http.WorkerConfig {
+        offload: http.OffloadOptions {
+            max_in_flight: 64u64,
+            retry_after_secs: .Some(1u64),
+        },
+        workers,
+    }
+}
+
+pub fn register_exchange_routes(mut b: http.RouterBuilder, max_body: u64) fails { http.RouteConflict } {
+    let discard_p = http.RoutePolicy { body_plan: http.BodyPlan.Discard }
+    let buf_p = http.RoutePolicy {
+        max_body: .Some(max_body),
+        body_plan: http.BodyPlan.Buffer { max_bytes: .Some(max_body) },
+    }
+    let wrk_p = http.RoutePolicy {
+        max_body: .Some(max_body),
+        body_plan: http.BodyPlan.Worker { max_bytes: .Some(max_body) },
+    }
+    b.add(.Get, "/health", 1u32, discard_p)?
+    b.add(.Post, "/mcp", 2u32, wrk_p)?
+    b.add(.Delete, "/mcp", 3u32, discard_p)?
+    b.add(.Get, "/mcp", 4u32, discard_p)?
+    b.add(.Options, "/mcp", 5u32, discard_p)?
+    b.add(.Get, "/api/pages", 10u32, discard_p)?
+    b.add(.Get, "/api/search", 11u32, discard_p)?
+    b.add(.Post, "/api/search", 18u32, buf_p)?
+    b.add(.Get, "/api/page", 12u32, discard_p)?
+    b.add(.Post, "/api/write", 13u32, wrk_p)?
+    b.add(.Post, "/api/inbox", 14u32, wrk_p)?
+    b.add(.Post, "/api/log", 15u32, wrk_p)?
+    b.add(.Get, "/api/validate", 16u32, wrk_p)?
+    b.add(.Post, "/api/maintain", 17u32, wrk_p)?
+    b.add(.Get, "/api/memory/list", 20u32, discard_p)?
+    b.add(.Post, "/api/memory/search", 21u32, buf_p)?
+    b.add(.Post, "/api/memory/save", 22u32, wrk_p)?
+    b.add(.Post, "/api/memory/forget", 23u32, wrk_p)?
+    b.add(.Post, "/api/memory/promote", 24u32, wrk_p)?
+    b.add(.Post, "/api/recall", 25u32, buf_p)?
+    b.add(.Post, "/api/embed/sync", 26u32, wrk_p)?
+    b.add(.Get, "/api/stats", 27u32, discard_p)?
+    b.add(.Get, "/api/soul/status", 29u32, discard_p)?
+    b.add(.Post, "/api/soul/sync", 30u32, wrk_p)?
+    b.add(.Get, "/api/soul/proposal", 31u32, discard_p)?
+    b.add(.Post, "/api/soul/proposal", 32u32, wrk_p)?
+}
+
+pub fn check_exchange_head(req: http.Request, token: str) -> http.ExchangeHeadVerdict {
+    if http.unmatched_response(req) is .Some(_) || req.route_id == 1u32 || req.route_id == 5u32 {
+        return http.ExchangeHeadVerdict.Proceed
+    }
+    let is_mcp = req.route_id == 2u32 || req.route_id == 3u32 || req.route_id == 4u32
+    let cors_orig: Option<str> = if is_mcp { req.header("Origin") } else { .None }
+    if check_http_guard(req, token) is .Some(denied) {
+        return http.ExchangeHeadVerdict.Reply(if is_mcp { attach_localhost_cors(cors_orig, move denied) } else { move denied })
+    }
+    http.ExchangeHeadVerdict.Proceed
+}
+
+priv fn dispatch_exchange_request(
+    mut req: http.Request,
+    root: str,
+    token: str,
+    tel_on: bool,
+    cache: KuraHttpCache,
+    mcp_http: KuraMcpHttp,
+    backrun: SoulBackrunHandle,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
+    let bst = if req.route_id == 1u32 { backrun.snapshot() } else { initial_backrun_status(false, "") }
+    http.Outcome.Reply(dispatch_http_route(mut req, root, token, tel_on, cache, mcp_http, backrun, bst))
+}
+
+pub layer KuraWorkerHandler(
+    root: str,
+    token: str,
+    telemetry_enabled: bool,
+    cache: KuraHttpCache,
+    mcp_http: KuraMcpHttp,
+    backrun: SoulBackrunHandle,
+): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        dispatch_exchange_request(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun)
+    }
+}
+
+pub layer KuraHttpExchange(
+    root: str,
+    token: str,
+    telemetry_enabled: bool,
+    max_body: u64,
+    cache: KuraHttpCache,
+    mcp_http: KuraMcpHttp,
+    backrun: SoulBackrunHandle,
+): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_exchange_routes(mut b, max_body)?
+    }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        check_exchange_head(req, token)
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        dispatch_exchange_request(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun)
+    }
+}
+
+priv fn handle_shard_io_or_route(err_kind: u8) needs { std.sys.Stdio } {
+    match err_kind {
+        1u8 => write_stderr("ERROR: HTTP server I/O failure"),
+        2u8 => write_stderr("ERROR: duplicate HTTP route"),
+        3u8 => write_stderr("ERROR: ambiguous HTTP route parameter"),
+        4u8 => write_stderr("ERROR: ambiguous HTTP route affix"),
+        5u8 => write_stderr("ERROR: duplicate HTTP route id"),
+        6u8 => write_stderr("ERROR: invalid HTTP route pattern"),
+        _ => write_stderr("ERROR: HTTP route backtrack limit exceeded"),
+    }
+}
+
+priv fn run_bs_with_pool(
+    move bs: http.BoundServer,
+    pool: http.WorkerPool,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    mcp_http: KuraMcpHttp,
+    backrun: SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, KuraEmbedder } {
+    provide {
+        http.SseHub.None,
+        http.Ticker.None,
+        http.PipeLane.None,
+        http.WorkerLane.FromPool(pool),
+        KuraHttpExchange(cfg.root, cfg.token, cfg.telemetry_enabled, cfg.max_body_bytes, cache, mcp_http, backrun),
+    } {
+        try {
+            bs.run()?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => { handle_shard_io_or_route(1u8); 1u8 },
+            http.RouteConflict.Duplicate { .. } => { handle_shard_io_or_route(2u8); 1u8 },
+            http.RouteConflict.AmbiguousParam { .. } => { handle_shard_io_or_route(3u8); 1u8 },
+            http.RouteConflict.AmbiguousAffix { .. } => { handle_shard_io_or_route(4u8); 1u8 },
+            http.RouteConflict.DuplicateRouteId { .. } => { handle_shard_io_or_route(5u8); 1u8 },
+            http.RouteConflict.InvalidPattern { .. } => { handle_shard_io_or_route(6u8); 1u8 },
+            http.RouteConflict.BacktrackLimitExceeded { .. } => { handle_shard_io_or_route(7u8); 1u8 },
+        }
+    }
+}
+
+priv fn run_bs_signals_with_pool(
+    move bs: http.BoundServer,
+    signals: std.sys.SignalWatcher,
+    pool: http.WorkerPool,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    mcp_http: KuraMcpHttp,
+    backrun: SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+    provide {
+        http.SseHub.None,
+        http.Ticker.None,
+        http.PipeLane.None,
+        http.WorkerLane.FromPool(pool),
+        KuraHttpExchange(cfg.root, cfg.token, cfg.telemetry_enabled, cfg.max_body_bytes, cache, mcp_http, backrun),
+    } {
+        try {
+            bs.run_on_signals(signals)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => { handle_shard_io_or_route(1u8); 1u8 },
+            http.RouteConflict.Duplicate { .. } => { handle_shard_io_or_route(2u8); 1u8 },
+            http.RouteConflict.AmbiguousParam { .. } => { handle_shard_io_or_route(3u8); 1u8 },
+            http.RouteConflict.AmbiguousAffix { .. } => { handle_shard_io_or_route(4u8); 1u8 },
+            http.RouteConflict.DuplicateRouteId { .. } => { handle_shard_io_or_route(5u8); 1u8 },
+            http.RouteConflict.InvalidPattern { .. } => { handle_shard_io_or_route(6u8); 1u8 },
+            http.RouteConflict.BacktrackLimitExceeded { .. } => { handle_shard_io_or_route(7u8); 1u8 },
+        }
+    }
+}
+
+pub fn run_bound_exchange_shard(
+    move bs: http.BoundServer,
+    signals: std.sys.SignalWatcher,
+    w_cfg: http.WorkerConfig,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    mcp_http: KuraMcpHttp,
+    backrun: SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try { Result.Ok(http.WorkerPool.new(w_cfg)?) } catch { e => Result.Err(e) }
+    let pool = match move pool_res {
+        .Ok(p) => move p,
+        .Err(http.WorkerLimitExceeded { requested, limit }) => {
+            bs.close()
+            write_stderr("ERROR: worker pool limit exceeded (${requested} > ${limit})")
+            return 1u8
+        },
+    }
+    defer pool.release()
+    scope {
+        let worker_job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let w_pool = pool.share()
+            let w_cache = cache.share()
+            let w_mcp = mcp_http.share()
+            let w_br = backrun.share()
+            let w_root = cfg.root.clone()
+            let w_token = cfg.token.clone()
+            let w_tel = cfg.telemetry_enabled
+            defer {
+                w_pool.release()
+                release_http_cache(move w_cache)
+                release_mcp_http(move w_mcp)
+                w_br.release()
+            }
+            provide { http.SseHub.None, KuraWorkerHandler(w_root, w_token, w_tel, w_cache, w_mcp, w_br) } { w_pool.run() }
+        }
+        defer { pool.close(); std.tasks.Task.join_ok<()>(move worker_job) }
+        run_bs_signals_with_pool(move bs, signals, pool, cfg, cache, mcp_http, backrun)
+    }
+}
+
+pub fn run_bound_exchange_shard_headless(
+    move bs: http.BoundServer,
+    w_cfg: http.WorkerConfig,
+    cfg: HttpServerConfig,
+    cache: KuraHttpCache,
+    mcp_http: KuraMcpHttp,
+    backrun: SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try { Result.Ok(http.WorkerPool.new(w_cfg)?) } catch { e => Result.Err(e) }
+    let pool = match move pool_res {
+        .Ok(p) => move p,
+        .Err(http.WorkerLimitExceeded { requested, limit }) => {
+            bs.close()
+            write_stderr("ERROR: worker pool limit exceeded (${requested} > ${limit})")
+            return 1u8
+        },
+    }
+    defer pool.release()
+    scope {
+        let worker_job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let w_pool = pool.share()
+            let w_cache = cache.share()
+            let w_mcp = mcp_http.share()
+            let w_br = backrun.share()
+            let w_root = cfg.root.clone()
+            let w_token = cfg.token.clone()
+            let w_tel = cfg.telemetry_enabled
+            defer {
+                w_pool.release()
+                release_http_cache(move w_cache)
+                release_mcp_http(move w_mcp)
+                w_br.release()
+            }
+            provide { http.SseHub.None, KuraWorkerHandler(w_root, w_token, w_tel, w_cache, w_mcp, w_br) } { w_pool.run() }
+        }
+        defer { pool.close(); std.tasks.Task.join_ok<()>(move worker_job) }
+        run_bs_with_pool(move bs, pool, cfg, cache, mcp_http, backrun)
+    }
+}
