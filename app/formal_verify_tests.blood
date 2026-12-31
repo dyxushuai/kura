@@ -425,6 +425,7 @@ test "local_gguf_survives_file_unlink_and_replace" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = "${tmp.path()}/model.gguf"
         let raw_vec = kura_core.build_synthetic_bert_gguf().into_vec()
+        let expected_fp = kura_core.sha256_hex(raw_vec.view_of())[0..16].clone()
         let .Ok(_) = (try std.sys.Fs.write(path, raw_vec)) else { assert false; return }
 
         let ref_bytes = kura_core.build_synthetic_bert_gguf()
@@ -440,9 +441,12 @@ test "local_gguf_survives_file_unlink_and_replace" {
 
         let .Ok(h) = open_local_gguf(path) else { assert false; return }
         defer release_local_gguf(move h)
+        assert h.model_url.ends_with("#${expected_fp}")
 
-        // Overwrite the on-disk GGUF with corrupt bytes after open_local_gguf returns.
-        let .Ok(_) = (try std.sys.Fs.write(path, std.bytes.of_str("OVERWRITTEN-GARBAGE"))) else { assert false; return }
+        // Atomically replace the on-disk GGUF (unlink + rename new inode) after open_local_gguf returns.
+        let repl_path = "${path}.new"
+        let .Ok(_) = (try std.sys.Fs.write(repl_path, std.bytes.of_str("REPLACED-GARBAGE"))) else { assert false; return }
+        let .Ok(_) = (try std.sys.Fs.rename(repl_path, path)) else { assert false; return }
 
         let r1 = local_gguf_embed_batch_inner(h.model, h.mmap, [texts[0].clone()])
         let .Ok(v1) = r1 else { assert false; return }

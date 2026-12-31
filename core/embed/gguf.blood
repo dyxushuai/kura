@@ -306,6 +306,10 @@ pub fn load_bert_gguf_bytes(move bytes: std.bytes.Bytes) -> Result<BertGgufModel
     build_model_from_map(std.ReadMap.from_bytes(move bytes))
 }
 
+pub fn load_bert_gguf_map(move map: std.ReadMap) -> Result<BertGgufModel, str> {
+    build_model_from_map(move map)
+}
+
 pub fn open_bert_gguf(path: str) -> Result<BertGgufModel, str> needs { std.sys.Fs } {
     let res = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
     match move res {

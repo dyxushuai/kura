@@ -1,8 +1,15 @@
 /// Official pkg/mcp/http Dual-era server adapter with lock-split parallel execution across shards.
 namespace kura_cli
 
+priv const MCP_EVICT_INTERVAL_NS: u64 = 300_000_000_000u64
+
+priv struct McpHttpState {
+    server: mcp.http.Server,
+    last_evict_ns: u64,
+}
+
 pub struct KuraMcpHttp {
-    pub server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>,
+    pub state: std.sync.Shared<std.sync.Mutex<McpHttpState>>,
 }
 
 pub fn KuraMcpHttp.new(token: str, max_body_bytes: u64) -> Result<KuraMcpHttp, str> {
@@ -23,18 +30,20 @@ pub fn KuraMcpHttp.new(token: str, max_body_bytes: u64) -> Result<KuraMcpHttp, s
     }
     let srv_res = try { mcp.http.Server.new(move cfg, move catalog)? }
     match move srv_res {
-        .Ok(srv) => .Ok(KuraMcpHttp { server: std.sync.Shared.new_mutex<mcp.http.Server>(move srv) }),
+        .Ok(srv) => .Ok(KuraMcpHttp {
+            state: std.sync.Shared.new_mutex<McpHttpState>(McpHttpState { server: move srv, last_evict_ns: 0u64 }),
+        }),
         .Err(e) => .Err("failed to initialize mcp.http.Server: ${e.message}"),
     }
 }
 
 pub fn KuraMcpHttp.share(h: KuraMcpHttp) -> KuraMcpHttp {
-    KuraMcpHttp { server: std.sync.Shared.share(h.server) }
+    KuraMcpHttp { state: std.sync.Shared.share(h.state) }
 }
 
 pub fn release_mcp_http(move h: KuraMcpHttp) {
-    let KuraMcpHttp { server } = move h
-    std.sync.Shared.release_mutex(move server)
+    let KuraMcpHttp { state } = move h
+    std.sync.Shared.release_mutex(move state)
 }
 
 priv fn new_mcp_http_opt(token: str, max_body_bytes: u64) -> Option<KuraMcpHttp> {
@@ -88,10 +97,15 @@ pub fn handle_mcp_http(
     cache: KuraHttpCache,
     backrun: SoulBackrunHandle,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
-    // Lock 1: parse HTTP/MCP headers and drive state machine only.
-    let parsed: Result<mcp.http.Outcome, str> = std.sync.Shared.with_mutex<mcp.http.Server, Result<mcp.http.Outcome, str>>(mcp_http.server) { mut srv =>
+    // Lock 1: lazily evict expired legacy sessions, parse headers, and drive state machine.
+    let now_ns = std.sys.Clock.now()
+    let parsed: Result<mcp.http.Outcome, str> = std.sync.Shared.with_mutex<McpHttpState, Result<mcp.http.Outcome, str>>(mcp_http.state) { mut st =>
+        if now_ns >= st.last_evict_ns && (now_ns - st.last_evict_ns) >= MCP_EVICT_INTERVAL_NS {
+            let _ = st.server.evict_expired(now_ns)
+            st.last_evict_ns = now_ns
+        }
         try {
-            Result.Ok(srv.handle_http(req)?)
+            Result.Ok(st.server.handle_http(req)?)
         } catch {
             mcp.http.Error { message, .. } => Result.Err(message),
             std.os.Errno { .. } => Result.Err("CSPRNG failure minting MCP session ID"),
@@ -106,38 +120,38 @@ pub fn handle_mcp_http(
         // Unlocked execution across shards.
         let work = exec_mcp_event(root, cache, backrun, ev)
         // Lock 2: queue reply and finalize buffered HTTP/SSE response.
-        return std.sync.Shared.with_mutex<mcp.http.Server, http.Response>(mcp_http.server) { mut srv =>
+        return std.sync.Shared.with_mutex<McpHttpState, http.Response>(mcp_http.state) { mut st =>
             match move work {
                 .Tool { res } => match move res {
                     .Ok((payload, is_err)) => {
-                        let _ = srv.reply_tool(sid, kura_core.make_tool_result(move payload, is_err))
+                        let _ = st.server.reply_tool(sid, kura_core.make_tool_result(move payload, is_err))
                     },
                     .Err(err) => {
-                        let _ = srv.reply_error(sid, move err)
+                        let _ = st.server.reply_error(sid, move err)
                     },
                 },
                 .ListResources { items } => {
-                    let _ = srv.reply_resources(sid, mcp.Page { items })
+                    let _ = st.server.reply_resources(sid, mcp.Page { items })
                 },
                 .ReadResource { uri, res } => match move res {
                     .Ok(text) => {
                         let reply_res = try {
-                            srv.reply_resource_contents(sid, [.Text { uri, mime_type: .Some("text/markdown"), text }])?
+                            st.server.reply_resource_contents(sid, [.Text { uri, mime_type: .Some("text/markdown"), text }])?
                         }
                         if reply_res is .Err(e) {
-                            let _ = srv.reply_error(sid, jsonrpc.RpcError.internal_error(e.message))
+                            let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error(e.message))
                         }
                     },
                     .Err(err) => {
-                        let _ = srv.reply_error(sid, move err)
+                        let _ = st.server.reply_error(sid, move err)
                     },
                 },
                 .None => {},
             }
-            srv.finish_http_response(move response)
+            st.server.finish_http_response(move response)
         }
     }
-    std.sync.Shared.with_mutex<mcp.http.Server, http.Response>(mcp_http.server) { mut srv =>
-        srv.finish_http_response(move response)
+    std.sync.Shared.with_mutex<McpHttpState, http.Response>(mcp_http.state) { mut st =>
+        st.server.finish_http_response(move response)
     }
 }

@@ -11,19 +11,45 @@ pub linear struct LocalGgufHandle {
     gguf_path: str,
 }
 
-pub fn open_local_gguf(path: str) -> Result<LocalGgufHandle, str> needs { std.sys.Fs } {
-    let raw = match (try { std.sys.Fs.read(path)? }) {
-        .Ok(bytes) => move bytes,
-        .Err(e) => return .Err("failed to read GGUF ${path}: ${std.text.show(e)}"),
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let ok = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return }
+}
+
+priv fn sha256_fd_hex(fd: std.os.Fd) -> Result<str, str> needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        chunk.clear()
+        let n = match (try { std.sys.Fs.read_some_max(fd, mut chunk, 65536u64)? }) {
+            .Ok(n) => n,
+            .Err(e) => return .Err("failed to read GGUF: ${std.text.show(e)}"),
+        }
+        if n == 0 { break }
+        h.update(chunk.view_of())
     }
-    let m = kura_core.load_bert_gguf_bytes(std.bytes.Bytes.from_vec(move raw))?
-    let hex = kura_core.sha256_hex(m.map.view_of())
+    let digest: [u8; 32] = h.finish()
+    .Ok(std.enc.hex_str(digest))
+}
+
+pub fn open_local_gguf(path: str) -> Result<LocalGgufHandle, str> needs { std.sys.Fs } {
+    let fd = match (try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? }) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err("failed to open GGUF ${path}: ${std.text.show(e)}"),
+    }
+    defer close_fd_quiet(move fd)
+    let hex = sha256_fd_hex(fd)?
+    let map = match (try { std.sys.Fs.mmap_ro_fd(fd)? }) {
+        .Ok(mp) => move mp,
+        .Err(e) => return .Err("failed to mmap GGUF ${path}: ${std.text.show(e)}"),
+    }
+    let m = kura_core.load_bert_gguf_map(move map)?
     let fp = if hex.len() >= 16 { hex[0..16].clone() } else { hex }
     let meta = bert_meta_from_model(path, m, true)
     let name = meta.name.clone()
     let url = "local-gguf://${name}#${fp}"
-    let map = kura_core.into_bert_gguf_map(move m)
-    let mmap = std.sync.Shared.new_mutex<std.ReadMap>(move map)
+    let mmap_out = kura_core.into_bert_gguf_map(move m)
+    let mmap = std.sync.Shared.new_mutex<std.ReadMap>(move mmap_out)
     let model = std.sync.Shared.new<BertMeta>(move meta)
     .Ok(LocalGgufHandle { model: move model, mmap: move mmap, model_name: name, model_url: url, gguf_path: path.clone() })
 }
