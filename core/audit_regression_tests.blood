@@ -374,3 +374,19 @@ test "search_wiki_hybrid enforces expected_space isolation on fallback paths" {
         assert r_bad.warnings.len() > 0 && r_bad.warnings[0].contains("vector space mismatch")
     }
 }
+
+test "dry_run write_page_cas does not create sqlite db and validate_single_page_candidate_detailed propagates stale warnings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-fast-warn-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Fast Warn")
+        let stale = "---\nid: old-ent\ntitle: Old Ent\nkind: entity\ndomain: systems\nstatus: active\nconfidence: high\nobserved_at: 2025-01-01\nupdated: 2025-01-01\ntags: [e]\n---\n\nBody.\n"
+        let (errs, warns) = validate_single_page_candidate_detailed(root, "systems/old-ent.md", stale, IsoDate { year: 2026, month: 12, day: 27 }, false)
+        assert errs.len() == 0
+        assert warns.len() > 0 && warns[0].contains("stale")
+        let dry = write_page_cas(root, WriteRequest { path: "systems/old-ent.md", content: stale, dry_run: true, sync_index: false })
+        assert dry is .Ok
+        assert !fs_exists(join_rel(root, ".cache/kura.sqlite"))
+    }
+}

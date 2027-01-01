@@ -108,9 +108,9 @@ pub layer DaemonMcpBackend(root: str, cache: KuraHttpCache, backrun: SoulBackrun
         let (st, resp) = backrun.submit_proposal(base_sha256, content)
         (std.json.encode(resp), st >= 400u16)
     }
-    fn on_mutated(inv_l2: bool, inv_l1: bool) {
-        if inv_l2 { cache.invalidate_l2() }
-        if inv_l1 { cache.invalidate_l1() }
+    fn on_mutated(flags: kura_core.McpMutationFlags) {
+        if flags.invalidate_l2 { cache.invalidate_l2() }
+        if flags.invalidate_l1 { cache.invalidate_l1() }
     }
 }
 

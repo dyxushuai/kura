@@ -340,6 +340,10 @@ priv fn make_target_res(t: SoulTarget, status: str, bytes: u64, chars: u64, est_
 
 /// Sync or check all matching configured soul targets.
 pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOptions, agent_filter: str) -> SoulSyncReport needs { std.sys.Fs } {
+    let lock_fd: Option<std.os.Fd> = if !opts.check_only && !opts.dry_run {
+        match open_named_lock(root, "kura-soul.lock") { .Ok(fd) => .Some(move fd), .Err(_) => .None }
+    } else { .None }
+    defer { if (move lock_fd) is .Some(fd) { let _ = close_lock_fd(move fd) } }
     let base_policy = match opts.policy {
         .Some(p) => clone_soul_budget_policy(p),
         .None => soul_policy_from_limits(load_kura_limits_or_default(root).soul),

@@ -257,6 +257,12 @@ pub fn render_memories_resource(root: str) -> str needs { std.sys.Fs } {
     out.to_str() ?? ""
 }
 
+@derive(Copy)
+pub struct McpMutationFlags {
+    pub invalidate_l2: bool = false,
+    pub invalidate_l1: bool = false,
+}
+
 pub service McpBackend {
     fn wiki_search(query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse;
     fn mem_search(query: str, scope_log: str, opts: MemorySearchOptions) -> MemorySearchResponse;
@@ -268,7 +274,7 @@ pub service McpBackend {
     fn wiki_validate(opts: ValidateOptions) -> ValidateReport;
     fn wiki_maintain(opts: MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool);
     fn soul_propose_trim(base_sha256: str, content: str) -> (str, bool);
-    fn on_mutated(inv_l2: bool, inv_l1: bool);
+    fn on_mutated(flags: McpMutationFlags);
 }
 
 pub layer StatelessMcpBackend(root: str, telemetry_enabled: bool): McpBackend needs { std.sys.Fs, std.sys.Clock } {
@@ -340,8 +346,7 @@ pub layer StatelessMcpBackend(root: str, telemetry_enabled: bool): McpBackend ne
         let _ = content
         ("{\"ok\":false,\"err\":\"requires http daemon\"}", true)
     }
-    fn on_mutated(inv_l2: bool, inv_l1: bool) {
-        let _ = inv_l2
-        let _ = inv_l1
+    fn on_mutated(flags: McpMutationFlags) {
+        let _ = flags
     }
 }

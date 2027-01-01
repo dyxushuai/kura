@@ -381,7 +381,7 @@ priv fn write_page_cas_unlocked_inner(root: str, req: WriteRequest, pre_check: O
 
     let (errs, warns) = match pre_check {
         .Some(v) => (v.0.clone(), v.1.clone()),
-        .None => validate_single_page_candidate_detailed(root, rel, req.content, today_utc_date()),
+        .None => validate_single_page_candidate_detailed(root, rel, req.content, today_utc_date(), !req.dry_run),
     }
     if errs.len() > 0 { return WriteOutcome.Invalid { path: rel, errors: errs } }
     let new_sha = sha256_hex(req.content)

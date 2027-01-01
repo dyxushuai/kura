@@ -343,7 +343,7 @@ pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, b
             let .Ok(a) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
             let fts = sync_index_only(root, IndexOptions { rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false, optimize: a.optimize ?? false })
             let idx = sync_index(root, a.check_index_md ?? true)
-            McpBackend.on_mutated(true, false)
+            McpBackend.on_mutated(McpMutationFlags { invalidate_l2: true, invalidate_l1: false })
             let is_err = !idx.ok || fts.mode == "error"
             .Ok((std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err))
         },

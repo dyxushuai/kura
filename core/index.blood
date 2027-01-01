@@ -45,25 +45,29 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
     for s in stmts { let _ = db.exec(s)? }
 }
 
+priv fn reset_schema_in_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let drops: Vec<str> = [
+        "DROP TRIGGER IF EXISTS docs_ai", "DROP TRIGGER IF EXISTS docs_ad", "DROP TRIGGER IF EXISTS docs_au",
+        "DROP TABLE IF EXISTS docs_fts", "DROP TABLE IF EXISTS term_df",
+        "DROP TABLE IF EXISTS doc_tags", "DROP TABLE IF EXISTS doc_aliases", "DROP TABLE IF EXISTS doc_wallets",
+        "DROP TABLE IF EXISTS docs", "DROP TABLE IF EXISTS meta",
+    ]
+    for d in drops { let _ = db.exec(d)? }
+    init_schema(mut db)?
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(index_schema_signature())]
+    let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
+    bump_user_version(mut db)?
+}
+
 priv fn reset_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("BEGIN IMMEDIATE")?
     let tx_res = try {
-        let drops: Vec<str> = [
-            "DROP TRIGGER IF EXISTS docs_ai", "DROP TRIGGER IF EXISTS docs_ad", "DROP TRIGGER IF EXISTS docs_au",
-            "DROP TABLE IF EXISTS docs_fts", "DROP TABLE IF EXISTS term_df",
-            "DROP TABLE IF EXISTS doc_tags", "DROP TABLE IF EXISTS doc_aliases", "DROP TABLE IF EXISTS doc_wallets",
-            "DROP TABLE IF EXISTS docs", "DROP TABLE IF EXISTS meta",
-        ]
-        for d in drops { let _ = db.exec(d)? }
-        init_schema(mut db)?
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(index_schema_signature())]
-        let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
-        bump_user_version(mut db)?
+        reset_schema_in_tx(mut db)?
+        let _ = db.exec("COMMIT")?
     }
     if tx_res is .Err(e) {
         match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
     }
-    let _ = db.exec("COMMIT")?
 }
 
 priv fn delete_doc_by_id(mut db: bsqlite.Database, doc_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -263,75 +267,75 @@ pub fn db_schema_matches(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } 
 }
 
 pub fn sync_into_with_sigs(mut db: bsqlite.Database, root: str, cur_sigs: [FileSig], idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if idx_opts.rebuild || !db_schema_matches(mut db) { reset_schema_tx(mut db)? }
     let cur_paths: Set<str> = Set.new()
     for sf in cur_sigs { cur_paths.insert(sf.rel.clone()) }
-    let existing_rows = db.query("SELECT path, doc_id, mtime_ns, ctime_ns, inode, size_bytes FROM docs")?
-    let existing: Map<str, (str, i64, i64, i64, i64)> = Map.new()
-    for r in existing_rows.rows {
-        existing.insert(cell_str(r, 0), (cell_str(r, 1), cell_i64(r, 2), cell_i64(r, 3), cell_i64(r, 4), cell_i64(r, 5)))
-    }
-    let to_delete: Vec<str> = []
-    for path in existing.keys_view() {
-        if !cur_paths.contains(path) {
-            if existing.get_view(path) is .Some(info) { to_delete.push(info.0.clone()) }
+    let actual_deleted: u64 = 0; let indexed: u64 = 0; let skipped: u64 = 0
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec("PRAGMA cache_size=16384")?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let tx_res = try {
+        if idx_opts.rebuild || !db_schema_matches(mut db) { reset_schema_in_tx(mut db)? }
+        let existing_rows = db.query("SELECT path, doc_id, mtime_ns, ctime_ns, inode, size_bytes FROM docs")?
+        let existing: Map<str, (str, i64, i64, i64, i64)> = Map.new()
+        for r in existing_rows.rows {
+            existing.insert(cell_str(r, 0), (cell_str(r, 1), cell_i64(r, 2), cell_i64(r, 3), cell_i64(r, 4), cell_i64(r, 5)))
         }
-    }
-    let to_process: Vec<(u64, str)> = []; let skipped: u64 = 0
-    for idx in 0..cur_sigs.len {
-        let sf = cur_sigs[idx]
-        let unchanged = false; let prev_id = ""
-        if existing.get_view(sf.rel) is .Some(prev) {
-            prev_id = prev.0.clone()
-            unchanged = prev.1 == sf.mtime_ns && prev.2 == sf.ctime_ns && prev.3 == sf.inode && prev.4 == sf.size_bytes
-        }
-        if unchanged { skipped += 1 } else { to_process.push((idx, prev_id)) }
-    }
-    let actual_deleted: u64 = to_delete.len(); let indexed: u64 = 0
-    let fresh_db = existing.len() == 0; let seen_ids: Set<str> = Set.new()
-    if actual_deleted > 0 || to_process.len() > 0 {
-        if fresh_db { let _ = db.exec("PRAGMA synchronous=NORMAL")?; let _ = db.exec("PRAGMA cache_size=16384")? }
-        let _ = db.exec("BEGIN IMMEDIATE")?
-        let tx_res = try {
-            for did in to_delete { delete_doc_by_id(mut db, did)? }
-            for item in to_process {
-                let sf = cur_sigs[item.0]; let prev_id = item.1
-                let .Some(pd) = parse_scanned_doc(root, sf) else {
-                    if prev_id.len() > 0 { delete_doc_by_id(mut db, prev_id)?; actual_deleted += 1 }
-                    continue
-                }
-                if prev_id.len() > 0 && prev_id != pd.doc_id { delete_doc_by_id(mut db, prev_id)? }
-                if insert_parsed_doc(mut db, pd, !fresh_db || !seen_ids.insert(pd.doc_id.clone()))? { indexed += 1 }
-            }
-            if indexed > 0 || actual_deleted > 0 {
-                let cnt_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${skipped + indexed}")]
-                let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('doc_count', ?)", cnt_p.view_of())?
-                bump_user_version(mut db)?
+        let to_delete: Vec<str> = []
+        for path in existing.keys_view() {
+            if !cur_paths.contains(path) {
+                if existing.get_view(path) is .Some(info) { to_delete.push(info.0.clone()) }
             }
         }
-        if tx_res is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
+        let to_process: Vec<(u64, str)> = []
+        for idx in 0..cur_sigs.len {
+            let sf = cur_sigs[idx]
+            let unchanged = false; let prev_id = ""
+            if existing.get_view(sf.rel) is .Some(prev) {
+                prev_id = prev.0.clone()
+                unchanged = prev.1 == sf.mtime_ns && prev.2 == sf.ctime_ns && prev.3 == sf.inode && prev.4 == sf.size_bytes
+            }
+            if unchanged { skipped += 1 } else { to_process.push((idx, prev_id)) }
+        }
+        actual_deleted = to_delete.len()
+        let fresh_db = existing.len() == 0; let seen_ids: Set<str> = Set.new()
+        for did in to_delete { delete_doc_by_id(mut db, did)? }
+        for item in to_process {
+            let sf = cur_sigs[item.0]; let prev_id = item.1
+            let .Some(pd) = parse_scanned_doc(root, sf) else {
+                if prev_id.len() > 0 { delete_doc_by_id(mut db, prev_id)?; actual_deleted += 1 }
+                continue
+            }
+            if prev_id.len() > 0 && prev_id != pd.doc_id { delete_doc_by_id(mut db, prev_id)? }
+            if insert_parsed_doc(mut db, pd, !fresh_db || !seen_ids.insert(pd.doc_id.clone()))? { indexed += 1 }
+        }
+        if indexed > 0 || actual_deleted > 0 {
+            let cnt_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${skipped + indexed}")]
+            let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('doc_count', ?)", cnt_p.view_of())?
+            bump_user_version(mut db)?
+        }
         let _ = db.exec("COMMIT")?
     }
+    if tx_res is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
     let opt_done = is_disk && (idx_opts.optimize || idx_opts.rebuild) && ((try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Ok)
     (cur_sigs.len, indexed, skipped, actual_deleted, opt_done)
 }
 
 pub fn sync_parsed_into_with_sigs(mut db: bsqlite.Database, parsed: [Option<ParsedDoc>], total_files: u64, idx_opts: IndexOptions, is_disk: bool) -> (u64, u64, u64, u64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    reset_schema_tx(mut db)?
     let _ = db.exec("PRAGMA synchronous=NORMAL")?
     let _ = db.exec("PRAGMA cache_size=16384")?
     let indexed: u64 = 0
     let _ = db.exec("BEGIN IMMEDIATE")?
     let tx_res = try {
+        reset_schema_in_tx(mut db)?
         indexed = bulk_insert_parsed_docs(mut db, parsed)?
         if indexed > 0 {
             let cnt_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${indexed}")]
             let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('doc_count', ?)", cnt_p.view_of())?
             bump_user_version(mut db)?
         }
+        let _ = db.exec("COMMIT")?
     }
     if tx_res is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
-    let _ = db.exec("COMMIT")?
     let opt_done = is_disk && (idx_opts.optimize || idx_opts.rebuild) && ((try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Ok)
     (total_files, indexed, 0, 0, opt_done)
 }
@@ -360,17 +364,27 @@ pub fn sync_single_doc_to_db(root: str, rel: str) -> Result<Option<(ParsedDoc, F
             let tx_res = try {
                 let pp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel)]
                 let old_rows = db.query_params("SELECT doc_id FROM docs WHERE path = ?", pp.view_of())?
-                let deleted_same = false
+                let deleted_same = false; let old_cnt = old_rows.rows.len()
                 for r in old_rows.rows {
                     let oid = cell_str(r, 0)
                     if oid == pd.doc_id { deleted_same = true }
                     delete_doc_by_id(mut db, oid)?
                 }
-                insert_parsed_doc(mut db, pd, !deleted_same)?
+                let inserted = insert_parsed_doc(mut db, pd, !deleted_same)?
+                let cr = db.query("SELECT value FROM meta WHERE key = 'doc_count'")?
+                if cr.len() > 0 {
+                    let parsed_c: Option<i64> = try { std.num.parse_i64(cell_str(cr.rows[0], 0))? }
+                    let prev_c = parsed_c ?? 0i64
+                    let next_c = prev_c - old_cnt.to_i64() + (if inserted { 1i64 } else { 0i64 })
+                    if next_c >= 0i64 {
+                        let cp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${next_c}")]
+                        let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES ('doc_count', ?)", cp.view_of())?
+                    }
+                }
                 bump_user_version(mut db)?
+                let _ = db.exec("COMMIT")?
             }
             if tx_res is .Err(e) { match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e } }
-            let _ = db.exec("COMMIT")?
             true
         }
     }

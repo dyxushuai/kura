@@ -235,7 +235,7 @@ pub fn validate_single_page_candidate_detailed_with_l2(
     let alias_owner: Map<str, str> = Map.new()
     let active_wallets: Map<str, str> = Map.new()
     populate_collision_maps_from_l2(root, base, delta, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets)
-    finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs)
+    finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
     (errs, warns)
 }
 
@@ -277,8 +277,8 @@ priv fn finalize_single_page_candidate(
     mut alias_owner: Map<str, str>,
     mut active_wallets: Map<str, str>,
     mut errs: Vec<str>,
+    mut warns: Vec<str>,
 ) needs { std.sys.Fs } {
-    let warns: Vec<str> = []
     check_page_fm(root, rel, fm, is_index, as_of_days, max_days, 90i64, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
     if !is_index {
         if fm.get_str("superseded_by") is .Some(sb) {
@@ -290,7 +290,7 @@ priv fn finalize_single_page_candidate(
     }
 }
 
-pub fn validate_single_page_candidate_detailed(root: str, rel: str, content: str, as_of_date: IsoDate) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+pub fn validate_single_page_candidate_detailed(root: str, rel: str, content: str, as_of_date: IsoDate, allow_db_sync: bool = true) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
     let errs: Vec<str> = []; let warns: Vec<str> = []
     let wiki_limits = match load_kura_limits(root) {
         .Ok(l) => l.wiki,
@@ -302,9 +302,9 @@ pub fn validate_single_page_candidate_detailed(root: str, rel: str, content: str
     let id_to_rel: Map<str, str> = Map.new()
     let alias_owner: Map<str, str> = Map.new()
     let active_wallets: Map<str, str> = Map.new()
-    if !try_populate_collision_maps_from_db(root, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets) {
+    if !allow_db_sync || !try_populate_collision_maps_from_db(root, rel, fm, is_index, mut id_to_rel, mut alias_owner, mut active_wallets) {
         for other_rel in list_domain_md_rel(root) {
-            if other_rel == rel { continue }
+            if other_rel == rel || has_symlink_component(root, other_rel) { continue }
             let otxt = try { std.sys.Fs.read_text(join_rel(root, other_rel))? } catch {
                 std.sys.IoError { .. } => continue,
                 std.Malformed { .. } => continue,
@@ -328,12 +328,12 @@ pub fn validate_single_page_candidate_detailed(root: str, rel: str, content: str
             }
         }
     }
-    finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs)
+    finalize_single_page_candidate(root, rel, fm, is_index, as_of_date.to_epoch_days(), max_days, mut id_to_rel, mut alias_owner, mut active_wallets, mut errs, mut warns)
     (errs, warns)
 }
 
 /// Validate a single candidate file before `wiki_write`, matching `validate_wiki` rules.
 pub fn validate_single_page_candidate(root: str, rel: str, content: str, as_of_date: IsoDate) -> Vec<str> needs { std.sys.Fs } {
-    let (errs, _) = validate_single_page_candidate_detailed(root, rel, content, as_of_date)
+    let (errs, _) = validate_single_page_candidate_detailed(root, rel, content, as_of_date, false)
     errs
 }

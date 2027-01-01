@@ -264,6 +264,11 @@ pub fn save_semantic_lint_report(root: str, raw_report: str, expected_fp: str) -
         || has_symlink_component(root, SEMANTIC_LINT_LATEST_REL) || has_symlink_component(root, SEMANTIC_LINT_STATE_REL) {
         return sem_err("", "symlink rejected under .cache")
     }
+    let lock_fd = match open_named_lock(root, "kura-maintain.lock") {
+        .Ok(fd) => move fd,
+        .Err(msg) => return sem_err("", msg),
+    }
+    defer { let _ = close_lock_fd(move lock_fd) }
     let cur_fp = compute_wiki_fingerprint_root(root)
     let want_fp = expected_fp.trim()
     if want_fp.len() > 0 && want_fp != cur_fp {
@@ -283,6 +288,8 @@ pub fn save_semantic_lint_report(root: str, raw_report: str, expected_fp: str) -
 }
 
 pub fn write_maintain_reports(root: str, rep: MaintainReport) -> Result<str, str> needs { std.sys.Fs } {
+    let lock_fd = open_named_lock(root, "kura-maintain.lock")?
+    defer { let _ = close_lock_fd(move lock_fd) }
     let cache_dir = join_rel(root, ".cache"); let hist_dir = join_rel(cache_dir, "maintenance")
     let md_text = render_maintain_markdown(rep); let json_text = "${std.json.encode(rep)}\n"
     let latest_rel = ".cache/kura-maintenance-latest.md"

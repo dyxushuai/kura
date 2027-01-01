@@ -106,25 +106,18 @@ priv fn init_mem_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { b
     let _ = db.exec("CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT, mem_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, inode INTEGER NOT NULL, size_bytes INTEGER NOT NULL, tok_count INTEGER NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, origin TEXT NOT NULL, observed_at TEXT NOT NULL, updated TEXT NOT NULL, tags_json TEXT NOT NULL, why TEXT NOT NULL, wiki_target TEXT NOT NULL, text_body TEXT NOT NULL, tags_toks TEXT NOT NULL, why_toks TEXT NOT NULL, text_toks TEXT NOT NULL)")?
 }
 
-priv fn reset_mem_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let tx_res = try {
-        let _ = db.exec("DROP TRIGGER IF EXISTS mem_ai")?
-        let _ = db.exec("DROP TRIGGER IF EXISTS mem_ad")?
-        let _ = db.exec("DROP TRIGGER IF EXISTS mem_au")?
-        let _ = db.exec("DROP TABLE IF EXISTS memories_fts")?
-        let _ = db.exec("DROP TABLE IF EXISTS mem_term_df")?
-        let _ = db.exec("DROP TABLE IF EXISTS memories")?
-        let _ = db.exec("DROP TABLE IF EXISTS mem_meta")?
-        init_mem_schema(mut db)?
-        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(memory_index_schema_signature())]
-        let _ = db.exec_params("INSERT OR REPLACE INTO mem_meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
-        bump_user_version(mut db)?
-        let _ = db.exec("COMMIT")?
-    }
-    if tx_res is .Err(e) {
-        match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
-    }
+priv fn reset_mem_schema_in_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DROP TRIGGER IF EXISTS mem_ai")?
+    let _ = db.exec("DROP TRIGGER IF EXISTS mem_ad")?
+    let _ = db.exec("DROP TRIGGER IF EXISTS mem_au")?
+    let _ = db.exec("DROP TABLE IF EXISTS memories_fts")?
+    let _ = db.exec("DROP TABLE IF EXISTS mem_term_df")?
+    let _ = db.exec("DROP TABLE IF EXISTS memories")?
+    let _ = db.exec("DROP TABLE IF EXISTS mem_meta")?
+    init_mem_schema(mut db)?
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(memory_index_schema_signature())]
+    let _ = db.exec_params("INSERT OR REPLACE INTO mem_meta(key, value) VALUES ('schema_version', ?)", p.view_of())?
+    bump_user_version(mut db)?
 }
 
 priv fn evict_mem_path(mut db: bsqlite.Database, rel: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -141,80 +134,73 @@ priv fn read_valid_memory_for_index(root: str, rel: str) -> Option<MemoryRecord>
 }
 
 pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_path: str, cur_sigs: [FileSig], opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ver_ok = if opts.rebuild { false } else {
-        match (try {
-            let vr = db.query("SELECT value FROM mem_meta WHERE key = 'schema_version'")?
-            vr.len() > 0 && cell_str(vr.rows[0], 0) == memory_index_schema_signature()
-        }) { .Ok(ok) => ok, .Err(_) => false }
-    }
-    if opts.rebuild || !ver_ok { reset_mem_schema_tx(mut db)? }
-
     let live_paths: Set<str> = Set.new()
     for sf in cur_sigs { live_paths.insert(sf.rel.clone()) }
-    let existing = db.query("SELECT mem_id, path, mtime_ns, ctime_ns, inode, size_bytes FROM memories")?
-    let sig_map: Map<str, (str, i64, i64, i64, i64)> = Map.new()
-    let to_del: Vec<str> = []
-    for r in existing.rows {
-        let p = cell_str(r, 1)
-        if !live_paths.contains(p) { to_del.push(p) }
-        else { sig_map.insert(p, (cell_str(r, 0), cell_i64(r, 2), cell_i64(r, 3), cell_i64(r, 4), cell_i64(r, 5))) }
-    }
-
-    let to_upsert: Vec<(str, i64, i64, i64, i64)> = []
-    let skipped: u64 = 0
-    for sf in cur_sigs {
-        if sig_map.lookup(sf.rel) is .Some((_, om, oc, oi, osz)) {
-            if om == sf.mtime_ns && oc == sf.ctime_ns && oi == sf.inode && osz == sf.size_bytes { skipped += 1; continue }
+    let skipped: u64 = 0; let indexed: u64 = 0; let actual_deleted: u64 = 0
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let tx_res = try {
+        let ver_ok = if opts.rebuild { false } else {
+            match (try {
+                let vr = db.query("SELECT value FROM mem_meta WHERE key = 'schema_version'")?
+                vr.len() > 0 && cell_str(vr.rows[0], 0) == memory_index_schema_signature()
+            }) { .Ok(ok) => ok, .Err(_) => false }
         }
-        to_upsert.push((sf.rel.clone(), sf.mtime_ns, sf.ctime_ns, sf.inode, sf.size_bytes))
-    }
-
-    let indexed: u64 = 0
-    let actual_deleted: u64 = 0
-    if to_del.len() > 0 || to_upsert.len() > 0 {
-        let _ = db.exec("BEGIN IMMEDIATE")?
-        let tx_res = try {
-            for dp in to_del { actual_deleted += evict_mem_path(mut db, dp)? }
-            for item in to_upsert {
-                let rel = item.0
-                let .Some(rec) = read_valid_memory_for_index(root, rel) else {
-                    actual_deleted += evict_mem_path(mut db, rel)?; continue
-                }
-                let id_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rec.id)]
-                let er = db.query_params("SELECT path FROM memories WHERE mem_id = ? LIMIT 1", id_p.view_of())?
-                if er.len() > 0 {
-                    let existing_rel = cell_str(er.rows[0], 0)
-                    if existing_rel.len() > 0 && existing_rel < rel { continue }
-                }
-                let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(rec.id)]
-                let _ = db.exec_params("DELETE FROM memories WHERE path = ? OR mem_id = ?", dp.view_of())?
-                let tags_toks = tokenize(std.text.join(rec.tags, " "))
-                let why_toks = tokenize(rec.why)
-                let text_toks = tokenize(rec.text)
-                let tok_count = (tags_toks.len() + why_toks.len() + text_toks.len()).to_i64()
-                let params: Vec<bsqlite.OwnedVal> = [
-                    bsqlite.OwnedVal.text(rec.id), bsqlite.OwnedVal.text(rel),
-                    bsqlite.OwnedVal.Int(item.1), bsqlite.OwnedVal.Int(item.2),
-                    bsqlite.OwnedVal.Int(item.3), bsqlite.OwnedVal.Int(item.4),
-                    bsqlite.OwnedVal.Int(tok_count),
-                    bsqlite.OwnedVal.text(rec.scope), bsqlite.OwnedVal.text(rec.kind),
-                    bsqlite.OwnedVal.text(rec.state), bsqlite.OwnedVal.text(rec.origin),
-                    bsqlite.OwnedVal.text(rec.observed_at), bsqlite.OwnedVal.text(rec.updated),
-                    bsqlite.OwnedVal.text(std.json.encode(rec.tags)), bsqlite.OwnedVal.text(rec.why),
-                    bsqlite.OwnedVal.text(rec.wiki_target), bsqlite.OwnedVal.text(rec.text),
-                    bsqlite.OwnedVal.text(std.text.join(tags_toks, " ")),
-                    bsqlite.OwnedVal.text(std.text.join(why_toks, " ")),
-                    bsqlite.OwnedVal.text(std.text.join(text_toks, " ")),
-                ]
-                let _ = db.exec_params("INSERT INTO memories(mem_id, path, mtime_ns, ctime_ns, inode, size_bytes, tok_count, scope, kind, state, origin, observed_at, updated, tags_json, why, wiki_target, text_body, tags_toks, why_toks, text_toks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params.view_of())?
-                indexed += 1
+        if opts.rebuild || !ver_ok { reset_mem_schema_in_tx(mut db)? }
+        let existing = db.query("SELECT mem_id, path, mtime_ns, ctime_ns, inode, size_bytes FROM memories")?
+        let sig_map: Map<str, (str, i64, i64, i64, i64)> = Map.new()
+        let to_del: Vec<str> = []
+        for r in existing.rows {
+            let p = cell_str(r, 1)
+            if !live_paths.contains(p) { to_del.push(p) }
+            else { sig_map.insert(p, (cell_str(r, 0), cell_i64(r, 2), cell_i64(r, 3), cell_i64(r, 4), cell_i64(r, 5))) }
+        }
+        let to_upsert: Vec<(str, i64, i64, i64, i64)> = []
+        for sf in cur_sigs {
+            if sig_map.get_view(sf.rel) is .Some(prev) {
+                if prev.1 == sf.mtime_ns && prev.2 == sf.ctime_ns && prev.3 == sf.inode && prev.4 == sf.size_bytes { skipped += 1; continue }
             }
-            if indexed > 0 || actual_deleted > 0 { bump_user_version(mut db)? }
-            let _ = db.exec("COMMIT")?
+            to_upsert.push((sf.rel.clone(), sf.mtime_ns, sf.ctime_ns, sf.inode, sf.size_bytes))
         }
-        if tx_res is .Err(e) {
-            match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
+        for dp in to_del { actual_deleted += evict_mem_path(mut db, dp)? }
+        for item in to_upsert {
+            let rel = item.0
+            let .Some(rec) = read_valid_memory_for_index(root, rel) else {
+                actual_deleted += evict_mem_path(mut db, rel)?; continue
+            }
+            let id_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rec.id)]
+            let er = db.query_params("SELECT path FROM memories WHERE mem_id = ? LIMIT 1", id_p.view_of())?
+            if er.len() > 0 {
+                let existing_rel = cell_str(er.rows[0], 0)
+                if existing_rel.len() > 0 && existing_rel < rel { continue }
+            }
+            let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(rec.id)]
+            let _ = db.exec_params("DELETE FROM memories WHERE path = ? OR mem_id = ?", dp.view_of())?
+            let tags_toks = tokenize(std.text.join(rec.tags, " "))
+            let why_toks = tokenize(rec.why)
+            let text_toks = tokenize(rec.text)
+            let tok_count = (tags_toks.len() + why_toks.len() + text_toks.len()).to_i64()
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(rec.id), bsqlite.OwnedVal.text(rel),
+                bsqlite.OwnedVal.Int(item.1), bsqlite.OwnedVal.Int(item.2),
+                bsqlite.OwnedVal.Int(item.3), bsqlite.OwnedVal.Int(item.4),
+                bsqlite.OwnedVal.Int(tok_count),
+                bsqlite.OwnedVal.text(rec.scope), bsqlite.OwnedVal.text(rec.kind),
+                bsqlite.OwnedVal.text(rec.state), bsqlite.OwnedVal.text(rec.origin),
+                bsqlite.OwnedVal.text(rec.observed_at), bsqlite.OwnedVal.text(rec.updated),
+                bsqlite.OwnedVal.text(std.json.encode(rec.tags)), bsqlite.OwnedVal.text(rec.why),
+                bsqlite.OwnedVal.text(rec.wiki_target), bsqlite.OwnedVal.text(rec.text),
+                bsqlite.OwnedVal.text(std.text.join(tags_toks, " ")),
+                bsqlite.OwnedVal.text(std.text.join(why_toks, " ")),
+                bsqlite.OwnedVal.text(std.text.join(text_toks, " ")),
+            ]
+            let _ = db.exec_params("INSERT INTO memories(mem_id, path, mtime_ns, ctime_ns, inode, size_bytes, tok_count, scope, kind, state, origin, observed_at, updated, tags_json, why, wiki_target, text_body, tags_toks, why_toks, text_toks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params.view_of())?
+            indexed += 1
         }
+        if indexed > 0 || actual_deleted > 0 { bump_user_version(mut db)? }
+        let _ = db.exec("COMMIT")?
+    }
+    if tx_res is .Err(e) {
+        match (try db.exec("ROLLBACK")) { .Ok(_) => fail e, .Err(_) => fail e }
     }
     let optimized = mode == "disk" && (opts.optimize || opts.rebuild) && ((try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Ok)
     IndexSyncStats {
@@ -228,7 +214,10 @@ pub fn sync_mem_db(mut db: bsqlite.Database, root: str, mode: str, db_path: str,
 }
 
 pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs { std.sys.Fs } {
-    if !opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
+    if !opts.in_memory && (has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-memory.sqlite")) {
+        return err_sync_stats("symlink rejected for .cache/kura-memory.sqlite")
+    }
+    if !opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) {
         let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
         if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
             let sr = try { sync_mem_db(mut db, root, "disk", db_path, opts)? }
@@ -261,8 +250,11 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
         .Ok(p) => p,
         .Err(msg) => return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] },
     }
+    if !idx_opts.in_memory && (has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-memory.sqlite")) {
+        return MemorySearchResponse { query: query.clone(), index: err_sync_stats("symlink rejected for .cache/kura-memory.sqlite"), results: [], warnings: extra_warns }
+    }
     let as_of_days = today_utc_date().to_epoch_days()
-    if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
+    if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) {
         let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
         if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
             let run_res = try { run_l1_search_on_db(mut db, root, "disk", db_path, as_of_days, query, eff_opts, idx_opts)? }
