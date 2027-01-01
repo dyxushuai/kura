@@ -110,13 +110,10 @@ priv fn compute_qkv_shard(
     }
 }
 
-@derive(Copy)
-priv enum LinearStage { O, Ff1Gelu, Ff2 }
-
-priv fn quantize_to_shared_i16(src: [f32], n: u64) -> (std.sync.Shared<Vec<i16>>, f32) {
-    let q_vec: Vec<i16> = Vec.filled(n, 0i16)
-    let sc = kura_core.dyn_quantize_tensor_i16(src[0..n], n, mut q_vec)
-    (std.sync.Shared.new(move q_vec), sc)
+priv fn slice_to_shared_i16(src: [i16]) -> std.sync.Shared<Vec<i16>> {
+    let q_vec: Vec<i16> = Vec.with_capacity(src.len)
+    for v in src { q_vec.push(v) }
+    std.sync.Shared.new(move q_vec)
 }
 
 priv fn par_qkv_stage(
@@ -162,7 +159,7 @@ priv fn par_qkv_stage(
 }
 
 priv fn par_linear_stage(
-    meta: std.sync.Shared<BertMeta>, layer_idx: u64, stage: LinearStage,
+    meta: std.sync.Shared<BertMeta>, layer_idx: u64, stage: kura_core.BertLinearKind,
     q_s: std.sync.Shared<Vec<i16>>, scale: f32, in_len: u64,
     seq_len: u64, total_cols: u64, max_dim: u64, w: u64,
     mut out: Vec<f32>,
@@ -196,12 +193,15 @@ priv fn par_linear_stage(
 }
 
 priv fn par_mha_stage(
-    q: Vec<f32>, k: Vec<f32>, v: Vec<f32>,
+    q: [f32], k: [f32], v: [f32],
     seq_len: u64, hidden: u64, n_heads: u64, w: u64, mut ctx: Vec<f32>,
 ) needs { std.tasks.Tasks } {
     let sh = seq_len * hidden
     let hdim = hidden / n_heads
-    let qkv_s = std.sync.Shared.new((q.clone(), k.clone(), v.clone()))
+    let qv: Vec<f32> = Vec.with_capacity(sh); for x in q[0..sh] { qv.push(x) }
+    let kv: Vec<f32> = Vec.with_capacity(sh); for x in k[0..sh] { kv.push(x) }
+    let vv: Vec<f32> = Vec.with_capacity(sh); for x in v[0..sh] { vv.push(x) }
+    let qkv_s = std.sync.Shared.new((move qv, move kv, move vv))
     let parts = std.tasks.run_workers<Vec<f32>>(w, { wi =>
         let (h0, h1) = shard_bounds(n_heads, wi, w, false)
         if h0 >= h1 { return [] }
@@ -239,79 +239,57 @@ pub fn choose_par_bert_workers(seq_len: u64, avail: u64, max_threads: u64) -> u6
     }
 }
 
-/// Deadlock-free per-stage multi-core BERT forward pass from precomputed token embeddings over packed layer bytes.
+priv layer ParBertOps(
+    meta: std.sync.Shared<BertMeta>, hidden: u64, ffn_dim: u64, max_dim: u64, w: u64,
+): kura_core.BertOps needs { std.tasks.Tasks } {
+    fn qkv(layer_idx: u64, buf: [u8], ly: kura_core.LayerSpans, q_x: [i16], sx: f32, seq_len: u64, mut wt: [i16], mut q: Vec<f32>, mut k: Vec<f32>, mut v: Vec<f32>) {
+        let _ = buf; let _ = ly; let _ = wt
+        let q_s = slice_to_shared_i16(q_x)
+        par_qkv_stage(meta, layer_idx, q_s, sx, seq_len, hidden, max_dim, w, mut q, mut k, mut v)
+        std.sync.Shared.release(move q_s)
+    }
+    fn mha(q: [f32], k: [f32], v: [f32], seq_len: u64, h: u64, n_heads: u64, mut scores: Vec<f32>, mut ctx: Vec<f32>) {
+        if seq_len >= 128 && n_heads >= w {
+            par_mha_stage(q, k, v, seq_len, h, n_heads, w, mut ctx)
+        } else {
+            kura_core.mha_forward(q, k, v, seq_len, h, n_heads, mut scores, mut ctx)
+        }
+    }
+    fn linear(layer_idx: u64, kind: kura_core.BertLinearKind, buf: [u8], ly: kura_core.LayerSpans, q_x: [i16], sx: f32, seq_len: u64, mut wt: [i16], mut out: Vec<f32>) {
+        if kind is .O && seq_len < 24 {
+            kura_core.linear_i8_simd_w(q_x, sx, seq_len, buf, ly.o, mut wt, mut out)
+            return
+        }
+        let total_cols = if kind is .Ff1Gelu { ffn_dim } else { hidden }
+        let q_s = slice_to_shared_i16(q_x)
+        par_linear_stage(meta, layer_idx, kind, q_s, sx, q_x.len, seq_len, total_cols, max_dim, w, mut out)
+        std.sync.Shared.release(move q_s)
+    }
+}
+
+/// Deadlock-free per-stage multi-core BERT forward pass over packed layer bytes via unified BertOps.
 pub fn bert_forward_x0_parallel(
     meta: std.sync.Shared<BertMeta>, move x0: Vec<f32>, seq_len: u64, max_threads: u64,
 ) -> Vec<f64> needs { std.tasks.Tasks } {
-    let (hidden, ffn_dim, n_heads, layers_n, ln_eps, has_packed) = std.sync.Shared.with<BertMeta, (u64, u64, u64, u64, f32, bool)>(meta, { m =>
-        (m.cfg.hidden, m.cfg.ffn_dim, m.cfg.n_heads, m.cfg.n_layers, m.cfg.ln_eps, m.layer_bytes.len() > 0 && m.par_layers.len() == m.cfg.n_layers)
+    let (hidden, ffn_dim, has_packed) = std.sync.Shared.with<BertMeta, (u64, u64, bool)>(meta, { m =>
+        (m.cfg.hidden, m.cfg.ffn_dim, m.layer_bytes.len() > 0 && m.par_layers.len() == m.cfg.n_layers)
     })
     if seq_len == 0 || hidden == 0 || !has_packed { return Vec.filled(hidden, 0.0) }
     let avail = std.num.max(1, std.tasks.Tasks.width())
     let w = choose_par_bert_workers(seq_len, avail, max_threads)
+    let sc = kura_core.new_bert_scratch()
+    sc.x = x0
     if w <= 1 {
-        let sc = kura_core.new_bert_scratch()
-        sc.x = x0
         return std.sync.Shared.with<BertMeta, Vec<f64>>(meta, { m =>
             kura_core.bert_forward_from_x0_into(m.layer_bytes.view_of(), m.cfg, m.par_layers.view_of(), seq_len, mut sc)
         })
     }
-    let sh = seq_len * hidden; let sf = seq_len * ffn_dim
     let max_dim = std.num.max(hidden, ffn_dim)
-    let x = x0
-    let q: Vec<f32> = Vec.filled(sh, 0.0f32)
-    let k: Vec<f32> = Vec.filled(sh, 0.0f32)
-    let v: Vec<f32> = Vec.filled(sh, 0.0f32)
-    let ctx: Vec<f32> = Vec.filled(sh, 0.0f32)
-    let o_buf: Vec<f32> = Vec.filled(sh, 0.0f32)
-    let ff_buf: Vec<f32> = Vec.filled(sf, 0.0f32)
-    let scores: Vec<f32> = Vec.filled(seq_len, 0.0f32)
-    let q_loc: Vec<i16> = Vec.filled(sh, 0i16)
-    let w_loc: Vec<i16> = Vec.filled(4 * max_dim, 0i16)
-    let use_par_mha = seq_len >= 128 && n_heads >= w
-
-    for l in 0..layers_n {
-        let (q_s, s1) = quantize_to_shared_i16(x.view_of(), sh)
-        par_qkv_stage(meta, l, q_s, s1, seq_len, hidden, max_dim, w, mut q, mut k, mut v)
-        std.sync.Shared.release(move q_s)
-
-        if use_par_mha {
-            par_mha_stage(q, k, v, seq_len, hidden, n_heads, w, mut ctx)
-        } else {
-            kura_core.mha_forward_range(q.view_of()[0..sh], k.view_of()[0..sh], v.view_of()[0..sh], seq_len, hidden, n_heads, 0, n_heads, mut scores, mut ctx)
-        }
-
-        if seq_len >= 24 {
-            let (q_ctx, s_ctx) = quantize_to_shared_i16(ctx.view_of(), sh)
-            par_linear_stage(meta, l, .O, q_ctx, s_ctx, sh, seq_len, hidden, max_dim, w, mut o_buf)
-            std.sync.Shared.release(move q_ctx)
-        } else {
-            let s_ctx = kura_core.dyn_quantize_tensor_i16(ctx.view_of()[0..sh], sh, mut q_loc)
-            std.sync.Shared.with<BertMeta, ()>(meta, { bm =>
-                kura_core.linear_i8_simd_w(q_loc.view_of()[0..sh], s_ctx, seq_len, bm.layer_bytes.view_of(), bm.par_layers[l].o, mut w_loc.view_of_mut(), mut o_buf)
-            })
-        }
-        kura_core.add_inplace_f32(mut x, o_buf.view_of()[0..sh], sh)
-        std.sync.Shared.with<BertMeta, ()>(meta, { bm =>
-            let ly = bm.par_layers[l]
-            kura_core.layer_norm_inplace(mut x, seq_len, hidden, bm.layer_bytes.view_of(), ly.attn_ln_w_off, ly.attn_ln_b_off, ln_eps)
-        })
-
-        let (q_x2, s2) = quantize_to_shared_i16(x.view_of(), sh)
-        par_linear_stage(meta, l, .Ff1Gelu, q_x2, s2, sh, seq_len, ffn_dim, max_dim, w, mut ff_buf)
-        std.sync.Shared.release(move q_x2)
-
-        let (q_ff, sff) = quantize_to_shared_i16(ff_buf.view_of(), sf)
-        par_linear_stage(meta, l, .Ff2, q_ff, sff, sf, seq_len, hidden, max_dim, w, mut o_buf)
-        std.sync.Shared.release(move q_ff)
-
-        kura_core.add_inplace_f32(mut x, o_buf.view_of()[0..sh], sh)
-        std.sync.Shared.with<BertMeta, ()>(meta, { bm =>
-            let ly = bm.par_layers[l]
-            kura_core.layer_norm_inplace(mut x, seq_len, hidden, bm.layer_bytes.view_of(), ly.ffn_ln_w_off, ly.ffn_ln_b_off, ln_eps)
+    provide { ParBertOps(meta, hidden, ffn_dim, max_dim, w) } {
+        std.sync.Shared.with<BertMeta, Vec<f64>>(meta, { m =>
+            kura_core.bert_forward_from_x0_with_ops(m.layer_bytes.view_of(), m.cfg, m.par_layers.view_of(), seq_len, mut sc)
         })
     }
-    kura_core.bert_pool_norm(x.view_of()[0..sh], seq_len, hidden)
 }
 
 /// Multi-core BERT/XLM-R forward pass over packed layer bytes (deadlock-free under any pool width).
@@ -319,10 +297,10 @@ pub fn bert_embed_ids_parallel(
     meta: std.sync.Shared<BertMeta>, buf: [u8], ids: [u32], max_threads: u64,
 ) -> Vec<f64> needs { std.tasks.Tasks } {
     let seq_len = ids.len
-    if seq_len == 0 { return [] }
     let (hidden, has_packed) = std.sync.Shared.with<BertMeta, (u64, bool)>(meta, { m =>
         (m.cfg.hidden, m.layer_bytes.len() > 0 && m.par_layers.len() == m.cfg.n_layers)
     })
+    if seq_len == 0 { return Vec.filled(hidden, 0.0) }
     if !has_packed {
         let sc = kura_core.new_bert_scratch()
         return std.sync.Shared.with<BertMeta, Vec<f64>>(meta, { m =>

@@ -209,9 +209,41 @@ pub fn bert_pool_norm(x: [f32], seq_len: u64, hidden: u64) -> Vec<f64> {
     pooled
 }
 
-pub fn bert_forward_from_x0_into(
+@derive(Copy)
+pub enum BertLinearKind { O, Ff1Gelu, Ff2 }
+
+pub service BertOps {
+    fn qkv(layer_idx: u64, buf: [u8], ly: LayerSpans, q_x: [i16], sx: f32, seq_len: u64, mut wt: [i16], mut q: Vec<f32>, mut k: Vec<f32>, mut v: Vec<f32>);
+    fn mha(q: [f32], k: [f32], v: [f32], seq_len: u64, hidden: u64, n_heads: u64, mut scores: Vec<f32>, mut ctx: Vec<f32>);
+    fn linear(layer_idx: u64, kind: BertLinearKind, buf: [u8], ly: LayerSpans, q_x: [i16], sx: f32, seq_len: u64, mut wt: [i16], mut out: Vec<f32>);
+}
+
+pub layer SeqBertOps: BertOps {
+    fn qkv(layer_idx: u64, buf: [u8], ly: LayerSpans, q_x: [i16], sx: f32, seq_len: u64, mut wt: [i16], mut q: Vec<f32>, mut k: Vec<f32>, mut v: Vec<f32>) {
+        let _ = layer_idx
+        linear_i8_simd_w(q_x, sx, seq_len, buf, ly.q, mut wt, mut q)
+        linear_i8_simd_w(q_x, sx, seq_len, buf, ly.k, mut wt, mut k)
+        linear_i8_simd_w(q_x, sx, seq_len, buf, ly.v, mut wt, mut v)
+    }
+    fn mha(q: [f32], k: [f32], v: [f32], seq_len: u64, hidden: u64, n_heads: u64, mut scores: Vec<f32>, mut ctx: Vec<f32>) {
+        mha_forward(q, k, v, seq_len, hidden, n_heads, mut scores, mut ctx)
+    }
+    fn linear(layer_idx: u64, kind: BertLinearKind, buf: [u8], ly: LayerSpans, q_x: [i16], sx: f32, seq_len: u64, mut wt: [i16], mut out: Vec<f32>) {
+        let _ = layer_idx
+        match kind {
+            .O => linear_i8_simd_w(q_x, sx, seq_len, buf, ly.o, mut wt, mut out),
+            .Ff1Gelu => {
+                linear_i8_simd_w(q_x, sx, seq_len, buf, ly.ff1, mut wt, mut out)
+                gelu_inplace(mut out, seq_len * ly.ff1.out_dim)
+            },
+            .Ff2 => linear_i8_simd_w(q_x, sx, seq_len, buf, ly.ff2, mut wt, mut out),
+        }
+    }
+}
+
+pub fn bert_forward_from_x0_with_ops(
     buf: [u8], cfg: BertConfig, layers: [LayerSpans], seq_len: u64, mut sc: BertScratch,
-) -> Vec<f64> {
+) -> Vec<f64> needs { BertOps } {
     let hidden = cfg.hidden
     if seq_len == 0 || hidden == 0 { return Vec.filled(hidden, 0.0) }
     let sh = seq_len * hidden; let sf = seq_len * cfg.ffn_dim
@@ -227,28 +259,28 @@ pub fn bert_forward_from_x0_into(
     for l in 0..cfg.n_layers {
         let ly = layers[l]
         let sx = dyn_quantize_tensor_i16(sc.x.view_of()[0..sh], sh, mut sc.q_x)
-        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.q, mut wt, mut sc.q)
-        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.k, mut wt, mut sc.k)
-        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx, seq_len, buf, ly.v, mut wt, mut sc.v)
-        mha_forward(
-            sc.q.view_of()[0..sh], sc.k.view_of()[0..sh], sc.v.view_of()[0..sh],
-            seq_len, hidden, cfg.n_heads, mut sc.scores, mut sc.ctx,
-        )
+        BertOps.qkv(l, buf, ly, sc.q_x.view_of()[0..sh], sx, seq_len, mut wt, mut sc.q, mut sc.k, mut sc.v)
+        BertOps.mha(sc.q.view_of()[0..sh], sc.k.view_of()[0..sh], sc.v.view_of()[0..sh], seq_len, hidden, cfg.n_heads, mut sc.scores, mut sc.ctx)
         let sc_ctx = dyn_quantize_tensor_i16(sc.ctx.view_of()[0..sh], sh, mut sc.q_x)
-        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sc_ctx, seq_len, buf, ly.o, mut wt, mut sc.q)
+        BertOps.linear(l, .O, buf, ly, sc.q_x.view_of()[0..sh], sc_ctx, seq_len, mut wt, mut sc.q)
         add_inplace_f32(mut sc.x, sc.q.view_of()[0..sh], sh)
         layer_norm_inplace(mut sc.x, seq_len, hidden, buf, ly.attn_ln_w_off, ly.attn_ln_b_off, cfg.ln_eps)
 
         let sx2 = dyn_quantize_tensor_i16(sc.x.view_of()[0..sh], sh, mut sc.q_x)
-        linear_i8_simd_w(sc.q_x.view_of()[0..sh], sx2, seq_len, buf, ly.ff1, mut wt, mut sc.ff)
-        gelu_inplace(mut sc.ff, sf)
+        BertOps.linear(l, .Ff1Gelu, buf, ly, sc.q_x.view_of()[0..sh], sx2, seq_len, mut wt, mut sc.ff)
         let sff = dyn_quantize_tensor_i16(sc.ff.view_of()[0..sf], sf, mut sc.q_x)
-        linear_i8_simd_w(sc.q_x.view_of()[0..sf], sff, seq_len, buf, ly.ff2, mut wt, mut sc.q)
+        BertOps.linear(l, .Ff2, buf, ly, sc.q_x.view_of()[0..sf], sff, seq_len, mut wt, mut sc.q)
         add_inplace_f32(mut sc.x, sc.q.view_of()[0..sh], sh)
         layer_norm_inplace(mut sc.x, seq_len, hidden, buf, ly.ffn_ln_w_off, ly.ffn_ln_b_off, cfg.ln_eps)
     }
 
     bert_pool_norm(sc.x.view_of()[0..sh], seq_len, hidden)
+}
+
+pub fn bert_forward_from_x0_into(
+    buf: [u8], cfg: BertConfig, layers: [LayerSpans], seq_len: u64, mut sc: BertScratch,
+) -> Vec<f64> {
+    provide { SeqBertOps } { bert_forward_from_x0_with_ops(buf, cfg, layers, seq_len, mut sc) }
 }
 
 pub fn bert_embed_ids_into(
