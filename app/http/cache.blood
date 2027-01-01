@@ -65,8 +65,9 @@ pub fn KuraHttpCache.share(c: KuraHttpCache) -> KuraHttpCache {
 pub fn release_http_cache(move c: KuraHttpCache) {
     let KuraHttpCache { root: _, telemetry_enabled: _, freshness_ns: _, l2, l1, l2_sync_lock, l1_sync_lock, embed_cache } = move c
     std.sync.Shared.release_mutex_with<L2SnapSlot>(move l2, { move slot =>
-        let L2SnapSlot { snap, .. } = move slot
+        let L2SnapSlot { snap, delta, .. } = move slot
         match move snap { .Some(s) => std.sync.Shared.release(move s), .None => () }
+        std.sync.Shared.release(move delta)
     })
     std.sync.Shared.release_mutex_with<L1SnapSlot>(move l1, { move slot =>
         let L1SnapSlot { snap, dirs, gen: _ } = move slot

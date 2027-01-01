@@ -14,12 +14,14 @@ pub struct L2ReadSnap {
 
 pub struct L2SnapSlot {
     pub snap: Option<std.sync.Shared<L2ReadSnap>>,
-    pub delta: kura_core.L2DeltaOverlay,
+    pub delta: std.sync.Shared<kura_core.L2DeltaOverlay>,
     pub sigs: Vec<kura_core.FileSig>,
     pub dir_paths: Vec<str>,
     pub dir_sigs: Vec<kura_core.DbStatSig>,
     pub db_sig: kura_core.DbStatSig,
     pub wal_sig: kura_core.DbStatSig,
+    pub vec_db_sig: kura_core.DbStatSig,
+    pub vec_wal_sig: kura_core.DbStatSig,
     pub last_full_scan_ns: u64,
     pub last_stat_ns: u64,
     pub gen: u64,
@@ -27,23 +29,26 @@ pub struct L2SnapSlot {
 
 pub fn empty_l2_slot() -> L2SnapSlot {
     L2SnapSlot {
-        snap: .None, delta: kura_core.L2DeltaOverlay.empty(),
+        snap: .None, delta: std.sync.Shared.new(kura_core.L2DeltaOverlay.empty()),
         sigs: [], dir_paths: [], dir_sigs: [],
         db_sig: kura_core.empty_stat_sig(), wal_sig: kura_core.empty_stat_sig(),
+        vec_db_sig: kura_core.empty_stat_sig(), vec_wal_sig: kura_core.empty_stat_sig(),
         last_full_scan_ns: 0u64, last_stat_ns: 0u64, gen: 0u64,
     }
 }
 
 pub fn KuraHttpCache.invalidate_l2(c: KuraHttpCache) {
-    let old = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(c.l2, { mut slot =>
+    let (old_s, old_d) = std.sync.Shared.with_mutex<L2SnapSlot, (Option<std.sync.Shared<L2ReadSnap>>, std.sync.Shared<kura_core.L2DeltaOverlay>)>(c.l2, { mut slot =>
         slot.gen += 1u64
-        slot.delta = kura_core.L2DeltaOverlay.empty()
+        let od = std.mem.replace(mut slot.delta, std.sync.Shared.new(kura_core.L2DeltaOverlay.empty()))
         slot.sigs = []; slot.dir_paths = []; slot.dir_sigs = []
         slot.db_sig = kura_core.empty_stat_sig(); slot.wal_sig = kura_core.empty_stat_sig()
+        slot.vec_db_sig = kura_core.empty_stat_sig(); slot.vec_wal_sig = kura_core.empty_stat_sig()
         slot.last_full_scan_ns = 0u64; slot.last_stat_ns = 0u64
-        std.mem.replace(mut slot.snap, .None)
+        (std.mem.replace(mut slot.snap, .None), move od)
     })
-    match old { .Some(s) => std.sync.Shared.release(move s), .None => () }
+    match old_s { .Some(s) => std.sync.Shared.release(move s), .None => () }
+    std.sync.Shared.release(move old_d)
 }
 
 priv fn replace_file_sig_in_place(mut sigs: Vec<kura_core.FileSig>, move sf: kura_core.FileSig) {
@@ -63,18 +68,18 @@ priv fn patch_l2_slot_delta(
     now_ns: u64,
     require_keys_unchanged: bool,
 ) -> bool {
-    std.sync.Shared.with_mutex<L2SnapSlot, bool>(c.l2, { mut slot =>
-        let .Some(snap) = slot.snap else { return false }
-        let prev_delta = slot.delta.duplicate()
+    let (patched, old_d) = std.sync.Shared.with_mutex<L2SnapSlot, (bool, Option<std.sync.Shared<kura_core.L2DeltaOverlay>>)>(c.l2, { mut slot =>
+        let .Some(snap) = slot.snap else { return (false, .None) }
+        let prev_delta = std.sync.Shared.with<kura_core.L2DeltaOverlay, kura_core.L2DeltaOverlay>(slot.delta, { d => d.duplicate() })
         let next_delta = std.sync.Shared.with<L2ReadSnap, Option<kura_core.L2DeltaOverlay>>(snap, { s =>
             if require_keys_unchanged && !kura_core.l2_doc_keys_unchanged(s.mem_idx, pd) { return .None }
             kura_core.L2DeltaOverlay.with_patched(prev_delta, s.mem_idx, pd)
         })
         match move next_delta {
-            .None => false,
+            .None => (false, .None),
             .Some(nd) => {
                 slot.gen += 1u64
-                slot.delta = move nd
+                let od = std.mem.replace(mut slot.delta, std.sync.Shared.new(move nd))
                 replace_file_sig_in_place(mut slot.sigs, move sf)
                 slot.dir_paths = dir_paths.clone()
                 slot.dir_sigs = dir_sigs.clone()
@@ -83,10 +88,31 @@ priv fn patch_l2_slot_delta(
                     slot.wal_sig = cwal
                 }
                 if now_ns > slot.last_stat_ns { slot.last_stat_ns = now_ns }
-                true
+                (true, .Some(move od))
             },
         }
     })
+    if (move old_d) is .Some(d) { std.sync.Shared.release(move d) }
+    patched
+}
+
+pub fn KuraHttpCache.patch_l2_delta_vector(c: KuraHttpCache, doc_id: str, vec: Vec<f64>) needs { std.sys.Fs } {
+    if doc_id.len() == 0 || vec.len() == 0 { return }
+    let qv = kura_core.quantize_l2_i8(vec.view_of())
+    let (cur_vdb, cur_vwal, v_safe) = vec_sigs_stat(c.root)
+    let old_d = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<kura_core.L2DeltaOverlay>>>(c.l2, { mut slot =>
+        let .Some(snap) = slot.snap else { return .None }
+        let ok = std.sync.Shared.with<L2ReadSnap, bool>(snap, { s => s.vecs_loaded })
+        if !ok { return .None }
+        let next_d = std.sync.Shared.with<kura_core.L2DeltaOverlay, kura_core.L2DeltaOverlay>(slot.delta, { d => d.with_vector(doc_id, qv.clone()) })
+        let od = std.mem.replace(mut slot.delta, std.sync.Shared.new(move next_d))
+        if v_safe {
+            slot.vec_db_sig = cur_vdb
+            slot.vec_wal_sig = cur_vwal
+        }
+        .Some(move od)
+    })
+    if (move old_d) is .Some(d) { std.sync.Shared.release(move d) }
 }
 
 /// Apply a single-document write directly to live `L2DeltaOverlay` (skipping SQLite rewrite when collision keys
@@ -105,46 +131,46 @@ pub fn KuraHttpCache.patch_l2_after_write(c: KuraHttpCache, rel: str) needs { st
     }
 }
 
-priv fn l2_try_borrow_coalesced(c: KuraHttpCache, need_vecs: bool, cur_vdb: kura_core.DbStatSig, cur_vwal: kura_core.DbStatSig, now_ns: u64) -> Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)> {
+priv fn l2_try_borrow_coalesced(c: KuraHttpCache, need_vecs: bool, cur_vdb: kura_core.DbStatSig, cur_vwal: kura_core.DbStatSig, now_ns: u64) -> Option<(std.sync.Shared<L2ReadSnap>, std.sync.Shared<kura_core.L2DeltaOverlay>)> {
     if c.freshness_ns == 0u64 { return .None }
-    std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)>>(c.l2, { slot =>
+    std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, std.sync.Shared<kura_core.L2DeltaOverlay>)>>(c.l2, { slot =>
         let .Some(snap) = slot.snap else { return .None }
         if slot.last_stat_ns == 0u64 || now_ns < slot.last_stat_ns || (now_ns - slot.last_stat_ns) >= LARGE_CORPUS_STAT_COALESCE_NS { return .None }
+        let svdb = slot.vec_db_sig; let svwal = slot.vec_wal_sig
         let ok = std.sync.Shared.with<L2ReadSnap, bool>(snap, { s =>
             s.mem_idx.n_docs > SMALL_CORPUS_STRICT_STAT
-                && (!need_vecs || (s.vecs_loaded && !kura_core.sig_changed(cur_vdb, s.vec_db_sig) && !kura_core.sig_changed(cur_vwal, s.vec_wal_sig)))
+                && (!need_vecs || (s.vecs_loaded && !kura_core.sig_changed(cur_vdb, svdb) && !kura_core.sig_changed(cur_vwal, svwal)))
         })
         if !ok { return .None }
-        let d_copy = if slot.delta.is_empty() { kura_core.L2DeltaOverlay.empty() } else { slot.delta.duplicate() }
-        .Some((std.sync.Shared.share(snap), d_copy))
+        .Some((std.sync.Shared.share(snap), std.sync.Shared.share(slot.delta)))
     })
 }
 
 priv fn l2_try_borrow_fresh(
     c: KuraHttpCache, cur_db: kura_core.DbStatSig, cur_wal: kura_core.DbStatSig,
     need_vecs: bool, cur_vdb: kura_core.DbStatSig, cur_vwal: kura_core.DbStatSig, now_ns: u64, force_scan: bool,
-) -> Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)> needs { std.sys.Fs } {
-    let check = std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay, bool, Vec<str>, Vec<kura_core.DbStatSig>, Vec<kura_core.FileSig>, u64)>>(c.l2, { slot =>
+) -> Option<(std.sync.Shared<L2ReadSnap>, std.sync.Shared<kura_core.L2DeltaOverlay>)> needs { std.sys.Fs } {
+    let check = std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, std.sync.Shared<kura_core.L2DeltaOverlay>, bool, Vec<str>, Vec<kura_core.DbStatSig>, Vec<kura_core.FileSig>, u64)>>(c.l2, { slot =>
         let .Some(snap) = slot.snap else { return .None }
         if !cur_db.exists || cur_db != slot.db_sig || cur_wal != slot.wal_sig { return .None }
+        let svdb = slot.vec_db_sig; let svwal = slot.vec_wal_sig
         let vec_ok = if need_vecs {
             std.sync.Shared.with<L2ReadSnap, bool>(snap, { s =>
-                s.vecs_loaded && !kura_core.sig_changed(cur_vdb, s.vec_db_sig) && !kura_core.sig_changed(cur_vwal, s.vec_wal_sig)
+                s.vecs_loaded && !kura_core.sig_changed(cur_vdb, svdb) && !kura_core.sig_changed(cur_vwal, svwal)
             })
         } else { true }
         if !vec_ok { return .None }
         let n_docs = std.sync.Shared.with<L2ReadSnap, u64>(snap, { s => s.mem_idx.n_docs })
         let need_scan = force_scan || n_docs <= SMALL_CORPUS_STRICT_STAT || c.freshness_ns == 0u64
             || (now_ns >= slot.last_full_scan_ns && (now_ns - slot.last_full_scan_ns) >= c.freshness_ns)
-        let d_copy = if slot.delta.is_empty() { kura_core.L2DeltaOverlay.empty() } else { slot.delta.duplicate() }
         let s_copy = if need_scan { kura_core.clone_file_sigs(slot.sigs) } else { [] }
-        .Some((std.sync.Shared.share(snap), d_copy, need_scan, slot.dir_paths.clone(), slot.dir_sigs.clone(), s_copy, slot.gen))
+        .Some((std.sync.Shared.share(snap), std.sync.Shared.share(slot.delta), need_scan, slot.dir_paths.clone(), slot.dir_sigs.clone(), s_copy, slot.gen))
     })
     let .Some((snap, delta, need_scan, dir_paths, dir_sigs, expected_sigs, check_gen)) = check else { return .None }
-    if !kura_core.stat_dir_paths_match(dir_paths, dir_sigs) { std.sync.Shared.release(move snap); return .None }
+    if !kura_core.stat_dir_paths_match(dir_paths, dir_sigs) { std.sync.Shared.release(move snap); std.sync.Shared.release(move delta); return .None }
     if need_scan {
         let cur_sigs = kura_core.scan_domain_sigs(c.root)
-        if !kura_core.file_sigs_equal(cur_sigs, expected_sigs) { std.sync.Shared.release(move snap); return .None }
+        if !kura_core.file_sigs_equal(cur_sigs, expected_sigs) { std.sync.Shared.release(move snap); std.sync.Shared.release(move delta); return .None }
     }
     std.sync.Shared.with_mutex<L2SnapSlot, ()>(c.l2, { mut slot =>
         if slot.snap is .Some(_) && slot.gen == check_gen && slot.db_sig == cur_db && slot.wal_sig == cur_wal {
@@ -152,7 +178,7 @@ priv fn l2_try_borrow_fresh(
             if need_scan && now_ns > slot.last_full_scan_ns { slot.last_full_scan_ns = now_ns }
         }
     })
-    .Some((move snap, delta))
+    .Some((move snap, move delta))
 }
 
 priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.IndexOptions, need_vecs: bool, now_ns: u64) -> (Option<std.sync.Shared<L2ReadSnap>>, Option<kura_core.IndexSyncStats>) needs { std.sys.Fs } {
@@ -167,7 +193,8 @@ priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.Inde
 
         let reused: Option<std.sync.Shared<L2ReadSnap>> = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(c.l2, { mut slot =>
             let .Some(prev) = slot.snap else { return .None }
-            let ok = slot.delta.is_empty() && cur_db.exists && cur_db == slot.db_sig && cur_wal == slot.wal_sig
+            let d_empty = std.sync.Shared.with<kura_core.L2DeltaOverlay, bool>(slot.delta, { d => d.is_empty() })
+            let ok = d_empty && cur_db.exists && cur_db == slot.db_sig && cur_wal == slot.wal_sig
                 && kura_core.file_sigs_equal(cur_sigs, slot.sigs)
                 && (!load_vecs || std.sync.Shared.with<L2ReadSnap, bool>(prev, { s =>
                     s.vecs_loaded && !kura_core.sig_changed(cur_vdb, s.vec_db_sig) && !kura_core.sig_changed(cur_vwal, s.vec_wal_sig)
@@ -210,15 +237,17 @@ priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.Inde
         })
         let new_db_sig = kura_core.stat_file_sig(db_path)
         let new_wal_sig = kura_core.stat_file_sig("${db_path}-wal")
-        let old = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(c.l2, { mut slot =>
-            if slot.gen != gen0 { return .None }
-            slot.delta = kura_core.L2DeltaOverlay.empty()
+        let (old_s, old_d) = std.sync.Shared.with_mutex<L2SnapSlot, (Option<std.sync.Shared<L2ReadSnap>>, Option<std.sync.Shared<kura_core.L2DeltaOverlay>>)>(c.l2, { mut slot =>
+            if slot.gen != gen0 { return (.None, .None) }
+            let od = std.mem.replace(mut slot.delta, std.sync.Shared.new(kura_core.L2DeltaOverlay.empty()))
             slot.sigs = cur_sigs; slot.dir_paths = cur_dir_paths; slot.dir_sigs = cur_dirs
             slot.db_sig = new_db_sig; slot.wal_sig = new_wal_sig
+            slot.vec_db_sig = cur_vdb; slot.vec_wal_sig = cur_vwal
             slot.last_full_scan_ns = now_ns; slot.last_stat_ns = now_ns
-            std.mem.replace(mut slot.snap, .Some(std.sync.Shared.share(new_snap)))
+            (std.mem.replace(mut slot.snap, .Some(std.sync.Shared.share(new_snap))), .Some(move od))
         })
-        match old { .Some(s) => std.sync.Shared.release(move s), .None => () }
+        match old_s { .Some(s) => std.sync.Shared.release(move s), .None => () }
+        if (move old_d) is .Some(d) { std.sync.Shared.release(move d) }
         (.Some(move new_snap), .Some(sync_stats))
     })
 }
@@ -229,7 +258,14 @@ pub fn KuraHttpCache.write_page_cas_fast(c: KuraHttpCache, req: kura_core.WriteR
         let lock_fd = match kura_core.open_write_lock(c.root) { .Ok(fd) => move fd, .Err(msg) => return kura_core.WriteOutcome.IoError { path: req.path.clone(), message: msg } }
         let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
         let out = match l2_try_borrow_fresh(c, kura_core.stat_file_sig(db_path), kura_core.stat_file_sig("${db_path}-wal"), false, kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), std.perf.now_ns(), true) {
-            .Some((snap, delta)) => { let r = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s => kura_core.write_page_cas_with_l2_unlocked(c.root, req, s.mem_idx, delta) }); std.sync.Shared.release(move snap); r },
+            .Some((snap, delta)) => {
+                let r = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s =>
+                    std.sync.Shared.with<kura_core.L2DeltaOverlay, kura_core.WriteOutcome>(delta, { d =>
+                        kura_core.write_page_cas_with_l2_unlocked(c.root, req, s.mem_idx, d)
+                    })
+                })
+                std.sync.Shared.release(move snap); std.sync.Shared.release(move delta); r
+            },
             .None => kura_core.write_page_cas_unlocked(c.root, req),
         }
         if out is .Ok { path, .. } { if kura_core.is_domain_rel(path) { c.patch_l2_after_write(path) } else { c.invalidate_l2() } }
@@ -237,7 +273,14 @@ pub fn KuraHttpCache.write_page_cas_fast(c: KuraHttpCache, req: kura_core.WriteR
     }
     let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
     match l2_try_borrow_fresh(c, kura_core.stat_file_sig(db_path), kura_core.stat_file_sig("${db_path}-wal"), false, kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), std.perf.now_ns(), true) {
-        .Some((snap, delta)) => { let r = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s => kura_core.write_page_cas_with_l2_unlocked(c.root, req, s.mem_idx, delta) }); std.sync.Shared.release(move snap); r },
+        .Some((snap, delta)) => {
+            let r = std.sync.Shared.with<L2ReadSnap, kura_core.WriteOutcome>(snap, { s =>
+                std.sync.Shared.with<kura_core.L2DeltaOverlay, kura_core.WriteOutcome>(delta, { d =>
+                    kura_core.write_page_cas_with_l2_unlocked(c.root, req, s.mem_idx, d)
+                })
+            })
+            std.sync.Shared.release(move snap); std.sync.Shared.release(move delta); r
+        },
         .None => kura_core.write_page_cas_unlocked(c.root, req),
     }
 }
@@ -256,26 +299,30 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
     let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
     if l2_try_borrow_coalesced(c, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns) is .Some((snap, delta)) {
         let resp = std.sync.Shared.with<L2ReadSnap, kura_core.SearchResponse>(snap, { s =>
-            let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
-            let use_qv = if mismatch { [] } else { query_vec }
-            let hits = s.mem_idx.search_hybrid_with_delta(delta, s.vec_idx, query, opts, use_qv)
-            let warns: Vec<str> = if mismatch { ["vector space mismatch between embedder and cached vectors; fallback to lexical"] } else { [] }
-            kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: warns }
+            std.sync.Shared.with<kura_core.L2DeltaOverlay, kura_core.SearchResponse>(delta, { d =>
+                let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
+                let use_qv = if mismatch { [] } else { query_vec }
+                let hits = s.mem_idx.search_hybrid_with_delta(d, s.vec_idx, query, opts, use_qv)
+                let warns: Vec<str> = if mismatch { ["vector space mismatch between embedder and cached vectors; fallback to lexical"] } else { [] }
+                kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: warns }
+            })
         })
-        std.sync.Shared.release(move snap)
+        std.sync.Shared.release(move snap); std.sync.Shared.release(move delta)
         return resp
     }
     let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
     let cur_db = kura_core.stat_file_sig(db_path); let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
     if l2_try_borrow_fresh(c, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns, false) is .Some((snap, delta)) {
         let resp = std.sync.Shared.with<L2ReadSnap, kura_core.SearchResponse>(snap, { s =>
-            let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
-            let use_qv = if mismatch { [] } else { query_vec }
-            let hits = s.mem_idx.search_hybrid_with_delta(delta, s.vec_idx, query, opts, use_qv)
-            let warns: Vec<str> = if mismatch { ["vector space mismatch between embedder and cached vectors; fallback to lexical"] } else { [] }
-            kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: warns }
+            std.sync.Shared.with<kura_core.L2DeltaOverlay, kura_core.SearchResponse>(delta, { d =>
+                let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
+                let use_qv = if mismatch { [] } else { query_vec }
+                let hits = s.mem_idx.search_hybrid_with_delta(d, s.vec_idx, query, opts, use_qv)
+                let warns: Vec<str> = if mismatch { ["vector space mismatch between embedder and cached vectors; fallback to lexical"] } else { [] }
+                kura_core.SearchResponse { query: query.clone(), index: s.stats.clone(), results: hits, warnings: warns }
+            })
         })
-        std.sync.Shared.release(move snap)
+        std.sync.Shared.release(move snap); std.sync.Shared.release(move delta)
         return resp
     }
     let (miss_snap, miss_stats) = refresh_l2_snap(c, db_path, idx_opts, need_vecs, now_ns)

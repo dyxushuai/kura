@@ -89,13 +89,7 @@ priv fn intern_str_u32(mut m: Map<str, u32>, s: str) -> u32 {
 }
 
 priv fn add_u32_vec_map(mut m: Map<str, Vec<u32>>, key: str, val: u32) {
-    if m.lookup(key) is .Some(existing) {
-        let next = existing
-        next.push(val)
-        m.insert(key.clone(), next)
-    } else {
-        m.insert(key.clone(), [val])
-    }
+    m.push_entry(key.clone(), val)
 }
 
 priv fn add_packed_tf(mut tfs: Map<u32, u32>, mut order: Vec<u32>, tid: u32, shift: u32) {
@@ -242,7 +236,7 @@ pub fn build_l2_from_docs_with_stats(
             wl_vec.push(wl.clone()); wallet_list.push((wl, d_u32))
         }
         wallets_by_doc.push(wl_vec)
-        doc_tfs = Map.new(); doc_terms.clear()
+        doc_tfs.clear(); doc_terms.clear()
         let lt_n: u64 = 0; let lm_n: u64 = 0; let lb_n: u64 = 0; let lu_n: u64 = 0
         for tok in d.title_toks {
             if tok.len() == 0 { continue }

@@ -301,7 +301,7 @@ test "BMW cursor_blk_max_at uses blk_scale under delta IDF shift" {
             body_verified: "common updated only", body_unverified: "",
         })
     }
-    let delta = L2DeltaOverlay { tombstones: tombs, docs: ddocs }
+    let delta = L2DeltaOverlay { tombstones: tombs, docs: ddocs, vecs: Map.new() }
     let rebuilt_docs: Vec<DocRecord> = []
     for i in 0u64..70u64 {
         if i < 15u64 {
@@ -389,4 +389,34 @@ test "dry_run write_page_cas does not create sqlite db and validate_single_page_
         assert dry is .Ok
         assert !fs_exists(join_rel(root, ".cache/kura.sqlite"))
     }
+}
+
+test "L2DeltaOverlay preserves vector-only and hybrid recall for patched docs" {
+    let base_doc = DocRecord {
+        doc_id: "d-base", path: "notes/d-base.md", title: "Base Doc", kind: "note",
+        domain: "notes", status: "active", confidence: "high",
+        event_date: "", observed_at: "2026-12-27", tags: [], aliases: [], wallets: [],
+        title_toks: tokenize("Base Doc"), meta_toks: [],
+        body_toks: tokenize("alpha baseline"), unverified_toks: [],
+        body_verified: "alpha baseline", body_unverified: "",
+    }
+    let base = build_l2_from_docs([base_doc])
+    let vm: Map<str, Vec<u8>> = Map.new()
+    vm.insert("d-base", quantize_l2_i8([0.0, 1.0, 0.0, 0.0]))
+    let vidx = base.build_vec_index(vm)
+    let patched_doc = DocRecord {
+        doc_id: "d-base", path: "notes/d-base.md", title: "Base Doc", kind: "note",
+        domain: "notes", status: "active", confidence: "high",
+        event_date: "", observed_at: "2026-12-28", tags: [], aliases: [], wallets: [],
+        title_toks: tokenize("Base Doc"), meta_toks: [],
+        body_toks: tokenize("updated text"), unverified_toks: [],
+        body_verified: "updated text", body_unverified: "",
+    }
+    let delta = L2DeltaOverlay { tombstones: [0u32], docs: [patched_doc], vecs: Map.new() }
+    let delta2 = delta.with_vector("d-base", quantize_l2_i8([1.0, 0.0, 0.0, 0.0]))
+    let opts = SearchOptions { top: 5, min_score: 0.0, mode: "recall" }
+    let h_vo = base.search_hybrid_with_delta(delta2, vidx, "", opts, [1.0, 0.0, 0.0, 0.0])
+    assert h_vo.len() == 1 && h_vo[0].id == "d-base"
+    let h_hy = base.search_hybrid_with_delta(delta2, vidx, "unrelated", opts, [1.0, 0.0, 0.0, 0.0])
+    assert h_hy.len() == 1 && h_hy[0].id == "d-base"
 }

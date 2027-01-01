@@ -343,14 +343,14 @@ pub fn embed_saved_memory_if_enabled(root: str, mem_id: str) -> bool
     }
 }
 
-pub fn embed_written_page_if_enabled(root: str, page_id: str) -> bool
+pub fn embed_written_page_with_vec(root: str, page_id: str) -> Result<Option<(str, Vec<f64>)>, str>
     needs { std.sys.Fs, KuraEmbedder }
 {
     let url = KuraEmbedder.resolve_url("")
-    if url.len() == 0 { return true }
+    if url.len() == 0 { return .Ok(.None) }
     let r = kura_core.read_page(root, page_id)
-    if !r.ok || !kura_core.is_domain_rel(r.path) { return true }
-    let .Some(fm) = kura_core.parse_frontmatter(r.content).fm else { return true }
+    if !r.ok || !kura_core.is_domain_rel(r.path) { return .Ok(.None) }
+    let .Some(fm) = kura_core.parse_frontmatter(r.content).fm else { return .Ok(.None) }
     let did = fm.get_str("id") ?? kura_core.file_stem_md(r.path)
     let title = fm.get_str("title") ?? kura_core.file_stem_md(r.path)
     let clean_body = kura_core.strip_md_link_targets_keep_label(kura_core.strip_fenced_code(fm.body))
@@ -361,14 +361,22 @@ pub fn embed_written_page_if_enabled(root: str, page_id: str) -> bool
     match KuraEmbedder.embed_batch(url, [text]) {
         .Ok(vecs) => {
             if vecs.len() == 1 {
+                let v = vecs[0].clone()
                 let _ = kura_core.upsert_vector_batch_in_space(root, "doc", embed_space_key(url), [kura_core.VectorUpsertEntry {
-                    item_id: did,
+                    item_id: did.clone(),
                     content_sha: sha,
-                    vec: vecs[0].clone(),
+                    vec: v.clone(),
                 }])
+                return .Ok(.Some((did, v)))
             }
-            true
+            .Ok(.None)
         },
-        .Err(_) => false,
+        .Err(m) => .Err(m),
     }
+}
+
+pub fn embed_written_page_if_enabled(root: str, page_id: str) -> bool
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    embed_written_page_with_vec(root, page_id) is .Ok(_)
 }

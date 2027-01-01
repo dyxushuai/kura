@@ -279,19 +279,38 @@ pub fn search_topk_bbq(
     let hist: Vec<u32> = Vec.filled(BBQ_HIST_BINS, 0u32)
     let hs = hist.view_of_mut()
     if hs.len < BBQ_HIST_BINS { return [] }
-    let scores = bbq_scan_all_scores(bits_s, pop15_s, q0_s, q1_s, q2_s, q3_s, n, words, off_s, sh, mut hs)
     let cand_k = if unfiltered { std.num.max(1536, k * 16) } else { std.num.max(3072, k * 32) }
-    let thr = bbq_hist_threshold(hist.view_of(), cand_k, off_s, sh)
-    let sc_s = scores.view_of()
     let cands: Vec<u64> = Vec.with_capacity(cand_k + 64)
     if unfiltered {
+        let scores = bbq_scan_all_scores(bits_s, pop15_s, q0_s, q1_s, q2_s, q3_s, n, words, off_s, sh, mut hs)
+        let thr = bbq_hist_threshold(hist.view_of(), cand_k, off_s, sh)
+        let sc_s = scores.view_of()
         for r in 0..n { if r < sc_s.len && sc_s[r] >= thr { cands.push(r) } }
     } else {
+        let max_bin = (BBQ_HIST_BINS - 1).to_i32()
+        let match_rows: Vec<u64> = []
+        let match_scores: Vec<i32> = []
         for r in 0..n {
-            if r >= sc_s.len || sc_s[r] < thr { continue }
             if want_domain_opt is .Some(wd) { if idx.tag_domain[r] != wd { continue } }
             if want_flag_opt is .Some(wf) { if (idx.tag_flag[r] & wf) != wf { continue } }
-            cands.push(r)
+            let b_off = r * words
+            let sc: i32 = if words == 6 && q0_s.len >= 6 && q1_s.len >= 6 && q2_s.len >= 6 && q3_s.len >= 6 {
+                bbq_row6_dot(bits_s, b_off, q0_s, q1_s, q2_s, q3_s).to_i32() - pop15_s[r]
+            } else {
+                let p0: u64 = 0; let p1: u64 = 0; let p2: u64 = 0; let p3: u64 = 0
+                for j in 0..words {
+                    let w = bits_s[b_off + j]
+                    p0 += std.u64.popcount(w & q0_s[j]); p1 += std.u64.popcount(w & q1_s[j])
+                    p2 += std.u64.popcount(w & q2_s[j]); p3 += std.u64.popcount(w & q3_s[j])
+                }
+                ((p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) << 1).to_i32() - pop15_s[r]
+            }
+            match_rows.push(r); match_scores.push(sc)
+            bump_hist_clamped(mut hs, sc, off_s, sh, max_bin)
+        }
+        let thr = bbq_hist_threshold(hist.view_of(), cand_k, off_s, sh)
+        for i in 0..match_rows.len() {
+            if match_scores[i] >= thr { cands.push(match_rows[i]) }
         }
     }
     rerank_bbq_cands(idx, q_i16, q_inv, k, cands.view_of(), want_domain_opt, want_flag_opt)

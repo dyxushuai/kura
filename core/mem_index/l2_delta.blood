@@ -3,9 +3,9 @@ namespace kura_core
 
 pub const L2_DELTA_MAX_DOCS: u64 = 32
 
-pub struct L2DeltaOverlay { pub tombstones: Vec<u32>, pub docs: Vec<DocRecord> }
+pub struct L2DeltaOverlay { pub tombstones: Vec<u32>, pub docs: Vec<DocRecord>, pub vecs: Map<str, Vec<u8>> }
 
-pub fn L2DeltaOverlay.empty() -> L2DeltaOverlay { L2DeltaOverlay { tombstones: [], docs: [] } }
+pub fn L2DeltaOverlay.empty() -> L2DeltaOverlay { L2DeltaOverlay { tombstones: [], docs: [], vecs: Map.new() } }
 pub fn L2DeltaOverlay.is_empty(d: L2DeltaOverlay) -> bool { d.tombstones.len() == 0 && d.docs.len() == 0 }
 
 pub fn clone_doc_record(r: DocRecord) -> DocRecord {
@@ -23,7 +23,11 @@ pub fn clone_doc_record(r: DocRecord) -> DocRecord {
 pub fn L2DeltaOverlay.duplicate(d: L2DeltaOverlay) -> L2DeltaOverlay {
     let docs: Vec<DocRecord> = Vec.with_capacity(d.docs.len())
     for r in d.docs { docs.push(clone_doc_record(r)) }
-    L2DeltaOverlay { tombstones: d.tombstones.clone(), docs }
+    let vecs: Map<str, Vec<u8>> = Map.new()
+    for k in d.vecs.keys_view() {
+        if d.vecs.get_view(k) is .Some(v) { vecs.insert(k.clone(), v.to_owned()) }
+    }
+    L2DeltaOverlay { tombstones: d.tombstones.clone(), docs, vecs }
 }
 
 pub fn parsed_doc_to_record(pd: ParsedDoc) -> DocRecord {
@@ -66,7 +70,46 @@ pub fn L2DeltaOverlay.with_patched(prev: L2DeltaOverlay, base: L2MemIndex, pd: P
     let next_docs: Vec<DocRecord> = Vec.with_capacity(prev.docs.len() + 1)
     for r in prev.docs { if r.path != pd.rel && ascii_lower(r.doc_id) != did_low { next_docs.push(clone_doc_record(r)) } }
     next_docs.push(parsed_doc_to_record(pd))
-    .Some(L2DeltaOverlay { tombstones: tombs, docs: next_docs })
+    let next_vecs: Map<str, Vec<u8>> = Map.new()
+    for k in prev.vecs.keys_view() {
+        if ascii_lower(k) != did_low {
+            if prev.vecs.get_view(k) is .Some(v) { next_vecs.insert(k.clone(), v.to_owned()) }
+        }
+    }
+    .Some(L2DeltaOverlay { tombstones: tombs, docs: next_docs, vecs: next_vecs })
+}
+
+pub fn L2DeltaOverlay.with_vector(prev: L2DeltaOverlay, doc_id: str, qvec: Vec<u8>) -> L2DeltaOverlay {
+    let out = prev.duplicate()
+    if doc_id.len() > 0 && qvec.len() > 0 { out.vecs.insert(doc_id.clone(), qvec.clone()) }
+    out
+}
+
+priv fn score_delta_vecs(delta: L2DeltaOverlay, query_vec: [f64], domain: str, active_only: bool) -> Vec<(u32, f32)> {
+    let out: Vec<(u32, f32)> = []
+    if query_vec.len == 0 || delta.vecs.len() == 0 || delta.docs.len() == 0 { return out }
+    let q_q = quantize_l2_i8(query_vec)
+    let dim = q_q.len()
+    if dim == 0 { return out }
+    let q_sq: i64 = 0i64
+    for b in q_q.view_of() { let v = decode_i8_byte(b); q_sq += v * v }
+    if q_sq <= 0i64 { return out }
+    let q_inv = 1.0 / std.f64.sqrt(q_sq.to_f64())
+    for di in 0..delta.docs.len() {
+        let r = delta.docs[di]
+        if domain.len() > 0 && r.domain != domain { continue }
+        if active_only && r.status != "active" { continue }
+        let .Some(dv) = delta.vecs.get_view(r.doc_id) else { continue }
+        if dv.len() != dim { continue }
+        let dot: i64 = 0i64; let d_sq: i64 = 0i64
+        for j in 0..dim {
+            let a = decode_i8_byte(q_q[j]); let b = decode_i8_byte(dv[j])
+            dot += a * b; d_sq += b * b
+        }
+        let cos = if d_sq > 0i64 { (dot.to_f64() * q_inv / std.f64.sqrt(d_sq.to_f64())).to_f32() } else { 0.0f32 }
+        out.push((di.to_u32(), cos))
+    }
+    out
 }
 
 pub fn L2MemIndex.base_live_df(base: L2MemIndex, term: str, tombstones: [u32]) -> u64 {
@@ -118,7 +161,7 @@ priv fn build_eff_df_map(base: L2MemIndex, tombs_v: [u32], delta_opt: Option<L2M
 pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverlay, vec_idx: FlatVecIndex, query: str, opts: SearchOptions, query_vec: [f64]) -> Vec<SearchHit> {
     if delta.is_empty() { return idx.search_hybrid(vec_idx, query, opts, query_vec) }
     let has_q = query.trim().len() > 0
-    let has_v = query_vec.len > 0 && vec_idx.n_vecs > 0
+    let has_v = query_vec.len > 0 && (vec_idx.n_vecs > 0 || delta.vecs.len() > 0)
     let tombs_v = delta.tombstones.view_of()
     let tomb_set: Set<u32> = Set.new()
     for tb in delta.tombstones { tomb_set.insert(tb) }
@@ -192,16 +235,27 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
             match idx.domain_to_id.lookup(opts.domain) { .Some(did) => .Some(did), .None => .Some(65535u16) }
         } else { .None }
         let flag_opt: Option<u8> = if opts.active_only { .Some(1u8) } else { .None }
-        let v_raw = vec_idx.search_topk(query_vec, top_cand + delta.tombstones.len(), dom_opt, flag_opt)
-        let v_rank: Map<str, u64> = Map.new(); let v_cos: Map<str, f64> = Map.new(); let v_base: Map<str, u32> = Map.new()
-        let vr_pos: u64 = 0
+        let v_raw = if vec_idx.n_vecs > 0 { vec_idx.search_topk(query_vec, top_cand + delta.tombstones.len(), dom_opt, flag_opt) } else { [] }
+        let d_vraw = score_delta_vecs(delta, query_vec, opts.domain, opts.active_only)
+        let v_merged: Vec<(bool, u32, str, f64)> = Vec.with_capacity(v_raw.len() + d_vraw.len())
         for pair in v_raw {
             if tomb_set.contains(pair.0) { continue }
-            let id = idx.doc_ids[pair.0.to_u64()].clone()
-            let cv = pair.1.to_f64()
+            v_merged.push((false, pair.0, idx.doc_ids[pair.0.to_u64()].clone(), pair.1.to_f64()))
+        }
+        for pair in d_vraw {
+            let did = delta.docs[pair.0.to_u64()].doc_id.clone()
+            v_merged.push((true, pair.0, did, pair.1.to_f64()))
+        }
+        v_merged.sort_by { a, b =>
+            if a.3 > b.3 { Ordering.Less } else if a.3 < b.3 { Ordering.Greater } else { a.2.cmp(b.2) }
+        }
+        let v_rank: Map<str, u64> = Map.new(); let v_cos: Map<str, f64> = Map.new(); let v_src: Map<str, (bool, u32)> = Map.new()
+        let vr_pos: u64 = 0
+        for item in v_merged {
+            if v_rank.contains(item.2) { continue }
             vr_pos += 1
-            v_rank.insert(id.clone(), vr_pos); v_cos.insert(id.clone(), cv); v_base.insert(id.clone(), pair.0)
-            if seen.insert(id.clone()) { all_keys.push(id) }
+            v_rank.insert(item.2.clone(), vr_pos); v_cos.insert(item.2.clone(), item.3); v_src.insert(item.2.clone(), (item.0, item.1))
+            if seen.insert(item.2.clone()) { all_keys.push(item.2.clone()) }
             if vr_pos >= top_cand { break }
         }
         let eff_cos = if enforce_strict { vec_idx.effective_strict_cos(query_vec, DEFAULT_VEC_COS_THRESHOLD) } else { DEFAULT_VEC_COS_THRESHOLD }
@@ -235,9 +289,13 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
                     }
                 },
                 .None => {
-                    let bd = v_base.lookup(id) ?? 0u32
+                    let vs = v_src.lookup(id) ?? (false, 0u32)
                     let rs: Vec<str> = if vr > 0 { ["vec-rrf"] } else { [] }
-                    out.push(make_l2_hit(idx, bd.to_u64(), fused[i].1, move rs, snip_q))
+                    if vs.0 {
+                        if delta_opt is .Some(di) { out.push(make_l2_hit(di, vs.1.to_u64(), fused[i].1, move rs, snip_q)) }
+                    } else {
+                        out.push(make_l2_hit(idx, vs.1.to_u64(), fused[i].1, move rs, snip_q))
+                    }
                 },
             }
         }
@@ -250,6 +308,15 @@ pub fn L2MemIndex.search_hybrid_with_delta(idx: L2MemIndex, delta: L2DeltaOverla
     for bi in delta.tombstones { let i = bi.to_u64(); if i < idx.doc_ids.len() { tomb_ids.insert(idx.doc_ids[i].clone()) } }
     let merged: Vec<SearchHit> = Vec.with_capacity(over_top)
     for h in base_hits { if !tomb_ids.contains(h.id) { merged.push(h.clone()) } }
+    if has_v && delta.vecs.len() > 0 && delta.docs.len() > 0 {
+        let di = build_l2_from_docs(delta.docs)
+        for pair in score_delta_vecs(delta, query_vec, opts.domain, opts.active_only) {
+            merged.push(make_l2_hit(di, pair.0.to_u64(), round3(pair.1.to_f64()), ["vec-cos"], []))
+        }
+        merged.sort_by { a, b =>
+            if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else { a.id.cmp(b.id) }
+        }
+    }
     let lim = std.num.min(opts.top, merged.len())
     let out: Vec<SearchHit> = Vec.with_capacity(lim)
     for i in 0..lim { out.push(merged[i].clone()) }

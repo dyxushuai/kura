@@ -273,7 +273,7 @@ test "L2DeltaOverlay matches full rebuild IDF and top-1 after DF shift" {
         mk_delta_doc("note-z", "Note Z", "quartz"),
     ]
     let full = build_l2_from_docs(full_docs)
-    let delta = L2DeltaOverlay { tombstones: [0u32], docs: [edited] }
+    let delta = L2DeltaOverlay { tombstones: [0u32], docs: [edited], vecs: Map.new() }
     let opts = SearchOptions { top: 3, min_score: 0.0, mode: "recall" }
     let empty_v = empty_flat_vec_index(3)
     let got = base.search_hybrid_with_delta(delta, empty_v, "cobalt quartz", opts, [])

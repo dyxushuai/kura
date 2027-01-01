@@ -147,10 +147,14 @@ priv fn embed_mem_guarded(cache: KuraHttpCache, root: str, mem_id: str) needs { 
     if !embed_saved_memory_if_enabled(root, mem_id) { cache.trip_embed_circuit(now_ns) }
 }
 
-priv fn embed_page_guarded(cache: KuraHttpCache, root: str, page_id: str) needs { std.sys.Fs, KuraEmbedder } {
+priv fn embed_page_guarded(cache: KuraHttpCache, root: str, page_id: str, patch_delta: bool) needs { std.sys.Fs, KuraEmbedder } {
     let now_ns = std.perf.now_ns()
     if cache.embed_circuit_open(now_ns) { return }
-    if !embed_written_page_if_enabled(root, page_id) { cache.trip_embed_circuit(now_ns) }
+    match embed_written_page_with_vec(root, page_id) {
+        .Ok(.Some((did, vec))) => if patch_delta { cache.patch_l2_delta_vector(did, vec) },
+        .Ok(.None) => (),
+        .Err(_) => cache.trip_embed_circuit(now_ns),
+    }
 }
 
 pub fn svc_mem_save(
@@ -199,7 +203,7 @@ pub fn svc_mem_promote(
     if !dry_run && cache.telemetry_enabled { kura_core.record_mem_promote_telemetry(root, transport, res.ok, t0) }
     if res.ok && !dry_run {
         embed_mem_guarded(cache, root, res.memory_id)
-        embed_page_guarded(cache, root, res.wiki_page_id)
+        embed_page_guarded(cache, root, res.wiki_page_id, false)
         cache.invalidate_l2()
         cache.invalidate_l1()
     }
@@ -218,7 +222,7 @@ pub fn svc_wiki_write(
     if !dry_run && cache.telemetry_enabled { kura_core.record_write_telemetry(root, transport, out, t0) }
     if !dry_run {
         if out is .Ok { path, .. } {
-            embed_page_guarded(cache, root, path)
+            embed_page_guarded(cache, root, path, true)
         }
     }
     out

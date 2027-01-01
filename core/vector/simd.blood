@@ -370,7 +370,7 @@ pub fn build_flat_vec_index_from_map(
     if n_docs == 0 || vec_map.len() == 0 { return empty_flat_vec_index(n_docs) }
     let dim: u64 = 0
     for d in 0..n_docs {
-        if vec_map.lookup(doc_ids[d]) is .Some(qv) {
+        if vec_map.get_view(doc_ids[d]) is .Some(qv) {
             if qv.len() > 0 { dim = qv.len(); break }
         }
     }
@@ -385,7 +385,7 @@ pub fn build_flat_vec_index_from_map(
 
     let n_rows: u64 = 0
     for d in 0..n_docs {
-        let .Some(qv) = vec_map.lookup(doc_ids[d]) else { continue }
+        let .Some(qv) = vec_map.get_view(doc_ids[d]) else { continue }
         if qv.len() != dim { continue }
         let sq: i64 = 0i64
         for j in 0..dim {

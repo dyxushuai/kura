@@ -143,7 +143,7 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
         kind_boost.push(mem_kind_boost(kd).to_f32())
         state_flag.push(if st == "active" { 1u8 } else { 0u8 })
 
-        doc_tfs = Map.new()
+        doc_tfs.clear()
         doc_terms.clear()
         for tok in t_tags.split(" ") {
             if tok.len() == 0 { continue }
