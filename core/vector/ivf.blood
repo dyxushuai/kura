@@ -26,10 +26,10 @@ priv fn nearest_centroid_i8(
     let c: u64 = 0
     while c < n4 {
         let (d0, d1, d2, d3) = simd_dot4_i8_padded(q_i16, centroids, c * dp, (c + 1) * dp, (c + 2) * dp, (c + 3) * dp, dp)
-        let s0 = d0.to_f32() * cent_inv_norms[c]
-        let s1 = d1.to_f32() * cent_inv_norms[c + 1]
-        let s2 = d2.to_f32() * cent_inv_norms[c + 2]
-        let s3 = d3.to_f32() * cent_inv_norms[c + 3]
+        let s0 = if cent_inv_norms[c] > 0.0f32 { d0.to_f32() * cent_inv_norms[c] } else { -1e30f32 }
+        let s1 = if cent_inv_norms[c + 1] > 0.0f32 { d1.to_f32() * cent_inv_norms[c + 1] } else { -1e30f32 }
+        let s2 = if cent_inv_norms[c + 2] > 0.0f32 { d2.to_f32() * cent_inv_norms[c + 2] } else { -1e30f32 }
+        let s3 = if cent_inv_norms[c + 3] > 0.0f32 { d3.to_f32() * cent_inv_norms[c + 3] } else { -1e30f32 }
         if s0 > best_s { best_s = s0; best_c = c }
         if s1 > best_s { best_s = s1; best_c = c + 1 }
         if s2 > best_s { best_s = s2; best_c = c + 2 }
@@ -37,9 +37,11 @@ priv fn nearest_centroid_i8(
         c += 4
     }
     while c < nlist {
-        let d = simd_dot_i8_padded(q_i16, centroids, c * dp, dp)
-        let s = d.to_f32() * cent_inv_norms[c]
-        if s > best_s { best_s = s; best_c = c }
+        if cent_inv_norms[c] > 0.0f32 {
+            let d = simd_dot_i8_padded(q_i16, centroids, c * dp, dp)
+            let s = d.to_f32() * cent_inv_norms[c]
+            if s > best_s { best_s = s; best_c = c }
+        }
         c += 1
     }
     best_c
@@ -59,12 +61,13 @@ priv fn quantize_f32_centroids(
         if cnt == 0u32 { continue }
         let base_s = c * dim
         let base_c = c * dp
-        let sq_f: f64 = 0.0
+        let max_abs: f64 = 0.0
         for j in 0..dim {
             let v = sums[base_s + j].to_f64()
-            sq_f += v * v
+            let av = if v < 0.0 { -v } else { v }
+            if av > max_abs { max_abs = av }
         }
-        let scale: f64 = if sq_f > 1e-12 { 127.0 / std.f64.sqrt(sq_f) } else { 0.0 }
+        let scale: f64 = if max_abs > 1e-12 { 127.0 / max_abs } else { 0.0 }
         let sq_i: i64 = 0i64
         for j in 0..dim {
             let qf = sums[base_s + j].to_f64() * scale

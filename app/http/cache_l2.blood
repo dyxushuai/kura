@@ -244,7 +244,7 @@ pub fn KuraHttpCache.write_page_cas_fast(c: KuraHttpCache, req: kura_core.WriteR
 pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions, query_vec: [f64], expected_space: str = "") -> kura_core.SearchResponse needs { std.sys.Fs } {
     if idx_opts.rebuild || idx_opts.in_memory || idx_opts.optimize {
         c.invalidate_l2()
-        return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec)
+        return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec, expected_space)
     }
     let need_vecs = query_vec.len > 0
     let now_ns = std.perf.now_ns()
@@ -261,7 +261,7 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
     }
     if kura_core.has_symlink_component(c.root, ".cache") || kura_core.has_symlink_component(c.root, ".cache/kura.sqlite") {
         c.invalidate_l2()
-        return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec)
+        return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec, expected_space)
     }
     let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
     let cur_db = kura_core.stat_file_sig(db_path); let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
@@ -292,5 +292,5 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
         },
         .None => (),
     }
-    kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec)
+    kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec, expected_space)
 }

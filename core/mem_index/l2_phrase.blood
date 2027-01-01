@@ -234,7 +234,7 @@ pub fn cursor_blk_max_at(idx: L2MemIndex, c: TermCursor, target_doc: u32) -> (f3
     if found >= c.blk_end {
         return (0.0f32, 0xffffffffu32)
     }
-    let bm = if c.unit_qw { idx.blk_max_impact[found] } else { idx.blk_max_impact[found] * c.q_weight }
+    let bm = if c.unit_qw { idx.blk_max_impact[found] } else { idx.blk_max_impact[found] * c.blk_scale }
     (bm, idx.blk_max_doc[found])
 }
 

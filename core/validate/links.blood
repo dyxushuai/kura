@@ -255,12 +255,10 @@ priv fn is_word_byte(b: u8) -> bool {
     is_ascii_digit(b) || is_ascii_alpha(b) || b == 95u8
 }
 
-/// Case-insensitive (ASCII) substring match requiring ASCII word boundaries when applicable.
-pub fn contains_word_ci(haystack: str, needle: str) -> bool {
-    let h = ascii_lower(haystack)
-    let n = ascii_lower(needle)
-    let hb: [u8] = h
-    let nb: [u8] = n
+/// Substring match on already-lowercased ASCII strings requiring ASCII word boundaries when applicable.
+pub fn contains_word_prelowered(haystack_low: str, needle_low: str) -> bool {
+    let hb: [u8] = haystack_low
+    let nb: [u8] = needle_low
     if nb.len == 0 || hb.len < nb.len { return false }
     let need_left = is_word_byte(nb[0])
     let need_right = is_word_byte(nb[nb.len - 1])
@@ -277,6 +275,11 @@ pub fn contains_word_ci(haystack: str, needle: str) -> bool {
         i += 1
     }
     false
+}
+
+/// Case-insensitive (ASCII) substring match requiring ASCII word boundaries when applicable.
+pub fn contains_word_ci(haystack: str, needle: str) -> bool {
+    contains_word_prelowered(ascii_lower(haystack), ascii_lower(needle))
 }
 
 pub fn is_valid_json_bytes(bytes: [u8]) -> bool {

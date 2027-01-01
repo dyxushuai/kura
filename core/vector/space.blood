@@ -44,10 +44,8 @@ priv fn vec_items_nonempty(mut db: bsqlite.Database) -> bool needs { std.sys.Fs 
 
 /// Reads stored hashed `space_key` from `.cache/kura-vectors.sqlite` ("" if absent/unkeyed/unsafe).
 pub fn read_vector_space_key(root: str) -> str needs { std.sys.Fs } {
-    let db_path = vectors_db_path(root)
-    if !fs_exists(db_path) { return "" }
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") { return "" }
-    match (try { bsqlite.Database.open(db_path)? }) {
+    if !fs_exists(vectors_db_path(root)) { return "" }
+    match open_kura_db_ro(root, ".cache/kura-vectors.sqlite") {
         .Ok(db) => {
             let key = read_vec_meta_key(mut db, "space_key") ?? ""
             bsqlite.Database.close(move db)
@@ -59,16 +57,14 @@ pub fn read_vector_space_key(root: str) -> str needs { std.sys.Fs } {
 
 /// Fast existence check for vector records of `kind` ('mem' or 'doc') without touching the network.
 pub fn has_vectors(root: str, kind: str) -> bool needs { std.sys.Fs } {
-    has_vectors_for_space(root, kind, "")
+    has_vectors_for_space_hash(root, kind, "")
 }
 
-/// Checks vector existence for `kind`; rejects unkeyed legacy DBs or mismatched hashed `space_key`.
-pub fn has_vectors_for_space(root: str, kind: str, space_key: str) -> bool needs { std.sys.Fs } {
-    let db_path = vectors_db_path(root)
-    if !fs_exists(db_path) { return false }
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") { return false }
-    let sk = hash_vector_space_key(space_key)
-    match (try { bsqlite.Database.open(db_path)? }) {
+/// Checks vector existence for `kind` against an already-hashed `space_hash` (`sha256:...`).
+pub fn has_vectors_for_space_hash(root: str, kind: str, space_hash: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists(vectors_db_path(root)) { return false }
+    let sk = space_hash.trim()
+    match open_kura_db_ro(root, ".cache/kura-vectors.sqlite") {
         .Ok(db) => {
             let res = try {
                 let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
@@ -85,6 +81,11 @@ pub fn has_vectors_for_space(root: str, kind: str, space_key: str) -> bool needs
         },
         .Err(_) => false,
     }
+}
+
+/// Checks vector existence for `kind`; rejects unkeyed legacy DBs or mismatched hashed `space_key`.
+pub fn has_vectors_for_space(root: str, kind: str, space_key: str) -> bool needs { std.sys.Fs } {
+    has_vectors_for_space_hash(root, kind, hash_vector_space_key(space_key))
 }
 
 /// Ensures `.cache/kura-vectors.sqlite` tracks hashed `(space_key, dim)`; clears `vec_items` on mismatch.

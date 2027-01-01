@@ -77,3 +77,21 @@ pub fn open_kura_db_rw(root: str, rel_db: str) -> Result<bsqlite.Database, str> 
     }
     open_kura_db_path_rw(join_rel(root, rel_db))
 }
+
+/// Opens an absolute SQLite path read-only with `SQLITE_BUSY_TIMEOUT_NS`.
+pub fn open_kura_db_path_ro(db_path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    let db = match (try { bsqlite.Database.open(db_path)? }) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err("failed to open sqlite ro ${db_path}: ${std.text.show(e)}"),
+    }
+    db.set_busy_timeout(std.time.Duration { ns: SQLITE_BUSY_TIMEOUT_NS })
+    .Ok(move db)
+}
+
+/// Opens a `.cache/` SQLite database under `root` read-only after rejecting symlink components.
+pub fn open_kura_db_ro(root: str, rel_db: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, rel_db) {
+        return .Err("sqlite database path contains a symlink: ${rel_db}")
+    }
+    open_kura_db_path_ro(join_rel(root, rel_db))
+}

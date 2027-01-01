@@ -139,7 +139,9 @@ pub fn best_snippet(body: str, high_q: Vec<str>) -> str {
 }
 
 pub fn round3(x: f64) -> f64 {
-    ((x * 1000.0 + 0.5).to_i64()).to_f64() / 1000.0
+    let scaled = x * 1000.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 1000.0
 }
 
 pub fn extract_iso_dates(text: str) -> Vec<str> {

@@ -208,7 +208,7 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
             op_c.insert(ev.op.clone(), (op_c.lookup(ev.op) ?? 0) + 1)
             if !ev.ok { op_e.insert(ev.op.clone(), (op_e.lookup(ev.op) ?? 0) + 1) }
             if ev.error_code.len() > 0 { err_c.insert(ev.error_code.clone(), (err_c.lookup(ev.error_code) ?? 0) + 1) }
-            let ts = op_t.lookup(ev.op) ?? []; ts.push(ev.elapsed_ms); op_t.insert(ev.op.clone(), ts)
+            op_t.push_entry(ev.op.clone(), ev.elapsed_ms)
             if ev.index_mode == "memory" { fallbacks += 1 }
             if ev.embed_fallback { emb_fb += 1 }
             if ev.truncated { trunc += 1 }

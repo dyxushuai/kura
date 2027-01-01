@@ -15,6 +15,7 @@ pub fn effective_vec_cos_threshold(cos_values: [f64], base_threshold: f64) -> f6
     let med = vals[n / 2]
     if med > ANISO_MEDIAN_FLOOR {
         let raised = med + ANISO_MIN_MARGIN
+        if raised > 0.98 { raised = 0.98 }
         if raised > base_threshold { return raised }
     }
     base_threshold
@@ -132,10 +133,17 @@ pub fn fuse_rrf_rank(
 }
 
 pub fn search_memories_hybrid(
-    root: str, query: str, opts: MemorySearchOptions, idx_opts: IndexOptions, query_vec: [f64],
+    root: str, query: str, opts: MemorySearchOptions, idx_opts: IndexOptions, query_vec: [f64], expected_space: str = "",
 ) -> MemorySearchResponse needs { std.sys.Fs, std.sys.Clock } {
-    if query_vec.len == 0 || !has_vectors(root, "mem") {
-        return search_memories(root, query, opts, idx_opts)
+    if query_vec.len == 0 || !has_vectors_for_space_hash(root, "mem", expected_space) {
+        let fb = search_memories(root, query, opts, idx_opts)
+        if query_vec.len > 0 && expected_space.trim().len() > 0 && has_vectors(root, "mem") {
+            return MemorySearchResponse {
+                query: fb.query, index: fb.index, results: fb.results,
+                warnings: merge_unique_warnings(fb.warnings, ["vector space mismatch between embedder and cached vectors; fallback to lexical"]),
+            }
+        }
+        return fb
     }
     let (eff_opts, extra_warns) = match resolve_search_project_options(root, opts) {
         .Ok(p) => p,
@@ -166,10 +174,17 @@ pub fn search_memories_hybrid(
 }
 
 pub fn search_wiki_hybrid(
-    root: str, query: str, opts: SearchOptions, idx_opts: IndexOptions, query_vec: [f64],
+    root: str, query: str, opts: SearchOptions, idx_opts: IndexOptions, query_vec: [f64], expected_space: str = "",
 ) -> SearchResponse needs { std.sys.Fs } {
-    if query_vec.len == 0 || !has_vectors(root, "doc") || idx_opts.in_memory {
-        return sync_and_search(root, query, opts, idx_opts)
+    if query_vec.len == 0 || !has_vectors_for_space_hash(root, "doc", expected_space) || idx_opts.in_memory {
+        let fb = sync_and_search(root, query, opts, idx_opts)
+        if query_vec.len > 0 && expected_space.trim().len() > 0 && !idx_opts.in_memory && has_vectors(root, "doc") {
+            return SearchResponse {
+                query: fb.query, index: fb.index, results: fb.results,
+                warnings: merge_unique_warnings(fb.warnings, ["vector space mismatch between embedder and cached vectors; fallback to lexical"]),
+            }
+        }
+        return fb
     }
     let db_path = join_rel(root, ".cache/kura.sqlite")
     if ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura.sqlite") {
@@ -227,10 +242,10 @@ pub fn with_recall_action(res: RecallResponse, action: RecallAction) -> RecallRe
     }
 }
 
-pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64]) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64], expected_space: str = "") -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
     let plan = match prepare_recall_plan(root, req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
-    let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec)
-    let wiki_resp = search_wiki_hybrid(root, req.query, plan.wiki_opts, IndexOptions {}, query_vec)
+    let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec, expected_space)
+    let wiki_resp = search_wiki_hybrid(root, req.query, plan.wiki_opts, IndexOptions {}, query_vec, expected_space)
     with_recall_warnings(assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
 }
 

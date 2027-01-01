@@ -11,7 +11,7 @@ pub fn term_mentioned(verified_low: str, term: str) -> bool {
     let t = term.trim()
     if t.len() == 0 { return false }
     let tl = ascii_lower(t)
-    if is_ascii_only_str(t) { tl.len() >= 4 && contains_word_ci(verified_low, tl) }
+    if is_ascii_only_str(t) { tl.len() >= 4 && contains_word_prelowered(verified_low, tl) }
     else { tl.len() >= 6 && verified_low.contains(tl) }
 }
 

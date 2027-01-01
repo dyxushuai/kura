@@ -262,3 +262,115 @@ test "restore_snapshot_if_matching preserves concurrent edits and promote keeps 
         assert !res.ok && (std.sys.Fs.read_text(join_rel(root, rel))?) == ext_edit
     }
 }
+
+test "BMW cursor_blk_max_at uses blk_scale under delta IDF shift" {
+    // 70 docs (> 2 BMW blocks of 32). Doc 68 has highest TF for rare term 'zephyr';
+    // tombstoning 15 other 'zephyr' docs raises its IDF scale > 1.0, exercising cursor_blk_max_at.
+    let docs: Vec<DocRecord> = []
+    for i in 0u64..70u64 {
+        let has_z = (i < 16u64) || (i == 68u64)
+        let body = if i == 68u64 {
+            "zephyr zephyr zephyr zephyr zephyr common"
+        } else if has_z {
+            "zephyr common filler filler filler filler filler"
+        } else {
+            "common filler filler filler filler filler"
+        }
+        docs.push(DocRecord {
+            doc_id: "doc-${i}", path: "notes/doc-${i}.md", title: "Doc ${i}", kind: "note",
+            domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-27",
+            tags: [], aliases: [], wallets: [],
+            title_toks: tokenize("Doc ${i}"), meta_toks: [],
+            body_toks: tokenize(body), unverified_toks: [],
+            body_verified: body, body_unverified: "",
+        })
+    }
+    let base = build_l2_from_docs(docs)
+    let tombs: Vec<u32> = []
+    let ddocs: Vec<DocRecord> = []
+    for i in 0u64..15u64 {
+        tombs.push(i.to_u32())
+        ddocs.push(DocRecord {
+            doc_id: "doc-${i}", path: "notes/doc-${i}.md", title: "Doc ${i}", kind: "note",
+            domain: "notes", status: "active", confidence: "high",
+            event_date: "", observed_at: "2026-12-28",
+            tags: [], aliases: [], wallets: [],
+            title_toks: tokenize("Doc ${i}"), meta_toks: [],
+            body_toks: tokenize("common updated only"), unverified_toks: [],
+            body_verified: "common updated only", body_unverified: "",
+        })
+    }
+    let delta = L2DeltaOverlay { tombstones: tombs, docs: ddocs }
+    let rebuilt_docs: Vec<DocRecord> = []
+    for i in 0u64..70u64 {
+        if i < 15u64 {
+            rebuilt_docs.push(clone_doc_record(delta.docs[i]))
+        } else {
+            let body = if i == 68u64 {
+                "zephyr zephyr zephyr zephyr zephyr common"
+            } else if i == 15u64 {
+                "zephyr common filler filler filler filler filler"
+            } else {
+                "common filler filler filler filler filler"
+            }
+            rebuilt_docs.push(DocRecord {
+                doc_id: "doc-${i}", path: "notes/doc-${i}.md", title: "Doc ${i}", kind: "note",
+                domain: "notes", status: "active", confidence: "high",
+                event_date: "", observed_at: "2026-12-27",
+                tags: [], aliases: [], wallets: [],
+                title_toks: tokenize("Doc ${i}"), meta_toks: [],
+                body_toks: tokenize(body), unverified_toks: [],
+                body_verified: body, body_unverified: "",
+            })
+        }
+    }
+    let fresh = build_l2_from_docs(rebuilt_docs)
+    let opts = SearchOptions { top: 2, min_score: 0.0, mode: "recall" }
+    let h_delta = base.search_hybrid_with_delta(delta, empty_flat_vec_index(base.n_docs), "zephyr common", opts, [])
+    let h_fresh = fresh.search("zephyr common", opts)
+    assert h_delta.len() > 0 && h_fresh.len() > 0
+    assert h_delta[0].id == "doc-68"
+    assert h_fresh[0].id == "doc-68"
+}
+
+test "IVF centroid quantization uses full max-abs i8 range and round3 handles negatives" {
+    let dim: u64 = 384
+    let dp: u64 = 384
+    let sums: Vec<f32> = Vec.filled(dim, 0.0f32)
+    // Uniform unit vector in 384d has components ~0.051; max-abs scaling maps them to 127 (not 6).
+    for j in 0..dim { sums[j] = 0.051f32 }
+    let counts: Vec<u32> = [1u32]
+    let centroids: Vec<u8> = Vec.filled(dp, 0u8)
+    let inv_norms: Vec<f32> = [0.0f32]
+    quantize_f32_centroids(sums, counts, 1, dim, dp, mut centroids, mut inv_norms)
+    assert decode_i8_byte(centroids[0]) == 127i64
+    assert inv_norms[0] > 0.0f32
+    assert round3(-0.5004) == -0.5
+    assert round3(-0.5006) == -0.501
+    let bg: Vec<f64> = Vec.filled(16, 0.95)
+    assert effective_vec_cos_threshold(bg.view_of(), DEFAULT_VEC_COS_THRESHOLD) <= 0.98
+}
+
+test "search_wiki_hybrid enforces expected_space isolation on fallback paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kura-space-iso-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let _ = init_wiki(root, "Space Isolation")
+        let p = "---\nid: alpha-doc\ntitle: Alpha Doc\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-27\ntags: [t]\n---\n\nAlpha content.\n"
+        std.sys.write_text(join_rel(root, "notes/alpha-doc.md"), p)?
+        let _ = sync_index_only(root, IndexOptions {})
+        let miss = list_missing_vector_items(root, "doc")
+        assert miss.len() == 1
+        let up = upsert_vector_batch_in_space(root, "doc", "model-a", [VectorUpsertEntry { item_id: miss[0].item_id.clone(), content_sha: miss[0].content_sha.clone(), vec: [1.0, 0.0, 0.0, 0.0] }])
+        assert up is .Ok(1)
+        let sp_a = hash_vector_space_key("model-a")
+        let sp_b = hash_vector_space_key("model-b")
+        let r_ok = search_wiki_hybrid(root, "unrelated semantic query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0], sp_a)
+        assert r_ok.results.len() == 1
+        let r_bad = search_wiki_hybrid(root, "unrelated semantic query", SearchOptions { top: 5, min_score: 0.0, mode: "recall" }, IndexOptions {}, [1.0, 0.0, 0.0, 0.0], sp_b)
+        assert r_bad.results.len() == 0
+        assert r_bad.warnings.len() > 0 && r_bad.warnings[0].contains("vector space mismatch")
+    }
+}

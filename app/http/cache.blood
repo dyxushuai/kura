@@ -274,7 +274,7 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
     }
     if kura_core.has_symlink_component(c.root, ".cache") || kura_core.has_symlink_component(c.root, ".cache/kura-memory.sqlite") {
         c.invalidate_l1()
-        let fb = kura_core.search_memories_hybrid(c.root, query, eff_opts, kura_core.IndexOptions {}, query_vec)
+        let fb = kura_core.search_memories_hybrid(c.root, query, eff_opts, kura_core.IndexOptions {}, query_vec, expected_space)
         return kura_core.MemorySearchResponse { query: fb.query, index: fb.index, results: fb.results, warnings: kura_core.merge_unique_warnings(extra_warns, fb.warnings) }
     }
     let db_path = kura_core.join_rel(kura_core.join_rel(c.root, ".cache"), "kura-memory.sqlite")
@@ -314,7 +314,7 @@ pub fn KuraHttpCache.search_memory(c: KuraHttpCache, query: str, opts: kura_core
         let st = match move miss_stats { .Some(ms) => move ms, .None => fb_stats }
         return kura_core.MemorySearchResponse { query: query.clone(), index: st, results: hits, warnings: kura_core.merge_unique_warnings(extra_warns, warns) }
     }
-    let fb = kura_core.search_memories_hybrid(c.root, query, eff_opts, kura_core.IndexOptions {}, query_vec)
+    let fb = kura_core.search_memories_hybrid(c.root, query, eff_opts, kura_core.IndexOptions {}, query_vec, expected_space)
     kura_core.MemorySearchResponse { query: fb.query, index: fb.index, results: fb.results, warnings: kura_core.merge_unique_warnings(extra_warns, fb.warnings) }
 }
 

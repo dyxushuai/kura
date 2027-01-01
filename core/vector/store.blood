@@ -103,10 +103,7 @@ priv fn read_existing_vec_shas(root: str, kind: str) -> Map<str, str> needs { st
     let out: Map<str, str> = Map.new()
     let db_path = vectors_db_path(root)
     if !fs_exists(db_path) { return out }
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
-        return out
-    }
-    if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
+    if open_kura_db_ro(root, ".cache/kura-vectors.sqlite") is .Ok(db) {
         let rr = try {
             let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
             let rs = db.query_params("SELECT item_id, content_sha FROM vec_items WHERE kind = ?", p.view_of())?
@@ -140,7 +137,7 @@ pub fn list_vector_items(root: str, kind: str, include_existing: bool) -> Vec<Mi
     if kind == "mem" {
         for m in load_all_memories(root) {
             if m.state != "active" && m.state != "candidate" { continue }
-            if existing.lookup(m.id) is .Some(old_sha) {
+            if existing.get_view(m.id) is .Some(old_sha) {
                 if old_sha == m.sha256 { continue }
             }
             let text = if m.why.trim().len() > 0 { "${m.text}\n${m.why}" } else { m.text.clone() }
@@ -151,8 +148,8 @@ pub fn list_vector_items(root: str, kind: str, include_existing: bool) -> Vec<Mi
     if kind == "doc" {
         let _ = sync_index_only(root, IndexOptions {})
         let kdb = join_rel(join_rel(root, ".cache"), "kura.sqlite")
-        if !fs_exists(kdb) || has_symlink_component(root, ".cache/kura.sqlite") { return out }
-        if (try { bsqlite.Database.open(kdb)? }) is .Ok(db) {
+        if !fs_exists(kdb) { return out }
+        if open_kura_db_ro(root, ".cache/kura.sqlite") is .Ok(db) {
             let rr = try {
                 let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs ORDER BY doc_id")?
                 for r in rs.rows {
@@ -161,7 +158,7 @@ pub fn list_vector_items(root: str, kind: str, include_existing: bool) -> Vec<Mi
                     let bv = cell_str(r, 2)
                     let bu = cell_str(r, 3)
                     let sha = compute_doc_vec_sha(title, bv, bu)
-                    if existing.lookup(did) is .Some(old_sha) {
+                    if existing.get_view(did) is .Some(old_sha) {
                         if old_sha == sha { continue }
                     }
                     let text = doc_vec_text(title, bv, bu)
@@ -187,11 +184,8 @@ pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { 
     if kind != "mem" && kind != "doc" { return out }
     let db_path = vectors_db_path(root)
     if !fs_exists(db_path) { return out }
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") {
-        return out
-    }
     let raw: Vec<(str, str, Vec<u8>)> = []
-    if (try { bsqlite.Database.open(db_path)? }) is .Ok(db) {
+    if open_kura_db_ro(root, ".cache/kura-vectors.sqlite") is .Ok(db) {
         let rr = try {
             let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
             let rs = db.query_params("SELECT item_id, content_sha, qvec FROM vec_items WHERE kind = ?", p.view_of())?
@@ -215,7 +209,7 @@ pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { 
             }
         }
         for row in raw {
-            if live.lookup(row.0) is .Some(cur_sha) {
+            if live.get_view(row.0) is .Some(cur_sha) {
                 if cur_sha == row.1 { out.insert(row.0.clone(), row.2.clone()) }
             }
         }
@@ -226,15 +220,17 @@ pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { 
     let disk_loaded = false
     let disk_docs: Map<str, str> = Map.new()
     for row in raw {
-        if live_docs.lookup(row.0) is .Some(cur_sha) {
-            if cur_sha == row.1 { out.insert(row.0.clone(), row.2.clone()) }
-            continue
+        if live_docs.get_view(row.0) is .Some(cur_sha) {
+            if cur_sha == row.1 {
+                out.insert(row.0.clone(), row.2.clone())
+                continue
+            }
         }
         if !disk_loaded {
             disk_docs = disk_doc_vec_shas(root)
             disk_loaded = true
         }
-        if disk_docs.lookup(row.0) is .Some(d_sha) {
+        if disk_docs.get_view(row.0) is .Some(d_sha) {
             if d_sha == row.1 { out.insert(row.0.clone(), row.2.clone()) }
         }
     }
@@ -266,10 +262,7 @@ priv fn live_doc_vec_shas(root: str) -> Result<Map<str, str>, str> needs { std.s
     }
     let kdb = join_rel(join_rel(root, ".cache"), "kura.sqlite")
     if !fs_exists(kdb) { return .Ok(out) }
-    let db = match (try { bsqlite.Database.open(kdb)? }) {
-        .Ok(d) => move d,
-        .Err(e) => return .Err("failed to open kura.sqlite for vector gc: ${std.text.show(e)}"),
-    }
+    let db = open_kura_db_ro(root, ".cache/kura.sqlite")?
     let rr = try {
         let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs")?
         for r in rs.rows {
