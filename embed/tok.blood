@@ -1,5 +1,5 @@
 /// Zero-copy SentencePiece Unigram tokenizer (Darts precompiled_charsmap + Viterbi DP) over GGUF spans.
-namespace kura_core
+namespace kura_embed
 
 priv const FNV_OFFSET_64: u64 = 14695981039346656037u64
 priv const FNV_PRIME_64: u64 = 1099511628211u64

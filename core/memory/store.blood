@@ -303,14 +303,14 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
         }
         let exp = req.expected_sha256.trim()
         if exp.len() == 0 && !req.force {
-            let cdiff = diff.format_unified(existing_raw, req.text.trim(), "disk", "incoming", 3).to_str() ?? ""
+            let cdiff = format_unified_diff(existing_raw, req.text.trim(), DiffLabels { old_label: "disk", new_label: "incoming" }, 3)
             return SaveMemoryOutcome.Conflict {
                 id: req_id, expected_sha256: "", current_sha256: existing.sha256,
                 diff: cdiff, message: "expected_sha256 is required to update an existing memory (or pass force=true)",
             }
         }
         if exp.len() > 0 && exp != existing.sha256 {
-            let cdiff = diff.format_unified(existing_raw, req.text.trim(), "disk", "incoming", 3).to_str() ?? ""
+            let cdiff = format_unified_diff(existing_raw, req.text.trim(), DiffLabels { old_label: "disk", new_label: "incoming" }, 3)
             return SaveMemoryOutcome.Conflict {
                 id: req_id, expected_sha256: exp, current_sha256: existing.sha256,
                 diff: cdiff, message: "CAS hash mismatch; memory changed concurrently",
@@ -403,7 +403,7 @@ pub fn save_memory_unlocked(root: str, req: SaveMemoryRequest) -> SaveMemoryOutc
     }
     let md = render_memory_markdown(rec)
     let new_sha = sha256_hex(md)
-    let udiff = diff.format_unified(old_text, md, "disk", "incoming", 3).to_str() ?? ""
+    let udiff = format_unified_diff(old_text, md, DiffLabels { old_label: "disk", new_label: "incoming" }, 3)
     if !req.dry_run {
         if is_create && fs_exists(join_rel(root, final_rel)) {
             return SaveMemoryOutcome.IoError { message: "memory file already exists on disk: ${final_rel}" }

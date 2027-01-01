@@ -44,24 +44,18 @@ priv fn print_usage() needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.new()
     out.push_str("kura ${kura_core.version()} - pure-Blood Markdown wiki, memory, soul sync & Streamable HTTP MCP engine\n\n")
     out.push_str("Usage: kura [--local] [--no-telemetry] <command> [options]\n\nCommands:\n")
-    out.push_str("  init [--root DIR] [--title TITLE] [--json]\n")
-    out.push_str("  list [--root DIR] [--domain D] [--kind K] [--status S] [--json]\n")
+    out.push_str("  init [--root DIR] [--title TITLE] [--json]\n  list [--root DIR] [--domain D] [--kind K] [--status S] [--json]\n")
     out.push_str("  log --verb <ingest|query|lint> --summary TEXT [--detail LINE] [--root DIR] [--json]\n")
     out.push_str("  search <query> [--root DIR] [--domain D] [--top N] [--min-score F] [--mode strict|recall] [--active-only] [--rebuild] [--no-cache] [--embed-url URL] [--no-telemetry] [--json]\n")
-    out.push_str("  read <id-or-path> [--root DIR] [--json]\n")
-    out.push_str("  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--no-telemetry] [--root DIR]\n")
-    out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n")
-    out.push_str("  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--soul-warn-chars N] [--json]\n")
+    out.push_str("  read <id-or-path> [--root DIR] [--json]\n  write <rel-path> --file PATH [--expected-sha256 SHA] [--dry-run] [--no-sync-index] [--no-telemetry] [--root DIR]\n")
+    out.push_str("  inbox <slug> --file PATH [--agent NAME] [--root DIR]\n  validate [--root DIR] [--strict-graph|--no-strict-graph] [--stale-days N] [--soul-warn-chars N] [--json]\n")
     out.push_str("  sync-index [--root DIR] [--rebuild] [--no-cache] [--optimize] [--check-index] [--sync-index] [--json]\n")
     out.push_str("  maintain [--root DIR] [--stale-days N] [--inbox-warn-days N] [--soul-warn-chars N] [--optimize] [--rebuild] [--no-cache] [--write-report] [--lint-bundle] [--max-bundle-bytes N] [--json]\n")
-    out.push_str("  memory <save|search|read|list|forget|promote> [options]\n")
-    out.push_str("  soul <init|add|rm|enable|disable|set-budget|status|diff|render|sync|presets> [options]\n")
+    out.push_str("  memory <save|search|read|list|forget|promote> [options]\n  soul <init|add|rm|enable|disable|set-budget|status|diff|render|sync|presets> [options]\n")
     out.push_str("  embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--embed-gguf PATH] [--json]\n")
     out.push_str("  embed local --gguf PATH [--tokenize] [--bench N] [--threads N] [--stdin-json] [--json] TEXT...\n")
     out.push_str("  recall <query> [--root DIR] [--project P] [--agent A] [--budget N] [--mode strict|recall] [--embed-url URL] [--no-telemetry] [--json]\n")
-    out.push_str("  stats [--root DIR] [--days N] [--json]\n")
-    out.push_str("  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--soul-sync] [--soul-config PATH] [--no-soul-prompt] [--soul-backrun-cooldown DUR] [--soul-backrun-timeout DUR] [--embed-gguf PATH] [--no-telemetry]\n")
-    out.push_str("  bench-engine\n")
+    out.push_str("  stats [--root DIR] [--days N] [--json]\n  serve [--root DIR] [--host ADDR] [--port PORT] [--token TOK] [--allow-unauthenticated] [--soul-sync] [--soul-config PATH] [--no-soul-prompt] [--soul-backrun-cooldown DUR] [--soul-backrun-timeout DUR] [--embed-gguf PATH] [--no-telemetry]\n  bench-engine\n")
     let _ = write_stdout(out.to_str() ?? "")
 }
 
@@ -232,13 +226,9 @@ priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { s
     let root = f.get_or("--root", root0)
     if try_daemon_read(root, allow_daemon, target, f.has("--json")) is .Some(rc) { return rc }
     let r = kura_core.read_page(root, target)
-    if f.has("--json") {
-        let _ = write_stdout("${std.json.encode(r)}\n")
-        return if r.ok { 0u8 } else { 1u8 }
-    }
+    if f.has("--json") { let _ = write_stdout("${std.json.encode(r)}\n"); return if r.ok { 0u8 } else { 1u8 } }
     if !r.ok { write_stderr("ERROR: ${r.err}"); return 1u8 }
-    let _ = write_stdout("path: ${r.path}\nid: ${r.id}\nsha256: ${r.sha256}\n---\n${r.content}")
-    0u8
+    let _ = write_stdout("path: ${r.path}\nid: ${r.id}\nsha256: ${r.sha256}\n---\n${r.content}"); 0u8
 }
 
 priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, KuraEmbedder } {
@@ -454,29 +444,54 @@ priv fn run_cli_dispatch(args: Vec<str>, root: str, tel_on: bool, allow_daemon: 
     }
 }
 
+priv fn env_truthy(var_name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(var_name) is .Some(v) {
+        let low = kura_core.ascii_lower(v.trim())
+        if low == "1" || low == "true" || low == "yes" { return true }
+    }
+    false
+}
+
+priv fn should_enable_unaudited_tls(args: Vec<str>) -> bool needs { std.sys.Env } {
+    if !env_truthy("KURA_ALLOW_UNAUDITED_TLS") { return false }
+    if kura_core.ascii_lower((std.sys.Env.var("KURA_EMBED_URL") ?? "").trim()).starts_with("https://") { return true }
+    if kura_core.ascii_lower((std.sys.Env.var("KURA_SERVER_URL") ?? "").trim()).starts_with("https://") { return true }
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--embed-url" && kura_core.ascii_lower(args[i + 1].trim()).starts_with("https://") { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn run_main_with_embedder(args: Vec<str>, root: str, tel_on: bool, allow_daemon: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, std.tasks.Tasks }
+{
+    let gguf_env = resolve_embed_gguf_env()
+    let need_gguf = gguf_env.len() > 0 && args.len() > 0
+        && (args[0] == "search" || args[0] == "write" || args[0] == "memory" || args[0] == "recall")
+    if need_gguf {
+        if open_local_gguf(gguf_env) is .Ok(h) {
+            let rc = provide { LocalGgufEmbedder(h.model, h.mmap, h.model_name.clone(), h.model_url.clone()) } { run_cli_dispatch(args, root, tel_on, allow_daemon) }
+            release_local_gguf(move h)
+            return rc
+        }
+    }
+    let env_url = std.sys.Env.var("KURA_EMBED_URL") ?? ""
+    let env_model = std.sys.Env.var("KURA_EMBED_MODEL") ?? ""
+    provide { LiveEmbedder(env_url, env_model) } { run_cli_dispatch(args, root, tel_on, allow_daemon) }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { tls.Unaudited } {
-            let (args, flag_no_tel, allow_daemon) = strip_leading_global_flags(std.os.args())
-            let tel_on = !flag_no_tel && telemetry_enabled_env()
-            let root = default_root()
-            let gguf_env = resolve_embed_gguf_env()
-            let need_gguf = gguf_env.len() > 0 && args.len() > 0
-                && (args[0] == "search" || args[0] == "write" || args[0] == "memory" || args[0] == "recall")
-            if need_gguf {
-                if open_local_gguf(gguf_env) is .Ok(h) {
-                    let rc = provide { LocalGgufEmbedder(h.model, h.mmap, h.model_name.clone(), h.model_url.clone()) } {
-                        run_cli_dispatch(args, root, tel_on, allow_daemon)
-                    }
-                    release_local_gguf(move h)
-                    return rc
-                }
-            }
-            let env_embed_url = std.sys.Env.var("KURA_EMBED_URL") ?? ""
-            let env_embed_model = std.sys.Env.var("KURA_EMBED_MODEL") ?? ""
-            provide { LiveEmbedder(env_embed_url, env_embed_model) } {
-                run_cli_dispatch(args, root, tel_on, allow_daemon)
-            }
+        let (args, flag_no_tel, allow_daemon) = strip_leading_global_flags(std.os.args())
+        let tel_on = !flag_no_tel && telemetry_enabled_env()
+        let root = default_root()
+        if should_enable_unaudited_tls(args) {
+            write_stderr("WARN: KURA_ALLOW_UNAUDITED_TLS enabled; using unaudited pure-Blood TLS 1.3 backend")
+            provide { tls.Unaudited } { run_main_with_embedder(args, root, tel_on, allow_daemon) }
+        } else {
+            provide { tls.Disabled } { run_main_with_embedder(args, root, tel_on, allow_daemon) }
         }
     }
 }

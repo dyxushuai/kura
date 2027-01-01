@@ -104,10 +104,7 @@ priv fn run_one_bench_query(
 priv fn handle_bench_open(parts: Vec<str>) -> Result<BenchState, str> needs { std.sys.Fs } {
     if parts.len() < 4 { return .Err("open requires wiki_root, queries_tsv, query_vecs_bin") }
     let root = parts[1].clone()
-    let .Ok(db) = kura_core.open_kura_db_rw(root, ".cache/kura.sqlite") else { return .Err("failed to open kura.sqlite") }
-    let mi_res = try { kura_core.build_l2_mem_index(mut db)? }
-    bsqlite.Database.close(move db)
-    let .Ok(mem_idx) = mi_res else { return .Err("failed to build L2MemIndex") }
+    let .Ok(mem_idx) = kura_core.load_l2_mem_index_from_cache(root) else { return .Err("failed to build L2MemIndex") }
     let vdb = kura_core.join_rel(kura_core.join_rel(root, ".cache"), "kura-vectors.sqlite")
     let vec_idx = if kura_core.fs_exists(vdb) {
         mem_idx.build_vec_index(kura_core.load_vectors_for_kind(root, "doc"))

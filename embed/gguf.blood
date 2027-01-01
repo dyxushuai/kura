@@ -1,5 +1,5 @@
 /// Zero-copy GGUF v3 loader for quantized BERT/XLM-R embedding models (`pkg/gguf` + `std.ReadMap`).
-namespace kura_core
+namespace kura_embed
 
 pub const GGML_TYPE_F32: u32 = 0u32
 pub const GGML_TYPE_I8: u32 = 24u32
@@ -341,14 +341,6 @@ pub fn load_bert_gguf_bytes(move bytes: std.bytes.Bytes) -> Result<BertGgufModel
 
 pub fn load_bert_gguf_map(move map: std.ReadMap) -> Result<BertGgufModel, str> {
     build_model_from_map(move map)
-}
-
-pub fn open_bert_gguf(path: str) -> Result<BertGgufModel, str> needs { std.sys.Fs } {
-    let res = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
-    match move res {
-        .Ok(map) => build_model_from_map(move map),
-        .Err(e) => .Err("failed to mmap GGUF ${path}: ${std.text.show(e)}"),
-    }
 }
 
 pub fn into_bert_gguf_map(move m: BertGgufModel) -> std.ReadMap {

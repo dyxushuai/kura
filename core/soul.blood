@@ -388,7 +388,7 @@ pub fn sync_soul_targets(root: str, targets: Vec<SoulTarget>, opts: SoulSyncOpti
         if exists && existing == next_text {
             results.push(make_target_res(t, "in_sync", rlen, rchars, rtok, ev, false, "", "")); continue
         }
-        let d = diff.format_unified(existing, next_text, t.path, "${t.path} (kura soul)", 3).to_str() ?? ""
+        let d = format_unified_diff(existing, next_text, DiffLabels { old_label: t.path.clone(), new_label: "${t.path} (kura soul)" }, 3)
         if opts.check_only {
             drifted += 1; results.push(make_target_res(t, "drifted", rlen, rchars, rtok, ev, false, d, "")); continue
         }

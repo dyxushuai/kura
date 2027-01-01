@@ -1,5 +1,5 @@
 /// Offline unit tests for pure-Blood GGUF v3 BERT loader, Unigram tokenizer, and AVX2 kernels.
-namespace kura_core
+namespace kura_embed
 
 priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
     let sb: [u8] = s

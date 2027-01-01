@@ -73,18 +73,6 @@ priv fn budget_simd_dot4(
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn budget_dyn_quantize(x: [f32], n: u64, mut q_out: Vec<i16>) -> f32 {
-    dyn_quantize_tensor_i16(x, n, mut q_out)
-}
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn budget_linear_i8_w(
-    q_x: [i16], s_x: f32, seq_len: u64, buf: [u8], proj: ProjSpans, mut w_i16: [i16], mut out: Vec<f32>,
-) {
-    linear_i8_simd_w(q_x, s_x, seq_len, buf, proj, mut w_i16, mut out)
-}
-
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn budget_has_num_norm(hb: [u8]) -> bool {
     haystack_has_num_norm(hb)
 }
@@ -92,14 +80,6 @@ priv fn budget_has_num_norm(hb: [u8]) -> bool {
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn budget_contains_word_ci(haystack: str, needle_low: str, has_nn: bool) -> bool {
     contains_word_ci_known(haystack, needle_low, has_nn)
-}
-
-priv fn kb_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
-    let bits = v.to_bits()
-    out.push_byte((bits & 0xffu32).to_u8())
-    out.push_byte(((bits >> 8) & 0xffu32).to_u8())
-    out.push_byte(((bits >> 16) & 0xffu32).to_u8())
-    out.push_byte(((bits >> 24) & 0xffu32).to_u8())
 }
 
 test "SIMD dot1 and dot4 match scalar reference under zero-alloc @budget" {
@@ -124,44 +104,6 @@ test "SIMD dot1 and dot4 match scalar reference under zero-alloc @budget" {
         assert d1 == ref_dot_i8_scalar(qs, ws, dp, dp)
         assert d2 == ref_dot_i8_scalar(qs, ws, dp * 2, dp)
         assert d3 == ref_dot_i8_scalar(qs, ws, dp * 3, dp)
-    }
-}
-
-test "SIMD BERT dyn_quantize and linear_i8_simd_w satisfy zero-alloc @budget" {
-    let seq: u64 = 3
-    let k_dim: u64 = 64
-    let n_dim: u64 = 8
-    let x: Vec<f32> = Vec.with_capacity(seq * k_dim)
-    for i in 0..(seq * k_dim) {
-        x.push((((i * 23) % 201).to_i64() - 100i64).to_f32() / 32.0f32)
-    }
-    let q_x: Vec<i16> = Vec.filled(seq * k_dim, 0i16)
-    let sx = budget_dyn_quantize(x.view_of(), seq * k_dim, mut q_x)
-    assert sx > 0.0f32 && std.f32.is_finite(sx)
-
-    let buf = std.bytes.Bytes.new()
-    let q_off: u64 = 0
-    for i in 0..(n_dim * k_dim) { buf.push_byte(((i * 37 + 11) % 256).to_u8()) }
-    let s_off = buf.len()
-    for i in 0..n_dim { kb_push_f32_le(mut buf, ((i % 9) + 1).to_f32() / 1000.0f32) }
-    let b_off = buf.len()
-    for i in 0..n_dim { kb_push_f32_le(mut buf, (i.to_i64() - 4i64).to_f32() / 10.0f32) }
-
-    let proj = ProjSpans { q_off, s_off, b_off, in_dim: k_dim, out_dim: n_dim }
-    let w_i16: Vec<i16> = Vec.filled(n_dim * k_dim, 0i16)
-    let out: Vec<f32> = Vec.filled(seq * n_dim, 0.0f32)
-    budget_linear_i8_w(q_x.view_of(), sx, seq, buf.view_of(), proj, mut w_i16.view_of_mut(), mut out)
-    for ti in 0..seq {
-        for ni in 0..n_dim {
-            let acc: i64 = 0i64
-            for ki in 0..k_dim {
-                acc += q_x[ti * k_dim + ki].to_i64() * decode_i8_byte(buf.view_of()[q_off + ni * k_dim + ki])
-            }
-            let sc = sx * read_f32_le_bytes(buf.view_of(), s_off + ni * 4)
-            let bi = read_f32_le_bytes(buf.view_of(), b_off + ni * 4)
-            let diff = out[ti * n_dim + ni] - (acc.to_f32() * sc + bi)
-            assert diff <= 1e-4f32 && diff >= -1e-4f32
-        }
     }
 }
 

@@ -364,14 +364,14 @@ priv fn write_page_cas_unlocked_inner(root: str, req: WriteRequest, pre_check: O
         if is_create {
             return WriteOutcome.Conflict {
                 path: rel, expected_sha256: "new", current_sha256: old_sha,
-                unified_diff: diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? "",
+                unified_diff: format_unified_diff(old_text, req.content, DiffLabels { old_label: "disk", new_label: "incoming" }, 3),
                 message: "file already exists; pass expected_sha256 to update",
             }
         }
         if old_sha != expected {
             return WriteOutcome.Conflict {
                 path: rel, expected_sha256: expected, current_sha256: old_sha,
-                unified_diff: diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? "",
+                unified_diff: format_unified_diff(old_text, req.content, DiffLabels { old_label: "disk", new_label: "incoming" }, 3),
                 message: "CAS hash mismatch; file changed concurrently",
             }
         }
@@ -385,7 +385,7 @@ priv fn write_page_cas_unlocked_inner(root: str, req: WriteRequest, pre_check: O
     }
     if errs.len() > 0 { return WriteOutcome.Invalid { path: rel, errors: errs } }
     let new_sha = sha256_hex(req.content)
-    let d = diff.format_unified(old_text, req.content, "disk", "incoming", 3).to_str() ?? ""
+    let d = format_unified_diff(old_text, req.content, DiffLabels { old_label: "disk", new_label: "incoming" }, 3)
     let idx_synced = false
     if !req.dry_run {
         if write_safe_text_atomic(root, rel, req.content, SafeWriteOptions { scan_secrets: false, create_parents: is_create }) is .Err(msg) {

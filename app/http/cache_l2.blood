@@ -209,15 +209,7 @@ priv fn refresh_l2_snap(c: KuraHttpCache, db_path: str, idx_opts: kura_core.Inde
         })
         match move reused { .Some(snap) => return (.Some(move snap), .None), .None => () }
         if (try std.sys.Fs.make_dir_all(kura_core.join_rel(c.root, ".cache"))) is .Err(_) { return (.None, .None) }
-        let .Ok(db) = kura_core.open_kura_db_rw(c.root, ".cache/kura.sqlite") else { return (.None, .None) }
-        let run_res = try {
-            let st = kura_core.sync_into_with_sigs(mut db, c.root, cur_sigs.view_of(), idx_opts, true)?
-            let mem_idx = kura_core.build_l2_mem_index(mut db)?
-            let uv = kura_core.read_user_version(mut db)?
-            (st, move mem_idx, uv)
-        }
-        bsqlite.Database.close(move db)
-        let .Ok((st, mem_idx, uv)) = run_res else { return (.None, .None) }
+        let .Ok((st, mem_idx, uv)) = kura_core.sync_and_build_l2_mem_index(c.root, cur_sigs.view_of(), idx_opts) else { return (.None, .None) }
 
         let (vec_idx, vec_space_key) = if load_vecs && cur_vdb.exists {
             (mem_idx.build_vec_index(kura_core.load_vectors_for_kind(c.root, "doc")), kura_core.read_vector_space_key(c.root))

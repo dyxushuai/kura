@@ -335,18 +335,18 @@ test "par_bert_matches_single_thread_exact" {
             },
         }
         if gguf_path.len() == 0 || !kura_core.fs_exists(gguf_path) { return }
-        let .Ok(m) = kura_core.open_bert_gguf(gguf_path) else { assert false; return }
-        defer kura_core.close_bert_gguf(move m)
+        let .Ok(m) = open_bert_gguf(gguf_path) else { assert false; return }
+        defer kura_embed.close_bert_gguf(move m)
         let sm = std.sync.Shared.new<BertMeta>(bert_meta_from_model(gguf_path, m, true))
         defer std.sync.Shared.release(move sm)
         let samples: Vec<str> = [
             "How does Kura isolate vector spaces safely?",
             "Kura is a local-first Markdown wiki, scoped agent memory store, and rule sync tool written in Blood. It uses an in-memory CSR inverted index with Block-Max WAND pruning, pure-Blood quantized GGUF embedding inference with AVX2 SIMD kernels, atomic vector space swaps, and compare-and-swap concurrency guards across coding agents.",
         ]
-        let sc = kura_core.new_bert_scratch()
+        let sc = kura_embed.new_bert_scratch()
         for txt in samples {
-            let ids = kura_core.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, txt)
-            let ref_v = kura_core.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids.view_of(), mut sc)
+            let ids = kura_embed.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, txt)
+            let ref_v = kura_embed.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids.view_of(), mut sc)
             let par_v = bert_embed_ids_parallel(sm, m.map.view_of(), ids.view_of(), 6)
             assert ref_v.len() == par_v.len() && ref_v.len() > 0
             let dot: f64 = 0.0; let na: f64 = 0.0; let nb: f64 = 0.0; let max_d: f64 = 0.0
@@ -378,24 +378,24 @@ priv fn fv_vec_close(a: [f64], b: [f64]) -> bool {
 // Regression test for Codex P1 #1: concurrent nested parallel BERT must never deadlock even on BLOOD_THREADS=2.
 test "par_bert_concurrent_no_deadlock" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let bytes = kura_core.build_synthetic_bert_gguf()
-        let .Ok(m) = kura_core.load_bert_gguf_bytes(move bytes) else { assert false; return }
-        defer kura_core.close_bert_gguf(move m)
+        let bytes = kura_embed.build_synthetic_bert_gguf()
+        let .Ok(m) = kura_embed.load_bert_gguf_bytes(move bytes) else { assert false; return }
+        defer kura_embed.close_bert_gguf(move m)
         let sm = std.sync.Shared.new<BertMeta>(bert_meta_from_model("mem://synthetic", m, true))
         defer std.sync.Shared.release(move sm)
 
         let t0 = "hi abc hi abc"
         let t1 = "abc hi abc hi"
-        let ids0 = kura_core.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, t0)
-        let ids1 = kura_core.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, t1)
+        let ids0 = kura_embed.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, t0)
+        let ids1 = kura_embed.bert_tokenize_view(m.map.view_of(), m.cfg, m.tok, t1)
         assert ids0.len() >= 6 && ids1.len() >= 6
-        let sc = kura_core.new_bert_scratch()
-        let ref0 = kura_core.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids0.view_of(), mut sc)
-        let ref1 = kura_core.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids1.view_of(), mut sc)
+        let sc = kura_embed.new_bert_scratch()
+        let ref0 = kura_embed.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids0.view_of(), mut sc)
+        let ref1 = kura_embed.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids1.view_of(), mut sc)
         let x0_a: Vec<f32> = Vec.filled(ids0.len() * m.cfg.hidden, 0.0f32)
-        kura_core.embed_tokens_norm_into(m.map.view_of(), m.cfg, m.emb, ids0.view_of(), mut x0_a)
+        kura_embed.embed_tokens_norm_into(m.map.view_of(), m.cfg, m.emb, ids0.view_of(), mut x0_a)
         let x0_b: Vec<f32> = Vec.filled(ids1.len() * m.cfg.hidden, 0.0f32)
-        kura_core.embed_tokens_norm_into(m.map.view_of(), m.cfg, m.emb, ids1.view_of(), mut x0_b)
+        kura_embed.embed_tokens_norm_into(m.map.view_of(), m.cfg, m.emb, ids1.view_of(), mut x0_b)
 
         let s_in = std.sync.Shared.new((ids0.len(), x0_a, ref0, ids1.len(), x0_b, ref1))
         defer std.sync.Shared.release(move s_in)
@@ -421,12 +421,12 @@ test "par_bert_concurrent_no_deadlock" {
 // Always-on CI differential parity covering QKV, parallel O (>=24), parallel MHA (>=128), and 2-layer residuals.
 test "par_bert_matches_single_thread_synthetic_all_branches" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let bytes = kura_core.build_synthetic_bert_gguf_cfg(2, 4, 144, 140)
-        let .Ok(m) = kura_core.load_bert_gguf_bytes(move bytes) else { assert false; return }
-        defer kura_core.close_bert_gguf(move m)
+        let bytes = kura_embed.build_synthetic_bert_gguf_cfg(2, 4, 144, 140)
+        let .Ok(m) = kura_embed.load_bert_gguf_bytes(move bytes) else { assert false; return }
+        defer kura_embed.close_bert_gguf(move m)
         let sm = std.sync.Shared.new<BertMeta>(bert_meta_from_model("mem://syn-par", m, true))
         defer std.sync.Shared.release(move sm)
-        let sc = kura_core.new_bert_scratch()
+        let sc = kura_embed.new_bert_scratch()
         let lens: Vec<u64> = [1, 8, 24, 132]
         for sl in lens {
             let ids: Vec<u32> = Vec.with_capacity(sl)
@@ -434,7 +434,7 @@ test "par_bert_matches_single_thread_synthetic_all_branches" {
                 let tok = if i == 0 { 0u32 } else if i + 1 == sl { 2u32 } else { (4u64 + (i % 4)).to_u32() }
                 ids.push(tok)
             }
-            let ref_v = kura_core.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids.view_of(), mut sc)
+            let ref_v = kura_embed.bert_embed_ids_into(m.map.view_of(), m.cfg, m.emb, m.layers.view_of(), ids.view_of(), mut sc)
             let par_v = bert_embed_ids_parallel(sm, m.map.view_of(), ids.view_of(), 4)
             assert fv_vec_close(ref_v.view_of(), par_v.view_of())
         }
@@ -447,19 +447,19 @@ test "local_gguf_survives_file_unlink_and_replace" {
         let tmp = std.r#test.TempDir.with_prefix("kura-gguf-bind-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = "${tmp.path()}/model.gguf"
-        let raw_vec = kura_core.build_synthetic_bert_gguf().into_vec()
+        let raw_vec = kura_embed.build_synthetic_bert_gguf().into_vec()
         let expected_fp = kura_core.sha256_hex(raw_vec.view_of())[0..16].clone()
         let .Ok(_) = (try std.sys.Fs.write(path, raw_vec)) else { assert false; return }
 
-        let ref_bytes = kura_core.build_synthetic_bert_gguf()
-        let .Ok(rm) = kura_core.load_bert_gguf_bytes(move ref_bytes) else { assert false; return }
-        defer kura_core.close_bert_gguf(move rm)
+        let ref_bytes = kura_embed.build_synthetic_bert_gguf()
+        let .Ok(rm) = kura_embed.load_bert_gguf_bytes(move ref_bytes) else { assert false; return }
+        defer kura_embed.close_bert_gguf(move rm)
         let texts: Vec<str> = ["hi abc", "abc hi", "hi hi", "abc abc", "hi abc hi"]
-        let sc = kura_core.new_bert_scratch()
+        let sc = kura_embed.new_bert_scratch()
         let refs: Vec<Vec<f64>> = []
         for txt in texts {
-            let ids = kura_core.bert_tokenize_view(rm.map.view_of(), rm.cfg, rm.tok, txt)
-            refs.push(kura_core.bert_embed_ids_into(rm.map.view_of(), rm.cfg, rm.emb, rm.layers.view_of(), ids.view_of(), mut sc))
+            let ids = kura_embed.bert_tokenize_view(rm.map.view_of(), rm.cfg, rm.tok, txt)
+            refs.push(kura_embed.bert_embed_ids_into(rm.map.view_of(), rm.cfg, rm.emb, rm.layers.view_of(), ids.view_of(), mut sc))
         }
 
         let .Ok(h) = open_local_gguf(path) else { assert false; return }

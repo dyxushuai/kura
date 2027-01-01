@@ -453,3 +453,40 @@ pub fn sync_index_only(root: str, idx_opts: IndexOptions) -> IndexSyncStats need
 pub fn sync_and_search(root: str, query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse needs { std.sys.Fs } {
     run_with_mode(root, query, true, opts, idx_opts)
 }
+
+pub struct ParsedSyncRequest {
+    pub db_path: str,
+    pub no_cache: bool,
+    pub stale: bool,
+    pub total_n: u64,
+    pub opts: IndexOptions,
+}
+
+pub fn sync_parsed_to_index(
+    root: str,
+    req: ParsedSyncRequest,
+    fresh_sigs: [FileSig],
+    parsed: [Option<ParsedDoc>],
+) -> Result<(u64, u64, u64, u64, bool), str> needs { std.sys.Fs } {
+    let db_res: Result<bsqlite.Database, str> = if req.no_cache {
+        match (try { bsqlite.Database.open_memory_rw()? }) {
+            .Ok(d) => .Ok(move d),
+            .Err(e) => .Err("${std.text.show(e)}"),
+        }
+    } else {
+        open_kura_db_path_rw(req.db_path)
+    }
+    let .Ok(db) = db_res else { return .Err("failed to open sqlite") }
+    let run_res = try {
+        if req.stale {
+            sync_into_with_sigs(mut db, root, fresh_sigs, req.opts, !req.no_cache)?
+        } else {
+            sync_parsed_into_with_sigs(mut db, parsed, req.total_n, req.opts, !req.no_cache)?
+        }
+    }
+    bsqlite.Database.close(move db)
+    match move run_res {
+        .Ok(tuple) => .Ok(tuple),
+        .Err(_) => .Err("parallel index build failed"),
+    }
+}

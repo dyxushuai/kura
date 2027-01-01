@@ -1,5 +1,5 @@
 /// Pure-Blood quantized BERT/XLM-R forward pass with reusable scratch buffers and L2-normalized mean pooling.
-namespace kura_core
+namespace kura_embed
 
 priv const INV_SQRT2_F32: f32 = 0.7071067811865475f32
 

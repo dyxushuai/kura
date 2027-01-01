@@ -369,6 +369,33 @@ pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sy
     build_l2_from_docs(docs)
 }
 
+pub fn sync_and_build_l2_mem_index(
+    root: str, sigs: [FileSig], opts: IndexOptions,
+) -> Result<((u64, u64, u64, u64, bool), L2MemIndex, i64), str> needs { std.sys.Fs } {
+    let db = open_kura_db_rw(root, ".cache/kura.sqlite")?
+    let run_res = try {
+        let st = sync_into_with_sigs(mut db, root, sigs, opts, true)?
+        let mem_idx = build_l2_mem_index(mut db)?
+        let uv = read_user_version(mut db)?
+        (st, move mem_idx, uv)
+    }
+    bsqlite.Database.close(move db)
+    match move run_res {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err("failed to sync/build L2 index: ${std.text.show(e)}"),
+    }
+}
+
+pub fn load_l2_mem_index_from_cache(root: str) -> Result<L2MemIndex, str> needs { std.sys.Fs } {
+    let db = open_kura_db_rw(root, ".cache/kura.sqlite")?
+    let mi_res = try { build_l2_mem_index(mut db)? }
+    bsqlite.Database.close(move db)
+    match move mi_res {
+        .Ok(mi) => .Ok(move mi),
+        .Err(e) => .Err("failed to build L2MemIndex: ${std.text.show(e)}"),
+    }
+}
+
 pub fn L2MemIndex.build_vec_index(idx: L2MemIndex, vec_map: Map<str, Vec<u8>>) -> FlatVecIndex {
     build_flat_vec_index_from_map(idx.n_docs, idx.doc_ids, idx.domain_ids, idx.is_active, vec_map)
 }

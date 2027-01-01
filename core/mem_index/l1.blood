@@ -202,6 +202,23 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
     }
 }
 
+pub fn sync_and_build_l1_mem_index(
+    root: str, db_path: str, sigs: [FileSig], opts: IndexOptions,
+) -> Result<(IndexSyncStats, L1MemIndex, i64), str> needs { std.sys.Fs } {
+    let db = open_kura_db_rw(root, ".cache/kura-memory.sqlite")?
+    let run_res = try {
+        let st = sync_mem_db_with_sigs(mut db, root, "disk", db_path, sigs, opts)?
+        let mem_idx = build_l1_mem_index(mut db)?
+        let uv = read_user_version(mut db)?
+        (st, move mem_idx, uv)
+    }
+    bsqlite.Database.close(move db)
+    match move run_res {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err("failed to sync/build L1 index: ${std.text.show(e)}"),
+    }
+}
+
 pub fn L1MemIndex.build_vec_index(idx: L1MemIndex, vec_map: Map<str, Vec<u8>>) -> FlatVecIndex {
     let empty_dom: Vec<u16> = Vec.filled(idx.n_docs, 0u16)
     build_flat_vec_index_from_map(idx.n_docs, idx.mem_ids, empty_dom, idx.state_flag, vec_map)

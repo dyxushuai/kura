@@ -94,7 +94,7 @@ priv fn read_index_state(root: str) -> Result<(str, bool, str), SyncIndexResult>
 
 priv fn apply_index_update(root: str, current: str, next_text: str, count: u64, label: str, upd: str, action: IndexSyncAction) -> SyncIndexResult needs { std.sys.Fs } {
     let in_sync = current == next_text
-    let diff_text = if in_sync || action == .CheckNoDiff { "" } else { diff.format_unified(current, next_text, "index.md (disk)", label, 3).to_str() ?? "" }
+    let diff_text = if in_sync || action == .CheckNoDiff { "" } else { format_unified_diff(current, next_text, DiffLabels { old_label: "index.md (disk)", new_label: label.clone() }, 3) }
     if action == .Write && !in_sync {
         if write_safe_text_atomic(root, "index.md", next_text, SafeWriteOptions { scan_secrets: false, create_parents: false }) is .Err(_) {
             return SyncIndexResult { ok: false, in_sync: false, pages: count, updated: upd.clone(), diff_text, err: "failed to write index.md" }

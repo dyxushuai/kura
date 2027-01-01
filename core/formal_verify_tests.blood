@@ -266,53 +266,7 @@ test "formal_cas_history_linearizable" {
     verify.spec<CasModel, CasState, CasOp>(CasModel {}).linearizable(calls, verify.LinearOptions { name: "cas_lin" })
 }
 
-// --- Oracle 1: Differential check of SIMD linear_i8_simd & simd_dot4_i8_padded vs scalar i64 ---
-priv fn fv_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
-    let bits = v.to_bits()
-    out.push_byte((bits & 0xffu32).to_u8())
-    out.push_byte(((bits >> 8) & 0xffu32).to_u8())
-    out.push_byte(((bits >> 16) & 0xffu32).to_u8())
-    out.push_byte(((bits >> 24) & 0xffu32).to_u8())
-}
-
-test "formal_diff_linear_i8_simd_matches_scalar_i64" {
-    verify.property(verify.TrialOptions { seed: 201u64, trials: 100u64, name: "linear_i8_diff" }, { mut t =>
-        let seq = t.uint_span(1, 5)
-        let k_dim = t.uint_span(1, 2) * 32
-        let n_dim = t.uint_span(1, 7)
-        let x: Vec<f32> = Vec.with_capacity(seq * k_dim)
-        for _ in 0..(seq * k_dim) { x.push(t.int_span(-100i64, 100i64).to_f32() / 32.0f32) }
-        let q_x: Vec<i16> = Vec.filled(seq * k_dim, 0i16)
-        let sx = dyn_quantize_tensor_i16(x.view_of(), seq * k_dim, mut q_x)
-        let buf = std.bytes.Bytes.new()
-        let q_off: u64 = 0
-        for _ in 0..(n_dim * k_dim) { buf.push_byte(t.uint_span(0, 255).to_u8()) }
-        let s_off = buf.len()
-        for _ in 0..n_dim { fv_push_f32_le(mut buf, t.int_span(1i64, 50i64).to_f32() / 1000.0f32) }
-        let b_off = buf.len()
-        for _ in 0..n_dim { fv_push_f32_le(mut buf, t.int_span(-20i64, 20i64).to_f32() / 10.0f32) }
-        let proj = ProjSpans { q_off, s_off, b_off, in_dim: k_dim, out_dim: n_dim }
-        let got: Vec<f32> = Vec.filled(seq * n_dim, 0.0f32)
-        let bv = buf.view_of()
-        linear_i8_simd(q_x.view_of(), sx, seq, bv, proj, mut got)
-        for ti in 0..seq {
-            for ni in 0..n_dim {
-                let acc: i64 = 0i64
-                for ki in 0..k_dim {
-                    let wv = decode_i8_byte(bv[q_off + ni * k_dim + ki])
-                    acc += q_x[ti * k_dim + ki].to_i64() * wv
-                }
-                let sc = sx * read_f32_le_bytes(bv, s_off + ni * 4)
-                let bi = read_f32_le_bytes(bv, b_off + ni * 4)
-                let want = acc.to_f32() * sc + bi
-                let diff = got[ti * n_dim + ni] - want
-                if diff > 1e-4f32 || diff < -1e-4f32 { return false }
-            }
-        }
-        true
-    })
-}
-
+// --- Oracle 1: Differential check of SIMD simd_dot4_i8_padded vs scalar i64 ---
 test "formal_diff_simd_dot4_matches_scalar" {
     verify.property(verify.TrialOptions { seed: 202u64, trials: 100u64, name: "dot4_diff" }, { mut t =>
         let dim = t.uint_span(1, 4) * 32

@@ -2,7 +2,62 @@
 // Kernel: AVX2 f32->i16 dynamic quantization and 2x4 VPMADDWD quantized BERT matmul.
 // Reference: core/formal_verify_tests.blood#formal_diff_linear_i8_simd_matches_scalar_i64
 // Test: core/kernel_budget_tests.blood#SIMD BERT dyn_quantize and linear_i8_simd_w satisfy zero-alloc @budget
-namespace kura_core
+namespace kura_embed
+
+@overflow(wrap) @inline(always)
+pub fn dot1_i8_sliced(q: [i16], w: [u8], dim_padded: u64) -> i32
+    requires q.len >= dim_padded && w.len >= dim_padded
+{
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0
+    while i + 32 <= dim_padded {
+        let d0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, i))
+        let q0 = std.simd.i16x16.load_slice(q, i)
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(q0, d0))
+
+        let d1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, i + 16))
+        let q1 = std.simd.i16x16.load_slice(q, i + 16)
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(q1, d1))
+        i += 32
+    }
+    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
+}
+
+@overflow(wrap) @inline(always)
+pub fn dot4_i8_sliced(
+    q: [i16], w0: [u8], w1: [u8], w2: [u8], w3: [u8], dim_padded: u64,
+) -> (i32, i32, i32, i32)
+    requires q.len >= dim_padded
+    requires w0.len >= dim_padded && w1.len >= dim_padded && w2.len >= dim_padded && w3.len >= dim_padded
+{
+    let a0 = std.simd.i32x8.splat(0i32)
+    let a1 = std.simd.i32x8.splat(0i32)
+    let a2 = std.simd.i32x8.splat(0i32)
+    let a3 = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0
+    while i + 32 <= dim_padded {
+        let ql = std.simd.i16x16.load_slice(q, i)
+        let qh = std.simd.i16x16.load_slice(q, i + 16)
+
+        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, i))))
+        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, i))))
+        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, i))))
+        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(ql, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, i))))
+
+        a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, i + 16))))
+        a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, i + 16))))
+        a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, i + 16))))
+        a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(qh, std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, i + 16))))
+        i += 32
+    }
+    (
+        std.simd.i32x8.reduce_add(a0),
+        std.simd.i32x8.reduce_add(a1),
+        std.simd.i32x8.reduce_add(a2),
+        std.simd.i32x8.reduce_add(a3),
+    )
+}
 
 priv const ROUND_MAGIC_F32: f32 = 12582912.0f32
 

@@ -216,16 +216,6 @@ test "prop_c3d325e_stale_sha_vector_filter" {
 }
 
 // Native seeded fuzz targets runnable via `blood test --fuzz 3s -k fuzz_`
-test "fuzz_gguf_parser" (seed: u64, mut t: std.Tape) {
-    let _ = seed
-    let raw = t.bytes(160)
-    let ok = match parse_bert_gguf_view(raw.view_of()) {
-        .Ok(_) => true,
-        .Err(_) => true,
-    }
-    assert ok
-}
-
 test "fuzz_tokenize_and_frontmatter" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let s = t.utf8(64)
@@ -364,62 +354,4 @@ test "prop_c3d325e_24c2a0f_quant_bounds_and_recall_budget" {
         let packed = pack_recall_response("q", budget, ms, ws)
         packed.used_bytes <= budget
     })
-}
-
-// 38687d1: GGUF parser rejects arbitrary truncated/corrupted bytes without panicking; dyn_quantize handles NaN/Inf/subnormals.
-test "prop_38687d1_gguf_corrupt_and_dyn_quant_finite" {
-    verify.property(verify.TrialOptions { seed: 116u64, trials: 200u64, name: "gguf_fuzz" }, { mut t =>
-        let raw = t.bytes(128)
-        let buf = std.bytes.Bytes.from_vec(move raw)
-        let res = load_bert_gguf_bytes(move buf)
-        match move res {
-            .Ok(m) => { close_bert_gguf(move m); true },
-            .Err(_) => true,
-        }
-    })
-    // Counterexample regression: NaN, +Inf, -Inf, and subnormal delta must never produce NaN scale or trap.
-    let sub_x: Vec<f32> = [0.0f32, 1.0e-43f32, 0.0f32, -1.0e-43f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    let q_out: Vec<i16> = Vec.filled(8, 0i16)
-    let sc1 = dyn_quantize_tensor_i16(sub_x.view_of(), 8, mut q_out)
-    assert std.f32.is_finite(sc1) && sc1 > 0.0f32
-    let nan_v = 0.0f32 / 0.0f32
-    let inf_v = 1.0f32 / 0.0f32
-    let bad_x: Vec<f32> = [nan_v, inf_v, -inf_v, 1.0f32, -1.0f32, 0.5f32, -0.5f32, 0.0f32]
-    let sc2 = dyn_quantize_tensor_i16(bad_x.view_of(), 8, mut q_out)
-    assert std.f32.is_finite(sc2) && sc2 > 0.0f32
-    for q in q_out { assert q >= -255i16 && q <= 255i16 }
-}
-
-test "prop_dyn_quantize_simd_matches_scalar_exact" {
-    verify.property(verify.TrialOptions { seed: 117u64, trials: 120u64, name: "dyn_quant_parity" }, { mut t =>
-        let n = t.uint_span(1, 51)
-        let xs: Vec<f32> = Vec.with_capacity(n)
-        for _ in 0..n {
-            let v = (t.uint_span(0, 400).to_f32() - 200.0f32) * 0.25f32
-            xs.push(v)
-        }
-        let q_simd: Vec<i16> = Vec.filled(n, 0i16)
-        let sc = dyn_quantize_tensor_i16(xs.view_of(), n, mut q_simd)
-        let xmin: f32 = 0.0f32; let xmax: f32 = 0.0f32
-        for i in 0..n { if xs[i] < xmin { xmin = xs[i] }; if xs[i] > xmax { xmax = xs[i] } }
-        let ref_sc = if xmax > xmin { (xmax - xmin) / 255.0f32 } else { 1.0f32 }
-        if ref_sc != sc { return false }
-        let zp_f = std.f32.round_ties_even(-xmin / ref_sc)
-        let zp: i32 = if zp_f < 0.0f32 { 0i32 } else if zp_f > 255.0f32 { 255i32 } else { zp_f.to_i32() }
-        for i in 0..n {
-            let qf = std.f32.round_ties_even(xs[i] / ref_sc) + zp.to_f32()
-            let qi: i32 = if qf < 0.0f32 { 0i32 } else if qf > 255.0f32 { 255i32 } else { qf.to_i32() }
-            if q_simd[i] != (qi - zp).to_i16() { return false }
-        }
-        true
-    })
-    let const_x: Vec<f32> = Vec.filled(19, 3.5f32)
-    let qc: Vec<i16> = Vec.filled(19, 0i16)
-    let scc = dyn_quantize_tensor_i16(const_x.view_of(), 19, mut qc)
-    assert scc > 0.0f32
-    let zero_x: Vec<f32> = Vec.filled(17, 0.0f32)
-    let qz: Vec<i16> = Vec.filled(17, 9i16)
-    let scz = dyn_quantize_tensor_i16(zero_x.view_of(), 17, mut qz)
-    assert scz == 1.0f32
-    for q in qz { assert q == 0i16 }
 }

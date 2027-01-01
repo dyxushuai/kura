@@ -203,24 +203,7 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
     } else {
         kura_core.sync_index_from_parsed_unlocked(root, parsed.view_of(), idx_action)
     }
-    let db_res: Result<bsqlite.Database, str> = if no_cache {
-        match (try { bsqlite.Database.open_memory_rw()? }) {
-            .Ok(d) => .Ok(move d),
-            .Err(e) => .Err("${std.text.show(e)}"),
-        }
-    } else { kura_core.open_kura_db_path_rw(db_path) }
-    let .Ok(db) = db_res else {
-        if (move lock_opt) is .Some(lfd) { let _ = kura_core.close_lock_fd(move lfd) }
-        return (kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "failed to open sqlite" }, idx_md)
-    }
-    let run_res = try {
-        if stale {
-            kura_core.sync_into_with_sigs(mut db, root, fresh_sigs.view_of(), opts, !no_cache)?
-        } else {
-            kura_core.sync_parsed_into_with_sigs(mut db, parsed.view_of(), n, opts, !no_cache)?
-        }
-    }
-    bsqlite.Database.close(move db)
+    let run_res = kura_core.sync_parsed_to_index(root, kura_core.ParsedSyncRequest { db_path: db_path.clone(), no_cache, stale, total_n: n, opts }, fresh_sigs.view_of(), parsed.view_of())
     if (move lock_opt) is .Some(lfd) { let _ = kura_core.close_lock_fd(move lfd) }
     let st = match run_res {
         .Ok(tuple) => kura_core.IndexSyncStats {
@@ -228,7 +211,7 @@ pub fn parallel_sync_rebuild(root: str, move cur_sigs: Vec<kura_core.FileSig>, r
             total: tuple.0, indexed: tuple.1, skipped: tuple.2, deleted: tuple.3,
             optimized: tuple.4, db_bytes: if no_cache { 0 } else { kura_core.db_file_size(db_path) }, err: "",
         },
-        .Err(_) => kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: "parallel index build failed" },
+        .Err(msg) => kura_core.IndexSyncStats { mode: "error", db_path, total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0, err: msg },
     }
     (st, idx_md)
 }
