@@ -31,7 +31,7 @@ RECALL_OWNER_ALLOW = {
 }
 VECTOR_SYNC_ALLOWED_FNS = {"sync_one_kind", "sync_embeddings"}
 HOT_ZERO_COPY_FILES = {
-    "app/embed/local.blood",
+    "runtime/embed/local.blood",
     "core/mem_index/l1.blood",
     "core/mem_index/l1_search.blood",
     "core/mem_index/l2.blood",
@@ -322,7 +322,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                 )
 
             # 12. Zero-copy ratchets (no json.Value, no prod std.bytes.of_str, no hot .get( clones)
-            if (rel.startswith("core/") or rel.startswith("app/")) and rel.endswith(".blood") and not is_test and not exc_ok:
+            if (rel.startswith("embed/") or rel.startswith("core/") or rel.startswith("runtime/") or rel.startswith("app/")) and rel.endswith(".blood") and not is_test and not exc_ok:
                 if JSON_VALUE_RE.search(ln):
                     errors.append(
                         f"[no_json_value] {rel}:{idx}: dynamic std.json.Value / decode_value in prod; "
@@ -354,16 +354,34 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                 ):
                     errors.append(
                         f"[single_service_facade] {rel}:{idx}: direct validate/maintain/search_wiki call in app/http/; "
-                        "route through svc_validate / svc_maintain / svc_wiki_search in app/service.blood"
+                        "route through KuraService in runtime/service.blood"
+                    )
+                if (rel.startswith("app/http/") or rel.startswith("app/mcp/")) and ("bsqlite." in ln or "upsert_vector_batch" in ln):
+                    errors.append(
+                        f"[package_isolation] {rel}:{idx}: direct bsqlite/upsert_vector_batch in transport layer; "
+                        "route through KuraService / McpBackend"
                     )
 
-        # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in app/)
-        if rel.startswith("app/") and rel.endswith(".blood") and not is_test:
+        # 3b. vector_space_boundary (reset_vector_space_for_sync restricted to sync fns in runtime/ and app/)
+        if (rel.startswith("runtime/") or rel.startswith("app/")) and rel.endswith(".blood") and not is_test:
             _check_embed_client_funs(rel, text, today, errors)
 
         # 10. no_syscalls_under_cache_mutex
-        if rel in ("app/http/cache.blood", "app/http/cache_l2.blood"):
+        if rel in ("runtime/cache.blood", "runtime/cache_l2.blood"):
             _check_cache_mutex_syscalls(rel, text, today, errors)
+
+        # 11. package_isolation manifests
+        if rel == "embed/package.blood":
+            if "caps: []" not in text or "test_caps: []" not in text:
+                errors.append("[package_isolation] embed/package.blood: kura_embed must declare caps: [] and test_caps: []")
+        elif rel == "core/package.blood":
+            if "allow_ffi: true" in text:
+                errors.append("[package_isolation] core/package.blood: kura_core must not declare allow_ffi: true")
+            if 'name: "gguf"' in text or 'name: "diff"' in text:
+                errors.append("[package_isolation] core/package.blood: kura_core must not depend on gguf or diff")
+        elif rel == "app/package.blood":
+            if 'name: "bsqlite"' in text:
+                errors.append("[package_isolation] app/package.blood: kura_cli must not depend directly on bsqlite")
 
         # 4. http_get_readonly
         if rel in ("app/http/server.blood", "app/http/search.blood"):

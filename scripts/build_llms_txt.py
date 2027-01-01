@@ -87,7 +87,7 @@ BANNED_STALE_PHRASES = (
     "tools (15)",
 )
 
-REPO_PATH_RE = re.compile(r"`((?:core|app|bench|scripts)/[A-Za-z0-9_./-]+\.(?:blood|py|sh|java))`")
+REPO_PATH_RE = re.compile(r"`((?:embed|core|runtime|app|bench|scripts)/[A-Za-z0-9_./-]+\.(?:blood|py|sh|java))`")
 VERSION_RE = re.compile(r'pub fn version\(\) -> str \{\s*"([^"]+)"\s*\}')
 
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
