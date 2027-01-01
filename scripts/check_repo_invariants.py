@@ -92,6 +92,14 @@ def _line_has_valid_exception(line: str, rel: str, lineno: int, today: dt.date, 
     return True
 
 
+_EFFECT_CLAUSE_RE = re.compile(r"\b(?:needs|fails)\s*\{[^{}]*\}")
+
+
+def _strip_blood_sig_clauses(line: str) -> str:
+    code = line.split("//", 1)[0]
+    return _EFFECT_CLAUSE_RE.sub("", code)
+
+
 def _extract_blood_fn_body(text: str, fn_name: str) -> tuple[int, str] | None:
     lines = text.splitlines()
     pat = re.compile(rf"^\s*(?:pub\s+|priv\s+)?fn\s+{re.escape(fn_name)}\b")
@@ -106,10 +114,13 @@ def _extract_blood_fn_body(text: str, fn_name: str) -> tuple[int, str] | None:
     seen_open = False
     end_idx = len(lines)
     for j in range(start_idx, len(lines)):
-        depth += lines[j].count("{")
-        if lines[j].count("{") > 0:
+        scan = _strip_blood_sig_clauses(lines[j]) if not seen_open else lines[j].split("//", 1)[0]
+        opens = scan.count("{")
+        closes = scan.count("}")
+        depth += opens
+        if opens > 0:
             seen_open = True
-        depth -= lines[j].count("}")
+        depth -= closes
         if seen_open and depth <= 0:
             end_idx = j + 1
             break
@@ -157,16 +168,20 @@ BLOOD_TRAPS = (
 CACHE_MUTEX_SYSCALLS = (
     "stat_dir_paths_match(",
     "scan_domain_sigs(",
+    "scan_domain_dirs(",
     "scan_memory_sigs(",
     "stat_file_sig(",
+    "vec_sigs_stat(",
+    "parse_single_doc_from_disk(",
+    "open_kura_db_rw(",
 )
 
 
 def _check_cache_mutex_syscalls(rel: str, text: str, today: dt.date, errors: list[str]) -> None:
     lines = text.splitlines()
-    marker = "with_mutex<L2SnapSlot"
+    markers = ("with_mutex<L2SnapSlot", "with_mutex<L1SnapSlot")
     for i, ln in enumerate(lines):
-        if marker not in ln:
+        if not any(m in ln for m in markers):
             continue
         depth = 0
         seen_open = False
@@ -181,7 +196,7 @@ def _check_cache_mutex_syscalls(rel: str, text: str, today: dt.date, errors: lis
                     if call in cur and not _line_has_valid_exception(cur, rel, j + 1, today, errors):
                         errors.append(
                             f"[no_syscalls_under_cache_mutex] {rel}:{j + 1}: filesystem call '{call}' inside "
-                            "L2SnapSlot mutex; copy metadata out and stat outside the lock"
+                            "cache snapshot mutex; copy metadata out and stat outside the lock"
                         )
             if seen_open and depth <= 0:
                 break
@@ -299,12 +314,12 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                 and rel.endswith(".blood")
                 and not is_test
                 and rel != "core/safe_io.blood"
-                and "bsqlite.Database.open_rw(" in ln
+                and ("bsqlite.Database.open_rw(" in ln or "bsqlite.Database.open(" in ln)
                 and not exc_ok
             ):
                 errors.append(
-                    f"[single_sqlite_open_boundary] {rel}:{idx}: raw bsqlite.Database.open_rw( outside core/safe_io.blood; "
-                    "use open_kura_db_rw / open_kura_db_path_rw"
+                    f"[single_sqlite_open_boundary] {rel}:{idx}: raw bsqlite.Database.open* outside core/safe_io.blood; "
+                    "use open_kura_db_rw / open_kura_db_path_rw / open_kura_db_ro"
                 )
 
             # 12. Zero-copy ratchets (no json.Value, no prod std.bytes.of_str, no hot .get( clones)
@@ -356,7 +371,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
             res = _extract_blood_fn_body(text, "handle_api_search")
             if res is not None:
                 start_ln, body = res
-                if "IndexOptions" in body and ("rebuild: false" not in body or "in_memory: false" not in body):
+                if "IndexOptions" not in body or "rebuild: false" not in body or "in_memory: false" not in body:
                     errors.append(
                         f"[http_get_readonly] {rel}:{start_ln}: handle_api_search must pass "
                         "IndexOptions { rebuild: false, in_memory: false, ... } and reject mutating GET params "

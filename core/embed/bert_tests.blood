@@ -67,12 +67,10 @@ priv fn build_i8_pattern(n: u64, seed: i32) -> std.bytes.Bytes {
     b
 }
 
-pub fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
+pub fn build_synthetic_bert_gguf_cfg(n_layers: u64, n_heads: u64, max_pos: u64, max_seq: u64) -> std.bytes.Bytes {
     let hidden: u64 = 32
     let ffn: u64 = 64
     let vocab_size: u64 = 8
-    let max_pos: u64 = 16
-    let max_seq: u64 = 10
 
     let pieces: Vec<str> = ["<s>", "<pad>", "</s>", "<unk>", "▁hi", "▁a", "b", "c"]
     let pscores: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, -2.0f32, -2.5f32, -3.0f32]
@@ -105,18 +103,20 @@ pub fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
     tensors.push(TestTensor { name: "emb.ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
     tensors.push(TestTensor { name: "emb.ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
     let proj_names: Vec<str> = ["q", "k", "v", "o", "ff1", "ff2"]
-    for pi in 0..proj_names.len() {
-        let pn = proj_names[pi]
-        let in_d = if pn == "ff2" { ffn } else { hidden }
-        let out_d = if pn == "ff1" { ffn } else { hidden }
-        tensors.push(TestTensor { name: "blk.0.${pn}.q", elem_type: GGML_TYPE_I8, dims: [in_d, out_d], data: build_i8_pattern(in_d * out_d, pi.to_i32() + 2) })
-        tensors.push(TestTensor { name: "blk.0.${pn}.s", elem_type: GGML_TYPE_F32, dims: [out_d], data: build_ones_f32(out_d, 0.02f32) })
-        tensors.push(TestTensor { name: "blk.0.${pn}.b", elem_type: GGML_TYPE_F32, dims: [out_d], data: build_ones_f32(out_d, 0.01f32) })
+    for li in 0..n_layers {
+        for pi in 0..proj_names.len() {
+            let pn = proj_names[pi]
+            let in_d = if pn == "ff2" { ffn } else { hidden }
+            let out_d = if pn == "ff1" { ffn } else { hidden }
+            tensors.push(TestTensor { name: "blk.${li}.${pn}.q", elem_type: GGML_TYPE_I8, dims: [in_d, out_d], data: build_i8_pattern(in_d * out_d, (li * 7 + pi).to_i32() + 2) })
+            tensors.push(TestTensor { name: "blk.${li}.${pn}.s", elem_type: GGML_TYPE_F32, dims: [out_d], data: build_ones_f32(out_d, 0.02f32) })
+            tensors.push(TestTensor { name: "blk.${li}.${pn}.b", elem_type: GGML_TYPE_F32, dims: [out_d], data: build_ones_f32(out_d, 0.01f32) })
+        }
+        tensors.push(TestTensor { name: "blk.${li}.attn_ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
+        tensors.push(TestTensor { name: "blk.${li}.attn_ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
+        tensors.push(TestTensor { name: "blk.${li}.ffn_ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
+        tensors.push(TestTensor { name: "blk.${li}.ffn_ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
     }
-    tensors.push(TestTensor { name: "blk.0.attn_ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
-    tensors.push(TestTensor { name: "blk.0.attn_ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
-    tensors.push(TestTensor { name: "blk.0.ffn_ln.w", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 1.0f32) })
-    tensors.push(TestTensor { name: "blk.0.ffn_ln.b", elem_type: GGML_TYPE_F32, dims: [hidden], data: build_ones_f32(hidden, 0.0f32) })
     tensors.push(TestTensor { name: "tok.charsmap", elem_type: GGML_TYPE_I8, dims: [cm_buf.len()], data: move cm_buf })
     tensors.push(TestTensor { name: "tok.strings", elem_type: GGML_TYPE_I8, dims: [str_buf.len()], data: move str_buf })
     tensors.push(TestTensor { name: "tok.offsets", elem_type: GGML_TYPE_I32, dims: [vocab_size + 1], data: move off_buf })
@@ -134,8 +134,8 @@ pub fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
     push_gguf_kv_u32(mut out, "bert.context_length", max_pos.to_u32())
     push_gguf_kv_u32(mut out, "bert.max_seq_len", max_seq.to_u32())
     push_gguf_kv_u32(mut out, "bert.embedding_length", hidden.to_u32())
-    push_gguf_kv_u32(mut out, "bert.block_count", 1u32)
-    push_gguf_kv_u32(mut out, "bert.attention.head_count", 2u32)
+    push_gguf_kv_u32(mut out, "bert.block_count", n_layers.to_u32())
+    push_gguf_kv_u32(mut out, "bert.attention.head_count", n_heads.to_u32())
     push_gguf_kv_u32(mut out, "bert.feed_forward_length", ffn.to_u32())
     push_gguf_kv_f32(mut out, "bert.attention.layer_norm_epsilon", 1.0e-12f32)
     push_gguf_kv_f32(mut out, "kura.embed.word_scale", 0.01f32)
@@ -168,6 +168,10 @@ pub fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
         pad32_bytes(mut out)
     }
     out
+}
+
+pub fn build_synthetic_bert_gguf() -> std.bytes.Bytes {
+    build_synthetic_bert_gguf_cfg(1, 2, 16, 10)
 }
 
 test "synthetic GGUF BERT loads, rejects corrupt bytes, tokenizes, and embeds unit-norm vectors" {
