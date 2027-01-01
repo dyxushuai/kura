@@ -19,7 +19,7 @@ pub enum FmValue {
 }
 
 pub struct Frontmatter {
-    pub values: Map<str, FmValue>,
+    pub values: std.BTreeMap<str, FmValue>,
     pub keys: Vec<str>,
     pub body: str,
 }
@@ -319,7 +319,7 @@ pub fn parse_frontmatter(text: str) -> FmResult {
     let .Some(close_at) = end_idx else {
         return fm_err("unterminated YAML frontmatter closing '---'")
     }
-    let values: Map<str, FmValue> = Map.new()
+    let values: std.BTreeMap<str, FmValue> = std.BTreeMap.new()
     let keys: Vec<str> = []
     let active_list_key = ""
     let active_list: Vec<str> = []

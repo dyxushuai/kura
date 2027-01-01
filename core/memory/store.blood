@@ -243,15 +243,12 @@ priv fn validate_memory_payload(root: str, limits: MemoryLimits, kind_val: Memor
     for sk in scan_secrets_in_text(why) {
         errs.push("potential secret detected in memory why (${sk})")
     }
+    validate_wiki_target_syntax(kind_val, wiki_target, mut errs)
     if kind_val == .WikiPointer {
         let wt = wiki_target.trim()
-        if !is_valid_page_id(wt) {
-            errs.push("wiki_pointer requires valid kebab-case wiki_target")
-        } else if resolve_page_rel(root, wt) is .None {
+        if is_valid_page_id(wt) && resolve_page_rel(root, wt) is .None {
             errs.push("wiki_pointer target page does not exist: ${wt}")
         }
-    } else if wiki_target.trim().len() > 0 && !is_valid_page_id(wiki_target.trim()) {
-        errs.push("invalid wiki_target '${wiki_target}'")
     }
     (errs, warns)
 }

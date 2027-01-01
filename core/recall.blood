@@ -1,0 +1,172 @@
+/// Unified L1/L2 recall planning, byte-budget packing, action attachment, and hybrid orchestration.
+namespace kura_core
+
+pub struct RecallRequest {
+    pub query: str,
+    pub project: str = "",
+    pub agent: str = "",
+    pub budget_bytes: u64 = DEFAULT_RECALL_BUDGET_BYTES,
+    pub top_memories: u64 = 6,
+    pub top_wiki: u64 = 4,
+    pub include_candidates: bool = false,
+    pub active_only_wiki: bool = true,
+    pub mode: str = "",
+}
+
+@derive(std.Json)
+pub struct RecallAction {
+    pub kind: str,
+    pub tool: str,
+    pub reason: str,
+    pub hint: str,
+}
+
+@derive(std.Json)
+pub struct RecallResponse {
+    pub query: str,
+    pub budget_bytes: u64,
+    pub used_bytes: u64,
+    pub truncated: bool,
+    pub memories: Vec<MemorySearchHit>,
+    pub wiki_hits: Vec<SearchHit>,
+    pub ok: bool = true,
+    pub err: str = "",
+    pub warnings: Vec<str> = [],
+    pub next_action: Option<RecallAction> = .None,
+}
+
+pub struct RecallPlan {
+    pub mem_opts: MemorySearchOptions,
+    pub wiki_opts: SearchOptions,
+    pub extra_warnings: Vec<str> = [],
+}
+
+pub fn with_recall_warnings(res: RecallResponse, warnings: Vec<str>) -> RecallResponse {
+    if warnings.len() == 0 { return res.clone() }
+    let out = res.warnings.clone()
+    for w in warnings {
+        if !out.contains(w) { out.push(w.clone()) }
+    }
+    RecallResponse {
+        query: res.query.clone(), budget_bytes: res.budget_bytes, used_bytes: res.used_bytes,
+        truncated: res.truncated, memories: res.memories.clone(), wiki_hits: res.wiki_hits.clone(),
+        ok: res.ok, err: res.err.clone(), warnings: out, next_action: res.next_action.clone(),
+    }
+}
+
+pub fn with_recall_action(res: RecallResponse, action: RecallAction) -> RecallResponse {
+    let hint = action.hint.clone()
+    let updated = with_recall_warnings(res, [hint])
+    RecallResponse {
+        query: updated.query, budget_bytes: updated.budget_bytes, used_bytes: updated.used_bytes,
+        truncated: updated.truncated, memories: updated.memories, wiki_hits: updated.wiki_hits,
+        ok: updated.ok, err: updated.err, warnings: updated.warnings, next_action: .Some(action.clone()),
+    }
+}
+
+priv fn build_recall_plan(req: RecallRequest, resolved_proj: str, mode_override: str, extra_warnings: Vec<str>) -> RecallPlan {
+    let eff_mode = resolve_search_mode(if mode_override.trim().len() > 0 { mode_override } else { req.mode }, 1.0)
+    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
+    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
+    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
+    RecallPlan {
+        mem_opts: MemorySearchOptions {
+            project: resolved_proj.clone(), agent: req.agent.clone(),
+            include_candidates: req.include_candidates, top: std.num.min(req.top_memories, MAX_SEARCH_TOP),
+            min_score: mem_min, mode: mode_str.clone(),
+        },
+        wiki_opts: SearchOptions {
+            top: std.num.min(req.top_wiki, MAX_SEARCH_TOP), min_score: wiki_min,
+            active_only: req.active_only_wiki, mode: mode_str,
+        },
+        extra_warnings: extra_warnings.clone(),
+    }
+}
+
+pub fn prepare_recall_plan(root: str, req: RecallRequest, mode_override: str) -> Result<RecallPlan, RecallResponse> needs { std.sys.Fs } {
+    let resolved_proj = req.project.clone(); let extra_warnings: Vec<str> = []
+    if req.project.trim().len() > 0 {
+        match resolve_project_key_in_root(root, req.project) {
+            .Canonical(pk) => { resolved_proj = pk },
+            .Resolved { key, warning } => { resolved_proj = key; extra_warnings.push(warning) },
+            .Invalid(msg) => return .Err(RecallResponse {
+                query: req.query.clone(), budget_bytes: req.budget_bytes, used_bytes: 0,
+                truncated: false, memories: [], wiki_hits: [], ok: false, err: msg, warnings: [],
+            }),
+        }
+    }
+    .Ok(build_recall_plan(req, resolved_proj, mode_override, extra_warnings))
+}
+
+pub fn pack_recall_response(
+    query: str, budget_bytes: u64, mem_results: Vec<MemorySearchHit>, wiki_results: Vec<SearchHit>,
+) -> RecallResponse {
+    let unlimited = budget_bytes == 0
+    let used: u64 = 0; let truncated = false
+    let wiki_first_est: u64 = if !unlimited && wiki_results.len() > 0 { std.json.encode(wiki_results[0]).len() + 1 } else { 0 }
+    let mem_cap: u64 = if !unlimited && wiki_first_est > 0 && budget_bytes > wiki_first_est { budget_bytes - wiki_first_est } else { budget_bytes }
+    let kept_mems: Vec<MemorySearchHit> = []
+    for i in 0..mem_results.len() {
+        let m = mem_results[i]; let est = std.json.encode(m).len() + 1
+        let cap = if i == 0 { budget_bytes } else { mem_cap }
+        if !unlimited && used + est > cap { truncated = true; continue }
+        used += est; kept_mems.push(m.clone())
+    }
+    let kept_wiki: Vec<SearchHit> = []
+    for w in wiki_results {
+        let est = std.json.encode(w).len() + 1
+        if !unlimited && used + est > budget_bytes { truncated = true; continue }
+        used += est; kept_wiki.push(w.clone())
+    }
+    RecallResponse { query: query.clone(), budget_bytes, used_bytes: used, truncated, memories: kept_mems, wiki_hits: kept_wiki }
+}
+
+pub fn finalize_recall_response(res: RecallResponse, mem_idx: IndexSyncStats, wiki_idx: IndexSyncStats) -> RecallResponse {
+    let errs: Vec<str> = []
+    if mem_idx.mode == "error" {
+        let m = if mem_idx.err.trim().len() > 0 { mem_idx.err.trim() } else { "memory index error" }
+        errs.push("memory: ${m}")
+    }
+    if wiki_idx.mode == "error" {
+        let w = if wiki_idx.err.trim().len() > 0 { wiki_idx.err.trim() } else { "wiki index error" }
+        errs.push("wiki: ${w}")
+    }
+    if errs.len() == 0 {
+        return res.clone()
+    }
+    let joined = std.text.join(errs, "; ")
+    let combined = if res.err.trim().len() > 0 { "${res.err}; ${joined}" } else { joined }
+    RecallResponse {
+        query: res.query.clone(),
+        budget_bytes: res.budget_bytes,
+        used_bytes: res.used_bytes,
+        truncated: res.truncated,
+        memories: res.memories.clone(),
+        wiki_hits: res.wiki_hits.clone(),
+        ok: false,
+        err: combined,
+        warnings: res.warnings.clone(),
+    }
+}
+
+pub fn assemble_recall_response(req: RecallRequest, mem_resp: MemorySearchResponse, wiki_resp: SearchResponse) -> RecallResponse {
+    with_recall_warnings(
+        finalize_recall_response(
+            pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
+            mem_resp.index,
+            wiki_resp.index,
+        ),
+        mem_resp.warnings,
+    )
+}
+
+pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64], expected_space: str = "") -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    let plan = match prepare_recall_plan(root, req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
+    let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec, expected_space)
+    let wiki_resp = search_wiki_hybrid(root, req.query, plan.wiki_opts, IndexOptions {}, query_vec, expected_space)
+    with_recall_warnings(assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
+}
+
+pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
+    recall_context_hybrid_with_mode(root, req, mode, [])
+}

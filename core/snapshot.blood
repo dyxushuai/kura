@@ -1,0 +1,68 @@
+/// Single-pass workspace snapshot of L2 domain pages, index.md, and L1 memories for maintain.
+namespace kura_core
+
+pub struct WorkspacePageSnap {
+    pub rel: str,
+    pub bytes_len: u64,
+    pub sha256: str,
+    pub text: str,
+    pub lines: u64,
+    pub chars: u64,
+    pub fm: Option<Frontmatter>,
+}
+
+pub struct WorkspaceSnapshot {
+    pub dom_pages: Vec<str>,
+    pub page_snaps: Vec<WorkspacePageSnap>,
+    pub page_by_rel: std.BTreeMap<str, u64>,
+    pub wiki_status_by_id: Map<str, str>,
+    pub mem_records: Vec<MemoryRecord>,
+    pub index_md: Option<str>,
+    pub index_md_sha256: str,
+}
+
+pub fn build_workspace_snapshot(root: str) -> WorkspaceSnapshot needs { std.sys.Fs } {
+    let dom_pages = list_domain_md_rel(root)
+    let page_snaps: Vec<WorkspacePageSnap> = Vec.with_capacity(dom_pages.len())
+    let page_by_rel: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let wiki_status_by_id: Map<str, str> = Map.new()
+    for rel in dom_pages {
+        if has_symlink_component(root, rel) { continue }
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(join_rel(root, rel))?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(raw) = raw_opt else { continue }
+        let bv = raw.view_of()
+        let sha = sha256_hex(bv)
+        let txt = std.text.from_utf8_slice(bv) ?? ""
+        let lcount = count_lines(txt)
+        let ccount = utf8_char_count(txt)
+        let fm_opt = parse_frontmatter(txt).fm
+        if fm_opt is .Some(fm) {
+            let pid = fm.get_str("id") ?? file_stem_md(rel)
+            let st = fm.get_str("status") ?? ""
+            if pid.len() > 0 && !wiki_status_by_id.contains(pid) {
+                wiki_status_by_id.insert(pid, st)
+            }
+        }
+        let idx = page_snaps.len()
+        page_by_rel.insert(rel.clone(), idx)
+        page_snaps.push(WorkspacePageSnap {
+            rel: rel.clone(), bytes_len: bv.len, sha256: sha,
+            text: txt, lines: lcount, chars: ccount, fm: fm_opt,
+        })
+    }
+    let idx_md: Option<str> = .None
+    let idx_sha = ""
+    if !has_symlink_component(root, "index.md") {
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(join_rel(root, "index.md"))?) } catch { std.sys.IoError { .. } => .None }
+        if raw_opt is .Some(raw) {
+            let bv = raw.view_of()
+            idx_sha = sha256_hex(bv)
+            idx_md = try { .Some(std.text.from_utf8_slice(bv)?) } catch { std.Malformed { .. } => .None }
+        }
+    }
+    let mem_records = if fs_exists(join_rel(root, "memories")) { load_all_memories(root) } else { [] }
+    WorkspaceSnapshot {
+        dom_pages, page_snaps, page_by_rel, wiki_status_by_id,
+        mem_records, index_md: idx_md, index_md_sha256: idx_sha,
+    }
+}

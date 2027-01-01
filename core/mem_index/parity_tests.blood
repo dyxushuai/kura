@@ -1,0 +1,110 @@
+/// Differential parity tests for masked 4-way SIMD / BBQ vector search and strict-mode BMW pruning.
+namespace kura_core
+
+priv fn ref_masked_cosine_topk(
+    vecs: Vec<Vec<f64>>, qvec: [f64], allowed: [u8], k: u64,
+) -> Vec<(u32, f32)> {
+    let qn: f64 = 0.0
+    for x in qvec { qn += x * x }
+    if qn <= 0.0 { return [] }
+    let q_inv = 1.0 / std.f64.sqrt(qn)
+    let scored: Vec<(u32, f32)> = []
+    for i in 0..vecs.len() {
+        if i >= allowed.len || allowed[i] == 0u8 { continue }
+        let v = vecs[i].view_of()
+        let dot: f64 = 0.0; let vn: f64 = 0.0
+        for j in 0..qvec.len { dot += qvec[j] * v[j]; vn += v[j] * v[j] }
+        if vn <= 0.0 { continue }
+        scored.push((i.to_u32(), (dot * q_inv / std.f64.sqrt(vn)).to_f32()))
+    }
+    scored.sort_by { a, b =>
+        if a.1 > b.1 { Ordering.Less }
+        else if a.1 < b.1 { Ordering.Greater }
+        else { a.0.cmp(b.0) }
+    }
+    let lim = std.num.min(k, scored.len())
+    let out: Vec<(u32, f32)> = Vec.with_capacity(lim)
+    for i in 0..lim { out.push(scored[i]) }
+    out
+}
+
+test "search_topk_masked 4-way SIMD matches scalar cosine reference" {
+    let n: u64 = 37; let dim: u64 = 16
+    let doc_ids: Vec<str> = Vec.with_capacity(n)
+    let doms: Vec<u16> = Vec.filled(n, 0u16)
+    let flags: Vec<u8> = Vec.filled(n, 1u8)
+    let vm: Map<str, Vec<u8>> = Map.new()
+    let raw_vecs: Vec<Vec<f64>> = Vec.with_capacity(n)
+    let allowed: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0..n {
+        let did = "d-${i}"
+        doc_ids.push(did.clone())
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for j in 0..dim {
+            let phase = (i * 7 + j * 3) % 19
+            v.push((phase.to_f64() - 9.0) * 0.1 + (if j == (i % dim) { 1.5 } else { 0.0 }))
+        }
+        vm.insert(did, quantize_l2_i8(v.view_of()))
+        raw_vecs.push(v)
+        if (i % 3) != 0 { allowed[i] = 1u8 }
+    }
+    let idx = build_flat_vec_index_from_map(n, doc_ids, doms, flags, vm)
+    let q: Vec<f64> = Vec.with_capacity(dim)
+    for j in 0..dim { q.push(((j * 5 + 1) % 11).to_f64() - 5.0) }
+    let got = idx.search_topk_masked(q.view_of(), 5, .None, .None, allowed.view_of())
+    let exp = ref_masked_cosine_topk(raw_vecs, q.view_of(), allowed.view_of(), 5)
+    assert got.len() == exp.len() && got.len() == 5
+    for i in 0..got.len() {
+        assert got[i].0 == exp[i].0
+        let diff = got[i].1 - exp[i].1
+        assert diff > -0.02f32 && diff < 0.02f32
+    }
+    // Tail case: only 2 allowed rows (tests scalar tail after 4-way batch loop).
+    let tail_mask: Vec<u8> = Vec.filled(n, 0u8)
+    tail_mask[4] = 1u8; tail_mask[29] = 1u8
+    let got_tail = idx.search_topk_masked(q.view_of(), 5, .None, .None, tail_mask.view_of())
+    assert got_tail.len() == 2
+}
+
+test "search_ranked_ids collect_strict BMW pruning matches full recall score scan" {
+    let docs: Vec<DocRecord> = Vec.with_capacity(48)
+    for i in 0..48 {
+        let has_all = i < 6
+        let has_two = i >= 6 && i < 16
+        let title = if has_all { "Alpha Beta Gamma ${i}" } else { "Note ${i}" }
+        let body = if has_all { "alpha beta gamma delta shared" }
+            else if has_two { "alpha beta shared filler" }
+            else { "shared filler noise" }
+        docs.push(DocRecord {
+            doc_id: "doc-${i}", title: title.clone(),
+            path: "notes/doc-${i}.md", kind: "note", domain: "notes",
+            status: "active", confidence: "high", event_date: "", observed_at: "2026-12-27",
+            tags: [], aliases: [], wallets: [],
+            title_toks: tokenize(title),
+            meta_toks: ["notes"], body_toks: tokenize(body), unverified_toks: [],
+            body_verified: body, body_unverified: "",
+        })
+    }
+    let idx = build_l2_from_docs(docs)
+    let queries: Vec<str> = [
+        "alpha beta gamma",
+        "alpha beta gamma shared",
+        "alpha beta",
+    ]
+    for q in queries {
+        let (pruned, p_strict, _) = idx.search_ranked_ids(
+            q, SearchOptions { domain: "", top: 5, min_score: 1.2, active_only: false, mode: "strict" }, true,
+        )
+        let (unpruned, u_strict, _) = idx.search_ranked_ids(
+            q, SearchOptions { domain: "", top: 64, min_score: 1.2, active_only: false, mode: "strict" }, true,
+        )
+        assert pruned.len() == std.num.min(5, unpruned.len())
+        for i in 0..pruned.len() {
+            assert pruned[i].rec.doc_idx == unpruned[i].rec.doc_idx
+            assert pruned[i].score == unpruned[i].score
+        }
+        assert p_strict.len() == u_strict.len()
+        for id in u_strict.items_view() { assert p_strict.contains(id) }
+        assert u_strict.len() >= 6
+    }
+}

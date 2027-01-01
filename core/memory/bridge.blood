@@ -26,143 +26,6 @@ pub struct PromoteMemoryResult {
     pub warnings: Vec<str> = [],
 }
 
-pub struct RecallRequest {
-    pub query: str,
-    pub project: str = "",
-    pub agent: str = "",
-    pub budget_bytes: u64 = DEFAULT_RECALL_BUDGET_BYTES,
-    pub top_memories: u64 = 6,
-    pub top_wiki: u64 = 4,
-    pub include_candidates: bool = false,
-    pub active_only_wiki: bool = true,
-    pub mode: str = "",
-}
-
-@derive(std.Json)
-pub struct RecallAction {
-    pub kind: str,
-    pub tool: str,
-    pub reason: str,
-    pub hint: str,
-}
-
-@derive(std.Json)
-pub struct RecallResponse {
-    pub query: str,
-    pub budget_bytes: u64,
-    pub used_bytes: u64,
-    pub truncated: bool,
-    pub memories: Vec<MemorySearchHit>,
-    pub wiki_hits: Vec<SearchHit>,
-    pub ok: bool = true,
-    pub err: str = "",
-    pub warnings: Vec<str> = [],
-    pub next_action: Option<RecallAction> = .None,
-}
-
-pub struct RecallPlan {
-    pub mem_opts: MemorySearchOptions,
-    pub wiki_opts: SearchOptions,
-    pub extra_warnings: Vec<str> = [],
-}
-
-pub fn with_recall_warnings(res: RecallResponse, warnings: Vec<str>) -> RecallResponse {
-    if warnings.len() == 0 { return res.clone() }
-    let out = res.warnings.clone()
-    for w in warnings {
-        if !out.contains(w) { out.push(w.clone()) }
-    }
-    RecallResponse {
-        query: res.query.clone(), budget_bytes: res.budget_bytes, used_bytes: res.used_bytes,
-        truncated: res.truncated, memories: res.memories.clone(), wiki_hits: res.wiki_hits.clone(),
-        ok: res.ok, err: res.err.clone(), warnings: out, next_action: res.next_action.clone(),
-    }
-}
-
-priv fn validate_recall_project_opt(req: RecallRequest) -> Option<RecallResponse> {
-    if req.project.trim().len() == 0 { return .None }
-    match normalize_project_key(req.project) {
-        .Ok(_) => .None,
-        .Err(msg) => .Some(RecallResponse {
-            query: req.query.clone(), budget_bytes: req.budget_bytes, used_bytes: 0,
-            truncated: false, memories: [], wiki_hits: [], ok: false, err: msg, warnings: [],
-        }),
-    }
-}
-
-priv fn build_recall_plan(req: RecallRequest, resolved_proj: str, mode_override: str, extra_warnings: Vec<str>) -> RecallPlan {
-    let eff_mode = resolve_search_mode(if mode_override.trim().len() > 0 { mode_override } else { req.mode }, 1.0)
-    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
-    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
-    let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
-    RecallPlan {
-        mem_opts: MemorySearchOptions {
-            project: resolved_proj.clone(), agent: req.agent.clone(),
-            include_candidates: req.include_candidates, top: std.num.min(req.top_memories, MAX_SEARCH_TOP),
-            min_score: mem_min, mode: mode_str.clone(),
-        },
-        wiki_opts: SearchOptions {
-            top: std.num.min(req.top_wiki, MAX_SEARCH_TOP), min_score: wiki_min,
-            active_only: req.active_only_wiki, mode: mode_str,
-        },
-        extra_warnings: extra_warnings.clone(),
-    }
-}
-
-pub fn prepare_recall_plan(root: str, req: RecallRequest, mode_override: str) -> Result<RecallPlan, RecallResponse> needs { std.sys.Fs } {
-    let resolved_proj = req.project.clone(); let extra_warnings: Vec<str> = []
-    if req.project.trim().len() > 0 {
-        match resolve_project_key_in_root(root, req.project) {
-            .Canonical(pk) => { resolved_proj = pk },
-            .Resolved { key, warning } => { resolved_proj = key; extra_warnings.push(warning) },
-            .Invalid(msg) => return .Err(RecallResponse {
-                query: req.query.clone(), budget_bytes: req.budget_bytes, used_bytes: 0,
-                truncated: false, memories: [], wiki_hits: [], ok: false, err: msg, warnings: [],
-            }),
-        }
-    }
-    .Ok(build_recall_plan(req, resolved_proj, mode_override, extra_warnings))
-}
-
-pub fn assemble_recall_response(req: RecallRequest, mem_resp: MemorySearchResponse, wiki_resp: SearchResponse) -> RecallResponse {
-    with_recall_warnings(
-        finalize_recall_response(
-            pack_recall_response(req.query, req.budget_bytes, mem_resp.results, wiki_resp.results),
-            mem_resp.index,
-            wiki_resp.index,
-        ),
-        mem_resp.warnings,
-    )
-}
-
-pub fn finalize_recall_response(res: RecallResponse, mem_idx: IndexSyncStats, wiki_idx: IndexSyncStats) -> RecallResponse {
-    let errs: Vec<str> = []
-    if mem_idx.mode == "error" {
-        let m = if mem_idx.err.trim().len() > 0 { mem_idx.err.trim() } else { "memory index error" }
-        errs.push("memory: ${m}")
-    }
-    if wiki_idx.mode == "error" {
-        let w = if wiki_idx.err.trim().len() > 0 { wiki_idx.err.trim() } else { "wiki index error" }
-        errs.push("wiki: ${w}")
-    }
-    if errs.len() == 0 {
-        return res.clone()
-    }
-    let joined = std.text.join(errs, "; ")
-    let combined = if res.err.trim().len() > 0 { "${res.err}; ${joined}" } else { joined }
-    RecallResponse {
-        query: res.query.clone(),
-        budget_bytes: res.budget_bytes,
-        used_bytes: res.used_bytes,
-        truncated: res.truncated,
-        memories: res.memories.clone(),
-        wiki_hits: res.wiki_hits.clone(),
-        ok: false,
-        err: combined,
-        warnings: res.warnings.clone(),
-    }
-}
-
 priv fn promote_err(id: str, path: str, dry_run: bool, msg: str) -> PromoteMemoryResult {
     PromoteMemoryResult {
         ok: false, memory_id: id.clone(), wiki_path: path.clone(), wiki_page_id: "",
@@ -422,11 +285,16 @@ priv fn load_wiki_status_by_id(root: str) -> Map<str, str> needs { std.sys.Fs } 
     out
 }
 
-/// Append deterministic L1 memory hygiene findings to `actions`.
-pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
-    let mems = load_all_memories(root)
+/// Append deterministic L1 memory hygiene findings from pre-loaded records and wiki status map.
+pub fn scan_memory_hygiene_from_records(
+    root: str,
+    mems: Vec<MemoryRecord>,
+    wiki_status: Map<str, str>,
+    as_of_days: i64,
+    stale_days: i64,
+    mut actions: Vec<ActionItem>,
+) needs { std.sys.Fs } {
     if mems.len() == 0 { return }
-    let wiki_status = load_wiki_status_by_id(root)
     let p_warn = load_kura_limits_or_default(root).memory.promote_warn_chars
     let cand_count: u64 = 0
     for i in 0..mems.len() {
@@ -445,19 +313,16 @@ pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut acti
             }
         }
         if m.kind == "wiki_pointer" {
-            match wiki_status.lookup(m.wiki_target) {
-                .None => actions.push(ActionItem {
+            match check_wiki_target_status(m.kind, m.wiki_target, wiki_status.lookup(m.wiki_target)) {
+                .Ok => {},
+                .Missing => actions.push(ActionItem {
                     severity: "high", category: "broken_memory_pointer", path: m.rel_path.clone(),
                     message: "wiki_pointer target '${m.wiki_target}' does not exist",
                 }),
-                .Some(wst) => {
-                    if wst == "superseded" {
-                        actions.push(ActionItem {
-                            severity: "medium", category: "stale_memory_pointer", path: m.rel_path.clone(),
-                            message: "wiki_pointer target '${m.wiki_target}' is superseded",
-                        })
-                    }
-                },
+                .Superseded => actions.push(ActionItem {
+                    severity: "medium", category: "stale_memory_pointer", path: m.rel_path.clone(),
+                    message: "wiki_pointer target '${m.wiki_target}' is superseded",
+                }),
             }
         } else if m.state == "active" && p_warn > 0 && utf8_char_count(m.text) > p_warn {
             let mc = utf8_char_count(m.text)
@@ -490,4 +355,11 @@ pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut acti
             message: "near-duplicate memory '${dup.1}' in ${dup.2}",
         })
     }
+}
+
+/// Append deterministic L1 memory hygiene findings to `actions`.
+pub fn scan_memory_hygiene(root: str, as_of_days: i64, stale_days: i64, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
+    let mems = load_all_memories(root)
+    if mems.len() == 0 { return }
+    scan_memory_hygiene_from_records(root, mems, load_wiki_status_by_id(root), as_of_days, stale_days, mut actions)
 }

@@ -83,14 +83,11 @@ pub fn validate_memories_at(
                 errors.push("${rel}: updated date '${rec.updated}' is in the future")
             }
         }
-        if (rec.state == "active" || rec.state == "candidate") && (rec.kind == "wiki_pointer" || rec.wiki_target.len() > 0) {
-            match wiki_status_by_id.lookup(rec.wiki_target) {
-                .None => errors.push("${rel}: wiki_target '${rec.wiki_target}' does not exist"),
-                .Some(wst) => {
-                    if wst == "superseded" {
-                        warnings.push("${rel}: wiki_target '${rec.wiki_target}' is superseded")
-                    }
-                },
+        if rec.state == "active" || rec.state == "candidate" {
+            match check_wiki_target_status(rec.kind, rec.wiki_target, wiki_status_by_id.lookup(rec.wiki_target)) {
+                .Ok => {},
+                .Missing => errors.push("${rel}: wiki_target '${rec.wiki_target}' does not exist"),
+                .Superseded => warnings.push("${rel}: wiki_target '${rec.wiki_target}' is superseded"),
             }
         }
         if rec.superseded_by.len() > 0 {

@@ -147,7 +147,7 @@ pub fn sync_mem_db_with_sigs(mut db: bsqlite.Database, root: str, mode: str, db_
         }
         if opts.rebuild || !ver_ok { reset_mem_schema_in_tx(mut db)? }
         let existing = db.query("SELECT mem_id, path, mtime_ns, ctime_ns, inode, size_bytes FROM memories")?
-        let sig_map: Map<str, (str, i64, i64, i64, i64)> = Map.new()
+        let sig_map: std.BTreeMap<str, (str, i64, i64, i64, i64)> = std.BTreeMap.new()
         let to_del: Vec<str> = []
         for r in existing.rows {
             let p = cell_str(r, 1)
@@ -315,7 +315,7 @@ pub fn mem_state_allowed_at(state: str, obs_days: i64, opts: MemorySearchOptions
 /// O(N) Pigeonhole inverted-index near-duplicate memory detector.
 pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, str)> {
     let tok_sets: Vec<Set<str>> = Vec.with_capacity(mems.len())
-    let buckets: Map<str, Vec<u64>> = Map.new()
+    let buckets: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
     for i in 0..mems.len() {
         let m = mems[i]
         if m.state != "active" && m.state != "candidate" {
@@ -325,11 +325,13 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
         let tlen = ts.len()
         tok_sets.push(move ts)
         if tlen < 3 { continue }
-        buckets.push_entry(m.scope.clone(), i)
+        let bl = buckets.get_cloned(m.scope) ?? []
+        bl.push(i)
+        buckets.insert(m.scope.clone(), move bl)
     }
 
     let out: Vec<(str, str, str)> = []
-    for bkey in buckets.keys_view() {
+    for bkey in buckets.keys_cloned() {
         let .Some(idxs_v) = buckets.get_view(bkey) else { continue }
         if idxs_v.len() < 2 { continue }
         let idxs = idxs_v.to_owned()
@@ -337,10 +339,12 @@ pub fn find_duplicate_memory_pairs(mems: Vec<MemoryRecord>) -> Vec<(str, str, st
             let la = tok_sets[a].len(); let lb = tok_sets[b].len()
             if la != lb { la.cmp(lb) } else { a.cmp(b) }
         }
-        let inv: Map<str, Vec<u64>> = Map.new()
+        let inv: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
         for pos in 0..idxs.len() {
             for tok in tok_sets[idxs[pos]].items_view() {
-                inv.push_entry(tok.clone(), pos)
+                let pl = inv.get_cloned(tok) ?? []
+                pl.push(pos)
+                inv.insert(tok.clone(), move pl)
             }
         }
         for pos in 0..idxs.len() {

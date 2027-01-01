@@ -27,8 +27,7 @@ PERSONAL_TOKENS = (
 )
 LEGACY_ROTATION_NAME = "kura-telemetry." + "prev.jsonl"
 RECALL_OWNER_ALLOW = {
-    "core/memory/bridge.blood",
-    "core/vector/rank.blood",
+    "core/recall.blood",
 }
 VECTOR_SYNC_ALLOWED_FNS = {"sync_one_kind", "sync_embeddings"}
 HOT_ZERO_COPY_FILES = {

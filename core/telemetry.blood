@@ -185,7 +185,7 @@ priv fn pct_sorted(sorted: Vec<f64>, p: f64) -> f64 {
 
 priv const MAX_TELEMETRY_DAYS: i64 = 365_000i64
 
-pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> TelemetryStats needs { std.sys.Fs } {
+pub fn compute_telemetry_stats_at_with_mems(root: str, days: i64, now_ms: i64, mems: Vec<MemoryRecord>) -> TelemetryStats needs { std.sys.Fs } {
     let cutoff = if days > 0i64 {
         let clamped = if days > MAX_TELEMETRY_DAYS { MAX_TELEMETRY_DAYS } else { days }
         let span_ms = clamped * 86_400_000i64
@@ -193,9 +193,9 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
     } else { 0i64 }
     let total: u64 = 0; let s_calls: u64 = 0; let ok_s: u64 = 0; let z_calls: u64 = 0
     let trunc: u64 = 0; let fallbacks: u64 = 0; let emb_fb: u64 = 0; let w_sim: u64 = 0; let w_conf: u64 = 0; let w_inv: u64 = 0
-    let op_c: Map<str, u64> = Map.new(); let op_e: Map<str, u64> = Map.new(); let op_z: Map<str, u64> = Map.new()
-    let op_t: Map<str, Vec<f64>> = Map.new(); let z_q: Map<str, u64> = Map.new(); let err_c: Map<str, u64> = Map.new()
-    let m_hits: Map<str, u64> = Map.new(); let m_last: Map<str, i64> = Map.new()
+    let op_c: std.BTreeMap<str, u64> = std.BTreeMap.new(); let op_e: std.BTreeMap<str, u64> = std.BTreeMap.new(); let op_z: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let op_t: std.BTreeMap<str, Vec<f64>> = std.BTreeMap.new(); let z_q: std.BTreeMap<str, u64> = std.BTreeMap.new(); let err_c: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let m_hits: std.BTreeMap<str, u64> = std.BTreeMap.new(); let m_last: std.BTreeMap<str, i64> = std.BTreeMap.new()
     for rel in [TELEMETRY_PREV_REL, TELEMETRY_REL] {
         if has_symlink_component(root, rel) { continue }
         let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(join_rel(root, rel))?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
@@ -205,10 +205,12 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
             let .Ok(ev) = (try { std.json.decode<TelemetryEvent>(ln)? }) else { continue }
             if days > 0i64 && ev.ts_ms < cutoff { continue }
             total += 1
-            op_c.insert(ev.op.clone(), (op_c.lookup(ev.op) ?? 0) + 1)
-            if !ev.ok { op_e.insert(ev.op.clone(), (op_e.lookup(ev.op) ?? 0) + 1) }
-            if ev.error_code.len() > 0 { err_c.insert(ev.error_code.clone(), (err_c.lookup(ev.error_code) ?? 0) + 1) }
-            op_t.push_entry(ev.op.clone(), ev.elapsed_ms)
+            op_c.insert(ev.op.clone(), (op_c.get_cloned(ev.op) ?? 0) + 1)
+            if !ev.ok { op_e.insert(ev.op.clone(), (op_e.get_cloned(ev.op) ?? 0) + 1) }
+            if ev.error_code.len() > 0 { err_c.insert(ev.error_code.clone(), (err_c.get_cloned(ev.error_code) ?? 0) + 1) }
+            let ts_cur = op_t.get_cloned(ev.op) ?? []
+            ts_cur.push(ev.elapsed_ms)
+            op_t.insert(ev.op.clone(), move ts_cur)
             if ev.index_mode == "memory" { fallbacks += 1 }
             if ev.embed_fallback { emb_fb += 1 }
             if ev.truncated { trunc += 1 }
@@ -220,36 +222,36 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
                 if ev.ok {
                     ok_s += 1
                     if ev.hits == 0 {
-                        z_calls += 1; op_z.insert(ev.op.clone(), (op_z.lookup(ev.op) ?? 0) + 1)
-                        if ev.q_preview.len() > 0 { z_q.insert(ev.q_preview.clone(), (z_q.lookup(ev.q_preview) ?? 0) + 1) }
+                        z_calls += 1; op_z.insert(ev.op.clone(), (op_z.get_cloned(ev.op) ?? 0) + 1)
+                        if ev.q_preview.len() > 0 { z_q.insert(ev.q_preview.clone(), (z_q.get_cloned(ev.q_preview) ?? 0) + 1) }
                     }
                 }
                 for id in ev.top_ids {
                     if id.starts_with("m_") {
-                        m_hits.insert(id.clone(), (m_hits.lookup(id) ?? 0) + 1)
-                        if ev.ts_ms > (m_last.lookup(id) ?? 0i64) { m_last.insert(id.clone(), ev.ts_ms) }
+                        m_hits.insert(id.clone(), (m_hits.get_cloned(id) ?? 0) + 1)
+                        if ev.ts_ms > (m_last.get_cloned(id) ?? 0i64) { m_last.insert(id.clone(), ev.ts_ms) }
                     }
                 }
             }
         }
     }
-    let op_names: Vec<str> = []; for k in op_c.keys_view() { op_names.push(k.clone()) }; op_names.sort()
+    let op_names = op_c.keys_cloned(); op_names.sort()
     let ops: Vec<OpTelemetryStats> = []
     for n in op_names {
-        let ts = op_t.lookup(n) ?? []; ts.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
-        ops.push(OpTelemetryStats { op: n.clone(), calls: op_c.lookup(n) ?? 0, errors: op_e.lookup(n) ?? 0, zero_hits: op_z.lookup(n) ?? 0, p50_ms: pct_sorted(ts, 0.50), p95_ms: pct_sorted(ts, 0.95) })
+        let ts = op_t.get_cloned(n) ?? []; ts.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+        ops.push(OpTelemetryStats { op: n.clone(), calls: op_c.get_cloned(n) ?? 0, errors: op_e.get_cloned(n) ?? 0, zero_hits: op_z.get_cloned(n) ?? 0, p50_ms: pct_sorted(ts, 0.50), p95_ms: pct_sorted(ts, 0.95) })
     }
-    let zl: Vec<QueryCountStat> = []; for q in z_q.keys_view() { zl.push(QueryCountStat { query: q.clone(), count: z_q.lookup(q) ?? 0 }) }
+    let zl: Vec<QueryCountStat> = []; for q in z_q.keys_cloned() { zl.push(QueryCountStat { query: q.clone(), count: z_q.get_cloned(q) ?? 0 }) }
     zl.sort_by { a, b => if a.count > b.count { Ordering.Less } else if a.count < b.count { Ordering.Greater } else { a.query.cmp(b.query) } }
-    let el: Vec<QueryCountStat> = []; for ec in err_c.keys_view() { el.push(QueryCountStat { query: ec.clone(), count: err_c.lookup(ec) ?? 0 }) }
+    let el: Vec<QueryCountStat> = []; for ec in err_c.keys_cloned() { el.push(QueryCountStat { query: ec.clone(), count: err_c.get_cloned(ec) ?? 0 }) }
     el.sort_by { a, b => if a.count > b.count { Ordering.Less } else if a.count < b.count { Ordering.Greater } else { a.query.cmp(b.query) } }
     let p_warn = load_kura_limits_or_default(root).memory.promote_warn_chars
-    let active_p: Map<str, bool> = Map.new()
-    for m in load_all_memories(root) { if m.state == "active" { active_p.insert(m.id.clone(), m.kind != "wiki_pointer" && p_warn > 0 && utf8_char_count(m.text) > p_warn) } }
-    let hl: Vec<HotItemStat> = []; for mid in m_hits.keys_view() { hl.push(HotItemStat { id: mid.clone(), hits: m_hits.lookup(mid) ?? 0, last_ts_ms: m_last.lookup(mid) ?? 0i64, promote_candidate: active_p.lookup(mid) ?? false }) }
+    let active_p: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for m in mems { if m.state == "active" { active_p.insert(m.id.clone(), m.kind != "wiki_pointer" && p_warn > 0 && utf8_char_count(m.text) > p_warn) } }
+    let hl: Vec<HotItemStat> = []; for mid in m_hits.keys_cloned() { hl.push(HotItemStat { id: mid.clone(), hits: m_hits.get_cloned(mid) ?? 0, last_ts_ms: m_last.get_cloned(mid) ?? 0i64, promote_candidate: active_p.get_cloned(mid) ?? false }) }
     hl.sort_by { a, b => if a.hits > b.hits { Ordering.Less } else if a.hits < b.hits { Ordering.Greater } else { a.id.cmp(b.id) } }
     let cold: Vec<str> = []
-    if total > 0 { for mid in active_p.keys_view() { if (m_hits.lookup(mid) ?? 0) == 0 { cold.push(mid.clone()) } }; cold.sort() }
+    if total > 0 { for mid in active_p.keys_cloned() { if (m_hits.get_cloned(mid) ?? 0) == 0 { cold.push(mid.clone()) } }; cold.sort() }
     TelemetryStats {
         window_days: days, total_events: total, ops, search_calls: s_calls, zero_hit_calls: z_calls,
         zero_hit_rate: if ok_s > 0 { round3(z_calls.to_f64() / ok_s.to_f64()) } else { 0.0 },
@@ -259,6 +261,10 @@ pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> Telemetr
         top_error_codes: if el.len() > 10 { el.slice(0, 10) } else { el },
         hot_memories: if hl.len() > 10 { hl.slice(0, 10) } else { hl }, cold_memories: cold,
     }
+}
+
+pub fn compute_telemetry_stats_at(root: str, days: i64, now_ms: i64) -> TelemetryStats needs { std.sys.Fs } {
+    compute_telemetry_stats_at_with_mems(root, days, now_ms, load_all_memories(root))
 }
 
 pub fn compute_telemetry_stats(root: str, days: i64) -> TelemetryStats needs { std.sys.Fs, std.sys.Clock } {

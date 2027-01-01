@@ -315,3 +315,58 @@ pub fn search_topk_bbq(
     }
     rerank_bbq_cands(idx, q_i16, q_inv, k, cands.view_of(), want_domain_opt, want_flag_opt)
 }
+
+/// Masked 4-bit BBQ prefilter with exact int8 reranking over rows allowed by `allowed_docs`.
+@overflow(wrap)
+pub fn FlatVecIndex.search_topk_bbq_masked(
+    idx: FlatVecIndex, qvec: [f64], k: u64,
+    want_domain_opt: Option<u16>, want_flag_opt: Option<u8>, allowed_docs: [u8],
+) -> Vec<(u32, f32)> {
+    let n = idx.n_vecs; let dim = idx.dim; let words = idx.bbq_words
+    if n == 0 || dim == 0 || qvec.len != dim || k == 0 { return [] }
+    let (q_i16, q_inv) = quantize_query_i16_padded(qvec, idx.dim_padded)
+    if q_inv <= 0.0f32 { return [] }
+    let q_s = q_i16.view_of()
+    let (qb0, qb1, qb2, qb3) = quantize_query_bbq_planes(q_s, dim, words)
+    let bits_s = idx.bbq_bits.view_of(); let pop15_s = idx.bbq_pop15.view_of()
+    let q0_s = qb0.view_of(); let q1_s = qb1.view_of(); let q2_s = qb2.view_of(); let q3_s = qb3.view_of()
+    if bits_s.len < n * words || pop15_s.len < n || q0_s.len < words || q1_s.len < words || q2_s.len < words || q3_s.len < words {
+        return []
+    }
+    let (off_s, sh) = compute_bbq_hist_scale(dim)
+    let hist: Vec<u32> = Vec.filled(BBQ_HIST_BINS, 0u32)
+    let hs = hist.view_of_mut()
+    if hs.len < BBQ_HIST_BINS { return [] }
+    let max_bin = (BBQ_HIST_BINS - 1).to_i32()
+    let cand_k = std.num.max(3072, k * 32)
+    let match_rows: Vec<u64> = []
+    let match_scores: Vec<i32> = []
+    let di_s = idx.doc_indices.view_of()
+    for r in 0..n {
+        let di = di_s[r].to_u64()
+        if di >= allowed_docs.len || allowed_docs[di] == 0u8 { continue }
+        if want_domain_opt is .Some(wd) { if idx.tag_domain[r] != wd { continue } }
+        if want_flag_opt is .Some(wf) { if (idx.tag_flag[r] & wf) != wf { continue } }
+        let b_off = r * words
+        let sc: i32 = if words == 6 && q0_s.len >= 6 && q1_s.len >= 6 && q2_s.len >= 6 && q3_s.len >= 6 {
+            bbq_row6_dot(bits_s, b_off, q0_s, q1_s, q2_s, q3_s).to_i32() - pop15_s[r]
+        } else {
+            let p0: u64 = 0; let p1: u64 = 0; let p2: u64 = 0; let p3: u64 = 0
+            for j in 0..words {
+                let w = bits_s[b_off + j]
+                p0 += std.u64.popcount(w & q0_s[j]); p1 += std.u64.popcount(w & q1_s[j])
+                p2 += std.u64.popcount(w & q2_s[j]); p3 += std.u64.popcount(w & q3_s[j])
+            }
+            ((p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) << 1).to_i32() - pop15_s[r]
+        }
+        match_rows.push(r); match_scores.push(sc)
+        bump_hist_clamped(mut hs, sc, off_s, sh, max_bin)
+    }
+    if match_rows.len() == 0 { return [] }
+    let thr = bbq_hist_threshold(hist.view_of(), cand_k, off_s, sh)
+    let cands: Vec<u64> = Vec.with_capacity(std.num.min(match_rows.len(), cand_k + 64))
+    for i in 0..match_rows.len() {
+        if match_scores[i] >= thr { cands.push(match_rows[i]) }
+    }
+    rerank_bbq_cands(idx, q_s, q_inv, k, cands.view_of(), .None, .None)
+}

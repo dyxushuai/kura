@@ -122,8 +122,10 @@ priv fn finalize_and_push(
     } else { 0 }
     let ph_ub: f32 = 3.5f32 * std.num.min(elig_ph, 3).to_f32()
     let upper_cand = (score + eff_add + ph_ub) * eff_cov * mult
-    if !collect_strict && heap.len() >= keep_k && upper_cand + 0.002f32 < heap[0].score {
-        return
+    if !collect_strict && heap.len() >= keep_k && upper_cand + 0.002f32 < heap[0].score { return }
+    if collect_strict && heap.len() >= keep_k && opts.min_score > 0.0 {
+        let upper_s = (score + strict_add + ph_ub) * cov_s * mult
+        if upper_s + 0.002f32 < std.num.min(heap[0].score, opts.min_score.to_f32()) { return }
     }
     let need_hits: u64 = 0
     if !collect_strict && heap.len() >= keep_k && elig_ph > 0 {
@@ -261,7 +263,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
     }
     let has_tag_q = q_tag_ids.len() > 0
 
-    let use_strict_cov = !collect_strict && eff_mode == .Strict
+    let use_strict_cov = collect_strict || eff_mode == .Strict
     let cov_active = n_c > 0 && total_c_idf > 0.0f32
     let cov_base: f32 = if use_strict_cov { 0.40f32 } else { 0.35f32 }
     let cov_scale: f32 = if cov_active { (if use_strict_cov { 0.60f32 } else { 0.65f32 }) / total_c_idf } else { 0.0f32 }
@@ -303,7 +305,7 @@ pub fn L2MemIndex.search_ranked_ids_ext(
     }
     let has_ph = ph_base_elig > 0 || ph_req_masks.len() > 0
     let tag_margin: f32 = if has_tag_q { 5.5f32 } else { 0.0f32 }
-    let strict_c_margin: f32 = if eff_mode == .Strict && n_c >= 3 { 0.8f32 * n_c.to_f32() } else { 0.0f32 }
+    let strict_c_margin: f32 = if (collect_strict || eff_mode == .Strict) && n_c >= 3 { 0.8f32 * n_c.to_f32() } else { 0.0f32 }
     let add_margin: f32 = tag_margin + strict_c_margin
     let doc_mult_ub: f32 = idx.max_doc_mult * (if idx.has_entities { 1.08f32 } else { 1.0f32 })
     let min_thresh: f32 = if !collect_strict && eff_mode == .Strict { opts.min_score.to_f32() } else { 0.0f32 }
@@ -342,9 +344,11 @@ pub fn L2MemIndex.search_ranked_ids_ext(
         if n_act == 0 { break }
 
         let p_doc = (ord[0] >> 32).to_u32()
+        let can_prune_strict = collect_strict && !no_prune && heap.len() >= keep_k && opts.min_score > 0.0
         let can_prune = !no_prune && (heap.len() >= keep_k || min_thresh > 0.0f32)
-        if can_prune && !collect_strict {
-            let thresh = (if heap.len() >= keep_k { std.num.max(heap[0].score, min_thresh) } else { min_thresh }) - 0.002f32
+        if (can_prune && !collect_strict) || can_prune_strict {
+            let thresh = if collect_strict { std.num.min(heap[0].score, opts.min_score.to_f32()) - 0.002f32 }
+                else { (if heap.len() >= keep_k { std.num.max(heap[0].score, min_thresh) } else { min_thresh }) - 0.002f32 }
             let sum_max: f32 = 0.0f32
             let seen_t: u64 = 0u64
             let seen_cov: f32 = cov_base

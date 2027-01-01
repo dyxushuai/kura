@@ -91,7 +91,7 @@ pub fn fuse_rrf_rank_mode(
     top: u64,
 ) -> Vec<(str, f64, u64, u64, f64)> {
     let _ = min_score
-    let lex_rank: Map<str, u64> = Map.new()
+    let lex_rank: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let seen: Set<str> = Set.new()
     let cands: Vec<str> = []
     for i in 0..lex_ids.len() {
@@ -99,8 +99,8 @@ pub fn fuse_rrf_rank_mode(
         lex_rank.insert(id.clone(), i + 1)
         if seen.insert(id.clone()) { cands.push(id.clone()) }
     }
-    let vec_rank: Map<str, u64> = Map.new()
-    let cos_map: Map<str, f64> = Map.new()
+    let vec_rank: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let cos_map: std.BTreeMap<str, f64> = std.BTreeMap.new()
     let cos_vals: Vec<f64> = Vec.with_capacity(vec_ranked.len())
     for i in 0..vec_ranked.len() {
         let id = vec_ranked[i].0; let cos = vec_ranked[i].1
@@ -110,7 +110,7 @@ pub fn fuse_rrf_rank_mode(
     let eff_cos = if enforce_strict { effective_vec_cos_threshold(cos_vals.view_of(), cos_threshold) } else { cos_threshold }
     let scored: Vec<(str, f64, u64, u64, f64)> = []
     for id in cands {
-        let lr = lex_rank.lookup(id) ?? 0; let vr = vec_rank.lookup(id) ?? 0; let cos = cos_map.lookup(id) ?? 0.0
+        let lr = lex_rank.get_cloned(id) ?? 0; let vr = vec_rank.get_cloned(id) ?? 0; let cos = cos_map.get_cloned(id) ?? 0.0
         if enforce_strict && !strict_lex_ids.contains(id) && cos < eff_cos { continue }
         scored.push((id.clone(), rrf_score(lr, vr), lr, vr, cos))
     }
@@ -207,48 +207,4 @@ pub fn search_wiki_hybrid(
         }
     }
     sync_and_search(root, query, opts, idx_opts)
-}
-
-pub fn pack_recall_response(
-    query: str, budget_bytes: u64, mem_results: Vec<MemorySearchHit>, wiki_results: Vec<SearchHit>,
-) -> RecallResponse {
-    let unlimited = budget_bytes == 0
-    let used: u64 = 0; let truncated = false
-    let wiki_first_est: u64 = if !unlimited && wiki_results.len() > 0 { std.json.encode(wiki_results[0]).len() + 1 } else { 0 }
-    let mem_cap: u64 = if !unlimited && wiki_first_est > 0 && budget_bytes > wiki_first_est { budget_bytes - wiki_first_est } else { budget_bytes }
-    let kept_mems: Vec<MemorySearchHit> = []
-    for i in 0..mem_results.len() {
-        let m = mem_results[i]; let est = std.json.encode(m).len() + 1
-        let cap = if i == 0 { budget_bytes } else { mem_cap }
-        if !unlimited && used + est > cap { truncated = true; continue }
-        used += est; kept_mems.push(m.clone())
-    }
-    let kept_wiki: Vec<SearchHit> = []
-    for w in wiki_results {
-        let est = std.json.encode(w).len() + 1
-        if !unlimited && used + est > budget_bytes { truncated = true; continue }
-        used += est; kept_wiki.push(w.clone())
-    }
-    RecallResponse { query: query.clone(), budget_bytes, used_bytes: used, truncated, memories: kept_mems, wiki_hits: kept_wiki }
-}
-
-pub fn with_recall_action(res: RecallResponse, action: RecallAction) -> RecallResponse {
-    let hint = action.hint.clone()
-    let updated = with_recall_warnings(res, [hint])
-    RecallResponse {
-        query: updated.query, budget_bytes: updated.budget_bytes, used_bytes: updated.used_bytes,
-        truncated: updated.truncated, memories: updated.memories, wiki_hits: updated.wiki_hits,
-        ok: updated.ok, err: updated.err, warnings: updated.warnings, next_action: .Some(action.clone()),
-    }
-}
-
-pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str, query_vec: [f64], expected_space: str = "") -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    let plan = match prepare_recall_plan(root, req, mode) { .Ok(p) => p, .Err(err_r) => return err_r }
-    let mem_resp = search_memories_hybrid(root, req.query, plan.mem_opts, IndexOptions {}, query_vec, expected_space)
-    let wiki_resp = search_wiki_hybrid(root, req.query, plan.wiki_opts, IndexOptions {}, query_vec, expected_space)
-    with_recall_warnings(assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
-}
-
-pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
-    recall_context_hybrid_with_mode(root, req, mode, [])
 }

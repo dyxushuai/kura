@@ -67,13 +67,43 @@ priv fn is_valid_mem_id(s: str) -> bool {
     true
 }
 
-priv fn is_valid_page_id(s: str) -> bool {
+pub fn is_valid_page_id(s: str) -> bool {
     let b: [u8] = s
     if b.len == 0 || b.len > 128 { return false }
     for ch in b {
         if !is_ascii_lower_alnum(ch) && ch != 45u8 { return false }
     }
     b[0] != 45u8 && b[b.len - 1] != 45u8
+}
+
+@derive(Copy, std.Eq)
+pub enum WikiTargetCheck {
+    Ok,
+    Missing,
+    Superseded,
+}
+
+/// Validate `wiki_target` syntax consistently for `wiki_pointer` and non-pointer memories.
+pub fn validate_wiki_target_syntax(kind_val: MemoryKind, wiki_target: str, mut errs: Vec<str>) {
+    let wt = wiki_target.trim()
+    if kind_val == .WikiPointer {
+        if !is_valid_page_id(wt) {
+            errs.push("wiki_pointer requires valid kebab-case wiki_target")
+        }
+    } else if wt.len() > 0 && !is_valid_page_id(wt) {
+        errs.push("invalid wiki_target '${wiki_target}'")
+    }
+}
+
+/// Check a memory's `wiki_target` against a pre-loaded `wiki_id -> status` table.
+pub fn check_wiki_target_status(kind_str: str, wiki_target: str, status_opt: Option<str>) -> WikiTargetCheck {
+    if kind_str != "wiki_pointer" && wiki_target.trim().len() == 0 {
+        return .Ok
+    }
+    match status_opt {
+        .None => .Missing,
+        .Some(wst) => if wst == "superseded" { .Superseded } else { .Ok },
+    }
 }
 
 priv fn strip_git_suffix(s: str) -> str {

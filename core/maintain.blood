@@ -63,7 +63,8 @@ priv fn strip_urls_and_link_targets(body: str) -> str {
     ver
 }
 
-priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptions, wiki_lim: WikiLimits, as_of_days: i64, val_warnings: Vec<str>, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
+priv fn scan_hygiene_actions_with_snap(root: str, snap: WorkspaceSnapshot, opts: MaintainOptions, wiki_lim: WikiLimits, as_of_days: i64, val_warnings: Vec<str>, mut actions: Vec<ActionItem>) needs { std.sys.Fs } {
+    let dom_pages = snap.dom_pages
     for w in val_warnings {
         if w.contains("stale active entity") {
             let p = match (try w.find(":")) { .Ok(idx) => w[0..idx].clone(), .Err(_) => "" }
@@ -89,17 +90,15 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
     let raw_links_by_rel: Map<str, (Vec<str>, Vec<str>)> = Map.new()
     let line_warn = (wiki_lim.warn_lines * 8) / 10; let char_warn = (wiki_lim.warn_chars * 8) / 10
     for rel in dom_pages { dom_set.insert(rel.clone()) }
-    for rel in dom_pages {
-        if has_symlink_component(root, rel) { continue }
-        let raw = try { std.sys.Fs.read(join_rel(root, rel))? } catch { std.sys.IoError { .. } => continue }
-        let txt = std.text.from_utf8_slice(raw.view_of()) ?? ""
-        let lcount = count_lines(txt); let ccount = utf8_char_count(txt)
+    for ps in snap.page_snaps {
+        let rel = ps.rel
+        let lcount = ps.lines; let ccount = ps.chars
         let near_l = wiki_lim.warn_lines > 0 && lcount >= line_warn && lcount <= wiki_lim.warn_lines
         let near_c = wiki_lim.warn_chars > 0 && ccount >= char_warn && ccount <= wiki_lim.warn_chars
         if near_l || near_c {
             actions.push(ActionItem { severity: "low", category: "approaching_oversize", path: rel.clone(), message: "approaching soft L2 limit (${lcount}/${wiki_lim.warn_lines}L, ${ccount}/${wiki_lim.warn_chars} chars)" })
         }
-        let .Some(fm) = parse_frontmatter(txt).fm else { continue }
+        let .Some(fm) = ps.fm else { continue }
         let pid = fm.get_str("id") ?? file_stem_md(rel)
         id_to_rel.insert(pid.clone(), rel.clone())
         status_by_rel.insert(rel.clone(), fm.get_str("status") ?? "")
@@ -162,6 +161,33 @@ priv fn scan_hygiene_actions(root: str, dom_pages: Vec<str>, opts: MaintainOptio
             }
         }
     }
+}
+
+pub fn compute_wiki_fingerprint_with_snap(root: str, snap: WorkspaceSnapshot) -> str needs { std.sys.Fs } {
+    let entries: Vec<(str, str)> = []
+    if snap.index_md is .Some(_) { entries.push(("index.md", snap.index_md_sha256.clone())) }
+    if fs_exists(join_rel(root, "log.md")) && !has_symlink_component(root, "log.md") {
+        let log_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(join_rel(root, "log.md"))?) } catch { std.sys.IoError { .. } => .None }
+        if log_opt is .Some(bytes) {
+            entries.push(("log.md", sha256_hex(bytes.view_of())))
+        }
+    }
+    for ps in snap.page_snaps { entries.push((ps.rel.clone(), ps.sha256.clone())) }
+    let extra: Vec<str> = []
+    let inbox_all: Vec<str> = []; walk_files_rel(root, "inbox", mut inbox_all)
+    for rel in inbox_all { if !path_leaf(rel).starts_with(".") { extra.push(rel.clone()) } }
+    let src_all: Vec<str> = []; walk_files_rel(root, "sources", mut src_all)
+    for rel in src_all { if path_leaf(rel) == "MANIFEST.sha256" { extra.push(rel.clone()) } }
+    for rel in extra {
+        if has_symlink_component(root, rel) { continue }
+        let .Some(bytes) = (try { .Some(std.sys.Fs.read(join_rel(root, rel))?) } catch { std.sys.IoError { .. } => .None }) else { continue }
+        entries.push((rel.clone(), sha256_hex(bytes.view_of())))
+    }
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    let buf = std.bytes.Bytes.new()
+    for e in entries { buf.push_str("${e.0}\t${e.1}\n") }
+    let full = sha256_hex(buf.view_of())
+    if full.len() >= 16 { full[0..16].clone() } else { full }
 }
 
 pub fn compute_wiki_fingerprint(root: str, dom_pages: Vec<str>) -> str needs { std.sys.Fs } {
@@ -315,8 +341,11 @@ pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudg
     let idx_stats = sync_index_only(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
     let hard_errors = val.errors
     if idx_stats.mode == "error" { hard_errors.push("index: ${if idx_stats.err.len() > 0 { idx_stats.err.clone() } else { "index error" }}") }
-    let dom_pages = list_domain_md_rel(root); let fp = compute_wiki_fingerprint(root, dom_pages); let actions: Vec<ActionItem> = []
-    scan_hygiene_actions(root, dom_pages, opts, eff_wiki, as_of_date.to_epoch_days(), val.warnings, mut actions)
+    let snap = build_workspace_snapshot(root)
+    let dom_pages = snap.dom_pages
+    let fp = compute_wiki_fingerprint_with_snap(root, snap)
+    let actions: Vec<ActionItem> = []
+    scan_hygiene_actions_with_snap(root, snap, opts, eff_wiki, as_of_date.to_epoch_days(), val.warnings, mut actions)
     let mem_ok = true
     if fs_exists(join_rel(root, "memories")) {
         let m_idx = sync_memory_index(root, IndexOptions { rebuild: opts.rebuild, in_memory: opts.in_memory, optimize: opts.optimize })
@@ -324,19 +353,16 @@ pub fn run_maintain_at_policy(root: str, opts: MaintainOptions, policy: SoulBudg
             mem_ok = false
             hard_errors.push("memory_index: ${if m_idx.err.len() > 0 { m_idx.err.clone() } else { "memory index error" }}")
         }
-        scan_memory_hygiene(root, as_of_date.to_epoch_days(), opts.stale_days, mut actions)
+        scan_memory_hygiene_from_records(root, snap.mem_records, snap.wiki_status_by_id, as_of_date.to_epoch_days(), opts.stale_days, mut actions)
     }
     if !opts.in_memory {
         if gc_vectors(root, "doc") is .Err(msg) { actions.push(ActionItem { severity: "medium", category: "vector_gc", path: ".cache/kura-vectors.sqlite", message: msg }) }
         if gc_vectors(root, "mem") is .Err(msg) { actions.push(ActionItem { severity: "medium", category: "vector_gc", path: ".cache/kura-vectors.sqlite", message: msg }) }
     }
-    let idx_opt: Option<str> = if has_symlink_component(root, "index.md") { .None } else {
-        try { .Some(std.sys.Fs.read_text(join_rel(root, "index.md"))?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
-    }
-    let idx_chars: u64 = match idx_opt { .Some(s) => utf8_char_count(s), .None => 0 }
+    let idx_chars: u64 = match snap.index_md { .Some(s) => utf8_char_count(s), .None => 0 }
     if dom_pages.len() >= 80 { actions.push(ActionItem { severity: "medium", category: "scaling", path: "index.md", message: "domain page count ${dom_pages.len()} approaching split threshold 100" }) }
     if idx_chars >= 3200 { actions.push(ActionItem { severity: "low", category: "scaling", path: "index.md", message: "index.md footprint ${idx_chars}/4000 chars" }) }
-    let tel = compute_telemetry_stats_at(root, 7i64, as_of_date.to_epoch_days() * 86_400_000i64 + 86_399_999i64)
+    let tel = compute_telemetry_stats_at_with_mems(root, 7i64, as_of_date.to_epoch_days() * 86_400_000i64 + 86_399_999i64, snap.mem_records)
     MaintainReport {
         ok: val.ok && idx_stats.mode != "error" && mem_ok, as_of: as_of_date.format(), fingerprint: fp,
         pages: val.pages, domain_pages: val.domain_pages, links: val.links, manifests_ok: val.manifests_ok,
