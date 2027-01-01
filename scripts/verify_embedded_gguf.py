@@ -71,6 +71,35 @@ def _http_json(host: str, port: int, method: str, path: str, body: dict | None =
         conn.close()
 
 
+def _http_mcp_post(
+    host: str,
+    port: int,
+    body: dict,
+    session_id: str | None = None,
+    timeout: float = 120.0,
+) -> tuple[int, dict[str, str], dict]:
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        conn.request("POST", "/mcp", body=payload, headers=headers)
+        resp = conn.getresponse()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        raw = resp.read().decode("utf-8", errors="replace")
+        ctype = hdrs.get("content-type", "").lower()
+        if ctype.startswith("text/event-stream"):
+            data_lines = [ln[5:].lstrip() for ln in raw.splitlines() if ln.startswith("data:")]
+            raw = "\n".join(data_lines).strip()
+        return resp.status, hdrs, json.loads(raw) if raw.strip() else {}
+    finally:
+        conn.close()
+
+
 def _wait_health(port: int, timeout: float = 15.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -228,13 +257,34 @@ def verify_single_binary_e2e(kura_bin: Path, gguf: Path, wiki_dir: Path, recall_
         sync_ms = (time.perf_counter() - t0) * 1000.0
         mem_post_sync = _read_proc_mem_mb(proc.pid)
 
+        st_init, init_hdrs, init_resp = _http_mcp_post("127.0.0.1", port, {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "verify-gguf", "version": "1"},
+            },
+        })
+        mcp_sid = init_hdrs.get("mcp-session-id", "")
+        if st_init != 200 or not mcp_sid or "result" not in init_resp:
+            raise RuntimeError(f"MCP initialize failed: http={st_init} sid={mcp_sid!r} resp={init_resp!r}")
+        st_notify, _, _ = _http_mcp_post("127.0.0.1", port, {
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        }, session_id=mcp_sid)
+        if st_notify not in (200, 202, 204):
+            raise RuntimeError(f"MCP notifications/initialized failed: http={st_notify}")
+
         def _mcp_recall(query: str) -> tuple[int, dict]:
-            return _http_json("127.0.0.1", port, "POST", "/mcp", {
+            st, _, data = _http_mcp_post("127.0.0.1", port, {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "kura_recall", "arguments": {"query": query}},
-            })
+                "params": {"name": "kura_recall", "arguments": {"query": query, "mode": "strict"}},
+            }, session_id=mcp_sid)
+            return st, data
 
         primary_q = recall_query.strip()
         if not primary_q:
@@ -247,6 +297,8 @@ def verify_single_binary_e2e(kura_bin: Path, gguf: Path, wiki_dir: Path, recall_
             ("completely unrelated banana smoothie recipe", False),
         ]:
             st_r, r_resp = _mcp_recall(q)
+            if st_r != 200:
+                ok_hits = False
             text_payload = r_resp.get("result", {}).get("content", [{}])[0].get("text", "{}")
             parsed = json.loads(text_payload)
             mems = parsed.get("memories", [])
