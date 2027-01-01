@@ -99,3 +99,8 @@ pub fn QueryEmbedCache.trip_circuit(c: QueryEmbedCache, now_ns: u64) {
 pub fn QueryEmbedCache.reset_circuit(c: QueryEmbedCache) {
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(c.embed_open_until_ns, { a => a.store(0u64, std.sync.Ordering.Release) })
 }
+
+pub fn QueryEmbedCache.clear(c: QueryEmbedCache) {
+    c.reset_circuit()
+    std.sync.Shared.with_mutex<Vec<QVecLruEntry>, ()>(c.qvec_lru, { mut entries => entries.clear() })
+}

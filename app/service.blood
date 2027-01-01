@@ -141,6 +141,18 @@ pub fn svc_mem_search(
     resp
 }
 
+priv fn embed_mem_guarded(cache: KuraHttpCache, root: str, mem_id: str) needs { std.sys.Fs, KuraEmbedder } {
+    let now_ns = std.perf.now_ns()
+    if cache.embed_circuit_open(now_ns) { return }
+    if !embed_saved_memory_if_enabled(root, mem_id) { cache.trip_embed_circuit(now_ns) }
+}
+
+priv fn embed_page_guarded(cache: KuraHttpCache, root: str, page_id: str) needs { std.sys.Fs, KuraEmbedder } {
+    let now_ns = std.perf.now_ns()
+    if cache.embed_circuit_open(now_ns) { return }
+    if !embed_written_page_if_enabled(root, page_id) { cache.trip_embed_circuit(now_ns) }
+}
+
 pub fn svc_mem_save(
     root: str,
     cache: KuraHttpCache,
@@ -154,8 +166,8 @@ pub fn svc_mem_save(
     if !dry_run && cache.telemetry_enabled { kura_core.record_mem_save_telemetry(root, transport, scope_log, out, t0) }
     if !dry_run {
         if out is .Saved { id: saved_id, .. } {
+            embed_mem_guarded(cache, root, saved_id)
             cache.invalidate_l1()
-            embed_saved_memory_if_enabled(root, saved_id)
         }
     }
     out
@@ -186,10 +198,10 @@ pub fn svc_mem_promote(
     let res = kura_core.promote_memory(root, req)
     if !dry_run && cache.telemetry_enabled { kura_core.record_mem_promote_telemetry(root, transport, res.ok, t0) }
     if res.ok && !dry_run {
+        embed_mem_guarded(cache, root, res.memory_id)
+        embed_page_guarded(cache, root, res.wiki_page_id)
         cache.invalidate_l2()
         cache.invalidate_l1()
-        embed_saved_memory_if_enabled(root, res.memory_id)
-        embed_written_page_if_enabled(root, res.wiki_page_id)
     }
     res
 }
@@ -206,7 +218,7 @@ pub fn svc_wiki_write(
     if !dry_run && cache.telemetry_enabled { kura_core.record_write_telemetry(root, transport, out, t0) }
     if !dry_run {
         if out is .Ok { path, .. } {
-            embed_written_page_if_enabled(root, path)
+            embed_page_guarded(cache, root, path)
         }
     }
     out

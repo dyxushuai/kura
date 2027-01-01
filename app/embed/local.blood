@@ -219,7 +219,10 @@ pub layer LocalGgufEmbedder(
 }
 
 pub fn resolve_embed_gguf_env() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("KURA_EMBED_GGUF") is .Some(v) { if v.trim().len() > 0 { return v.trim() } }
+    if std.sys.Env.var("KURA_EMBED_GGUF") is .Some(v) {
+        let t = v.trim()
+        if t.len() > 0 { return expand_home(t) }
+    }
     ""
 }
 

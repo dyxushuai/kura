@@ -13,6 +13,18 @@ priv struct SearchApiArgs {
     query_vec_f32_b64: Option<str> = .None,
 }
 
+pub const MAX_HTTP_QUERY_BYTES: u64 = 4_096u64
+pub const MAX_HTTP_QUERY_VEC_DIM: u64 = 4_096u64
+
+pub fn validate_http_query_and_vec(q: str, qvec: [f64]) -> Result<(), str> {
+    if q.len() > MAX_HTTP_QUERY_BYTES { return .Err("query exceeded ${MAX_HTTP_QUERY_BYTES} bytes") }
+    if qvec.len > MAX_HTTP_QUERY_VEC_DIM { return .Err("query_vec exceeded ${MAX_HTTP_QUERY_VEC_DIM} dimensions") }
+    for v in qvec {
+        if v.is_nan() || v.is_infinite() { return .Err("query_vec contains non-finite float") }
+    }
+    .Ok(())
+}
+
 pub fn decode_f32_b64_to_f64(b64: str) -> Result<Vec<f64>, str> {
     let b64_bytes: [u8] = b64
     let raw = try { std.enc.base64_decode_vec(b64_bytes, std.enc.Base64.Standard)? } catch {
@@ -20,11 +32,14 @@ pub fn decode_f32_b64_to_f64(b64: str) -> Result<Vec<f64>, str> {
     }
     if (raw.len() % 4) != 0 { return .Err("query_vec_f32_b64 byte length must be a multiple of 4") }
     let n = raw.len() / 4
+    if n > MAX_HTTP_QUERY_VEC_DIM { return .Err("query_vec_f32_b64 exceeded ${MAX_HTTP_QUERY_VEC_DIM} dimensions") }
     let out: Vec<f64> = Vec.with_capacity(n)
     let rs = raw.view_of()
     for i in 0..n {
         let bits = std.bytes.load_u32_le(rs, i * 4)
-        out.push(std.f32.from_bits(bits).to_f64())
+        let fv = std.f32.from_bits(bits).to_f64()
+        if fv.is_nan() || fv.is_infinite() { return .Err("query_vec_f32_b64 contains non-finite float") }
+        out.push(fv)
     }
     .Ok(out)
 }
@@ -47,6 +62,7 @@ priv fn handle_api_search(req: http.Request, root: str, cache: KuraHttpCache, te
     let pairs = query_form(req)
     let q = http.Form.get_cloned(pairs.view_of(), "q") ?? ""
     if q.trim().len() == 0 { return json_err_resp(400u16, "missing required query parameter 'q'") }
+    if validate_http_query_and_vec(q, []) is .Err(msg) { return json_err_resp(400u16, msg) }
     let mode = http.Form.get_cloned(pairs.view_of(), "mode") ?? ""
     let mode_val = match kura_core.parse_search_mode(mode) {
         .Ok(m) => m,
@@ -95,6 +111,9 @@ priv fn handle_api_search_post(req: http.Request, root: str, cache: KuraHttpCach
     }
     if q.trim().len() == 0 && caller_vec.len() == 0 {
         return json_err_resp(400u16, "search requires 'query' or 'query_vec'")
+    }
+    if validate_http_query_and_vec(q, caller_vec.view_of()) is .Err(msg) {
+        return json_err_resp(400u16, msg)
     }
     let mode_raw = args.mode ?? ""
     let min_score = match resolve_search_min_score(mode_raw, args.min_score, 1.2) {

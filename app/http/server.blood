@@ -77,12 +77,17 @@ pub fn is_loopback_u32(addr: u32) -> bool {
 
 pub fn is_allowed_localhost_host(host: str) -> bool {
     let low = kura_core.ascii_lower(host.trim())
-    let rest = if low.starts_with("localhost") || low.starts_with("127.0.0.1") {
+    let rest = if low.starts_with("localhost") {
         low[9..low.len()].clone()
     } else if low.starts_with("[::1]") {
         low[5..low.len()].clone()
     } else {
-        return false
+        let colon = low.find(":") ?? low.len()
+        let ip_part = low[0..colon].clone()
+        match parse_ipv4_host(ip_part) {
+            .Some(ip) => if is_loopback_u32(ip) { low[colon..low.len()].clone() } else { return false },
+            .None => return false,
+        }
     }
     if rest.len() == 0 { return true }
     if !rest.starts_with(":") || rest.len() == 1 { return false }
@@ -303,13 +308,16 @@ priv fn dispatch_http_route(
     let br_cfg = backrun.cfg
     if http.unmatched_response(req) is .Some(answer) { return answer }
     if req.route_id == 1u32 {
+        let auth_on = token.len() > 0
+        if !auth_on {
+            if check_localhost_host(req) is .Some(denied) { return denied }
+        }
         let canon_root = canonical_root_key(root)
         let root_sha = kura_core.sha256_hex(canon_root)
-        let auth_on = token.len() > 0
-        let br_out = clone_backrun_status(br_status)
-        if auth_on {
-            br_out.proposal_path = ""
-            br_out.last_err = ""
+        let br_out = if auth_on {
+            initial_backrun_status(br_status.enabled, "")
+        } else {
+            clone_backrun_status(br_status)
         }
         return json_raw_resp(200u16, std.json.encode(HealthPayload {
             ok: true, service: "kura", version: kura_core.version(), transport: "http",

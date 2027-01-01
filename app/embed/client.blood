@@ -167,43 +167,77 @@ priv fn sync_one_kind(root: str, kind: str, url: str) -> Result<(u64, bool), str
     needs { std.sys.Fs, KuraEmbedder }
 {
     let sk = embed_space_key(url)
-    let any_cleared = false
-    for attempt in 0..2u64 {
-        let items = kura_core.list_missing_vector_items(root, kind)
-        if items.len() == 0 { return .Ok((0, any_cleared)) }
-        let synced: u64 = 0
-        let batch_size: u64 = 64
-        let i: u64 = 0
-        let restart = false
-        while i < items.len() {
-            let end = std.num.min(i + batch_size, items.len())
-            let texts: Vec<str> = Vec.with_capacity(end - i)
-            for j in i..end { texts.push(items[j].text.clone()) }
-            let embs = KuraEmbedder.embed_batch(url, texts)?
-            if i == 0 && embs.len() > 0 && embs[0].len() > 0 {
-                let cleared = kura_core.reset_vector_space_for_sync(root, sk, embs[0].len())?
-                if cleared { any_cleared = true }
-                if cleared && attempt == 0 {
-                    restart = true
-                    break
-                }
-            }
-            let entries: Vec<kura_core.VectorUpsertEntry> = Vec.with_capacity(end - i)
-            for k in 0..(end - i) {
-                let item = items[i + k]
-                entries.push(kura_core.VectorUpsertEntry {
-                    item_id: item.item_id.clone(),
-                    content_sha: item.content_sha.clone(),
-                    vec: embs[k].clone(),
-                })
-            }
-            let n = kura_core.upsert_vector_batch_in_space(root, kind, sk, entries)?
-            synced += n
-            i = end
+    let items = kura_core.list_missing_vector_items(root, kind)
+    if items.len() == 0 { return .Ok((0, false)) }
+    let synced: u64 = 0
+    let batch_size: u64 = 64
+    let i: u64 = 0
+    while i < items.len() {
+        let end = std.num.min(i + batch_size, items.len())
+        let texts: Vec<str> = Vec.with_capacity(end - i)
+        for j in i..end { texts.push(items[j].text.clone()) }
+        let embs = KuraEmbedder.embed_batch(url, texts)?
+        let entries: Vec<kura_core.VectorUpsertEntry> = Vec.with_capacity(end - i)
+        for k in 0..(end - i) {
+            let item = items[i + k]
+            entries.push(kura_core.VectorUpsertEntry {
+                item_id: item.item_id.clone(),
+                content_sha: item.content_sha.clone(),
+                vec: embs[k].clone(),
+            })
         }
-        if !restart { return .Ok((synced, any_cleared)) }
+        match kura_core.upsert_vector_batch_in_space(root, kind, sk, entries) {
+            .Ok(n) => { synced += n; i = end },
+            .Err(m) => {
+                if i == 0 && (m.contains("dimension mismatch") || m.contains("space mismatch")) {
+                    return .Ok((0, true))
+                }
+                return .Err(m)
+            },
+        }
     }
-    .Err("vector sync aborted after repeated space reset")
+    .Ok((synced, false))
+}
+
+priv struct AtomicSyncSpec {
+    root: str,
+    kind: str,
+    url: str,
+    space_key: str,
+    start_ns: u64,
+}
+
+priv fn sync_replace_space_atomic(spec: AtomicSyncSpec) -> EmbedSyncResult
+    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+{
+    let mem_entries: Vec<kura_core.VectorUpsertEntry> = if spec.kind == "all" || spec.kind == "mem" {
+        match fetch_kind_entries(spec.root, "mem", spec.url, true) {
+            .Ok(v) => v,
+            .Err(m) => {
+                let dt = (std.sys.Clock.now() - spec.start_ns).to_f64() / 1_000_000.0
+                return EmbedSyncResult { ok: false, kind: spec.kind.clone(), synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: dt, err: m }
+            },
+        }
+    } else { [] }
+    let doc_entries: Vec<kura_core.VectorUpsertEntry> = if spec.kind == "all" || spec.kind == "doc" {
+        match fetch_kind_entries(spec.root, "doc", spec.url, true) {
+            .Ok(v) => v,
+            .Err(m) => {
+                let dt = (std.sys.Clock.now() - spec.start_ns).to_f64() / 1_000_000.0
+                return EmbedSyncResult { ok: false, kind: spec.kind.clone(), synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: dt, err: m }
+            },
+        }
+    } else { [] }
+    match kura_core.replace_vector_space_atomic(spec.root, spec.space_key, mem_entries, doc_entries) {
+        .Ok((mem_n, doc_n)) => {
+            let dt = (std.sys.Clock.now() - spec.start_ns).to_f64() / 1_000_000.0
+            EmbedSyncResult { ok: true, kind: spec.kind.clone(), synced: mem_n + doc_n, mem_synced: mem_n, doc_synced: doc_n, elapsed_ms: dt, err: "" }
+        },
+        .Err(m) => {
+            let dt = (std.sys.Clock.now() - spec.start_ns).to_f64() / 1_000_000.0
+            EmbedSyncResult { ok: false, kind: spec.kind.clone(), synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: dt, err: m }
+        },
+    }
 }
 
 priv fn fetch_kind_entries(root: str, kind: str, url: str, include_existing: bool) -> Result<Vec<kura_core.VectorUpsertEntry>, str>
@@ -250,40 +284,14 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     let space_changed = (old_hash.len() > 0 && old_hash != want_hash)
         || (old_hash.len() == 0 && (kura_core.has_vectors(root, "mem") || kura_core.has_vectors(root, "doc")))
     if space_changed {
-        let mem_entries: Vec<kura_core.VectorUpsertEntry> = if norm_kind == "all" || norm_kind == "mem" {
-            match fetch_kind_entries(root, "mem", url, true) {
-                .Ok(v) => v,
-                .Err(m) => {
-                    let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
-                    return EmbedSyncResult { ok: false, kind: norm_kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: dt, err: m }
-                },
-            }
-        } else { [] }
-        let doc_entries: Vec<kura_core.VectorUpsertEntry> = if norm_kind == "all" || norm_kind == "doc" {
-            match fetch_kind_entries(root, "doc", url, true) {
-                .Ok(v) => v,
-                .Err(m) => {
-                    let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
-                    return EmbedSyncResult { ok: false, kind: norm_kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: dt, err: m }
-                },
-            }
-        } else { [] }
-        match kura_core.replace_vector_space_atomic(root, sk, mem_entries, doc_entries) {
-            .Ok((mem_n, doc_n)) => {
-                let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
-                return EmbedSyncResult { ok: true, kind: norm_kind, synced: mem_n + doc_n, mem_synced: mem_n, doc_synced: doc_n, elapsed_ms: dt, err: "" }
-            },
-            .Err(m) => {
-                let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
-                return EmbedSyncResult { ok: false, kind: norm_kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: dt, err: m }
-            },
-        }
+        return sync_replace_space_atomic(AtomicSyncSpec { root: root.clone(), kind: norm_kind, url, space_key: sk, start_ns: t0 })
     }
     let mem_n: u64 = 0
     let doc_n: u64 = 0
     if norm_kind == "all" || norm_kind == "mem" {
         match sync_one_kind(root, "mem", url) {
-            .Ok((n, _)) => {
+            .Ok((n, need_atomic)) => {
+                if need_atomic { return sync_replace_space_atomic(AtomicSyncSpec { root: root.clone(), kind: norm_kind, url, space_key: sk, start_ns: t0 }) }
                 mem_n = n
                 let _ = kura_core.gc_vectors(root, "mem")
             },
@@ -295,18 +303,10 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     }
     if norm_kind == "all" || norm_kind == "doc" {
         match sync_one_kind(root, "doc", url) {
-            .Ok((n, cleared)) => {
+            .Ok((n, need_atomic)) => {
+                if need_atomic { return sync_replace_space_atomic(AtomicSyncSpec { root: root.clone(), kind: norm_kind, url, space_key: sk, start_ns: t0 }) }
                 doc_n = n
                 let _ = kura_core.gc_vectors(root, "doc")
-                if cleared && norm_kind == "all" {
-                    match sync_one_kind(root, "mem", url) {
-                        .Ok((rn, _)) => { mem_n = rn; let _ = kura_core.gc_vectors(root, "mem") },
-                        .Err(m) => {
-                            let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
-                            return EmbedSyncResult { ok: false, kind: norm_kind, synced: mem_n + doc_n, mem_synced: mem_n, doc_synced: doc_n, elapsed_ms: dt, err: m }
-                        },
-                    }
-                }
             },
             .Err(m) => {
                 let dt = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
@@ -318,69 +318,57 @@ pub fn sync_embeddings(root: str, kind_raw: str, url_override: str) -> EmbedSync
     EmbedSyncResult { ok: true, kind: norm_kind, synced: mem_n + doc_n, mem_synced: mem_n, doc_synced: doc_n, elapsed_ms: dt, err: "" }
 }
 
-pub fn embed_saved_memory_if_enabled(root: str, mem_id: str)
+pub fn embed_saved_memory_if_enabled(root: str, mem_id: str) -> bool
     needs { std.sys.Fs, KuraEmbedder }
 {
     let url = KuraEmbedder.resolve_url("")
-    if url.len() == 0 { return }
+    if url.len() == 0 { return true }
     let r = kura_core.read_memory(root, mem_id)
-    if !r.ok { return }
-    let .Some(m) = r.memory else { return }
-    if m.state != "active" && m.state != "candidate" { return }
+    if !r.ok { return true }
+    let .Some(m) = r.memory else { return true }
+    if m.state != "active" && m.state != "candidate" { return true }
     let text = if m.why.trim().len() > 0 { "${m.text}\n${m.why}" } else { m.text.clone() }
-    if KuraEmbedder.embed_batch(url, [text]) is .Ok(vecs) {
-        if vecs.len() == 1 {
-            let _ = kura_core.upsert_vector_batch_in_space(root, "mem", embed_space_key(url), [kura_core.VectorUpsertEntry {
-                item_id: m.id,
-                content_sha: m.sha256,
-                vec: vecs[0].clone(),
-            }])
-        }
-    }
-}
-
-priv fn strip_md_link_targets_for_embed(s: str) -> str {
-    let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len)
-    let i: u64 = 0
-    while i < b.len {
-        if b[i] == 93u8 && i + 1 < b.len && b[i + 1] == 40u8 {
-            let j = i + 2
-            while j < b.len && b[j] != 41u8 && b[j] != 10u8 { j += 1 }
-            if j < b.len && b[j] == 41u8 {
-                out.push_byte(93u8)
-                i = j + 1
-                continue
+    match KuraEmbedder.embed_batch(url, [text]) {
+        .Ok(vecs) => {
+            if vecs.len() == 1 {
+                let _ = kura_core.upsert_vector_batch_in_space(root, "mem", embed_space_key(url), [kura_core.VectorUpsertEntry {
+                    item_id: m.id,
+                    content_sha: m.sha256,
+                    vec: vecs[0].clone(),
+                }])
             }
-        }
-        out.push_byte(b[i])
-        i += 1
+            true
+        },
+        .Err(_) => false,
     }
-    out.to_str() ?? s.clone()
 }
 
-pub fn embed_written_page_if_enabled(root: str, page_id: str)
+pub fn embed_written_page_if_enabled(root: str, page_id: str) -> bool
     needs { std.sys.Fs, KuraEmbedder }
 {
     let url = KuraEmbedder.resolve_url("")
-    if url.len() == 0 { return }
+    if url.len() == 0 { return true }
     let r = kura_core.read_page(root, page_id)
-    if !r.ok || !kura_core.is_domain_rel(r.path) { return }
-    let .Some(fm) = kura_core.parse_frontmatter(r.content).fm else { return }
+    if !r.ok || !kura_core.is_domain_rel(r.path) { return true }
+    let .Some(fm) = kura_core.parse_frontmatter(r.content).fm else { return true }
     let did = fm.get_str("id") ?? kura_core.file_stem_md(r.path)
     let title = fm.get_str("title") ?? kura_core.file_stem_md(r.path)
-    let clean_body = strip_md_link_targets_for_embed(kura_core.strip_fenced_code(fm.body))
+    let clean_body = kura_core.strip_md_link_targets_keep_label(kura_core.strip_fenced_code(fm.body))
     let (bv, bu) = kura_core.split_verified_body(clean_body)
     let body = if bv.trim().len() > 0 { bv } else { bu }
     let text = if body.trim().len() > 0 { "${title}\n${body}" } else { title }
     let sha = kura_core.sha256_hex(text)
-    if KuraEmbedder.embed_batch(url, [text]) is .Ok(vecs) {
-        if vecs.len() == 1 {
-            let _ = kura_core.upsert_vector_batch_in_space(root, "doc", embed_space_key(url), [kura_core.VectorUpsertEntry {
-                item_id: did,
-                content_sha: sha,
-                vec: vecs[0].clone(),
-            }])
-        }
+    match KuraEmbedder.embed_batch(url, [text]) {
+        .Ok(vecs) => {
+            if vecs.len() == 1 {
+                let _ = kura_core.upsert_vector_batch_in_space(root, "doc", embed_space_key(url), [kura_core.VectorUpsertEntry {
+                    item_id: did,
+                    content_sha: sha,
+                    vec: vecs[0].clone(),
+                }])
+            }
+            true
+        },
+        .Err(_) => false,
     }
 }

@@ -138,11 +138,14 @@ pub fn discover_live_daemon(root: str, allow_daemon: bool) -> DaemonDiscovery
     let root_hash = kura_core.sha256_hex(root_key)
     let probe_to = http.ClientTimeout { connect_ms: 250, headers_ms: 400, total_ms: 500, idle_ms: 400 }
     if explicit_url.len() > 0 {
+        let safe_tok = if tok.len() > 0 && !is_loopback_http_url(explicit_url) && !explicit_url.starts_with("https://") {
+            return .AuthRequired { url: explicit_url, reason: "refusing to send KURA_TOKEN over plaintext non-loopback KURA_SERVER_URL; use https:// or loopback" }
+        } else { tok }
         let .Ok((status, body)) = daemon_exec("${explicit_url}/health", false, "", "", probe_to) else { return .Absent }
         if status != 200u16 { return .Absent }
         let .Ok(h) = (try { std.json.decode<DaemonHealthMin>(body)? }) else { return .Absent }
         if !h.ok || h.service != "kura" || !health_matches_root(h, root_key, root_hash) { return .Absent }
-        return .Ready(DaemonConn { url: explicit_url, token: tok })
+        return .Ready(DaemonConn { url: explicit_url, token: safe_tok })
     }
     let .Ok(exists) = check_rel_regular_or_missing(root, DISCOVERY_REL) else { return .Absent }
     if !exists { return .Absent }
@@ -223,7 +226,7 @@ priv fn try_daemon_list(root: str, allow_daemon: bool, domain: str, kind: str, s
 priv fn try_daemon_write(root: str, allow_daemon: bool, p: DaemonWriteParams) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    if !p.tel_on { return .None }
+    let _ = p.tel_on
     let body_in = std.json.encode(DcWriteReq { path: p.path.clone(), content: p.content.clone(), expected_sha256: opt_nonempty(p.expected_sha256), dry_run: p.dry_run, sync_index: p.sync_index })
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/write", body_in, daemon_req_timeout()) {
         .Ok(.Some(v)) => v, .Ok(.None) => return .None,
@@ -375,7 +378,7 @@ priv fn try_daemon_memory_list(root: str, allow_daemon: bool, p: DaemonMemListPa
 priv fn try_daemon_memory_save(root: str, allow_daemon: bool, req: DaemonMemSaveReq, tel_on: bool, as_json: bool) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    if req.dry_run || !tel_on { return .None }
+    let _ = tel_on
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/save", std.json.encode(req), daemon_req_timeout()) {
         .Ok(.Some(v)) => v, .Ok(.None) => return .None,
         .Err(m) => { write_stderr("ERROR: daemon memory save failed: ${m}"); return .Some(1u8) },
@@ -388,7 +391,7 @@ priv fn try_daemon_memory_save(root: str, allow_daemon: bool, req: DaemonMemSave
 priv fn try_daemon_memory_forget(root: str, allow_daemon: bool, id: str, expected_sha256: str, tel_on: bool, as_json: bool) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    if !tel_on { return .None }
+    let _ = tel_on
     let req_json = std.json.encode(DcMemForgetReq { id: id.clone(), expected_sha256: opt_nonempty(expected_sha256) })
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/forget", req_json, daemon_req_timeout()) {
         .Ok(.Some(v)) => v, .Ok(.None) => return .None,
@@ -404,7 +407,7 @@ priv fn try_daemon_memory_forget(root: str, allow_daemon: bool, id: str, expecte
 priv fn try_daemon_memory_promote(root: str, allow_daemon: bool, req: DaemonMemPromoteReq, tel_on: bool, as_json: bool) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    if req.dry_run || !tel_on { return .None }
+    let _ = tel_on
     let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/promote", std.json.encode(req), daemon_req_timeout()) {
         .Ok(.Some(v)) => v, .Ok(.None) => return .None,
         .Err(m) => { write_stderr("ERROR: daemon memory promote failed: ${m}"); return .Some(1u8) },

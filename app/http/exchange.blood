@@ -29,13 +29,15 @@ pub fn build_worker_config(shard_count: u64) -> http.WorkerConfig needs { std.ta
     let cl = std.tasks.Tasks.carrier_limit()
     let mw = http.WorkerPool.max_workers()
     let reserve = 2u64 * sc + 2u64
-    let workers = if cl <= reserve || mw == 0u64 {
+    let workers = if mw == 0u64 {
         0u64
+    } else if cl <= reserve {
+        1u64
     } else {
         let avail = cl - reserve
         let per_shard_budget = std.num.max(1u64, avail / sc)
         let target = std.num.max(1u64, std.num.min(4u64, 16u64 / sc))
-        std.num.min(mw, std.num.min(target, per_shard_budget))
+        std.num.max(1u64, std.num.min(mw, std.num.min(target, per_shard_budget)))
     }
     http.WorkerConfig {
         offload: http.OffloadOptions {
@@ -48,9 +50,14 @@ pub fn build_worker_config(shard_count: u64) -> http.WorkerConfig needs { std.ta
 
 pub fn register_exchange_routes(mut b: http.RouterBuilder, max_body: u64) fails { http.RouteConflict } {
     let discard_p = http.RoutePolicy { body_plan: http.BodyPlan.Discard }
-    let buf_p = http.RoutePolicy {
-        max_body: .Some(max_body),
-        body_plan: http.BodyPlan.Buffer { max_bytes: .Some(max_body) },
+    let small_cap = std.num.min(max_body, 262_144u64)
+    let wrk_zero_p = http.RoutePolicy {
+        max_body: .Some(0u64),
+        body_plan: http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    }
+    let wrk_small_p = http.RoutePolicy {
+        max_body: .Some(small_cap),
+        body_plan: http.BodyPlan.Worker { max_bytes: .Some(small_cap) },
     }
     let wrk_p = http.RoutePolicy {
         max_body: .Some(max_body),
@@ -61,31 +68,39 @@ pub fn register_exchange_routes(mut b: http.RouterBuilder, max_body: u64) fails 
     b.add(.Delete, "/mcp", 3u32, discard_p)?
     b.add(.Get, "/mcp", 4u32, discard_p)?
     b.add(.Options, "/mcp", 5u32, discard_p)?
-    b.add(.Get, "/api/pages", 10u32, discard_p)?
-    b.add(.Get, "/api/search", 11u32, discard_p)?
-    b.add(.Post, "/api/search", 18u32, buf_p)?
-    b.add(.Get, "/api/page", 12u32, discard_p)?
+    b.add(.Get, "/api/pages", 10u32, wrk_zero_p)?
+    b.add(.Get, "/api/search", 11u32, wrk_zero_p)?
+    b.add(.Post, "/api/search", 18u32, wrk_small_p)?
+    b.add(.Get, "/api/page", 12u32, wrk_zero_p)?
     b.add(.Post, "/api/write", 13u32, wrk_p)?
     b.add(.Post, "/api/inbox", 14u32, wrk_p)?
-    b.add(.Post, "/api/log", 15u32, wrk_p)?
-    b.add(.Get, "/api/validate", 16u32, wrk_p)?
+    b.add(.Post, "/api/log", 15u32, wrk_small_p)?
+    b.add(.Get, "/api/validate", 16u32, wrk_zero_p)?
     b.add(.Post, "/api/maintain", 17u32, wrk_p)?
-    b.add(.Get, "/api/memory/list", 20u32, discard_p)?
-    b.add(.Post, "/api/memory/search", 21u32, buf_p)?
+    b.add(.Get, "/api/memory/list", 20u32, wrk_zero_p)?
+    b.add(.Post, "/api/memory/search", 21u32, wrk_small_p)?
     b.add(.Post, "/api/memory/save", 22u32, wrk_p)?
-    b.add(.Post, "/api/memory/forget", 23u32, wrk_p)?
+    b.add(.Post, "/api/memory/forget", 23u32, wrk_small_p)?
     b.add(.Post, "/api/memory/promote", 24u32, wrk_p)?
-    b.add(.Post, "/api/recall", 25u32, buf_p)?
-    b.add(.Post, "/api/embed/sync", 26u32, wrk_p)?
-    b.add(.Get, "/api/stats", 27u32, discard_p)?
-    b.add(.Get, "/api/soul/status", 29u32, discard_p)?
-    b.add(.Post, "/api/soul/sync", 30u32, wrk_p)?
-    b.add(.Get, "/api/soul/proposal", 31u32, discard_p)?
+    b.add(.Post, "/api/recall", 25u32, wrk_small_p)?
+    b.add(.Post, "/api/embed/sync", 26u32, wrk_small_p)?
+    b.add(.Get, "/api/stats", 27u32, wrk_zero_p)?
+    b.add(.Get, "/api/soul/status", 29u32, wrk_zero_p)?
+    b.add(.Post, "/api/soul/sync", 30u32, wrk_zero_p)?
+    b.add(.Get, "/api/soul/proposal", 31u32, wrk_zero_p)?
     b.add(.Post, "/api/soul/proposal", 32u32, wrk_p)?
 }
 
 pub fn check_exchange_head(req: http.Request, token: str) -> http.ExchangeHeadVerdict {
-    if http.unmatched_response(req) is .Some(_) || req.route_id == 1u32 {
+    if http.unmatched_response(req) is .Some(_) {
+        return http.ExchangeHeadVerdict.Proceed
+    }
+    if req.route_id == 1u32 {
+        if token.len() == 0 {
+            if check_localhost_host(req) is .Some(denied) {
+                return http.ExchangeHeadVerdict.Reply(move denied)
+            }
+        }
         return http.ExchangeHeadVerdict.Proceed
     }
     if req.route_id == 5u32 {

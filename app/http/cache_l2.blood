@@ -105,13 +105,14 @@ pub fn KuraHttpCache.patch_l2_after_write(c: KuraHttpCache, rel: str) needs { st
     }
 }
 
-priv fn l2_try_borrow_coalesced(c: KuraHttpCache, need_vecs: bool, now_ns: u64) -> Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)> {
+priv fn l2_try_borrow_coalesced(c: KuraHttpCache, need_vecs: bool, cur_vdb: kura_core.DbStatSig, cur_vwal: kura_core.DbStatSig, now_ns: u64) -> Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)> {
     if c.freshness_ns == 0u64 { return .None }
     std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)>>(c.l2, { slot =>
         let .Some(snap) = slot.snap else { return .None }
         if slot.last_stat_ns == 0u64 || now_ns < slot.last_stat_ns || (now_ns - slot.last_stat_ns) >= LARGE_CORPUS_STAT_COALESCE_NS { return .None }
         let ok = std.sync.Shared.with<L2ReadSnap, bool>(snap, { s =>
-            s.mem_idx.n_docs > SMALL_CORPUS_STRICT_STAT && (!need_vecs || s.vecs_loaded)
+            s.mem_idx.n_docs > SMALL_CORPUS_STRICT_STAT
+                && (!need_vecs || (s.vecs_loaded && !kura_core.sig_changed(cur_vdb, s.vec_db_sig) && !kura_core.sig_changed(cur_vwal, s.vec_wal_sig)))
         })
         if !ok { return .None }
         let d_copy = if slot.delta.is_empty() { kura_core.L2DeltaOverlay.empty() } else { slot.delta.duplicate() }
@@ -123,7 +124,7 @@ priv fn l2_try_borrow_fresh(
     c: KuraHttpCache, cur_db: kura_core.DbStatSig, cur_wal: kura_core.DbStatSig,
     need_vecs: bool, cur_vdb: kura_core.DbStatSig, cur_vwal: kura_core.DbStatSig, now_ns: u64, force_scan: bool,
 ) -> Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay)> needs { std.sys.Fs } {
-    let check = std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay, bool, Vec<str>, Vec<kura_core.DbStatSig>, Vec<kura_core.FileSig>)>>(c.l2, { slot =>
+    let check = std.sync.Shared.with_mutex<L2SnapSlot, Option<(std.sync.Shared<L2ReadSnap>, kura_core.L2DeltaOverlay, bool, Vec<str>, Vec<kura_core.DbStatSig>, Vec<kura_core.FileSig>, u64)>>(c.l2, { slot =>
         let .Some(snap) = slot.snap else { return .None }
         if !cur_db.exists || cur_db != slot.db_sig || cur_wal != slot.wal_sig { return .None }
         let vec_ok = if need_vecs {
@@ -137,16 +138,16 @@ priv fn l2_try_borrow_fresh(
             || (now_ns >= slot.last_full_scan_ns && (now_ns - slot.last_full_scan_ns) >= c.freshness_ns)
         let d_copy = if slot.delta.is_empty() { kura_core.L2DeltaOverlay.empty() } else { slot.delta.duplicate() }
         let s_copy = if need_scan { kura_core.clone_file_sigs(slot.sigs) } else { [] }
-        .Some((std.sync.Shared.share(snap), d_copy, need_scan, slot.dir_paths.clone(), slot.dir_sigs.clone(), s_copy))
+        .Some((std.sync.Shared.share(snap), d_copy, need_scan, slot.dir_paths.clone(), slot.dir_sigs.clone(), s_copy, slot.gen))
     })
-    let .Some((snap, delta, need_scan, dir_paths, dir_sigs, expected_sigs)) = check else { return .None }
+    let .Some((snap, delta, need_scan, dir_paths, dir_sigs, expected_sigs, check_gen)) = check else { return .None }
     if !kura_core.stat_dir_paths_match(dir_paths, dir_sigs) { std.sync.Shared.release(move snap); return .None }
     if need_scan {
         let cur_sigs = kura_core.scan_domain_sigs(c.root)
         if !kura_core.file_sigs_equal(cur_sigs, expected_sigs) { std.sync.Shared.release(move snap); return .None }
     }
     std.sync.Shared.with_mutex<L2SnapSlot, ()>(c.l2, { mut slot =>
-        if slot.snap is .Some(_) && slot.db_sig == cur_db && slot.wal_sig == cur_wal {
+        if slot.snap is .Some(_) && slot.gen == check_gen && slot.db_sig == cur_db && slot.wal_sig == cur_wal {
             if now_ns > slot.last_stat_ns { slot.last_stat_ns = now_ns }
             if need_scan && now_ns > slot.last_full_scan_ns { slot.last_full_scan_ns = now_ns }
         }
@@ -247,8 +248,13 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
         return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec, expected_space)
     }
     let need_vecs = query_vec.len > 0
+    if kura_core.has_symlink_component(c.root, ".cache") || kura_core.has_symlink_component(c.root, ".cache/kura.sqlite") {
+        c.invalidate_l2()
+        return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec, expected_space)
+    }
     let now_ns = std.perf.now_ns()
-    if l2_try_borrow_coalesced(c, need_vecs, now_ns) is .Some((snap, delta)) {
+    let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
+    if l2_try_borrow_coalesced(c, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns) is .Some((snap, delta)) {
         let resp = std.sync.Shared.with<L2ReadSnap, kura_core.SearchResponse>(snap, { s =>
             let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space
             let use_qv = if mismatch { [] } else { query_vec }
@@ -259,13 +265,8 @@ pub fn KuraHttpCache.search_wiki(c: KuraHttpCache, query: str, opts: kura_core.S
         std.sync.Shared.release(move snap)
         return resp
     }
-    if kura_core.has_symlink_component(c.root, ".cache") || kura_core.has_symlink_component(c.root, ".cache/kura.sqlite") {
-        c.invalidate_l2()
-        return kura_core.search_wiki_hybrid(c.root, query, opts, idx_opts, query_vec, expected_space)
-    }
     let db_path = kura_core.join_rel(c.root, ".cache/kura.sqlite")
     let cur_db = kura_core.stat_file_sig(db_path); let cur_wal = kura_core.stat_file_sig("${db_path}-wal")
-    let (cur_vdb, cur_vwal, v_safe) = if need_vecs { vec_sigs_stat(c.root) } else { (kura_core.empty_stat_sig(), kura_core.empty_stat_sig(), false) }
     if l2_try_borrow_fresh(c, cur_db, cur_wal, need_vecs && v_safe, cur_vdb, cur_vwal, now_ns, false) is .Some((snap, delta)) {
         let resp = std.sync.Shared.with<L2ReadSnap, kura_core.SearchResponse>(snap, { s =>
             let mismatch = need_vecs && expected_space.len() > 0 && s.vec_space_key != expected_space

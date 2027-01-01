@@ -86,12 +86,17 @@ pub fn KuraHttpCache.put_qvec(c: KuraHttpCache, space_hash: str, query: str, vec
     c.embed_cache.put(space_hash, query, vec)
 }
 
+pub fn KuraHttpCache.reset_embed_state(c: KuraHttpCache) {
+    c.embed_cache.clear()
+}
+
 priv fn snap_vec_ready(root: str, loaded: bool, n_vecs: u64, vsk: str, vdb: kura_core.DbStatSig, vwal: kura_core.DbStatSig, space_hash: str) -> Option<bool> needs { std.sys.Fs } {
     if !loaded { return .None }
-    if n_vecs > 0 && vsk == space_hash { return .Some(true) }
     let (cur_vdb, cur_vwal, v_safe) = vec_sigs_stat(root)
     if !v_safe { return .Some(false) }
-    if !kura_core.sig_changed(cur_vdb, vdb) && !kura_core.sig_changed(cur_vwal, vwal) { .Some(false) } else { .None }
+    if kura_core.sig_changed(cur_vdb, vdb) || kura_core.sig_changed(cur_vwal, vwal) { return .None }
+    if n_vecs > 0 && vsk == space_hash { return .Some(true) }
+    .Some(false)
 }
 
 pub fn KuraHttpCache.has_cached_vectors_for_space(c: KuraHttpCache, kind: str, space_hash: str) -> Option<bool> needs { std.sys.Fs } {
@@ -222,6 +227,7 @@ priv fn refresh_l1_snap(c: KuraHttpCache, db_path: str, need_vecs: bool, now_ns:
                         && (!load_vecs || (s.vecs_loaded && !kura_core.sig_changed(cur_vdb, s.vec_db_sig) && !kura_core.sig_changed(cur_vwal, s.vec_wal_sig)))
                 })
                 if ok {
+                    std.sync.Shared.with<L1ReadSnap, ()>(prev, { s => s.last_full_scan_ns.store(now_ns, std.sync.Ordering.Release) })
                     let next_dirs = std.sync.Shared.new<DirSigSnap>(DirSigSnap { paths: cur_dir_paths.clone(), sigs: cur_dirs.clone() })
                     let old_dirs = std.sync.Shared.with_mutex<L1SnapSlot, std.sync.Shared<DirSigSnap>>(c.l1, { mut slot =>
                         if slot.gen == gen0 && slot.snap is .Some(_) {

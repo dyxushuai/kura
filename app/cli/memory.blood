@@ -60,9 +60,9 @@ priv fn cmd_mem_save(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool)
             set_candidate, set_source_agent: f.has("--source-agent"), set_source_session: f.has("--source-session"),
         },
     })
-    if tel_on { kura_core.record_mem_save_telemetry(root, "cli", scope_log, out, t0) }
+    if !dry_run && tel_on { kura_core.record_mem_save_telemetry(root, "cli", scope_log, out, t0) }
     if !dry_run {
-        if out is .Saved { id: saved_id, .. } { embed_saved_memory_if_enabled(root, saved_id) }
+        if out is .Saved { id: saved_id, .. } { let _ = embed_saved_memory_if_enabled(root, saved_id) }
     }
     let (payload, is_err) = kura_core.encode_save_memory_outcome(out)
     if f.has("--json") { let _ = write_stdout("${payload}\n") }
@@ -192,15 +192,15 @@ priv fn cmd_mem_promote(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bo
         memory_expected_sha256: if mem_exp.len() > 0 { .Some(mem_exp.clone()) } else { .None },
         dry_run,
     }, tel_on, f.has("--json")) is .Some(rc) { return rc }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
+    let t0 = if !dry_run && tel_on { std.sys.Clock.now() } else { 0u64 }
     let res = kura_core.promote_memory(root, kura_core.PromoteMemoryRequest {
         memory_id: mem_id, wiki_path, wiki_content, pointer_summary: summary,
         memory_expected_sha256: mem_exp, dry_run,
     })
-    if tel_on { kura_core.record_mem_promote_telemetry(root, "cli", res.ok, t0) }
+    if !dry_run && tel_on { kura_core.record_mem_promote_telemetry(root, "cli", res.ok, t0) }
     if res.ok && !dry_run {
-        embed_saved_memory_if_enabled(root, res.memory_id)
-        embed_written_page_if_enabled(root, res.wiki_page_id)
+        let _ = embed_saved_memory_if_enabled(root, res.memory_id)
+        let _ = embed_written_page_if_enabled(root, res.wiki_page_id)
     }
     if f.has("--json") { let _ = write_stdout("${std.json.encode(res)}\n") }
     else if res.ok {

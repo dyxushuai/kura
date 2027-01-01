@@ -240,3 +240,33 @@ test "BoundServer with WorkerPool serves requests, sheds at capacity, and shuts 
         assert shed2.contains("Retry-After: 2")
     }
 }
+
+test "exchange hardening: worker count nonzero, loopback range, /health host guard, and query/vec bounds" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if http.WorkerPool.max_workers() > 0u64 {
+            assert build_worker_config(64u64).workers >= 1u64
+        }
+        assert is_allowed_localhost_host("127.0.0.2")
+        assert is_allowed_localhost_host("127.0.0.2:7331")
+        assert !is_allowed_localhost_host("128.0.0.1:7331")
+        assert validate_http_query_and_vec("ok", [0.5, -0.5]) is .Ok
+        assert validate_http_query_and_vec("ok", [0.0 / 0.0]) is .Err
+        assert validate_http_query_and_vec("ok", [1.0 / 0.0]) is .Err
+
+        let _ = kura_core.init_wiki("ex-host", "Host Guard")
+        let cache = KuraHttpCache.new("ex-host", false)
+        let .Ok(mcp_http) = KuraMcpHttp.new("", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
+        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: "ex-host", enabled: false })
+        defer {
+            release_http_cache(move cache)
+            release_mcp_http(move mcp_http)
+            br.release()
+        }
+        provide { OfflineEmbedder, KuraHttpExchange("ex-host", "", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, br) } {
+            let evil = http.call_exchange(http.TestReq.get("/health").header("Host", "attacker.example"))
+            assert evil.status == 403u16
+            let ok_h = http.call_exchange(http.TestReq.get("/health").header("Host", "127.0.0.2:7331"))
+            assert ok_h.status == 200u16
+        }
+    }
+}
