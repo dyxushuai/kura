@@ -1,12 +1,12 @@
 # Repository instructions
 
-`kura` is the standalone pure-Blood (`0.0.25`) three-layer engine managing L0 soul (`soul.md` via `kura soul`), L1 memory (`memories/` + `.cache/kura-memory.sqlite`), and L2 Markdown wiki (`.cache/kura.sqlite`, optional `.cache/kura-vectors.sqlite`), served via unified CSR in-memory indexes (`L1MemIndex` / `L2MemIndex`), optional pure-Blood GGUF inference (`kura embed local`, `--embed-gguf`, `KURA_EMBED_GGUF`), Streamable HTTP MCP (`/mcp`, 16 tools), a REST JSON API, and a Daemon-First CLI (`--local` bypass). It must remain completely decoupled from any personal knowledge base data.
+`kura` is the standalone pure-Blood (`0.0.30`) three-layer engine managing L0 soul (`soul.md` via `kura soul`), L1 memory (`memories/` + `.cache/kura-memory.sqlite`), and L2 Markdown wiki (`.cache/kura.sqlite`, optional `.cache/kura-vectors.sqlite`), served via unified CSR in-memory indexes (`L1MemIndex` / `L2MemIndex`), optional pure-Blood GGUF inference (`kura embed local`, `--embed-gguf`, `KURA_EMBED_GGUF`), Streamable HTTP MCP (`/mcp`, 16 tools), a REST JSON API, and a Daemon-First CLI (`--local` bypass). It must remain completely decoupled from any personal knowledge base data.
 
 ## Hard rules
 
 - Never commit personal wiki data, trader handles, wallet research, or secrets. Use synthetic fixtures only.
 - Keep every `.blood` and `.py` source file strictly at or below 500 lines.
-- Keep `kura_core` and `kura_cli` at zero `blood lint` findings (upstream `bsqlite` advisories are external).
+- Keep `kura_embed`, `kura_core`, `kura_runtime`, and `kura_cli` at zero `blood lint` findings (upstream `bsqlite` advisories are external).
 - Write docs, code comments, and Conventional Commit subjects in concise English (no em dashes or en dashes).
 - Prefix Blood commands with `export PATH="$HOME/.blood/bin:$PATH"`.
 
@@ -15,7 +15,7 @@
 | Rule | Enforced by |
 | --- | --- |
 | Every `.blood` and `.py` file `<= 500` lines (including untracked files before `git add`) | `scripts/check_repo_invariants.py` (`line_limit`, `git ls-files --cached --others --exclude-standard`) |
-| Single recall orchestration owner (`prepare_recall_plan` + `assemble_recall_response`) | Architecture (`core/memory/bridge.blood`, `core/vector/rank.blood`) + `scripts/check_repo_invariants.py` (`single_recall_owner`) |
+| Single recall orchestration owner (`prepare_recall_plan` + `assemble_recall_response`) | Architecture (`core/recall.blood`) + `scripts/check_repo_invariants.py` (`single_recall_owner`) |
 | Single semantic abstention owner & anisotropic cosine floor | Architecture (`effective_vec_cos_threshold` + `DEFAULT_VEC_COS_THRESHOLD` in `core/vector/rank.blood`) + `scripts/check_repo_invariants.py` (`single_vec_cos_threshold`) + `core/vector/vector_tests.blood` |
 | Full-range max-abs `i8` quantization on dense vectors | Architecture (`quantize_l2_i8` in `core/vector/store.blood`) + `core/vector/vector_tests.blood` |
 | Tokenizer edits auto-invalidate L1 & L2 SQLite indexes | Architecture (`tokenizer_schema_tag()` in `core/tokenize.blood`) + `core/vector/space_tests.blood` |
@@ -40,7 +40,7 @@
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood check --all-errors
-blood lint core/ app/
+blood lint embed/ core/ runtime/ app/
 python3 scripts/check_repo_invariants.py
 python3 scripts/build_llms_txt.py --check
 blood test

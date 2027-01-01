@@ -288,11 +288,16 @@ class KuraSecurityE2ETests(unittest.TestCase):
             (fake / "core" / "bad_traps.blood").write_text(
                 f"fn g() {{ {sdot}(1); {pragma_ts}; {cnt_sql}; {tasks_ns}; if {cos_lit} {{}} }}\n", encoding="utf-8"
             )
+            (fake / "embed").mkdir()
+            (fake / "embed" / "bad_simd.blood").write_text(f"fn s() {{ {sdot}(1) }}\n", encoding="utf-8")
             (fake / "runtime").mkdir()
             (fake / "runtime" / "cache.blood").write_text(
                 "fn h() { with_mutex<L2SnapSlot, ()>(c.l2, { slot => stat_dir_paths_match(a, b) }) }\n",
                 encoding="utf-8",
             )
+            bsq_open = "bsqlite." + "Database.open("
+            (fake / "runtime" / "bad_vec.blood").write_text(f"fn v() {{ {up_call}1) }}\n", encoding="utf-8")
+            (fake / "runtime" / "bad_sql.blood").write_text(f"fn d() {{ let _ = {bsq_open}\"x\") }}\n", encoding="utf-8")
             (fake / "app" / "http" / "cache.blood").write_text(
                 "fn w() { let _ = std.sys.Fs.write_atomic(\"x\", \"y\"); let _ = kura_core.validate_wiki(r, o) }\n",
                 encoding="utf-8",
@@ -315,10 +320,14 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 "[no_syscalls_under_cache_mutex]",
                 "[single_safe_write_boundary]",
                 "[single_service_facade]",
+                "[single_sqlite_open_boundary]",
             ):
                 self.assertIn(rule, out, f"missing {rule} in:\n{out}")
             self.assertIn("scripts/bad_install.sh", out)
             self.assertIn("core/too_long.blood", out)
+            self.assertIn("embed/bad_simd.blood", out)
+            self.assertIn("runtime/bad_vec.blood", out)
+            self.assertIn("runtime/bad_sql.blood", out)
 
     def test_v10_http_security_overflow_and_mcp_delete_race(self) -> None:
         import socket

@@ -57,7 +57,7 @@ def _iter_repo_files(root: Path) -> list[str]:
         if r.returncode == 0:
             return sorted(set(line.strip() for line in r.stdout.splitlines() if line.strip()))
     found: list[str] = []
-    for sub in ("core", "app", "scripts", "tests", "bench", "docs", ".github"):
+    for sub in ("embed", "core", "runtime", "app", "scripts", "tests", "bench", "docs", ".github"):
         d = root / sub
         if not d.is_dir():
             continue
@@ -273,20 +273,21 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                 and not exc_ok
             ):
                 errors.append(
-                    f"[single_recall_owner] {rel}:{idx}: direct recall assembly outside core/memory/bridge.blood; "
+                    f"[single_recall_owner] {rel}:{idx}: direct recall assembly outside core/recall.blood; "
                     "use kura_core.prepare_recall_plan + kura_core.assemble_recall_response"
                 )
 
-            # 3a. vector_space_boundary (no raw upsert_vector_batch in app/)
-            if rel.startswith("app/") and rel.endswith(".blood") and not is_test:
+            # 3a. vector_space_boundary (no raw upsert_vector_batch in runtime/ or app/)
+            if (rel.startswith("runtime/") or rel.startswith("app/")) and rel.endswith(".blood") and not is_test:
                 if "upsert_vector_batch(" in ln and not exc_ok:
+                    top_dir = rel.split("/", 1)[0]
                     errors.append(
-                        f"[vector_space_boundary] {rel}:{idx}: raw upsert_vector_batch( in app/; "
+                        f"[vector_space_boundary] {rel}:{idx}: raw upsert_vector_batch( in {top_dir}/; "
                         "use kura_core.upsert_vector_batch_in_space from core/vector/space.blood"
                     )
 
             # 8. blood_runtime_traps
-            if rel.endswith(".blood") and not is_test and (rel.startswith("core/") or rel.startswith("app/")):
+            if rel.endswith(".blood") and not is_test and (rel.startswith("embed/") or rel.startswith("core/") or rel.startswith("runtime/") or rel.startswith("app/")):
                 for needle, scope, reason in BLOOD_TRAPS:
                     if scope == "core_nontest" and not rel.startswith("core/"):
                         continue
@@ -309,7 +310,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
 
             # 11. single_sqlite_open_boundary
             if (
-                (rel.startswith("core/") or rel.startswith("app/"))
+                (rel.startswith("embed/") or rel.startswith("core/") or rel.startswith("runtime/") or rel.startswith("app/"))
                 and rel.endswith(".blood")
                 and not is_test
                 and rel != "core/safe_io.blood"
