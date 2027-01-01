@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -247,6 +249,68 @@ class KuraDaemonHardeningE2ETests(unittest.TestCase):
             self.assertEqual(dz["budget_bytes"], 0)
             self.assertFalse(dz["truncated"])
             self.assertGreater(dz["used_bytes"], 8192)
+
+    def test_discovery_0600_boot_nonce_sync_index_and_explicit_read_auth(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-disc-nonce-") as td:
+            root = Path(td) / "wiki"
+            seed_synthetic_wiki(root)
+            tok = "nonce-auth-tok-22"
+            proc, base_url = _spawn_http_server([
+                str(self.bin), "serve", "--root", str(root), "--host", "127.0.0.1", "--port", "0", "--token", tok,
+            ])
+            try:
+                disc = root / ".cache" / "kura-serve.json"
+                for _ in range(40):
+                    if disc.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(disc.exists())
+                self.assertEqual(stat.S_IMODE(disc.stat().st_mode), 0o600)
+                sf = json.loads(disc.read_text(encoding="utf-8"))
+                nonce = sf.get("boot_nonce", "")
+                self.assertTrue(len(nonce) >= 16, msg=f"unexpected boot_nonce: {sf}")
+
+                st_h, h_raw = _http_req(f"{base_url}/health")
+                self.assertEqual(st_h, 200)
+                health = json.loads(h_raw)
+                expected_sha = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+                self.assertEqual(health.get("boot_nonce_sha256"), expected_sha)
+
+                # sync-index forwards through daemon with valid token.
+                env_ok = os.environ.copy()
+                env_ok.pop("KURA_SERVER_URL", None)
+                env_ok["KURA_TOKEN"] = tok
+                rs = run_cmd([str(self.bin), "sync-index", "--root", str(root), "--json"], env=env_ok)
+                self.assertEqual(rs.returncode, 0, msg=f"stdout={rs.stdout} stderr={rs.stderr}")
+                self.assertTrue(json.loads(rs.stdout)["index_md"]["ok"])
+
+                # Explicit KURA_SERVER_URL + wrong token fails closed on read-only CLI commands.
+                env_bad = os.environ.copy()
+                env_bad["KURA_SERVER_URL"] = base_url
+                env_bad["KURA_TOKEN"] = "wrong-token"
+                read_cmds = [
+                    ["search", "alpha", "--root", str(root), "--json"],
+                    ["list", "--root", str(root), "--json"],
+                    ["validate", "--root", str(root), "--no-strict-graph", "--json"],
+                    ["stats", "--root", str(root), "--json"],
+                    ["recall", "alpha", "--root", str(root), "--json"],
+                ]
+                for cmd in read_cmds:
+                    r = run_cmd([str(self.bin), *cmd], env=env_bad)
+                    self.assertEqual(r.returncode, 1, msg=f"{cmd}: stdout={r.stdout} stderr={r.stderr}")
+                    self.assertIn("auth", (r.stdout + r.stderr).lower(), msg=f"{cmd}: {r.stderr}")
+
+                # Tampered boot_nonce causes discovery to reject the daemon and fall back cleanly.
+                sf["boot_nonce"] = "tampered-nonce-0000000000000000"
+                disc.write_text(json.dumps(sf), encoding="utf-8")
+                env_no_tok = os.environ.copy()
+                env_no_tok.pop("KURA_SERVER_URL", None)
+                env_no_tok.pop("KURA_TOKEN", None)
+                r_fb = run_cmd([str(self.bin), "search", "alpha", "--root", str(root), "--json"], env=env_no_tok)
+                self.assertEqual(r_fb.returncode, 0, msg=f"stdout={r_fb.stdout} stderr={r_fb.stderr}")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=5.0), 0)
 
 
 if __name__ == "__main__":

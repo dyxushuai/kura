@@ -1,0 +1,157 @@
+/// Shared JSON DTOs and outcome encoders across CLI, REST, and MCP transports.
+namespace kura_runtime
+
+@derive(std.Json)
+pub struct WriteOkPayload {
+    pub status: str,
+    pub path: str,
+    pub old_sha256: str,
+    pub new_sha256: str,
+    pub bytes_written: u64,
+    pub index_synced: bool,
+    pub diff: str,
+    pub warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct WriteConflictPayload {
+    pub status: str,
+    pub error_code: str = "cas_conflict",
+    pub path: str,
+    pub expected_sha256: str,
+    pub current_sha256: str,
+    pub message: str,
+    pub diff: str,
+}
+
+@derive(std.Json)
+pub struct WriteErrPayload {
+    pub status: str,
+    pub error_code: str = "",
+    pub path: str,
+    pub errors: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SyncPayload {
+    pub fts5: kura_core.IndexSyncStats,
+    pub index_md_ok: bool,
+    pub index_md_in_sync: bool,
+    pub index_md_pages: u64,
+    pub index_md_diff: str,
+}
+
+@derive(std.Json)
+pub struct MemSavedPayload {
+    pub status: str,
+    pub id: str,
+    pub path: str,
+    pub old_sha256: str,
+    pub new_sha256: str,
+    pub created: bool,
+    pub diff: str,
+    pub warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct MemSimilarPayload {
+    pub status: str,
+    pub error_code: str = "similar_exists",
+    pub message: str,
+    pub candidates: Vec<kura_core.SimilarCandidate>,
+}
+
+@derive(std.Json)
+pub struct MemConflictPayload {
+    pub status: str,
+    pub error_code: str = "cas_conflict",
+    pub id: str,
+    pub expected_sha256: str,
+    pub current_sha256: str,
+    pub message: str,
+    pub diff: str,
+}
+
+@derive(std.Json)
+pub struct MemErrPayload {
+    pub status: str,
+    pub error_code: str = "",
+    pub errors: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct HttpSoulTargetStatus {
+    pub agent: str, pub mode: str, pub enabled: bool, pub status: str,
+    pub bytes: u64, pub chars: u64, pub est_tokens: u64,
+    pub budget_chars: Option<u64> = .None,
+    pub changed: bool, pub warn: str, pub err: str,
+}
+
+@derive(std.Json)
+pub struct HttpSoulSyncReport {
+    pub ok: bool, pub dry_run: bool, pub check_only: bool, pub in_sync: bool,
+    pub changed: u64, pub drifted: u64, pub errors: u64,
+    pub warnings: Vec<str>, pub results: Vec<HttpSoulTargetStatus>,
+}
+
+pub fn encode_write_outcome(move out: kura_core.WriteOutcome) -> (str, bool) {
+    match move out {
+        .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => (
+            std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings }),
+            false,
+        ),
+        .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => (
+            std.json.encode(WriteConflictPayload { status: "conflict", error_code: "cas_conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }),
+            true,
+        ),
+        .Invalid { path, errors } => {
+            let ec = if errors.len() > 0 && errors[0].contains("secret") { "secret_detected" } else { "validation_error" }
+            (std.json.encode(WriteErrPayload { status: "invalid", error_code: ec, path, errors }), true)
+        },
+        .NotFound { path, message } => (std.json.encode(WriteErrPayload { status: "not_found", error_code: "not_found", path, errors: [message] }), true),
+        .IoError { path, message } => (std.json.encode(WriteErrPayload { status: "io_error", error_code: "io_error", path, errors: [message] }), true),
+    }
+}
+
+pub fn encode_save_memory_outcome(move out: kura_core.SaveMemoryOutcome) -> (str, bool) {
+    let ec = kura_core.classify_mem_save_error(out)
+    match out {
+        .Saved { id, path, old_sha256, new_sha256, created, diff, warnings } => (
+            std.json.encode(MemSavedPayload { status: "ok", id: move id, path: move path, old_sha256: move old_sha256, new_sha256: move new_sha256, created, diff: move diff, warnings: move warnings }),
+            false,
+        ),
+        .SimilarExists { candidates, message } => (
+            std.json.encode(MemSimilarPayload { status: "similar_exists", error_code: ec, message: move message, candidates: move candidates }),
+            true,
+        ),
+        .Conflict { id, expected_sha256, current_sha256, diff, message } => (
+            std.json.encode(MemConflictPayload { status: "conflict", error_code: ec, id: move id, expected_sha256: move expected_sha256, current_sha256: move current_sha256, message: move message, diff: move diff }),
+            true,
+        ),
+        .Invalid { errors } => (
+            std.json.encode(MemErrPayload { status: "invalid", error_code: ec, errors: move errors }),
+            true,
+        ),
+        .IoError { message } => (
+            std.json.encode(MemErrPayload { status: "io_error", error_code: ec, errors: [move message] }),
+            true,
+        ),
+    }
+}
+
+pub fn to_http_soul_report(rep: kura_core.SoulSyncReport) -> HttpSoulSyncReport {
+    let results: Vec<HttpSoulTargetStatus> = Vec.with_capacity(rep.results.len())
+    for r in rep.results {
+        results.push(HttpSoulTargetStatus {
+            agent: r.agent.clone(), mode: r.mode.clone(), enabled: r.enabled, status: r.status.clone(),
+            bytes: r.bytes, chars: r.chars, est_tokens: r.est_tokens,
+            budget_chars: r.budget_chars,
+            changed: r.changed, warn: r.warn.clone(), err: r.err.clone(),
+        })
+    }
+    HttpSoulSyncReport {
+        ok: rep.ok, dry_run: rep.dry_run, check_only: rep.check_only, in_sync: rep.in_sync,
+        changed: rep.changed, drifted: rep.drifted, errors: rep.errors,
+        warnings: rep.warnings.clone(), results,
+    }
+}

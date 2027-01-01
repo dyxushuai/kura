@@ -62,7 +62,7 @@ pub fn parse_duration_secs(raw: str) -> Option<u64> {
     .Some(n * scale)
 }
 
-priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, KuraEmbedder } {
+priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, kura_runtime.KuraEmbedder } {
     let bool_flags: Vec<str> = ["--allow-unauthenticated", "--soul-sync", "--no-soul-prompt", "--no-telemetry"]
     let val_flags: Vec<str> = ["--root", "--host", "--port", "--token", "--soul-config", "--soul-backrun-cooldown", "--soul-backrun-timeout", "--embed-gguf"]
     let .Some(f) = parse_cli_flags(args, 1, "serve", FlagSpec { val_flags, bool_flags }) else { return 2u8 }
@@ -77,7 +77,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
         .None => match std.sys.Env.var("KURA_TOKEN") { .Some(ev) => ev.trim(), .None => "" },
     }
     let gguf_raw = f.get_or("--embed-gguf", "")
-    let resolved_gguf = if gguf_raw.len() > 0 { expand_home(gguf_raw) } else { resolve_embed_gguf_env() }
+    let resolved_gguf = if gguf_raw.len() > 0 { expand_home(gguf_raw) } else { kura_runtime.resolve_embed_gguf_env() }
     let sc_raw = f.get_or("--soul-config", "")
     let resolved_soul_cfg = if sc_raw.len() > 0 { expand_home(sc_raw) } else { default_soul_config_path() }
     let br_enabled = !f.has("--no-soul-prompt")
@@ -103,7 +103,7 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
         let .Some(secs) = parse_duration_secs(v) else { write_stderr("ERROR: invalid --soul-backrun-timeout: ${v}"); return 2u8 }
         br_lease_f = secs
     }
-    let backrun = SoulBackrunConfig {
+    let backrun = kura_runtime.SoulBackrunConfig {
         root: root.clone(), soul_config_path: resolved_soul_cfg, env_warn_chars: env_wc,
         enabled: br_enabled, cooldown_secs: br_cool_f, lease_secs: br_lease_f,
         allow_http_soul_sync: soul_sync,
@@ -115,11 +115,11 @@ priv fn parse_and_run_http(args: Vec<str>, root0: str, tel0: bool) -> u8 needs {
     })
 }
 
-priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, KuraEmbedder } {
+priv fn cmd_serve(args: Vec<str>, root0: str, tel0: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, kura_runtime.KuraEmbedder } {
     parse_and_run_http(args, root0, tel0)
 }
 
-priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+priv fn cmd_embed(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, std.tasks.Tasks, kura_runtime.KuraEmbedder } {
     if args.len() >= 2 && args[1] == "local" { return cmd_embed_local(args, root0) }
     if args.len() < 2 || args[1] != "sync" {
         write_stderr("usage: kura embed sync [--root DIR] [--kind all|mem|doc] [--embed-url URL] [--embed-gguf PATH] [--json] | kura embed local --gguf PATH [--tokenize] [--bench N] [--threads N] [--stdin-json] [--json] TEXT... (or KURA_EMBED_GGUF)")
@@ -129,17 +129,21 @@ priv fn cmd_embed(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys
     let root = f.get_or("--root", root0)
     let kind = f.get_or("--kind", "all")
     let embed_url = f.get_or("--embed-url", "")
-    let embed_gguf = match f.get("--embed-gguf") { .Some(p) => expand_home(p), .None => resolve_embed_gguf_env() }
+    let has_gguf_flag = f.has("--embed-gguf")
+    if embed_url.len() == 0 && !has_gguf_flag {
+        if try_daemon_embed_sync(root, allow_daemon, kind, f.has("--json")) is .Some(rc) { return rc }
+    }
+    let embed_gguf = match f.get("--embed-gguf") { .Some(p) => expand_home(p), .None => kura_runtime.resolve_embed_gguf_env() }
     let res = if embed_gguf.len() > 0 && embed_url.len() == 0 {
-        match open_local_gguf(embed_gguf) {
+        match kura_runtime.open_local_gguf(embed_gguf) {
             .Ok(h) => {
-                let r = provide { LocalGgufEmbedder(h.model, h.mmap, h.model_name, h.model_url) } { sync_embeddings(root, kind, "") }
-                release_local_gguf(move h)
+                let r = provide { kura_runtime.LocalGgufEmbedder(h.model, h.mmap, h.model_name, h.model_url) } { kura_runtime.sync_embeddings(root, kind, "") }
+                kura_runtime.release_local_gguf(move h)
                 r
             },
-            .Err(msg) => EmbedSyncResult { ok: false, kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: 0.0, err: msg },
+            .Err(msg) => kura_runtime.EmbedSyncResult { ok: false, kind, synced: 0, mem_synced: 0, doc_synced: 0, elapsed_ms: 0.0, err: msg },
         }
-    } else { sync_embeddings(root, kind, embed_url) }
+    } else { kura_runtime.sync_embeddings(root, kind, embed_url) }
     if f.has("--json") { let _ = write_stdout("${std.json.encode(res)}\n") }
     else if res.ok { let _ = write_stdout("OK: synced ${res.synced} vector(s) (mem=${res.mem_synced}, doc=${res.doc_synced}) in ${res.elapsed_ms} ms\n") }
     else { write_stderr("ERROR: ${res.err}") }

@@ -1,0 +1,145 @@
+/// CLI command `kura embed local` for offline GGUF BERT/XLM-R tokenization, embedding, and benchmarking.
+namespace kura_cli
+
+@derive(std.Json)
+priv struct LocalBenchJson {
+    ok: bool, model: str, dim: u64, load_ms: f64, bench_iters: u64,
+    p50_ms: f64, min_ms: f64, token_ids: Vec<Vec<u32>>, embeddings: Vec<Vec<f64>>, err: str = "",
+}
+
+priv fn read_stdin_all_text() -> str needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new(); let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let .Ok(n) = (try { std.sys.Stdio.read_in(mut chunk)? }) else { break }
+        if n == 0 { break }
+        for ch in chunk.view_of() { out.push_byte(ch) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_stdin_texts(raw: str) -> Result<Vec<str>, str> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 { return .Ok([]) }
+    match (try { std.json.decode<Vec<str>>(trimmed)? }) {
+        .Ok(xs) => .Ok(xs),
+        .Err(e) => .Err("invalid --stdin-json array: ${std.text.show(e)}"),
+    }
+}
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    for i in 1..xs.len() {
+        let key = xs[i]; let j = i
+        while j > 0 && xs[j - 1] > key { xs[j] = xs[j - 1]; j -= 1 }
+        xs[j] = key
+    }
+}
+
+pub fn cmd_embed_local(args: Vec<str>, root0: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = root0
+    let gguf_path = kura_runtime.resolve_embed_gguf_env()
+    let do_tokenize = false; let stdin_json = false; let as_json = false
+    let bench_n: u64 = 0; let nw_opt: u64 = 0
+    let texts: Vec<str> = []
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--gguf" => { i += 1; let .Some(v) = opt_val(args, i, a) else { return 2u8 }; gguf_path = v },
+            "--tokenize" => do_tokenize = true,
+            "--stdin-json" => stdin_json = true,
+            "--bench" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; bench_n = v },
+            "--threads" => { i += 1; let .Some(v) = parse_u64_opt(args, i, a) else { return 2u8 }; nw_opt = v },
+            "--json" => as_json = true,
+            _ => texts.push(a.clone()),
+        }
+        i += 1
+    }
+    if gguf_path.len() == 0 { write_stderr("ERROR: kura embed local requires --gguf PATH (or KURA_EMBED_GGUF)"); return 2u8 }
+    if stdin_json {
+        match parse_stdin_texts(read_stdin_all_text()) {
+            .Ok(xs) => { for x in xs { texts.push(x.clone()) } },
+            .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 },
+        }
+    }
+    let t0 = std.sys.Clock.now()
+    let m_res = kura_runtime.open_bert_gguf(gguf_path)
+    let open_ns = std.sys.Clock.now() - t0
+    let m = match move m_res { .Ok(bm) => move bm, .Err(err_msg) => { write_stderr("ERROR: ${err_msg}"); return 1u8 } }
+    defer kura_embed.close_bert_gguf(move m)
+    let model_name = m.name.clone(); let dim = m.cfg.hidden
+    let buf = m.map.view_of(); let layers = m.layers.view_of()
+    let cfg = m.cfg.clone(); let tok = m.tok.clone(); let emb = m.emb
+    let tok_ids: Vec<Vec<u32>> = Vec.with_capacity(texts.len())
+    for t in texts { tok_ids.push(kura_embed.bert_tokenize_view(buf, cfg, tok, t)) }
+    let avail = std.num.max(1, std.tasks.Tasks.width())
+    let eff_t = if nw_opt == 0 { std.num.min(16, avail) } else { nw_opt }
+    let use_batch_par = !do_tokenize && texts.len() >= 4 && eff_t > 1 && avail > 1
+    let any_single_par = false
+    if !do_tokenize && !use_batch_par && nw_opt != 1 && avail > 1 {
+        for ids in tok_ids {
+            if kura_runtime.choose_par_bert_workers(ids.len(), avail, nw_opt) > 1 { any_single_par = true; break }
+        }
+    }
+    let need_pack = use_batch_par || any_single_par
+    let tp0 = std.sys.Clock.now()
+    let meta = std.sync.Shared.new<kura_runtime.BertMeta>(kura_runtime.bert_meta_from_model(gguf_path, m, need_pack))
+    defer std.sync.Shared.release(move meta)
+    let pack_ns = std.sys.Clock.now() - tp0
+    let load_ms = (open_ns + pack_ns).to_f64() / 1_000_000.0
+    let has_packed = std.sync.Shared.with<kura_runtime.BertMeta, bool>(meta, { bm =>
+        bm.layer_bytes.len() > 0 && bm.par_layers.len() == bm.cfg.n_layers
+    })
+    let embs: Vec<Vec<f64>> = []
+    let sc = kura_embed.new_bert_scratch()
+    if use_batch_par && has_packed {
+        embs.reserve(texts.len())
+        let start: u64 = 0
+        while start < texts.len() {
+            let end = std.num.min(texts.len(), start + kura_runtime.EMBED_BATCH_CHUNK_SIZE)
+            let prepared: Vec<(u64, Vec<f32>)> = Vec.with_capacity(end - start)
+            for k in start..end {
+                let ids = tok_ids[k].view_of()
+                let seq_len = ids.len
+                let x0: Vec<f32> = Vec.filled(seq_len * cfg.hidden, 0.0f32)
+                kura_embed.embed_tokens_norm_into(buf, cfg, emb, ids, mut x0)
+                prepared.push((seq_len, x0))
+            }
+            let chunk_out = kura_runtime.embed_x0_batch_parallel(meta, move prepared, eff_t)
+            for v in move chunk_out { embs.push(move v) }
+            start = end
+        }
+    } else if !do_tokenize {
+        embs.reserve(texts.len())
+        for ids in tok_ids {
+            if nw_opt != 1 && kura_runtime.choose_par_bert_workers(ids.len(), avail, nw_opt) > 1 && has_packed {
+                embs.push(kura_runtime.bert_embed_ids_parallel(meta, buf, ids.view_of(), nw_opt))
+            } else {
+                embs.push(kura_embed.bert_embed_ids_into(buf, cfg, emb, layers, ids.view_of(), mut sc))
+            }
+        }
+    }
+    let p50_ms: f64 = 0.0; let min_ms: f64 = 0.0
+    if bench_n > 0 && tok_ids.len() > 0 {
+        let q_ids = tok_ids[0].view_of()
+        let use_par = nw_opt != 1 && kura_runtime.choose_par_bert_workers(q_ids.len, avail, nw_opt) > 1 && has_packed
+        for _ in 0..3u64 {
+            if use_par { let _ = kura_runtime.bert_embed_ids_parallel(meta, buf, q_ids, nw_opt) }
+            else { let _ = kura_embed.bert_embed_ids_into(buf, cfg, emb, layers, q_ids, mut sc) }
+        }
+        let samples: Vec<f64> = Vec.with_capacity(bench_n)
+        for _ in 0..bench_n {
+            let s0 = std.sys.Clock.now()
+            if use_par { let _ = kura_runtime.bert_embed_ids_parallel(meta, buf, q_ids, nw_opt) }
+            else { let _ = kura_embed.bert_embed_ids_into(buf, cfg, emb, layers, q_ids, mut sc) }
+            samples.push((std.sys.Clock.now() - s0).to_f64() / 1_000_000.0)
+        }
+        sort_f64_asc(mut samples); min_ms = samples[0]; p50_ms = samples[samples.len() / 2]
+    }
+    if as_json {
+        let _ = write_stdout("${std.json.encode(LocalBenchJson { ok: true, model: model_name, dim, load_ms, bench_iters: bench_n, p50_ms, min_ms, token_ids: tok_ids, embeddings: embs, err: "" })}\n")
+    } else {
+        let _ = write_stdout("OK: model=${model_name} dim=${dim} load_ms=${load_ms} texts=${texts.len()} bench=${bench_n} p50_ms=${p50_ms} min_ms=${min_ms}\n")
+    }
+    0u8
+}

@@ -18,21 +18,21 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
         }
         assert save_soul_config(scfg_path, scfg) is .Ok
 
-        let bcfg = SoulBackrunConfig {
+        let bcfg = kura_runtime.SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
             enabled: true, cooldown_secs: 0u64, lease_secs: 0u64,
         }
-        let bh = SoulBackrunHandle.new(bcfg)
+        let bh = kura_runtime.SoulBackrunHandle.new(bcfg)
         defer bh.release()
-        let .Some((fp, ovf, _, _)) = compute_soul_state(root, scfg_path, .None) else { assert false; return }
+        let .Some((fp, ovf, _, _)) = kura_runtime.compute_soul_state(root, scfg_path, .None) else { assert false; return }
         assert ovf
 
         // First claim returns prompt with base_sha256; active cooldown blocks duplicate claim.
-        let bcfg_cool = SoulBackrunConfig {
+        let bcfg_cool = kura_runtime.SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
             enabled: true, cooldown_secs: 60u64, lease_secs: 30u64,
         }
-        let hc = SoulBackrunHandle.new(bcfg_cool)
+        let hc = kura_runtime.SoulBackrunHandle.new(bcfg_cool)
         defer hc.release()
         let .Some(hint) = hc.try_claim_prompt_hint() else { assert false; return }
         assert hint.contains("[kura:soul_trim_requested base_sha256=${fp}]") && hint.contains("soul_propose_trim")
@@ -54,16 +54,16 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
 
         // Matching proposal skips re-prompting even with 0 cooldown; deleting proposal allows re-prompting.
         assert bh.try_claim_prompt_hint() is .None
-        std.sys.Fs.remove(kura_core.join_rel(root, PROPOSAL_REL))?
+        std.sys.Fs.remove(kura_core.join_rel(root, kura_runtime.PROPOSAL_REL))?
         assert bh.try_claim_prompt_hint() is .Some(_)
 
         // Proposal present while soul.md is missing reports "unknown", never "ready".
-        let _ = validate_and_write_proposal(root, "fakefp", "# Old Proposal\n")
+        let _ = kura_runtime.validate_and_write_proposal(root, "fakefp", "# Old Proposal\n")
         std.sys.Fs.remove(kura_core.join_rel(root, "soul.md"))?
-        let cache = KuraHttpCache.new(root, false)
+        let cache = kura_runtime.KuraCache.new(root, false)
         let .Ok(mcp_http) = KuraMcpHttp.new("tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
-        defer { release_http_cache(move cache); release_mcp_http(move mcp_http) }
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh) } {
+        defer { kura_runtime.release_http_cache(move cache); release_mcp_http(move mcp_http) }
+        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh) } {
             let rp = http.call_req(http.TestReq.get("/api/soul/proposal").bearer("tok"))
             assert rp.status == 200u16
             let body = rp.body_text()?
@@ -74,7 +74,7 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
 
 test "candidate triage singleflight lease enforces threshold and cooldown" {
     provide { std.sys.Host } {
-        let bh = SoulBackrunHandle.new(SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
+        let bh = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
         defer bh.release()
         let t0: u64 = 10_000_000_000u64
         let t1: u64 = t0 + 1_800_000_000_000u64
@@ -85,7 +85,7 @@ test "candidate triage singleflight lease enforces threshold and cooldown" {
         assert bh.try_claim_candidate_triage_hint_at(t0 + 60_000_000_000u64, 10u64, 20i64) is .None
         assert bh.try_claim_candidate_triage_hint_at(t1, 10u64, 20i64) is .Some(_)
         assert bh.snapshot().candidate_prompts_issued == 2u64
-        let bh_age = SoulBackrunHandle.new(SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
+        let bh_age = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { enabled: true, cooldown_secs: 60u64 })
         defer bh_age.release()
         assert bh_age.try_claim_candidate_triage_hint_at(t0, 1u64, 8i64) is .Some(_)
     }
@@ -97,7 +97,7 @@ test "semantic lint singleflight lease saves report and rejects secrets or stale
         defer { let _ = try tmp.close() }
         let root = tmp.path()
         let _ = kura_core.init_wiki(root, "Semantic Lint Test")
-        let bh = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
+        let bh = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
         defer bh.release()
         let t0: u64 = 10_000_000_000u64
         let t1: u64 = t0 + 21_600_000_000_000u64
@@ -119,7 +119,7 @@ test "semantic lint singleflight lease saves report and rejects secrets or stale
         let (sfp, sdays) = kura_core.read_semantic_lint_state(root)
         assert sfp == fp && sdays > 0i64
 
-        let bh2 = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
+        let bh2 = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: true, cooldown_secs: 60u64 })
         defer bh2.release()
         assert bh2.try_claim_semantic_lint_hint_at(t0) is .None
         assert bh2.try_claim_semantic_lint_hint_at(t1) is .None
@@ -133,7 +133,7 @@ test "claim_next_recall_hint enforces soul > candidate > semantic priority and s
         let root = tmp.path()
         let _ = kura_core.init_wiki(root, "Priority Test")
         std.sys.write_text(kura_core.join_rel(root, "soul.md"), "# Soul\n012345678901234567890123456789012345678901234567890123456789\n")?
-        let bh = SoulBackrunHandle.new(SoulBackrunConfig {
+        let bh = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig {
             root: root.clone(), env_warn_chars: .Some(10u64), enabled: true, cooldown_secs: 600u64, lease_secs: 120u64,
         })
         defer bh.release()
@@ -177,7 +177,7 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
 
         // Wrong PID or URL must NOT delete discovery file.
         let srv_cfg = HttpServerConfig { root: root.clone(), host: "127.0.0.1", port: 0u16, token: "t" }
-        let url = write_serve_discovery(srv_cfg, 18080u16)
+        let url = write_serve_discovery(srv_cfg, 18080u16, "nonce-test")
         let disc_path = kura_core.join_rel(root, DISCOVERY_REL)
         remove_serve_discovery(root, std.sys.Process.pid() + 1u32, url)
         assert kura_core.fs_exists(disc_path)
@@ -187,12 +187,12 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
         assert !kura_core.fs_exists(disc_path)
 
         // GET /api/soul/status omits raw diff/sentinel; POST /api/soul/sync returns 403 without allow_http_soul_sync.
-        let bcfg_off = SoulBackrunConfig { root: root.clone(), soul_config_path: scfg_path.clone(), allow_http_soul_sync: false }
-        let bh_off = SoulBackrunHandle.new(bcfg_off)
-        let cache = KuraHttpCache.new(root, false)
+        let bcfg_off = kura_runtime.SoulBackrunConfig { root: root.clone(), soul_config_path: scfg_path.clone(), allow_http_soul_sync: false }
+        let bh_off = kura_runtime.SoulBackrunHandle.new(bcfg_off)
+        let cache = kura_runtime.KuraCache.new(root, false)
         let .Ok(mcp_http) = KuraMcpHttp.new("tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
-        defer { bh_off.release(); release_http_cache(move cache); release_mcp_http(move mcp_http) }
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh_off) } {
+        defer { bh_off.release(); kura_runtime.release_http_cache(move cache); release_mcp_http(move mcp_http) }
+        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh_off) } {
             let rs = http.call_req(http.TestReq.get("/api/soul/status").bearer("tok"))
             assert rs.status == 200u16
             let sb = rs.body_text()?
@@ -203,7 +203,7 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
 
         // Corrupt soul.json surfaces ok:false in /api/validate and /api/maintain.
         std.sys.write_text(scfg_path, "{broken-json")?
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh_off) } {
+        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh_off) } {
             let rv = http.call_req(http.TestReq.get("/api/validate?strict_graph=false").bearer("tok"))
             assert rv.status == 200u16
             let vb = rv.body_text()?
@@ -237,7 +237,7 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
         let sym_root = kura_core.join_rel(root, "sym_sub")
         let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/ln", "-s", real_dir, sym_root.clone()]))?
         let sc = HttpServerConfig { root: sym_root.clone(), host: "127.0.0.1", port: 0u16, token: "" }
-        let su = write_serve_discovery(sc, 19090u16)
+        let su = write_serve_discovery(sc, 19090u16, "nonce-sym")
         assert su == "http://127.0.0.1:19090" && kura_core.fs_exists(kura_core.join_rel(sym_root, DISCOVERY_REL))
         remove_serve_discovery(sym_root, std.sys.Process.pid(), su)
         assert !kura_core.fs_exists(kura_core.join_rel(sym_root, DISCOVERY_REL))

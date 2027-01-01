@@ -84,9 +84,9 @@ priv fn attach_localhost_cors(orig_opt: Option<str>, move resp: http.Response) -
     resp
 }
 
-priv fn handle_api_memory_list(req: http.Request, root: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_api_memory_list(req: http.Request, svc: kura_runtime.KuraService) -> http.Response needs { std.sys.Fs } {
     let pairs = query_form(req)
-    let res = kura_core.list_memories(root, kura_core.MemoryListOptions {
+    let res = svc.mem_list(kura_core.MemoryListOptions {
         scope: http.Form.get_cloned(pairs.view_of(), "scope") ?? "",
         project: http.Form.get_cloned(pairs.view_of(), "project") ?? "",
         agent: http.Form.get_cloned(pairs.view_of(), "agent") ?? "",
@@ -97,8 +97,8 @@ priv fn handle_api_memory_list(req: http.Request, root: str) -> http.Response ne
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+priv fn handle_api_memory_search(req: http.Request, svc: kura_runtime.KuraService) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder }
 {
     let .Ok(args) = (try { std.json.decode<MemSearchApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory search JSON body")
@@ -113,7 +113,7 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
     if validate_http_query_and_vec(args.query, qvec.view_of()) is .Err(msg) {
         return json_err_resp(400u16, msg)
     }
-    let resp = svc_mem_search(root, cache, "http", args.query, proj_str, kura_core.MemorySearchOptions {
+    let resp = svc.mem_search(args.query, proj_str, kura_core.MemorySearchOptions {
         project: proj_str.clone(),
         agent: args.agent ?? "",
         kind: args.kind ?? "",
@@ -127,8 +127,8 @@ priv fn handle_api_memory_search(req: http.Request, root: str, cache: KuraHttpCa
     json_raw_resp(if resp.index.mode == "error" { 500u16 } else { 200u16 }, std.json.encode(resp))
 }
 
-priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+priv fn handle_api_memory_save(req: http.Request, svc: kura_runtime.KuraService) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder }
 {
     let .Ok(args) = (try { std.json.decode<MemSaveApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory save JSON body")
@@ -146,7 +146,7 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCach
         set_source_session: args.source_session is .Some(_),
     }
     let scope_str = args.scope ?? "global"
-    let out = svc_mem_save(root, cache, "http", scope_str, kura_core.SaveMemoryRequest {
+    let out = svc.mem_save(scope_str, kura_core.SaveMemoryRequest {
         id: args.id ?? "",
         scope: scope_str.clone(),
         kind: args.kind ?? "fact",
@@ -170,23 +170,23 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCach
         .Invalid { .. } => 400u16,
         .IoError { .. } => 500u16,
     }
-    let (payload, _) = encode_save_memory_outcome(out)
+    let (payload, _) = kura_runtime.encode_save_memory_outcome(out)
     json_raw_resp(status, payload)
 }
 
-priv fn handle_api_memory_forget(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_api_memory_forget(req: http.Request, svc: kura_runtime.KuraService) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(args) = (try { std.json.decode<MemForgetApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory forget JSON body")
     }
-    let res = svc_mem_forget(root, cache, "http", args.id, args.expected_sha256 ?? "")
+    let res = svc.mem_forget(args.id, args.expected_sha256 ?? "")
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_memory_promote(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+priv fn handle_api_memory_promote(req: http.Request, svc: kura_runtime.KuraService) -> http.Response needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder } {
     let .Ok(args) = (try { std.json.decode<MemPromoteApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid memory promote JSON body")
     }
-    let res = svc_mem_promote(root, cache, "http", kura_core.PromoteMemoryRequest {
+    let res = svc.mem_promote(kura_core.PromoteMemoryRequest {
         memory_id: args.memory_id,
         wiki_path: args.wiki_path,
         wiki_content: args.wiki_content,
@@ -199,8 +199,8 @@ priv fn handle_api_memory_promote(req: http.Request, root: str, cache: KuraHttpC
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, backrun: SoulBackrunHandle) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+priv fn handle_api_recall(req: http.Request, svc: kura_runtime.KuraService) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder }
 {
     let .Ok(args) = (try { std.json.decode<RecallApiArgs>(std.text.from_utf8_slice(req.body_bytes()) ?? "")? }) else {
         return json_err_resp(400u16, "invalid recall JSON body")
@@ -210,12 +210,12 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, ba
         return json_err_resp(400u16, msg)
     }
     let proj_str = args.project ?? ""
-    let def_budget = kura_core.load_kura_limits_or_default(root).recall.default_budget_bytes
+    let def_budget = kura_core.load_kura_limits_or_default(svc.root).recall.default_budget_bytes
     let qvec = args.query_vec ?? []
     if validate_http_query_and_vec(args.query, qvec.view_of()) is .Err(msg) {
         return json_err_resp(400u16, msg)
     }
-    let res = svc_recall(root, cache, backrun, "http", kura_core.RecallRequest {
+    let res = svc.recall(kura_core.RecallRequest {
         query: args.query,
         project: proj_str,
         agent: args.agent ?? "",
@@ -236,8 +236,8 @@ priv fn handle_api_recall(req: http.Request, root: str, cache: KuraHttpCache, ba
     json_raw_resp(status, std.json.encode(res))
 }
 
-priv fn handle_api_embed_sync(req: http.Request, root: str, cache: KuraHttpCache) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, KuraEmbedder }
+priv fn handle_api_embed_sync(req: http.Request, svc: kura_runtime.KuraService) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder }
 {
     let raw = (std.text.from_utf8_slice(req.body_bytes()) ?? "").trim()
     let args = if raw.len() == 0 {
@@ -251,21 +251,16 @@ priv fn handle_api_embed_sync(req: http.Request, root: str, cache: KuraHttpCache
     if (args.embed_url ?? "").trim().len() > 0 {
         return json_err_resp(400u16, "embed_url override is not allowed over HTTP; configure KURA_EMBED_URL on the server")
     }
-    let res = sync_embeddings(root, args.kind ?? "all", "")
-    if res.ok {
-        cache.reset_embed_state()
-        cache.invalidate_l2()
-        cache.invalidate_l1()
-    }
+    let res = svc.embed_sync(args.kind ?? "all", "")
     json_raw_resp(if res.ok { 200u16 } else { 400u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_stats(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_api_stats(req: http.Request, svc: kura_runtime.KuraService) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let pairs = query_form(req)
     let d_opt: Option<i64> = match http.Form.get_cloned(pairs.view_of(), "days") {
         .Some(s) => try { std.num.parse_i64(s)? },
         .None => .Some(7i64),
     }
-    let st = kura_core.compute_telemetry_stats(root, d_opt ?? 7i64)
+    let st = svc.stats(d_opt ?? 7i64)
     json_raw_resp(200u16, std.json.encode(st))
 }

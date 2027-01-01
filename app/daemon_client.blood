@@ -2,10 +2,23 @@
 namespace kura_cli
 
 @derive(std.Json)
-pub struct DaemonServeFile { pub pid: u32, pub url: str, pub root: str, pub root_sha256: str = "", pub auth_required: bool = false }
+pub struct DaemonServeFile {
+    pub pid: u32,
+    pub url: str,
+    pub root: str,
+    pub root_sha256: str = "",
+    pub auth_required: bool = false,
+    pub boot_nonce: str = "",
+}
 @derive(std.Json)
-priv struct DaemonHealthMin { ok: bool, service: str, root: str = "", root_sha256: str = "" }
-pub struct DaemonConn { pub url: str, pub token: str }
+priv struct DaemonHealthMin {
+    ok: bool,
+    service: str,
+    root: str = "",
+    root_sha256: str = "",
+    boot_nonce_sha256: str = "",
+}
+pub struct DaemonConn { pub url: str, pub token: str, pub explicit_url: bool = false }
 pub enum DaemonDiscovery { Absent, Ready(DaemonConn), AuthRequired { url: str, reason: str } }
 priv struct DaemonErr { pre_send: bool, msg: str }
 
@@ -26,29 +39,12 @@ priv struct DcLogReq { verb: str, summary: str, details: Vec<str> }
 @derive(Copy, std.Json)
 priv struct DcMaintainReq { stale_days: i64, inbox_warn_days: i64, optimize: bool, rebuild: bool, no_cache: bool }
 @derive(std.Json)
-priv struct DcMemSearchReq { query: str, project: str, agent: str, kind: str, include_candidates: bool, include_archived: bool, all_scopes: bool, top: u64, min_score: f64, mode: str }
-@derive(std.Json)
-pub struct DaemonMemSaveReq {
-    pub id: Option<str> = .None, pub scope: Option<str> = .None, pub kind: Option<str> = .None,
-    pub text: str, pub why: Option<str> = .None, pub tags: Option<Vec<str>> = .None,
-    pub wiki_target: Option<str> = .None, pub origin: Option<str> = .None,
-    pub candidate: Option<bool> = .None, pub source_agent: Option<str> = .None,
-    pub source_session: Option<str> = .None, pub expected_sha256: Option<str> = .None,
-    pub force: bool = false, pub dry_run: bool = false,
-}
-@derive(std.Json)
-priv struct DcMemForgetReq { id: str, expected_sha256: Option<str> = .None }
-@derive(std.Json)
-pub struct DaemonMemPromoteReq { pub memory_id: str, pub wiki_path: str, pub wiki_content: str, pub pointer_summary: str, pub memory_expected_sha256: Option<str> = .None, pub dry_run: bool = false }
-@derive(std.Json)
 pub struct DaemonRecallReq { pub query: str, pub project: str, pub agent: str, pub budget_bytes: Option<u64> = .None, pub mode: str }
 
 pub struct DaemonSearchParams { pub query: str, pub domain: str, pub top: u64, pub min_score: f64, pub active_only: bool, pub mode: str, pub rebuild: bool, pub no_cache: bool, pub embed_url: str, pub tel_on: bool }
 pub struct DaemonWriteParams { pub path: str, pub content: str, pub expected_sha256: str, pub dry_run: bool, pub sync_index: bool, pub tel_on: bool }
 @derive(Copy)
 pub struct DaemonMaintainParams { pub stale_days: i64, pub inbox_warn_days: i64, pub optimize: bool, pub rebuild: bool, pub no_cache: bool }
-pub struct DaemonMemSearchParams { pub query: str, pub project: str, pub agent: str, pub kind: str, pub include_candidates: bool, pub include_archived: bool, pub all_scopes: bool, pub top: u64, pub min_score: f64, pub mode: str, pub embed_url: str, pub tel_on: bool }
-pub struct DaemonMemListParams { pub scope: str, pub project: str, pub agent: str, pub kind: str, pub state: str, pub include_inactive: bool }
 
 priv fn trim_trailing_slash(s: str) -> str {
     let n = s.len()
@@ -145,7 +141,7 @@ pub fn discover_live_daemon(root: str, allow_daemon: bool) -> DaemonDiscovery
         if status != 200u16 { return .Absent }
         let .Ok(h) = (try { std.json.decode<DaemonHealthMin>(body)? }) else { return .Absent }
         if !h.ok || h.service != "kura" || !health_matches_root(h, root_key, root_hash) { return .Absent }
-        return .Ready(DaemonConn { url: explicit_url, token: safe_tok })
+        return .Ready(DaemonConn { url: explicit_url, token: safe_tok, explicit_url: true })
     }
     let .Ok(exists) = check_rel_regular_or_missing(root, DISCOVERY_REL) else { return .Absent }
     if !exists { return .Absent }
@@ -159,13 +155,26 @@ pub fn discover_live_daemon(root: str, allow_daemon: bool) -> DaemonDiscovery
     if status != 200u16 { return .Absent }
     let .Ok(h) = (try { std.json.decode<DaemonHealthMin>(body)? }) else { return .Absent }
     if !h.ok || h.service != "kura" || !health_matches_root(h, root_key, root_hash) { return .Absent }
+    if sf.boot_nonce.len() > 0 {
+        if h.boot_nonce_sha256.len() == 0 || kura_core.sha256_hex(sf.boot_nonce) != h.boot_nonce_sha256 {
+            return .Absent
+        }
+    }
     if sf.auth_required {
         if tok.len() == 0 {
             return .AuthRequired { url, reason: "daemon requires authentication (KURA_TOKEN is not set); export KURA_TOKEN or pass --local" }
         }
-        return .Ready(DaemonConn { url, token: tok })
+        return .Ready(DaemonConn { url, token: tok, explicit_url: false })
     }
-    .Ready(DaemonConn { url, token: "" })
+    .Ready(DaemonConn { url, token: "", explicit_url: false })
+}
+
+priv fn check_read_auth_err(conn: DaemonConn, st: u16) -> Option<u8> needs { std.sys.Stdio } {
+    if conn.explicit_url && (st == 401u16 || st == 403u16) {
+        write_stderr("ERROR: daemon rejected authentication (HTTP ${st}); check KURA_TOKEN or pass --local")
+        return .Some(1u8)
+    }
+    .None
 }
 priv fn daemon_post_mut(root: str, allow_daemon: bool, path: str, json_body: str, timeout: http.ClientTimeout) -> Result<Option<(u16, str)>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let conn = match discover_live_daemon(root, allow_daemon) {
@@ -182,9 +191,14 @@ priv fn daemon_post_mut(root: str, allow_daemon: bool, path: str, json_body: str
 }
 priv fn try_daemon_search(root: str, allow_daemon: bool, p: DaemonSearchParams, as_json: bool) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio } {
     if p.rebuild || p.no_cache || p.embed_url.len() > 0 || !p.tel_on { return .None }
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
     let body_in = std.json.encode(DcSearchReq { query: p.query.clone(), domain: p.domain.clone(), top: p.top, min_score: p.min_score, active_only: p.active_only, mode: p.mode.clone() })
     let .Ok((st, body)) = daemon_post(conn, "/api/search", body_in) else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
     if is_auth_or_server_err(st) { return .None }
     let .Ok(resp) = (try { std.json.decode<kura_core.SearchResponse>(body)? }) else { return .None }
     if as_json { let _ = write_stdout("${std.json.encode(resp)}\n"); return .Some(if resp.index.mode == "error" { 1u8 } else { 0u8 }) }
@@ -201,8 +215,13 @@ priv fn try_daemon_search(root: str, allow_daemon: bool, p: DaemonSearchParams, 
 priv fn try_daemon_read(root: str, allow_daemon: bool, target: str, as_json: bool) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
     let .Ok((st, body)) = daemon_get(conn, "/api/page?target=${daemon_url_encode(target)}") else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
     if is_auth_or_server_err(st) { return .None }
     let .Ok(r) = (try { std.json.decode<kura_core.ReadPageResult>(body)? }) else { return .None }
     if as_json { let _ = write_stdout("${std.json.encode(r)}\n"); return .Some(if r.ok { 0u8 } else { 1u8 }) }
@@ -214,8 +233,13 @@ priv fn try_daemon_read(root: str, allow_daemon: bool, target: str, as_json: boo
 priv fn try_daemon_list(root: str, allow_daemon: bool, domain: str, kind: str, status_f: str, as_json: bool) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
     let .Ok((st, body)) = daemon_get(conn, "/api/pages?domain=${daemon_url_encode(domain)}&kind=${daemon_url_encode(kind)}&status=${daemon_url_encode(status_f)}") else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
     if is_auth_or_server_err(st) { return .None }
     let .Ok(res) = (try { std.json.decode<kura_core.ListPagesResult>(body)? }) else { return .None }
     if as_json { let _ = write_stdout("${std.json.encode(res)}\n"); return .Some(0u8) }
@@ -283,9 +307,14 @@ priv fn try_daemon_log(root: str, allow_daemon: bool, verb: str, summary: str, d
 priv fn try_daemon_validate(root: str, allow_daemon: bool, strict: bool, stale_days: i64, as_json: bool) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
     let sg = if strict { "true" } else { "false" }
     let .Ok((st, body)) = daemon_get(conn, "/api/validate?strict_graph=${sg}&stale_days=${stale_days}") else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
     if is_auth_or_server_err(st) { return .None }
     let .Ok(rep) = (try { std.json.decode<kura_core.ValidateReport>(body)? }) else { return .None }
     if as_json { let _ = write_stdout("${std.json.encode(rep)}\n") } else {
@@ -317,8 +346,13 @@ priv fn try_daemon_maintain(root: str, allow_daemon: bool, p: DaemonMaintainPara
 priv fn try_daemon_stats(root: str, allow_daemon: bool, days: i64, as_json: bool) -> Option<u8>
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
     let .Ok((st, body)) = daemon_get(conn, "/api/stats?days=${days}") else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
     if is_auth_or_server_err(st) { return .None }
     let .Ok(res) = (try { std.json.decode<kura_core.TelemetryStats>(body)? }) else { return .None }
     if as_json { let _ = write_stdout("${std.json.encode(res)}\n") } else { let _ = write_stdout(kura_core.render_telemetry_markdown(res)) }
@@ -329,8 +363,13 @@ priv fn try_daemon_recall(root: str, allow_daemon: bool, req: DaemonRecallReq, e
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
 {
     if embed_url.len() > 0 || !tel_on { return .None }
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
     let .Ok((st, body)) = daemon_post(conn, "/api/recall", std.json.encode(req)) else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
     if is_auth_or_server_err(st) { return .None }
     let .Ok(res) = (try { std.json.decode<kura_core.RecallResponse>(body)? }) else { return .None }
     if as_json { let _ = write_stdout("${std.json.encode(res)}\n"); return .Some(if res.ok { 0u8 } else { 1u8 }) }
@@ -340,84 +379,4 @@ priv fn try_daemon_recall(root: str, allow_daemon: bool, req: DaemonRecallReq, e
     let _ = write_stdout("== L2 Wiki (${res.wiki_hits.len()}) ==\n")
     for w in res.wiki_hits { let _ = write_stdout("  [${w.id}] (${w.path}) ${w.title}\n") }
     .Some(0u8)
-}
-
-priv fn try_daemon_memory_search(root: str, allow_daemon: bool, p: DaemonMemSearchParams, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
-{
-    if p.embed_url.len() > 0 || !p.tel_on { return .None }
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
-    let req_json = std.json.encode(DcMemSearchReq {
-        query: p.query.clone(), project: p.project.clone(), agent: p.agent.clone(), kind: p.kind.clone(),
-        include_candidates: p.include_candidates, include_archived: p.include_archived,
-        all_scopes: p.all_scopes, top: p.top, min_score: p.min_score, mode: p.mode.clone(),
-    })
-    let .Ok((st, body)) = daemon_post(conn, "/api/memory/search", req_json) else { return .None }
-    if is_auth_or_server_err(st) { return .None }
-    let .Ok(resp) = (try { std.json.decode<kura_core.MemorySearchResponse>(body)? }) else { return .None }
-    if as_json { let _ = write_stdout("${std.json.encode(resp)}\n") }
-    else { for h in resp.results { let _ = write_stdout("[${h.id}] (${h.scope}|${h.kind}) score=${h.score}\n  ${h.text}\n") } }
-    .Some(if resp.index.mode == "error" { 1u8 } else { 0u8 })
-}
-
-priv fn try_daemon_memory_list(root: str, allow_daemon: bool, p: DaemonMemListParams, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
-{
-    let .Ready(conn) = discover_live_daemon(root, allow_daemon) else { return .None }
-    let inc = if p.include_inactive { "true" } else { "false" }
-    let q = "/api/memory/list?scope=${daemon_url_encode(p.scope)}&project=${daemon_url_encode(p.project)}&agent=${daemon_url_encode(p.agent)}&kind=${daemon_url_encode(p.kind)}&state=${daemon_url_encode(p.state)}&include_inactive=${inc}"
-    let .Ok((st, body)) = daemon_get(conn, q) else { return .None }
-    if is_auth_or_server_err(st) { return .None }
-    let .Ok(res) = (try { std.json.decode<kura_core.MemoryListResult>(body)? }) else { return .None }
-    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
-    else if !res.ok { write_stderr("ERROR: ${res.err}") }
-    else { for m in res.memories { let _ = write_stdout("${m.id}\t${m.scope}\t${m.kind}\t${m.state}\t${m.text}\n") } }
-    .Some(if res.ok { 0u8 } else { 1u8 })
-}
-
-priv fn try_daemon_memory_save(root: str, allow_daemon: bool, req: DaemonMemSaveReq, tel_on: bool, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
-{
-    let _ = tel_on
-    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/save", std.json.encode(req), daemon_req_timeout()) {
-        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
-        .Err(m) => { write_stderr("ERROR: daemon memory save failed: ${m}"); return .Some(1u8) },
-    }
-    let is_err = st != 200u16
-    if as_json { let _ = write_stdout("${body}\n") } else if !is_err { let _ = write_stdout("OK: ${body}\n") } else { write_stderr("ERROR: ${body}") }
-    .Some(if is_err { 1u8 } else { 0u8 })
-}
-
-priv fn try_daemon_memory_forget(root: str, allow_daemon: bool, id: str, expected_sha256: str, tel_on: bool, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
-{
-    let _ = tel_on
-    let req_json = std.json.encode(DcMemForgetReq { id: id.clone(), expected_sha256: opt_nonempty(expected_sha256) })
-    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/forget", req_json, daemon_req_timeout()) {
-        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
-        .Err(m) => { write_stderr("ERROR: daemon memory forget failed: ${m}"); return .Some(1u8) },
-    }
-    let .Ok(r) = (try { std.json.decode<kura_core.ForgetMemoryResult>(body)? }) else { write_stderr("ERROR: daemon memory forget HTTP ${st}: ${body}"); return .Some(1u8) }
-    if as_json { let _ = write_stdout("${std.json.encode(r)}\n") }
-    else if r.ok { let _ = write_stdout("OK: archived ${r.id} (${r.path})\n") }
-    else { write_stderr("ERROR: ${r.err}") }
-    .Some(if r.ok { 0u8 } else { 1u8 })
-}
-
-priv fn try_daemon_memory_promote(root: str, allow_daemon: bool, req: DaemonMemPromoteReq, tel_on: bool, as_json: bool) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
-{
-    let _ = tel_on
-    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/promote", std.json.encode(req), daemon_req_timeout()) {
-        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
-        .Err(m) => { write_stderr("ERROR: daemon memory promote failed: ${m}"); return .Some(1u8) },
-    }
-    let .Ok(res) = (try { std.json.decode<kura_core.PromoteMemoryResult>(body)? }) else { write_stderr("ERROR: daemon memory promote HTTP ${st}: ${body}"); return .Some(1u8) }
-    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
-    else if res.ok {
-        for w in res.warnings { write_stderr("WARN: ${w}") }
-        let _ = write_stdout("OK: promoted ${res.memory_id} -> ${res.wiki_page_id} (${res.wiki_path})\n")
-    }
-    else { write_stderr("ERROR: ${res.err}") }
-    .Some(if res.ok { 0u8 } else { 1u8 })
 }

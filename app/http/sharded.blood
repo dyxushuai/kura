@@ -1,25 +1,25 @@
 /// Multi-shard SO_REUSEPORT BoundServer HTTP runner with shared Client.Reactor and zero-wakeup shutdown.
 namespace kura_cli
 
-layer StaticEmbedder(url: str, model: str): KuraEmbedder needs { http.Client } {
+layer StaticEmbedder(url: str, model: str): kura_runtime.KuraEmbedder needs { http.Client } {
     fn resolve_url(override_url: str) -> str {
         if override_url.trim().len() > 0 { override_url.trim() } else { url.clone() }
     }
     fn resolve_model() -> str { model.clone() }
     fn embed_batch(u: str, texts: Vec<str>) -> Result<Vec<Vec<f64>>, str> {
-        embed_texts_with_client(u, texts)
+        kura_runtime.embed_texts_with_client(u, texts)
     }
 }
 
 linear enum ShardEmbedder {
     Http { url: str, model: str },
-    Local { handle: LocalGgufHandle },
+    Local { handle: kura_runtime.LocalGgufHandle },
 }
 
 priv fn release_shard_embedder(move e: ShardEmbedder) {
     match move e {
         .Http { url: _, model: _ } => (),
-        .Local { handle } => release_local_gguf(move handle),
+        .Local { handle } => kura_runtime.release_local_gguf(move handle),
     }
 }
 
@@ -47,12 +47,12 @@ priv fn spawn_extra_shards(
     shard_count: u64,
     w_cfg: http.WorkerConfig,
     cfg: HttpServerConfig,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
+    backrun: kura_runtime.SoulBackrunHandle,
     move primary_bs: http.BoundServer,
     signals: std.sys.SignalWatcher,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, KuraEmbedder } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, kura_runtime.KuraEmbedder } {
     if extras.len_linear() == 0 {
         Vec.drain_with<std.os.Fd>(move extras) { move fd => std.sys.Net.close_quiet(move fd) }
         let rc = run_bound_exchange_shard(move primary_bs, signals, w_cfg, cfg, cache, mcp_http, backrun)
@@ -80,7 +80,7 @@ priv fn spawn_extra_shards(
             let s_mcp = mcp_http.share()
             let s_br = backrun.share()
             defer {
-                release_http_cache(move s_cache)
+                kura_runtime.release_http_cache(move s_cache)
                 release_mcp_http(move s_mcp)
                 s_br.release()
             }
@@ -108,9 +108,9 @@ priv fn run_sharded_with_http_embedder(
     shard_count: u64,
     w_cfg: http.WorkerConfig,
     cfg: HttpServerConfig,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
+    backrun: kura_runtime.SoulBackrunHandle,
     move primary_bs: http.BoundServer,
     signals: std.sys.SignalWatcher,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
@@ -147,10 +147,10 @@ pub fn serve_http_sharded(
     port: u16,
     signals: std.sys.SignalWatcher,
     cfg: HttpServerConfig,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-) -> (u8, u16, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, KuraEmbedder } {
+    backrun: kura_runtime.SoulBackrunHandle,
+) -> (u8, u16, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, kura_runtime.KuraEmbedder } {
     let want_shards: u64 = if std.os.target_os() != 2u8 {
         std.num.min(8, std.num.max(1, std.tasks.Tasks.width()))
     } else { 1 }
@@ -196,7 +196,7 @@ pub fn serve_http_sharded(
     }
     let shard_count = 1 + extras.len_linear()
     let emb: ShardEmbedder = if cfg.embed_gguf.len() > 0 {
-        let res = open_local_gguf(cfg.embed_gguf)
+        let res = kura_runtime.open_local_gguf(cfg.embed_gguf)
         match move res {
             .Ok(h) => {
                 write_stderr("kura HTTP/MCP embed=local-gguf(${h.model_name}, path=${cfg.embed_gguf})")
@@ -210,23 +210,31 @@ pub fn serve_http_sharded(
             },
         }
     } else {
-        .Http { url: KuraEmbedder.resolve_url(""), model: KuraEmbedder.resolve_model() }
+        .Http { url: kura_runtime.KuraEmbedder.resolve_url(""), model: kura_runtime.KuraEmbedder.resolve_model() }
     }
     let p_cfg = build_server_config(addr, bound_port, cfg.max_body_bytes, shard_count)
     let (primary_bs, primary_sh) = http.BoundServer.from_listener(move primary, http.BoundAddr.Tcp { addr, port: bound_port }, move p_cfg)
     primary_sh.release()
     let w_cfg = build_worker_config(shard_count)
-    let disc_url = write_serve_discovery(cfg, bound_port)
+    let boot_nonce = mint_boot_nonce()
+    let run_cfg = HttpServerConfig {
+        root: cfg.root.clone(), host: cfg.host.clone(), port: cfg.port,
+        token: cfg.token.clone(), allow_unauthenticated: cfg.allow_unauthenticated,
+        telemetry_enabled: cfg.telemetry_enabled, max_body_bytes: cfg.max_body_bytes,
+        embed_gguf: cfg.embed_gguf.clone(), backrun: kura_runtime.clone_backrun_config(cfg.backrun),
+        boot_nonce_sha256: if boot_nonce.len() > 0 { kura_core.sha256_hex(boot_nonce) } else { "" },
+    }
+    let disc_url = write_serve_discovery(run_cfg, bound_port, boot_nonce)
     let disc_pid = std.sys.Process.pid()
-    defer remove_serve_discovery(cfg.root, disc_pid, disc_url)
-    write_stderr("kura HTTP/MCP listening on http://${cfg.host}:${bound_port}/mcp (root=${cfg.root}, shards=${shard_count})")
+    defer remove_serve_discovery(run_cfg.root, disc_pid, disc_url)
+    write_stderr("kura HTTP/MCP listening on http://${run_cfg.host}:${bound_port}/mcp (root=${run_cfg.root}, shards=${shard_count})")
     let rc = match move emb {
-        .Http { url, model } => run_sharded_with_http_embedder(url, model, move extras, addr, bound_port, shard_count, w_cfg, cfg, cache, mcp_http, backrun, move primary_bs, signals),
+        .Http { url, model } => run_sharded_with_http_embedder(url, model, move extras, addr, bound_port, shard_count, w_cfg, run_cfg, cache, mcp_http, backrun, move primary_bs, signals),
         .Local { handle } => {
-            defer release_local_gguf(move handle)
-            provide { LocalGgufEmbedder(handle.model, handle.mmap, handle.model_name, handle.model_url) } {
+            defer kura_runtime.release_local_gguf(move handle)
+            provide { kura_runtime.LocalGgufEmbedder(handle.model, handle.mmap, handle.model_name, handle.model_url) } {
                 let handles: Vec<http.ServerHandle> = Vec.new_linear<http.ServerHandle>()
-                spawn_extra_shards(move extras, move handles, addr, bound_port, shard_count, w_cfg, cfg, cache, mcp_http, backrun, move primary_bs, signals)
+                spawn_extra_shards(move extras, move handles, addr, bound_port, shard_count, w_cfg, run_cfg, cache, mcp_http, backrun, move primary_bs, signals)
             }
         },
     }

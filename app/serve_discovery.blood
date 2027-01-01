@@ -4,22 +4,29 @@ namespace kura_cli
 pub const DISCOVERY_REL: str = ".cache/kura-serve.json"
 
 @derive(std.Json)
-priv struct ServeDiscovery { pid: u32, url: str, root: str, root_sha256: str = "", auth_required: bool }
+priv struct ServeDiscovery {
+    pid: u32,
+    url: str,
+    root: str,
+    root_sha256: str = "",
+    auth_required: bool,
+    boot_nonce: str = "",
+}
 
 /// Check that `rel` inside `root` has no symlink component within `root` and is regular or missing.
 pub fn check_rel_regular_or_missing(root: str, rel: str) -> Result<bool, str> needs { std.sys.Fs } {
-    if kura_core.has_symlink_component(root, rel) {
-        return .Err("symlink rejected: ${rel}")
-    }
-    let abs = kura_core.join_rel(root, rel)
-    let st_res = try { std.sys.Fs.lstat(abs)? }
-    match st_res {
-        .Ok(st) => if st.kind is .File { .Ok(true) } else { .Err("target is not a regular file: ${rel}") },
-        .Err(e) => if e.kind is .NotFound { .Ok(false) } else { .Err("failed to stat target: ${rel}") },
+    kura_core.check_rel_regular_or_missing(root, rel)
+}
+
+pub fn mint_boot_nonce() -> str needs { std.sys.Random } {
+    let raw_res = try { std.sys.Random.bytes(16u64)? }
+    match raw_res {
+        .Ok(raw) => std.enc.hex_str(raw.view_of()),
+        .Err(_) => "",
     }
 }
 
-pub fn write_serve_discovery(cfg: HttpServerConfig, bound_port: u16) -> str needs { std.sys.Fs, std.sys.Process } {
+pub fn write_serve_discovery(cfg: HttpServerConfig, bound_port: u16, boot_nonce: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let serve_url = if cfg.host == "0.0.0.0" {
         "http://127.0.0.1:${bound_port}"
     } else if parse_ipv4_host(cfg.host) is .Some(a) {
@@ -31,8 +38,9 @@ pub fn write_serve_discovery(cfg: HttpServerConfig, bound_port: u16) -> str need
     let payload = std.json.encode(ServeDiscovery {
         pid: std.sys.Process.pid(), url: serve_url.clone(), root: root_key.clone(),
         root_sha256: kura_core.sha256_hex(root_key), auth_required: cfg.token.len() > 0,
+        boot_nonce: boot_nonce.clone(),
     })
-    match kura_core.write_safe_text_atomic(cfg.root, DISCOVERY_REL, "${payload}\n", kura_core.SafeWriteOptions { scan_secrets: false, create_parents: true }) {
+    match kura_core.write_safe_text_atomic_mode(cfg.root, DISCOVERY_REL, "${payload}\n", kura_core.SafeWriteOptions { scan_secrets: false, create_parents: true }, 384u32) {
         .Ok(_) => serve_url,
         .Err(_) => "",
     }

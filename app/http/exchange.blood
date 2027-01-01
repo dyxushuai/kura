@@ -85,6 +85,7 @@ pub fn register_exchange_routes(mut b: http.RouterBuilder, max_body: u64) fails 
     b.add(.Post, "/api/recall", 25u32, wrk_small_p)?
     b.add(.Post, "/api/embed/sync", 26u32, wrk_small_p)?
     b.add(.Get, "/api/stats", 27u32, wrk_zero_p)?
+    b.add(.Post, "/api/sync-index", 28u32, wrk_small_p)?
     b.add(.Get, "/api/soul/status", 29u32, wrk_zero_p)?
     b.add(.Post, "/api/soul/sync", 30u32, wrk_zero_p)?
     b.add(.Get, "/api/soul/proposal", 31u32, wrk_zero_p)?
@@ -124,24 +125,26 @@ priv fn dispatch_exchange_request(
     root: str,
     token: str,
     tel_on: bool,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
-    let bst = if req.route_id == 1u32 { backrun.snapshot() } else { initial_backrun_status(false, "") }
-    http.Outcome.Reply(dispatch_http_route(mut req, root, token, tel_on, cache, mcp_http, backrun, bst))
+    backrun: kura_runtime.SoulBackrunHandle,
+    boot_nonce_sha256: str = "",
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
+    let bst = if req.route_id == 1u32 { backrun.snapshot() } else { kura_runtime.initial_backrun_status(false, "") }
+    http.Outcome.Reply(dispatch_http_route(mut req, root, token, tel_on, cache, mcp_http, backrun, bst, boot_nonce_sha256))
 }
 
 pub layer KuraWorkerHandler(
     root: str,
     token: str,
     telemetry_enabled: bool,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
+    backrun: kura_runtime.SoulBackrunHandle,
+    boot_nonce_sha256: str,
+): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch_exchange_request(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun)
+        dispatch_exchange_request(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun, boot_nonce_sha256)
     }
 }
 
@@ -150,10 +153,11 @@ pub layer KuraHttpExchange(
     token: str,
     telemetry_enabled: bool,
     max_body: u64,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
+    backrun: kura_runtime.SoulBackrunHandle,
+    boot_nonce_sha256: str,
+): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_exchange_routes(mut b, max_body)?
     }
@@ -161,7 +165,7 @@ pub layer KuraHttpExchange(
         check_exchange_head(req, token)
     }
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch_exchange_request(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun)
+        dispatch_exchange_request(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun, boot_nonce_sha256)
     }
 }
 
@@ -181,16 +185,16 @@ priv fn run_bs_with_pool(
     move bs: http.BoundServer,
     pool: http.WorkerPool,
     cfg: HttpServerConfig,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, KuraEmbedder } {
+    backrun: kura_runtime.SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, kura_runtime.KuraEmbedder } {
     provide {
         http.SseHub.None,
         http.Ticker.None,
         http.PipeLane.None,
         http.WorkerLane.FromPool(pool),
-        KuraHttpExchange(cfg.root, cfg.token, cfg.telemetry_enabled, cfg.max_body_bytes, cache, mcp_http, backrun),
+        KuraHttpExchange(cfg.root, cfg.token, cfg.telemetry_enabled, cfg.max_body_bytes, cache, mcp_http, backrun, cfg.boot_nonce_sha256),
     } {
         try {
             bs.run()?
@@ -212,16 +216,16 @@ priv fn run_bs_signals_with_pool(
     signals: std.sys.SignalWatcher,
     pool: http.WorkerPool,
     cfg: HttpServerConfig,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, KuraEmbedder } {
+    backrun: kura_runtime.SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, kura_runtime.KuraEmbedder } {
     provide {
         http.SseHub.None,
         http.Ticker.None,
         http.PipeLane.None,
         http.WorkerLane.FromPool(pool),
-        KuraHttpExchange(cfg.root, cfg.token, cfg.telemetry_enabled, cfg.max_body_bytes, cache, mcp_http, backrun),
+        KuraHttpExchange(cfg.root, cfg.token, cfg.telemetry_enabled, cfg.max_body_bytes, cache, mcp_http, backrun, cfg.boot_nonce_sha256),
     } {
         try {
             bs.run_on_signals(signals)?
@@ -243,10 +247,10 @@ pub fn run_bound_exchange_shard(
     signals: std.sys.SignalWatcher,
     w_cfg: http.WorkerConfig,
     cfg: HttpServerConfig,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+    backrun: kura_runtime.SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, kura_runtime.KuraEmbedder } {
     let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try { Result.Ok(http.WorkerPool.new(w_cfg)?) } catch { e => Result.Err(e) }
     let pool = match move pool_res {
         .Ok(p) => move p,
@@ -266,13 +270,14 @@ pub fn run_bound_exchange_shard(
             let w_root = cfg.root.clone()
             let w_token = cfg.token.clone()
             let w_tel = cfg.telemetry_enabled
+            let w_nonce = cfg.boot_nonce_sha256.clone()
             defer {
                 w_pool.release()
-                release_http_cache(move w_cache)
+                kura_runtime.release_http_cache(move w_cache)
                 release_mcp_http(move w_mcp)
                 w_br.release()
             }
-            provide { http.SseHub.None, KuraWorkerHandler(w_root, w_token, w_tel, w_cache, w_mcp, w_br) } { w_pool.run() }
+            provide { http.SseHub.None, KuraWorkerHandler(w_root, w_token, w_tel, w_cache, w_mcp, w_br, w_nonce) } { w_pool.run() }
         }
         defer { pool.close(); std.tasks.Task.join_ok<()>(move worker_job) }
         run_bs_signals_with_pool(move bs, signals, pool, cfg, cache, mcp_http, backrun)
@@ -283,10 +288,10 @@ pub fn run_bound_exchange_shard_headless(
     move bs: http.BoundServer,
     w_cfg: http.WorkerConfig,
     cfg: HttpServerConfig,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder } {
+    backrun: kura_runtime.SoulBackrunHandle,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, kura_runtime.KuraEmbedder } {
     let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try { Result.Ok(http.WorkerPool.new(w_cfg)?) } catch { e => Result.Err(e) }
     let pool = match move pool_res {
         .Ok(p) => move p,
@@ -306,13 +311,14 @@ pub fn run_bound_exchange_shard_headless(
             let w_root = cfg.root.clone()
             let w_token = cfg.token.clone()
             let w_tel = cfg.telemetry_enabled
+            let w_nonce = cfg.boot_nonce_sha256.clone()
             defer {
                 w_pool.release()
-                release_http_cache(move w_cache)
+                kura_runtime.release_http_cache(move w_cache)
                 release_mcp_http(move w_mcp)
                 w_br.release()
             }
-            provide { http.SseHub.None, KuraWorkerHandler(w_root, w_token, w_tel, w_cache, w_mcp, w_br) } { w_pool.run() }
+            provide { http.SseHub.None, KuraWorkerHandler(w_root, w_token, w_tel, w_cache, w_mcp, w_br, w_nonce) } { w_pool.run() }
         }
         defer { pool.close(); std.tasks.Task.join_ok<()>(move worker_job) }
         run_bs_with_pool(move bs, pool, cfg, cache, mcp_http, backrun)

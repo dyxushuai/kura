@@ -9,13 +9,15 @@ pub struct HttpServerConfig {
     pub token: str = "", pub allow_unauthenticated: bool = false,
     pub telemetry_enabled: bool = true, pub max_body_bytes: u64 = DEFAULT_HTTP_MAX_BODY,
     pub embed_gguf: str = "",
-    pub backrun: SoulBackrunConfig = SoulBackrunConfig {},
+    pub backrun: kura_runtime.SoulBackrunConfig = kura_runtime.SoulBackrunConfig {},
+    pub boot_nonce_sha256: str = "",
 }
 
 @derive(std.Json)
 priv struct HealthPayload {
     ok: bool, service: str, version: str, transport: str, root: str, root_sha256: str,
-    soul_backrun: SoulBackrunStatus,
+    boot_nonce_sha256: str = "",
+    soul_backrun: kura_runtime.SoulBackrunStatus,
 }
 
 @derive(std.Json)
@@ -28,25 +30,16 @@ priv struct WriteApiArgs {
 }
 
 @derive(std.Json)
-priv struct WriteOkJson {
-    status: str, path: str, old_sha256: str, new_sha256: str,
-    bytes_written: u64, index_synced: bool, diff: str, warnings: Vec<str> = [],
-}
-
-@derive(std.Json)
-priv struct WriteConflictJson {
-    status: str, path: str, expected_sha256: str, current_sha256: str,
-    message: str, diff: str,
-}
-
-@derive(std.Json)
-priv struct WriteErrJson { status: str, path: str, errors: Vec<str> }
-
-@derive(std.Json)
 priv struct InboxApiArgs { slug: str, content: str, agent: Option<str> = .None }
 
 @derive(std.Json)
 priv struct LogApiArgs { verb: str, summary: str, details: Option<Vec<str>> = .None }
+
+@derive(Copy, std.Json)
+priv struct SyncIndexApiArgs {
+    rebuild: Option<bool> = .None, no_cache: Option<bool> = .None,
+    optimize: Option<bool> = .None, check_index_md: Option<bool> = .None,
+}
 
 @derive(Copy, std.Json)
 priv struct MaintainApiArgs {
@@ -221,13 +214,13 @@ priv fn parse_query_bool(val: str) -> bool {
     low == "1" || low == "true" || low == "yes"
 }
 
-priv fn handle_api_write(req: http.Request, root: str, cache: KuraHttpCache) -> (http.Response, Option<str>) needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+priv fn handle_api_write(req: http.Request, svc: kura_runtime.KuraService) -> (http.Response, Option<str>) needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder } {
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let .Ok(args) = (try { std.json.decode<WriteApiArgs>(raw)? }) else {
         return (json_err_resp(400u16, "invalid write JSON body"), .None)
     }
     let dry_run = args.dry_run ?? false
-    let out = svc_wiki_write(root, cache, "http", kura_core.WriteRequest {
+    let out = svc.wiki_write(kura_core.WriteRequest {
         path: args.path, content: args.content,
         expected_sha256: args.expected_sha256 ?? "",
         dry_run,
@@ -236,33 +229,46 @@ priv fn handle_api_write(req: http.Request, root: str, cache: KuraHttpCache) -> 
     match out {
         .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => {
             let patched: Option<str> = if !dry_run && kura_core.is_domain_rel(path) { .Some(path.clone()) } else { .None }
-            (json_raw_resp(200u16, std.json.encode(WriteOkJson { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings })), patched)
+            (json_raw_resp(200u16, std.json.encode(kura_runtime.WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings })), patched)
         },
         .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => {
-            (json_raw_resp(409u16, std.json.encode(WriteConflictJson { status: "conflict", path, expected_sha256, current_sha256, message, diff: unified_diff })), .None)
+            (json_raw_resp(409u16, std.json.encode(kura_runtime.WriteConflictPayload { status: "conflict", error_code: "cas_conflict", path, expected_sha256, current_sha256, message, diff: unified_diff })), .None)
         },
-        .Invalid { path, errors } => (json_raw_resp(422u16, std.json.encode(WriteErrJson { status: "invalid", path, errors })), .None),
-        .NotFound { path, message } => (json_raw_resp(404u16, std.json.encode(WriteErrJson { status: "not_found", path, errors: [message] })), .None),
-        .IoError { path, message } => (json_raw_resp(500u16, std.json.encode(WriteErrJson { status: "io_error", path, errors: [message] })), .None),
+        .Invalid { path, errors } => {
+            let ec = if errors.len() > 0 && errors[0].contains("secret") { "secret_detected" } else { "validation_error" }
+            (json_raw_resp(422u16, std.json.encode(kura_runtime.WriteErrPayload { status: "invalid", error_code: ec, path, errors })), .None)
+        },
+        .NotFound { path, message } => (json_raw_resp(404u16, std.json.encode(kura_runtime.WriteErrPayload { status: "not_found", error_code: "not_found", path, errors: [message] })), .None),
+        .IoError { path, message } => (json_raw_resp(500u16, std.json.encode(kura_runtime.WriteErrPayload { status: "io_error", error_code: "io_error", path, errors: [message] })), .None),
     }
 }
 
-priv fn handle_api_inbox(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_api_inbox(req: http.Request, svc: kura_runtime.KuraService) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let .Ok(args) = (try { std.json.decode<InboxApiArgs>(raw)? }) else {
         return json_err_resp(400u16, "invalid inbox JSON body")
     }
-    let res = kura_core.inbox_drop(root, kura_core.InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "http" })
+    let res = svc.wiki_inbox_drop(kura_core.InboxDropRequest { slug: args.slug, content: args.content, agent: args.agent ?? "http" })
     json_raw_resp(if res.ok { 200u16 } else { 422u16 }, std.json.encode(res))
 }
 
-priv fn handle_api_log(req: http.Request, root: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_api_log(req: http.Request, svc: kura_runtime.KuraService) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let .Ok(args) = (try { std.json.decode<LogApiArgs>(raw)? }) else {
         return json_err_resp(400u16, "invalid log JSON body")
     }
-    let res = kura_core.append_log_entry(root, kura_core.LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] })
+    let res = svc.wiki_log_append(kura_core.LogAppendRequest { verb: args.verb, summary: args.summary, details: args.details ?? [] })
     json_raw_resp(if res.ok { 200u16 } else { 422u16 }, std.json.encode(res))
+}
+
+priv fn handle_api_sync_index(req: http.Request, svc: kura_runtime.KuraService) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let raw = (std.text.from_utf8_slice(req.body_bytes()) ?? "").trim()
+    let args = if raw.len() == 0 { SyncIndexApiArgs {} } else {
+        match (try { std.json.decode<SyncIndexApiArgs>(raw)? }) { .Ok(a) => a, .Err(_) => return json_err_resp(400u16, "invalid sync-index JSON body") }
+    }
+    let payload = svc.wiki_sync_index(kura_core.IndexOptions { rebuild: args.rebuild ?? false, in_memory: args.no_cache ?? false, optimize: args.optimize ?? false }, args.check_index_md ?? true)
+    let st = if !payload.index_md_ok || payload.fts5.mode == "error" { 500u16 } else { 200u16 }
+    json_raw_resp(st, std.json.encode(payload))
 }
 
 priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -289,6 +295,7 @@ priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(.Post, "/api/recall", 25u32)?
     b.add(.Post, "/api/embed/sync", 26u32)?
     b.add(.Get, "/api/stats", 27u32)?
+    b.add(.Post, "/api/sync-index", 28u32)?
     b.add(.Get, "/api/soul/status", 29u32)?
     b.add(.Post, "/api/soul/sync", 30u32)?
     b.add(.Get, "/api/soul/proposal", 31u32)?
@@ -300,12 +307,12 @@ priv fn dispatch_http_route(
     root: str,
     token: str,
     tel_on: bool,
-    cache: KuraHttpCache,
+    cache: kura_runtime.KuraCache,
     mcp_http: KuraMcpHttp,
-    backrun: SoulBackrunHandle,
-    br_status: SoulBackrunStatus,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
-    let br_cfg = backrun.cfg
+    backrun: kura_runtime.SoulBackrunHandle,
+    br_status: kura_runtime.SoulBackrunStatus,
+    boot_nonce_sha256: str = "",
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
     if http.unmatched_response(req) is .Some(answer) { return answer }
     if req.route_id == 1u32 {
         let auth_on = token.len() > 0
@@ -315,13 +322,14 @@ priv fn dispatch_http_route(
         let canon_root = canonical_root_key(root)
         let root_sha = kura_core.sha256_hex(canon_root)
         let br_out = if auth_on {
-            initial_backrun_status(br_status.enabled, "")
+            kura_runtime.initial_backrun_status(br_status.enabled, "")
         } else {
-            clone_backrun_status(br_status)
+            kura_runtime.clone_backrun_status(br_status)
         }
         return json_raw_resp(200u16, std.json.encode(HealthPayload {
             ok: true, service: "kura", version: kura_core.version(), transport: "http",
             root: if auth_on { "" } else { canon_root }, root_sha256: root_sha,
+            boot_nonce_sha256: boot_nonce_sha256.clone(),
             soul_backrun: br_out,
         }))
     }
@@ -341,103 +349,106 @@ priv fn dispatch_http_route(
     if check_http_guard(req, token) is .Some(denied) {
         return if is_mcp { attach_localhost_cors(cors_orig, move denied) } else { denied }
     }
+    let svc = kura_runtime.KuraService.cached(root, "http", cache, backrun)
+    defer svc.release()
     let resp = match req.route_id {
         2u32 | 3u32 | 4u32 => handle_mcp_http(req, mcp_http, root, cache, backrun),
         10u32 => {
             let pairs = query_form(req)
-            let res = kura_core.list_pages(root, kura_core.ListOptions {
+            let res = svc.wiki_list(kura_core.ListOptions {
                 domain: http.Form.get_cloned(pairs.view_of(), "domain") ?? "", kind: http.Form.get_cloned(pairs.view_of(), "kind") ?? "", status: http.Form.get_cloned(pairs.view_of(), "status") ?? "",
             })
             json_raw_resp(200u16, std.json.encode(res))
         },
-        11u32 => handle_api_search(req, root, cache, tel_on),
-        18u32 => handle_api_search_post(req, root, cache, tel_on),
+        11u32 => handle_api_search(req, svc, tel_on),
+        18u32 => handle_api_search_post(req, svc, tel_on),
         12u32 => {
             let pairs = query_form(req)
             let target = http.Form.get_cloned(pairs.view_of(), "target") ?? ""
             if target.trim().len() == 0 { return json_err_resp(400u16, "missing required query parameter 'target'") }
-            let r = kura_core.read_page(root, target)
+            let r = svc.wiki_read(target)
             json_raw_resp(if r.ok { 200u16 } else { 404u16 }, std.json.encode(r))
         },
         13u32 => {
-            let (res, _) = handle_api_write(req, root, cache)
+            let (res, _) = handle_api_write(req, svc)
             res
         },
-        14u32 => handle_api_inbox(req, root),
-        15u32 => handle_api_log(req, root),
-        16u32 => handle_api_validate(req, root, br_cfg),
-        17u32 => handle_api_maintain(req, root, cache, br_cfg),
-        20u32 => handle_api_memory_list(req, root),
-        21u32 => handle_api_memory_search(req, root, cache),
-        22u32 => handle_api_memory_save(req, root, cache),
-        23u32 => handle_api_memory_forget(req, root, cache),
-        24u32 => handle_api_memory_promote(req, root, cache),
-        25u32 => handle_api_recall(req, root, cache, backrun),
-        26u32 => handle_api_embed_sync(req, root, cache),
-        27u32 => handle_api_stats(req, root),
-        29u32 => handle_api_soul_sync_or_status(root, br_cfg, true),
-        30u32 => handle_api_soul_sync_or_status(root, br_cfg, false),
-        31u32 => handle_api_soul_proposal(root, br_cfg),
-        32u32 => handle_api_soul_proposal_post(req, backrun),
+        14u32 => handle_api_inbox(req, svc),
+        15u32 => handle_api_log(req, svc),
+        16u32 => handle_api_validate(req, svc),
+        17u32 => handle_api_maintain(req, svc),
+        20u32 => handle_api_memory_list(req, svc),
+        21u32 => handle_api_memory_search(req, svc),
+        22u32 => handle_api_memory_save(req, svc),
+        23u32 => handle_api_memory_forget(req, svc),
+        24u32 => handle_api_memory_promote(req, svc),
+        25u32 => handle_api_recall(req, svc),
+        26u32 => handle_api_embed_sync(req, svc),
+        27u32 => handle_api_stats(req, svc),
+        28u32 => handle_api_sync_index(req, svc),
+        29u32 => handle_api_soul_sync_or_status(svc, true),
+        30u32 => handle_api_soul_sync_or_status(svc, false),
+        31u32 => handle_api_soul_proposal(svc),
+        32u32 => handle_api_soul_proposal_post(req, svc),
         _ => http.Response.status(404u16),
     }
     if is_mcp { attach_localhost_cors(cors_orig, move resp) } else { resp }
 }
 
-layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
-    let cache: KuraHttpCache = KuraHttpCache.new(root, true)
-    defer release_http_cache(move cache)
+layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
+    let cache: kura_runtime.KuraCache = kura_runtime.KuraCache.new(root, true)
+    defer kura_runtime.release_http_cache(move cache)
     let mcp_opt: Option<KuraMcpHttp> = new_mcp_http_opt(token, DEFAULT_HTTP_MAX_BODY)
     defer release_mcp_http_opt(move mcp_opt)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let .Some(mcp_http) = mcp_opt else { return json_err_resp(500u16, "mcp.http.Server unavailable") }
-        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
+        let br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: false })
         defer br.release()
-        dispatch_http_route(mut req, root, token, true, cache, mcp_http, br, initial_backrun_status(false, ""))
+        dispatch_http_route(mut req, root, token, true, cache, mcp_http, br, kura_runtime.initial_backrun_status(false, ""))
     }
 }
 
-layer KuraHttpAppLive(root: str, token: str, telemetry_enabled: bool): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
-    let cache: KuraHttpCache = KuraHttpCache.new(root, telemetry_enabled)
-    defer release_http_cache(move cache)
+layer KuraHttpAppLive(root: str, token: str, telemetry_enabled: bool): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
+    let cache: kura_runtime.KuraCache = kura_runtime.KuraCache.new(root, telemetry_enabled)
+    defer kura_runtime.release_http_cache(move cache)
     let mcp_opt: Option<KuraMcpHttp> = new_mcp_http_opt(token, DEFAULT_HTTP_MAX_BODY)
     defer release_mcp_http_opt(move mcp_opt)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let .Some(mcp_http) = mcp_opt else { return json_err_resp(500u16, "mcp.http.Server unavailable") }
-        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
+        let br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: false })
         defer br.release()
-        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, mcp_http, br, initial_backrun_status(false, ""))
+        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, mcp_http, br, kura_runtime.initial_backrun_status(false, ""))
     }
 }
 
-layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: KuraHttpCache, mcp_http: KuraMcpHttp, backrun: SoulBackrunHandle): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
+layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: kura_runtime.KuraCache, mcp_http: KuraMcpHttp, backrun: kura_runtime.SoulBackrunHandle): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
-        let bst = if req.route_id == 1u32 { backrun.snapshot() } else { initial_backrun_status(false, "") }
+        let bst = if req.route_id == 1u32 { backrun.snapshot() } else { kura_runtime.initial_backrun_status(false, "") }
         dispatch_http_route(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun, bst)
     }
 }
 
-pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, KuraEmbedder } {
+pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, kura_runtime.KuraEmbedder } {
     let .Some(addr) = parse_ipv4_host(cfg.host) else { write_stderr("ERROR: invalid IPv4 --host address: ${cfg.host}"); return 2u8 }
     if !is_loopback_u32(addr) && cfg.token.len() == 0 && !cfg.allow_unauthenticated {
         write_stderr("ERROR: refusing non-loopback bind (${cfg.host}) without --token (or $$KURA_TOKEN) or --allow-unauthenticated"); return 2u8
     }
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => { write_stderr("ERROR: failed to register signal watcher"); return 1u8 } }
     defer { signals.close() ?? () }
-    let cache = KuraHttpCache.new(cfg.root, cfg.telemetry_enabled)
+    let cache = kura_runtime.KuraCache.new(cfg.root, cfg.telemetry_enabled)
     let mcp_http = match KuraMcpHttp.new(cfg.token, cfg.max_body_bytes) {
         .Ok(h) => move h,
         .Err(msg) => {
-            release_http_cache(move cache)
+            kura_runtime.release_http_cache(move cache)
             write_stderr("ERROR: ${msg}")
             return 1u8
         },
     }
-    let backrun = SoulBackrunHandle.new(cfg.backrun)
-    defer { release_http_cache(move cache); release_mcp_http(move mcp_http); backrun.release() }
+    let backrun = kura_runtime.SoulBackrunHandle.new(cfg.backrun)
+    defer { kura_runtime.release_http_cache(move cache); release_mcp_http(move mcp_http); backrun.release() }
     let (rc, _, _) = serve_http_sharded(addr, cfg.port, signals, cfg, cache, mcp_http, backrun)
     rc
 }

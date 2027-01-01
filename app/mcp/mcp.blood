@@ -52,46 +52,6 @@ pub enum McpOutcome {
     BadRequest(str),
 }
 
-@derive(std.Json)
-priv struct WriteOkPayload {
-    status: str,
-    path: str,
-    old_sha256: str,
-    new_sha256: str,
-    bytes_written: u64,
-    index_synced: bool,
-    diff: str,
-    warnings: Vec<str> = [],
-}
-
-@derive(std.Json)
-priv struct WriteConflictPayload {
-    status: str,
-    error_code: str = "cas_conflict",
-    path: str,
-    expected_sha256: str,
-    current_sha256: str,
-    message: str,
-    diff: str,
-}
-
-@derive(std.Json)
-priv struct WriteErrPayload {
-    status: str,
-    error_code: str = "",
-    path: str,
-    errors: Vec<str>,
-}
-
-@derive(std.Json)
-priv struct SyncPayload {
-    fts5: kura_core.IndexSyncStats,
-    index_md_ok: bool,
-    index_md_in_sync: bool,
-    index_md_pages: u64,
-    index_md_diff: str,
-}
-
 priv fn json_raw_field(obj_json: str, key: str) -> Option<str> {
     let pull = std.json.Pull.with_surrogates(obj_json, .Reject)
     if (try pull.enter_object()) is .Err(_) { return .None }
@@ -152,16 +112,7 @@ pub fn mcp_parse_wiki_write(args_json: str) -> Result<kura_core.WriteRequest, js
 }
 
 pub fn encode_write_outcome_mcp(move out: kura_core.WriteOutcome) -> (str, bool) {
-    match move out {
-        .Ok { path, old_sha256, new_sha256, bytes_written, index_synced, unified_diff, warnings } => (std.json.encode(WriteOkPayload { status: "ok", path, old_sha256, new_sha256, bytes_written, index_synced, diff: unified_diff, warnings }), false),
-        .Conflict { path, expected_sha256, current_sha256, unified_diff, message } => (std.json.encode(WriteConflictPayload { status: "conflict", error_code: "cas_conflict", path, expected_sha256, current_sha256, message, diff: unified_diff }), true),
-        .Invalid { path, errors } => {
-            let ec = if errors.len() > 0 && errors[0].contains("secret") { "secret_detected" } else { "validation_error" }
-            (std.json.encode(WriteErrPayload { status: "invalid", error_code: ec, path, errors }), true)
-        },
-        .NotFound { path, message } => (std.json.encode(WriteErrPayload { status: "not_found", error_code: "not_found", path, errors: [message] }), true),
-        .IoError { path, message } => (std.json.encode(WriteErrPayload { status: "io_error", error_code: "io_error", path, errors: [message] }), true),
-    }
+    kura_runtime.encode_write_outcome(move out)
 }
 
 priv fn encode_resp_ok(id: jsonrpc.Id, raw_json: str) -> str {
@@ -301,7 +252,7 @@ priv fn parse_mcp_request(raw: [u8]) -> Result<jsonrpc.Request, McpOutcome> {
     }
 }
 
-pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, bool), jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock, McpBackend } {
+pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, bool), jsonrpc.RpcError> needs { std.sys.Fs, McpBackend } {
     let args_json = if raw_args.trim() == "null" || raw_args.trim().len() == 0 { "{}" } else { raw_args }
     match tname {
         "wiki_search" => match mcp_parse_wiki_search(args_json) {
@@ -327,7 +278,7 @@ pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, b
         },
         "wiki_read" => {
             let .Ok(a) = (try { std.json.decode<ReadArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_read arguments")) }
-            let r = kura_core.read_page(root, a.target)
+            let r = McpBackend.wiki_read(a.target)
             .Ok((std.json.encode(r), !r.ok))
         },
         "wiki_write" => match mcp_parse_wiki_write(args_json) {
@@ -336,25 +287,23 @@ pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, b
         },
         "wiki_inbox_drop" => {
             let .Ok(a) = (try { std.json.decode<InboxArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_inbox_drop arguments")) }
-            let res = kura_core.inbox_drop(root, kura_core.InboxDropRequest { slug: a.slug, content: a.content, agent: a.agent ?? "agent" })
+            let res = McpBackend.wiki_inbox_drop(kura_core.InboxDropRequest { slug: a.slug, content: a.content, agent: a.agent ?? "agent" })
             .Ok((std.json.encode(res), !res.ok))
         },
         "wiki_sync_index" => {
             let .Ok(a) = (try { std.json.decode<SyncIndexArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_sync_index arguments")) }
-            let fts = kura_core.sync_index_only(root, kura_core.IndexOptions { rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false, optimize: a.optimize ?? false })
-            let idx = kura_core.sync_index(root, a.check_index_md ?? true)
-            McpBackend.on_mutated(McpMutationFlags { invalidate_l2: true, invalidate_l1: false })
-            let is_err = !idx.ok || fts.mode == "error"
-            .Ok((std.json.encode(SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }), is_err))
+            let payload = McpBackend.wiki_sync_index(kura_core.IndexOptions { rebuild: a.rebuild ?? false, in_memory: a.no_cache ?? false, optimize: a.optimize ?? false }, a.check_index_md ?? true)
+            let is_err = !payload.index_md_ok || payload.fts5.mode == "error"
+            .Ok((std.json.encode(payload), is_err))
         },
         "wiki_list" => {
             let .Ok(a) = (try { std.json.decode<ListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_list arguments")) }
-            let res = kura_core.list_pages(root, kura_core.ListOptions { domain: a.domain ?? "", kind: a.kind ?? "", status: a.status ?? "" })
+            let res = McpBackend.wiki_list(kura_core.ListOptions { domain: a.domain ?? "", kind: a.kind ?? "", status: a.status ?? "" })
             .Ok((std.json.encode(res), !res.ok))
         },
         "wiki_log_append" => {
             let .Ok(a) = (try { std.json.decode<LogAppendArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid wiki_log_append arguments")) }
-            let res = kura_core.append_log_entry(root, kura_core.LogAppendRequest { verb: a.verb, summary: a.summary, details: a.details ?? [] })
+            let res = McpBackend.wiki_log_append(kura_core.LogAppendRequest { verb: a.verb, summary: a.summary, details: a.details ?? [] })
             .Ok((std.json.encode(res), !res.ok))
         },
         "wiki_validate" => {
@@ -382,7 +331,7 @@ pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, b
         },
         "memory_list" => {
             let .Ok(a) = (try { std.json.decode<MemListArgs>(args_json)? }) else { return .Err(jsonrpc.RpcError.invalid_params("invalid memory_list arguments")) }
-            let res = kura_core.list_memories(root, kura_core.MemoryListOptions { scope: a.scope ?? "", project: a.project ?? "", agent: a.agent ?? "", kind: a.kind ?? "", state: a.state ?? "", include_inactive: a.include_inactive ?? false })
+            let res = McpBackend.mem_list(kura_core.MemoryListOptions { scope: a.scope ?? "", project: a.project ?? "", agent: a.agent ?? "", kind: a.kind ?? "", state: a.state ?? "", include_inactive: a.include_inactive ?? false })
             .Ok((std.json.encode(res), !res.ok))
         },
         "memory_promote" => match mcp_parse_mem_promote(args_json) {
@@ -400,7 +349,7 @@ pub fn dispatch_mcp_tool(root: str, tname: str, raw_args: str) -> Result<(str, b
     }
 }
 
-priv fn mcp_handle_bytes(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, std.sys.Clock, McpBackend } {
+priv fn mcp_handle_bytes(root: str, raw: [u8]) -> McpOutcome needs { std.sys.Fs, McpBackend } {
     let req = match parse_mcp_request(raw) {
         .Ok(r) => r,
         .Err(out) => return out,

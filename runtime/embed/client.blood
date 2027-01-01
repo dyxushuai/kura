@@ -1,6 +1,6 @@
 /// Optional local HTTP embedder client (`KURA_EMBED_URL`) for `kura_cli`.
 /// When `KURA_EMBED_URL` is unset or empty, all functions return immediately with zero network calls.
-namespace kura_cli
+namespace kura_runtime
 
 @derive(std.Json)
 priv struct EmbedBatchReq {

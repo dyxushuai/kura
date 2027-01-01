@@ -69,11 +69,13 @@ priv enum PendingMcpWork {
 
 priv fn exec_mcp_event(
     root: str,
-    cache: KuraHttpCache,
-    backrun: SoulBackrunHandle,
+    cache: kura_runtime.KuraCache,
+    backrun: kura_runtime.SoulBackrunHandle,
     event: mcp.Event,
-) -> PendingMcpWork needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
-    provide { DaemonMcpBackend(root, cache, backrun) } {
+) -> PendingMcpWork needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder } {
+    let svc = kura_runtime.KuraService.cached(root, "mcp", cache, backrun)
+    defer svc.release()
+    provide { ServiceMcpBackend(svc) } {
         match event {
             .CallTool { call } => .Tool {
                 res: dispatch_mcp_tool(root, call.name, call.arguments_raw),
@@ -101,9 +103,9 @@ pub fn handle_mcp_http(
     req: http.Request,
     mcp_http: KuraMcpHttp,
     root: str,
-    cache: KuraHttpCache,
-    backrun: SoulBackrunHandle,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, KuraEmbedder } {
+    cache: kura_runtime.KuraCache,
+    backrun: kura_runtime.SoulBackrunHandle,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
     // Lock 1: lazily evict expired legacy sessions, parse headers, and drive state machine.
     let now_ns = std.sys.Clock.now()
     let parsed: Result<mcp.http.Outcome, str> = std.sync.Shared.with_mutex<McpHttpState, Result<mcp.http.Outcome, str>>(mcp_http.state) { mut st =>

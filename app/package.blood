@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "kura_core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "kura_embed", source: .Path { path: "../embed" } }
+        Dep { name: "kura_runtime", source: .Path { path: "../runtime" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -1,0 +1,144 @@
+/// Daemon-first HTTP forwarders for memory, sync-index, and embed sync CLI commands.
+namespace kura_cli
+
+@derive(Copy, std.Json)
+priv struct DcSyncIndexReq { rebuild: bool, no_cache: bool, optimize: bool, check_index_md: bool }
+@derive(std.Json)
+priv struct DcEmbedSyncReq { kind: str }
+@derive(std.Json)
+priv struct DcMemSearchReq { query: str, project: str, agent: str, kind: str, include_candidates: bool, include_archived: bool, all_scopes: bool, top: u64, min_score: f64, mode: str }
+@derive(std.Json)
+pub struct DaemonMemSaveReq {
+    pub id: Option<str> = .None, pub scope: Option<str> = .None, pub kind: Option<str> = .None,
+    pub text: str, pub why: Option<str> = .None, pub tags: Option<Vec<str>> = .None,
+    pub wiki_target: Option<str> = .None, pub origin: Option<str> = .None,
+    pub candidate: Option<bool> = .None, pub source_agent: Option<str> = .None,
+    pub source_session: Option<str> = .None, pub expected_sha256: Option<str> = .None,
+    pub force: bool = false, pub dry_run: bool = false,
+}
+@derive(std.Json)
+priv struct DcMemForgetReq { id: str, expected_sha256: Option<str> = .None }
+@derive(std.Json)
+pub struct DaemonMemPromoteReq { pub memory_id: str, pub wiki_path: str, pub wiki_content: str, pub pointer_summary: str, pub memory_expected_sha256: Option<str> = .None, pub dry_run: bool = false }
+
+pub struct DaemonMemSearchParams { pub query: str, pub project: str, pub agent: str, pub kind: str, pub include_candidates: bool, pub include_archived: bool, pub all_scopes: bool, pub top: u64, pub min_score: f64, pub mode: str, pub embed_url: str, pub tel_on: bool }
+pub struct DaemonMemListParams { pub scope: str, pub project: str, pub agent: str, pub kind: str, pub state: str, pub include_inactive: bool }
+
+priv fn try_daemon_memory_search(root: str, allow_daemon: bool, p: DaemonMemSearchParams, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
+{
+    if p.embed_url.len() > 0 || !p.tel_on { return .None }
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
+    let req_json = std.json.encode(DcMemSearchReq {
+        query: p.query.clone(), project: p.project.clone(), agent: p.agent.clone(), kind: p.kind.clone(),
+        include_candidates: p.include_candidates, include_archived: p.include_archived,
+        all_scopes: p.all_scopes, top: p.top, min_score: p.min_score, mode: p.mode.clone(),
+    })
+    let .Ok((st, body)) = daemon_post(conn, "/api/memory/search", req_json) else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(resp) = (try { std.json.decode<kura_core.MemorySearchResponse>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(resp)}\n") }
+    else { for h in resp.results { let _ = write_stdout("[${h.id}] (${h.scope}|${h.kind}) score=${h.score}\n  ${h.text}\n") } }
+    .Some(if resp.index.mode == "error" { 1u8 } else { 0u8 })
+}
+
+priv fn try_daemon_memory_list(root: str, allow_daemon: bool, p: DaemonMemListParams, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
+{
+    let conn = match discover_live_daemon(root, allow_daemon) {
+        .Ready(c) => c,
+        .AuthRequired { reason, .. } => { write_stderr("ERROR: ${reason}"); return .Some(1u8) },
+        .Absent => return .None,
+    }
+    let inc = if p.include_inactive { "true" } else { "false" }
+    let q = "/api/memory/list?scope=${daemon_url_encode(p.scope)}&project=${daemon_url_encode(p.project)}&agent=${daemon_url_encode(p.agent)}&kind=${daemon_url_encode(p.kind)}&state=${daemon_url_encode(p.state)}&include_inactive=${inc}"
+    let .Ok((st, body)) = daemon_get(conn, q) else { return .None }
+    if check_read_auth_err(conn, st) is .Some(rc) { return .Some(rc) }
+    if is_auth_or_server_err(st) { return .None }
+    let .Ok(res) = (try { std.json.decode<kura_core.MemoryListResult>(body)? }) else { return .None }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
+    else if !res.ok { write_stderr("ERROR: ${res.err}") }
+    else { for m in res.memories { let _ = write_stdout("${m.id}\t${m.scope}\t${m.kind}\t${m.state}\t${m.text}\n") } }
+    .Some(if res.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_memory_save(root: str, allow_daemon: bool, req: DaemonMemSaveReq, tel_on: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
+{
+    let _ = tel_on
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/save", std.json.encode(req), daemon_req_timeout()) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon memory save failed: ${m}"); return .Some(1u8) },
+    }
+    let is_err = st != 200u16
+    if as_json { let _ = write_stdout("${body}\n") } else if !is_err { let _ = write_stdout("OK: ${body}\n") } else { write_stderr("ERROR: ${body}") }
+    .Some(if is_err { 1u8 } else { 0u8 })
+}
+
+priv fn try_daemon_memory_forget(root: str, allow_daemon: bool, id: str, expected_sha256: str, tel_on: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
+{
+    let _ = tel_on
+    let req_json = std.json.encode(DcMemForgetReq { id: id.clone(), expected_sha256: opt_nonempty(expected_sha256) })
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/forget", req_json, daemon_req_timeout()) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon memory forget failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(r) = (try { std.json.decode<kura_core.ForgetMemoryResult>(body)? }) else { write_stderr("ERROR: daemon memory forget HTTP ${st}: ${body}"); return .Some(1u8) }
+    if as_json { let _ = write_stdout("${std.json.encode(r)}\n") }
+    else if r.ok { let _ = write_stdout("OK: archived ${r.id} (${r.path})\n") }
+    else { write_stderr("ERROR: ${r.err}") }
+    .Some(if r.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_memory_promote(root: str, allow_daemon: bool, req: DaemonMemPromoteReq, tel_on: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
+{
+    let _ = tel_on
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/memory/promote", std.json.encode(req), daemon_req_timeout()) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon memory promote failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(res) = (try { std.json.decode<kura_core.PromoteMemoryResult>(body)? }) else { write_stderr("ERROR: daemon memory promote HTTP ${st}: ${body}"); return .Some(1u8) }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
+    else if res.ok {
+        for w in res.warnings { write_stderr("WARN: ${w}") }
+        let _ = write_stdout("OK: promoted ${res.memory_id} -> ${res.wiki_page_id} (${res.wiki_path})\n")
+    }
+    else { write_stderr("ERROR: ${res.err}") }
+    .Some(if res.ok { 0u8 } else { 1u8 })
+}
+
+priv fn try_daemon_sync_index(root: str, allow_daemon: bool, rebuild: bool, optimize: bool, check_idx: bool, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
+{
+    let body_in = std.json.encode(DcSyncIndexReq { rebuild, no_cache: false, optimize, check_index_md: !check_idx })
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/sync-index", body_in, daemon_maintain_timeout()) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon sync-index failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(p) = (try { std.json.decode<kura_runtime.SyncPayload>(body)? }) else { write_stderr("ERROR: daemon sync-index HTTP ${st}: ${body}"); return .Some(1u8) }
+    let failed = !p.index_md_ok || p.fts5.mode == "error" || (check_idx && !p.index_md_in_sync)
+    if as_json { let _ = write_stdout("${std.json.encode(SyncIndexCliJson { fts5: p.fts5, index_md: kura_core.SyncIndexResult { ok: p.index_md_ok, in_sync: p.index_md_in_sync, pages: p.index_md_pages, updated: "", diff_text: p.index_md_diff, err: "" } })}\n") }
+    else { let _ = write_stdout("OK: fts5 mode=${p.fts5.mode} total=${p.fts5.total} indexed=${p.fts5.indexed} skipped=${p.fts5.skipped} deleted=${p.fts5.deleted} optimized=${p.fts5.optimized} db_bytes=${p.fts5.db_bytes} index_md_in_sync=${p.index_md_in_sync}\n") }
+    .Some(if failed { 1u8 } else { 0u8 })
+}
+
+priv fn try_daemon_embed_sync(root: str, allow_daemon: bool, kind: str, as_json: bool) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio }
+{
+    let (st, body) = match daemon_post_mut(root, allow_daemon, "/api/embed/sync", std.json.encode(DcEmbedSyncReq { kind: kind.clone() }), daemon_maintain_timeout()) {
+        .Ok(.Some(v)) => v, .Ok(.None) => return .None,
+        .Err(m) => { write_stderr("ERROR: daemon embed sync failed: ${m}"); return .Some(1u8) },
+    }
+    let .Ok(res) = (try { std.json.decode<kura_runtime.EmbedSyncResult>(body)? }) else { write_stderr("ERROR: daemon embed sync HTTP ${st}: ${body}"); return .Some(1u8) }
+    if as_json { let _ = write_stdout("${std.json.encode(res)}\n") }
+    else if res.ok { let _ = write_stdout("OK: synced ${res.synced} vector(s) (mem=${res.mem_synced}, doc=${res.doc_synced}) in ${res.elapsed_ms} ms\n") }
+    else { write_stderr("ERROR: ${res.err}") }
+    .Some(if res.ok { 0u8 } else { 1u8 })
+}

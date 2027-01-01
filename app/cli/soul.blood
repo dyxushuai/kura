@@ -61,30 +61,17 @@ pub fn parse_env_soul_warn_chars() -> Result<Option<u64>, str> needs { std.sys.E
 }
 
 priv fn canonical_root_key(p: str) -> str needs { std.sys.Fs } {
-    let raw = try { std.path.resolve(p)? } catch { std.sys.IoError { .. } => std.path.normalize(p) }
-    if raw.len() > 1 && raw.ends_with("/") { raw[0..(raw.len() - 1)].clone() } else { raw }
+    kura_core.canonical_root_key(p)
 }
 
 pub fn load_matching_soul_policy(
     root: str, cfg_path: str, env_chars: Option<u64>, cli_chars: Option<u64>,
 ) -> Result<kura_core.SoulBudgetPolicy, str> needs { std.sys.Fs } {
-    if cli_chars is .Some(c) {
-        return .Ok(kura_core.SoulBudgetPolicy { default_chars: c, force_all: true })
-    }
-    let ws_soul = kura_core.load_kura_limits_or_default(root).soul
-    let pol = kura_core.soul_policy_from_limits(ws_soul)
-    if kura_core.fs_exists(cfg_path) {
-        let cfg = load_soul_config(cfg_path)?
-        if canonical_root_key(root) == canonical_root_key(cfg.root) {
-            if cfg.warn_chars is .Some(c) { pol.default_chars = c }
-            for t in cfg.targets {
-                if !t.enabled { continue }
-                if t.warn_chars is .Some(c) { pol.target_char_overrides.push((t.agent.clone(), c)) }
-            }
-        }
-    }
-    if env_chars is .Some(c) { pol.default_chars = c }
-    .Ok(pol)
+    kura_core.load_matching_soul_policy(root, cfg_path, env_chars, cli_chars)
+}
+
+priv fn load_soul_config(cfg_path: str) -> Result<kura_core.SoulConfig, str> needs { std.sys.Fs } {
+    kura_core.load_soul_config(cfg_path)
 }
 
 priv fn home_dir() -> str needs { std.sys.Env } {
@@ -108,21 +95,6 @@ priv fn default_soul_config_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var("KURA_SOUL_CONFIG") is .Some(v) { if v.trim().len() > 0 { return expand_home(v.trim()) } }
     let home = home_dir()
     if home.len() > 0 { "${home}/.config/kura/soul.json" } else { ".config/kura/soul.json" }
-}
-
-priv fn load_soul_config(cfg_path: str) -> Result<kura_core.SoulConfig, str> needs { std.sys.Fs } {
-    if !kura_core.fs_exists(cfg_path) {
-        return .Err("soul config not found: ${cfg_path} (run 'kura soul init --root <wiki>' first)")
-    }
-    kura_core.check_regular_or_missing(cfg_path)?
-    let raw = try { std.sys.Fs.read_text(cfg_path)? } catch {
-        std.sys.IoError { .. } => return .Err("failed to read soul config: ${cfg_path}"),
-        std.Malformed { .. } => return .Err("invalid UTF-8 in soul config: ${cfg_path}"),
-    }
-    match (try { std.json.decode<kura_core.SoulConfig>(raw)? }) {
-        .Ok(cfg) => .Ok(cfg),
-        .Err(_) => .Err("invalid JSON in soul config: ${cfg_path}"),
-    }
 }
 
 priv fn save_soul_config(cfg_path: str, cfg: kura_core.SoulConfig) -> Result<(), str> needs { std.sys.Fs } {

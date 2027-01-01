@@ -40,7 +40,7 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
         let dual_accept = "application/json, text/event-stream"
         let meta26 = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
 
-        provide { OfflineEmbedder, KuraHttpApp("h1", "secret-tok") } {
+        provide { kura_runtime.OfflineEmbedder, KuraHttpApp("h1", "secret-tok") } {
             let h = http.call_req(http.TestReq.get("/health"))
             assert h.status == 200u16
             let hb = h.body_text()?
@@ -106,7 +106,7 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
         }
 
         // Unauthenticated localhost mode blocks untrusted Origin and Host.
-        provide { OfflineEmbedder, KuraHttpApp("h1", "") } {
+        provide { kura_runtime.OfflineEmbedder, KuraHttpApp("h1", "") } {
             let disc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{${meta26}}}"
             let r_bad_orig = http.call_req(
                 http.TestReq.post("/mcp")
@@ -147,7 +147,7 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
     }
 }
 
-priv layer MockHttpEmbedder: KuraEmbedder {
+priv layer MockHttpEmbedder: kura_runtime.KuraEmbedder {
     fn resolve_url(override_url: str) -> str {
         if override_url.trim().len() > 0 { override_url.trim() } else { "http://mock-embed" }
     }
@@ -160,7 +160,7 @@ priv layer MockHttpEmbedder: KuraEmbedder {
     }
 }
 
-test "KuraHttpCache concurrent unlocked reads, mode strict|recall, telemetry opt-out, and cache invalidation" {
+test "kura_runtime.KuraCache concurrent unlocked reads, mode strict|recall, telemetry opt-out, and cache invalidation" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-http-cache-")?
         defer { let _ = try tmp.close() }
@@ -174,9 +174,9 @@ test "KuraHttpCache concurrent unlocked reads, mode strict|recall, telemetry opt
         }) else { assert false; return }
         let _ = m1
 
-        // 1. Concurrent unlocked reads on KuraHttpCache.
-        let hcache = KuraHttpCache.new(root, false)
-        defer release_http_cache(move hcache)
+        // 1. Concurrent unlocked reads on kura_runtime.KuraCache.
+        let hcache = kura_runtime.KuraCache.new(root, false)
+        defer kura_runtime.release_http_cache(move hcache)
         let w_warm = hcache.search_wiki("Alpha Mesh", kura_core.SearchOptions { top: 5 }, kura_core.IndexOptions {}, [])
         let m_warm = hcache.search_memory("Aurora NVMe", kura_core.MemorySearchOptions { top: 5 }, [])
         assert w_warm.results.len() == 1 && m_warm.results.len() == 1
@@ -194,7 +194,7 @@ test "KuraHttpCache concurrent unlocked reads, mode strict|recall, telemetry opt
 
         // 2. KURA_NO_TELEMETRY / telemetry_enabled=false writes zero telemetry, and mode strict|recall + 400/-32602 work.
         let tel_path = kura_core.join_rel(root, ".cache/kura-telemetry.jsonl")
-        provide { OfflineEmbedder, KuraHttpAppLive(root, "tok", false) } {
+        provide { kura_runtime.OfflineEmbedder, KuraHttpAppLive(root, "tok", false) } {
             let bad_s = http.call_req(http.TestReq.get("/api/search?q=mesh&mode=bad").bearer("tok"))
             assert bad_s.status == 400u16
 
@@ -292,8 +292,8 @@ test "parse_duration_secs handles suffixes and rejects malformed inputs" {
 }
 
 test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and discovery file" {
-    assert parse_proposal_base_sha256("<!-- kura-proposal: base_sha256=abc123 -->\n\nbody\n") == "abc123"
-    assert parse_proposal_base_sha256("no header") == ""
+    assert kura_runtime.parse_proposal_base_sha256("<!-- kura-proposal: base_sha256=abc123 -->\n\nbody\n") == "abc123"
+    assert kura_runtime.parse_proposal_base_sha256("no header") == ""
 
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("kura-backrun-")?
@@ -311,20 +311,20 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         assert save_soul_config(scfg_path, scfg) is .Ok
 
         // Fingerprint + overflow state.
-        let .Some((fp1, ovf1, bd1, _)) = compute_soul_state(root, scfg_path, .None) else { assert false; return }
+        let .Some((fp1, ovf1, bd1, _)) = kura_runtime.compute_soul_state(root, scfg_path, .None) else { assert false; return }
         assert ovf1 && bd1.contains("10-char")
-        let .Some((_, ovf0, _, _)) = compute_soul_state(root, scfg_path, .Some(0u64)) else { assert false; return }
+        let .Some((_, ovf0, _, _)) = kura_runtime.compute_soul_state(root, scfg_path, .Some(0u64)) else { assert false; return }
         assert !ovf0
 
         // Secret rejection does not write proposal.
         let tok_pfx = "ghp_"
         let tok = "${tok_pfx}123456789012345678901234567890123456"
-        assert validate_and_write_proposal(root, fp1, "leaked ${tok}") is .Err(_)
+        assert kura_runtime.validate_and_write_proposal(root, fp1, "leaked ${tok}") is .Err(_)
         assert !kura_core.fs_exists(kura_core.join_rel(root, ".cache/soul-trim-proposal.md"))
 
         // Discovery file never leaks token.
         let srv_cfg = HttpServerConfig { root: root.clone(), host: "0.0.0.0", port: 0u16, token: "super-secret-token" }
-        let disc_url = write_serve_discovery(srv_cfg, 17331u16)
+        let disc_url = write_serve_discovery(srv_cfg, 17331u16, "nonce-test")
         assert disc_url == "http://127.0.0.1:17331"
         let disc_path = kura_core.join_rel(root, ".cache/kura-serve.json")
         let disc = std.sys.Fs.read_text(disc_path)?
@@ -333,18 +333,18 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         assert !kura_core.fs_exists(disc_path)
 
         // End-to-end caller-driven claim + POST /api/soul/proposal + dedup across restarts.
-        let bcfg = SoulBackrunConfig {
+        let bcfg = kura_runtime.SoulBackrunConfig {
             root: root.clone(), soul_config_path: scfg_path.clone(),
             enabled: true, cooldown_secs: 60u64, lease_secs: 30u64, allow_http_soul_sync: true,
         }
-        let bh1 = SoulBackrunHandle.new(bcfg)
+        let bh1 = kura_runtime.SoulBackrunHandle.new(bcfg)
         defer bh1.release()
         let .Some(prompt) = bh1.try_claim_prompt_hint() else { assert false; return }
         assert prompt.contains(fp1) && bh1.snapshot().prompts_issued == 1u64
-        let cache = KuraHttpCache.new(root, false)
+        let cache = kura_runtime.KuraCache.new(root, false)
         let .Ok(mcp_http) = KuraMcpHttp.new("tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
-        defer { release_http_cache(move cache); release_mcp_http(move mcp_http) }
-        provide { OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh1) } {
+        defer { kura_runtime.release_http_cache(move cache); release_mcp_http(move mcp_http) }
+        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh1) } {
             let post_ok = http.call_req(http.TestReq.post("/api/soul/proposal").bearer("tok").body_json("{\"base_sha256\":\"${fp1}\",\"content\":\"# Trimmed Soul\\nCompact rule.\\n\"}"))
             assert post_ok.status == 200u16 && (post_ok.body_text()?).contains("\"status\":\"ready\"")
             let rp = http.call_req(http.TestReq.get("/api/soul/proposal").bearer("tok"))
@@ -356,10 +356,10 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         }
         assert (std.sys.Fs.read_text(kura_core.join_rel(root, "soul.md"))?) == soul_txt
         let prop_txt = std.sys.Fs.read_text(kura_core.join_rel(root, ".cache/soul-trim-proposal.md"))?
-        assert parse_proposal_base_sha256(prop_txt) == fp1 && prop_txt.contains("Compact rule.")
+        assert kura_runtime.parse_proposal_base_sha256(prop_txt) == fp1 && prop_txt.contains("Compact rule.")
 
         // Fresh handle simulating restart sees matching base_sha256 header and skips re-prompting.
-        let bh2 = SoulBackrunHandle.new(bcfg)
+        let bh2 = kura_runtime.SoulBackrunHandle.new(bcfg)
         defer bh2.release()
         assert bh2.try_claim_prompt_hint() is .None
         assert bh2.snapshot().prompts_issued == 0u64 && bh2.snapshot().proposal_ready
@@ -389,31 +389,31 @@ test "prop_http_host_guard_rejects_dns_rebinding" {
     assert parse_ipv4_host("127.0.0") is .None
 }
 
-test "KuraHttpCache embed circuit breaker trips for 30s and resets cleanly" {
-    let cache = KuraHttpCache.new("cb-test", false)
+test "kura_runtime.KuraCache embed circuit breaker trips for 30s and resets cleanly" {
+    let cache = kura_runtime.KuraCache.new("cb-test", false)
     let t0: u64 = 1_000_000_000u64
     assert !cache.embed_circuit_open(t0)
     cache.trip_embed_circuit(t0)
     assert cache.embed_circuit_open(t0 + 1_000_000_000u64)
-    assert !cache.embed_circuit_open(t0 + EMBED_CIRCUIT_COOLDOWN_NS)
+    assert !cache.embed_circuit_open(t0 + kura_runtime.EMBED_CIRCUIT_COOLDOWN_NS)
     cache.reset_embed_circuit()
     assert !cache.embed_circuit_open(t0 + 1_000_000_000u64)
-    release_http_cache(move cache)
+    kura_runtime.release_http_cache(move cache)
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn budget_rotate_lru(mut entries: Vec<QVecLruEntry>, idx: u64) {
-    rotate_lru_to_back(mut entries, idx)
+priv fn budget_rotate_lru(mut entries: Vec<kura_runtime.QVecLruEntry>, idx: u64) {
+    kura_runtime.rotate_lru_to_back(mut entries, idx)
 }
 
-test "KuraHttpCache query vector LRU normalizes keys, isolates spaces, promotes hits/updates, and rotates zero-alloc" {
-    let cache = KuraHttpCache.new("qvec-lru-test", false)
+test "kura_runtime.KuraCache query vector LRU normalizes keys, isolates spaces, promotes hits/updates, and rotates zero-alloc" {
+    let cache = kura_runtime.KuraCache.new("qvec-lru-test", false)
     cache.put_qvec("sha256:a", "  Alpha  ", [1.0, 0.0])
     assert cache.lookup_qvec("sha256:a", "alpha") is .Some(v) && v[0] == 1.0
     assert cache.lookup_qvec("sha256:b", "alpha") is .None
     cache.put_qvec("sha256:a", "alpha", [9.0, 0.0])
     assert cache.lookup_qvec("sha256:a", "alpha") is .Some(uv) && uv[0] == 9.0
-    for i in 0..QVEC_LRU_MAX {
+    for i in 0..kura_runtime.QVEC_LRU_MAX {
         cache.put_qvec("sha256:a", "q${i}", [i.to_f64(), 1.0])
     }
     assert cache.lookup_qvec("sha256:a", "alpha") is .None
@@ -422,40 +422,40 @@ test "KuraHttpCache query vector LRU normalizes keys, isolates spaces, promotes 
     assert cache.lookup_qvec("sha256:a", "q0") is .Some(_)
     assert cache.lookup_qvec("sha256:a", "q1") is .None
     assert cache.lookup_qvec("sha256:a", "fresh") is .Some(fv) && fv[0] == 42.0
-    release_http_cache(move cache)
+    kura_runtime.release_http_cache(move cache)
 
-    let entries: Vec<QVecLruEntry> = Vec.with_capacity(QVEC_LRU_MAX)
-    for i in 0..QVEC_LRU_MAX {
+    let entries: Vec<kura_runtime.QVecLruEntry> = Vec.with_capacity(kura_runtime.QVEC_LRU_MAX)
+    for i in 0..kura_runtime.QVEC_LRU_MAX {
         let v: Vec<f64> = Vec.filled(384, i.to_f64())
-        entries.push(QVecLruEntry { key: "k${i}", vec: move v })
+        entries.push(kura_runtime.QVecLruEntry { key: "k${i}", vec: move v })
     }
     budget_rotate_lru(mut entries, 0)
     assert entries[0].key == "k1"
-    assert entries[QVEC_LRU_MAX - 1].key == "k0"
-    assert entries[QVEC_LRU_MAX - 1].vec[0] == 0.0
+    assert entries[kura_runtime.QVEC_LRU_MAX - 1].key == "k0"
+    assert entries[kura_runtime.QVEC_LRU_MAX - 1].vec[0] == 0.0
 }
 
-test "KuraHttpCache has_cached_vectors_for_space reuses loaded L2 snapshot metadata" {
+test "kura_runtime.KuraCache has_cached_vectors_for_space reuses loaded L2 snapshot metadata" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
-        let cache = KuraHttpCache.new("vec-snap-test", false)
+        let cache = kura_runtime.KuraCache.new("vec-snap-test", false)
         assert cache.has_cached_vectors_for_space("doc", "sha256:sp1") is .None
         let l2_idx = kura_core.build_l2_from_docs([])
         let vmap: Map<str, Vec<u8>> = Map.new()
         vmap.insert("d_1", kura_core.quantize_l2_i8([1.0, 0.0]))
         let vidx = kura_core.build_flat_vec_index_from_map(1, ["d_1"], [0u16], [1u8], vmap)
-        let snap = std.sync.Shared.new(L2ReadSnap {
+        let snap = std.sync.Shared.new(kura_runtime.L2ReadSnap {
             user_ver: 0i64,
             stats: kura_core.IndexSyncStats { mode: "disk", db_path: "", total: 0, indexed: 0, skipped: 0, deleted: 0, optimized: false, db_bytes: 0 },
             mem_idx: move l2_idx, vecs_loaded: true, vec_space_key: "sha256:sp1",
             vec_db_sig: kura_core.empty_stat_sig(), vec_wal_sig: kura_core.empty_stat_sig(), vec_idx: move vidx,
         })
-        let old = std.sync.Shared.with_mutex<L2SnapSlot, Option<std.sync.Shared<L2ReadSnap>>>(cache.l2, { mut slot =>
+        let old = std.sync.Shared.with_mutex<kura_runtime.L2SnapSlot, Option<std.sync.Shared<kura_runtime.L2ReadSnap>>>(cache.l2, { mut slot =>
             std.mem.replace(mut slot.snap, .Some(move snap))
         })
         match old { .Some(s) => std.sync.Shared.release(move s), .None => () }
         assert cache.has_cached_vectors_for_space("doc", "sha256:sp1") is .Some(true)
         assert cache.has_cached_vectors_for_space("doc", "sha256:other") is .Some(false)
         assert cache.has_cached_vectors_for_space("all", "sha256:sp1") is .Some(true)
-        release_http_cache(move cache)
+        kura_runtime.release_http_cache(move cache)
     }
 }

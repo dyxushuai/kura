@@ -74,68 +74,8 @@ priv struct RecallArgs {
     mode: Option<str> = .None,
 }
 
-@derive(std.Json)
-priv struct MemSavedPayload {
-    status: str,
-    id: str,
-    path: str,
-    old_sha256: str,
-    new_sha256: str,
-    created: bool,
-    diff: str,
-    warnings: Vec<str> = [],
-}
-
-@derive(std.Json)
-priv struct MemSimilarPayload {
-    status: str,
-    error_code: str = "similar_exists",
-    message: str,
-    candidates: Vec<kura_core.SimilarCandidate>,
-}
-
-@derive(std.Json)
-priv struct MemConflictPayload {
-    status: str,
-    error_code: str = "cas_conflict",
-    id: str,
-    expected_sha256: str,
-    current_sha256: str,
-    message: str,
-    diff: str,
-}
-
-@derive(std.Json)
-priv struct MemErrPayload {
-    status: str,
-    error_code: str = "",
-    errors: Vec<str>,
-}
-
 pub fn encode_save_memory_outcome(move out: kura_core.SaveMemoryOutcome) -> (str, bool) {
-    let ec = kura_core.classify_mem_save_error(out)
-    match out {
-        .Saved { id, path, old_sha256, new_sha256, created, diff, warnings } => (
-            std.json.encode(MemSavedPayload { status: "ok", id: move id, path: move path, old_sha256: move old_sha256, new_sha256: move new_sha256, created, diff: move diff, warnings: move warnings }),
-            false,
-        ),
-        .SimilarExists { candidates, message } => (
-            std.json.encode(MemSimilarPayload { status: "similar_exists", error_code: ec, message: move message, candidates: move candidates }),
-            true,
-        ),
-        .Conflict { id, expected_sha256, current_sha256, diff, message } => (
-            std.json.encode(MemConflictPayload { status: "conflict", error_code: ec, id: move id, expected_sha256: move expected_sha256, current_sha256: move current_sha256, message: move message, diff: move diff }),
-            true,
-        ),
-        .Invalid { errors } => (
-            std.json.encode(MemErrPayload { status: "invalid", error_code: ec, errors: move errors }),
-            true,
-        ),
-        .IoError { message } => (
-            std.json.encode(MemErrPayload { status: "io_error", error_code: ec, errors: [move message] }),
-            true,
-        ),
-    }
+    kura_runtime.encode_save_memory_outcome(move out)
 }
 
 pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, kura_core.MemorySearchOptions, str), jsonrpc.RpcError> {
@@ -265,7 +205,13 @@ pub struct McpMutationFlags {
 
 pub service McpBackend {
     fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse;
+    fn wiki_read(target: str) -> kura_core.ReadPageResult;
+    fn wiki_list(opts: kura_core.ListOptions) -> kura_core.ListPagesResult;
+    fn wiki_inbox_drop(req: kura_core.InboxDropRequest) -> kura_core.InboxDropResult;
+    fn wiki_log_append(req: kura_core.LogAppendRequest) -> kura_core.LogAppendResult;
+    fn wiki_sync_index(idx_opts: kura_core.IndexOptions, check_index_md: bool) -> kura_runtime.SyncPayload;
     fn mem_search(query: str, scope_log: str, opts: kura_core.MemorySearchOptions) -> kura_core.MemorySearchResponse;
+    fn mem_list(opts: kura_core.MemoryListOptions) -> kura_core.MemoryListResult;
     fn recall(req: kura_core.RecallRequest) -> kura_core.RecallResponse;
     fn wiki_write(req: kura_core.WriteRequest) -> kura_core.WriteOutcome;
     fn mem_save(scope_log: str, req: kura_core.SaveMemoryRequest) -> kura_core.SaveMemoryOutcome;
@@ -274,66 +220,102 @@ pub service McpBackend {
     fn wiki_validate(opts: kura_core.ValidateOptions) -> kura_core.ValidateReport;
     fn wiki_maintain(opts: kura_core.MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool);
     fn soul_propose_trim(base_sha256: str, content: str) -> (str, bool);
-    fn on_mutated(flags: McpMutationFlags);
+}
+
+pub layer ServiceMcpBackend(svc: kura_runtime.KuraService): McpBackend needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder } {
+    fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse {
+        svc.wiki_search(query, opts, idx_opts)
+    }
+    fn wiki_read(target: str) -> kura_core.ReadPageResult { svc.wiki_read(target) }
+    fn wiki_list(opts: kura_core.ListOptions) -> kura_core.ListPagesResult { svc.wiki_list(opts) }
+    fn wiki_inbox_drop(req: kura_core.InboxDropRequest) -> kura_core.InboxDropResult { svc.wiki_inbox_drop(req) }
+    fn wiki_log_append(req: kura_core.LogAppendRequest) -> kura_core.LogAppendResult { svc.wiki_log_append(req) }
+    fn wiki_sync_index(idx_opts: kura_core.IndexOptions, check_index_md: bool) -> kura_runtime.SyncPayload { svc.wiki_sync_index(idx_opts, check_index_md) }
+    fn mem_search(query: str, scope_log: str, opts: kura_core.MemorySearchOptions) -> kura_core.MemorySearchResponse {
+        svc.mem_search(query, scope_log, opts)
+    }
+    fn mem_list(opts: kura_core.MemoryListOptions) -> kura_core.MemoryListResult { svc.mem_list(opts) }
+    fn recall(req: kura_core.RecallRequest) -> kura_core.RecallResponse { svc.recall(req) }
+    fn wiki_write(req: kura_core.WriteRequest) -> kura_core.WriteOutcome { svc.wiki_write(req) }
+    fn mem_save(scope_log: str, req: kura_core.SaveMemoryRequest) -> kura_core.SaveMemoryOutcome { svc.mem_save(scope_log, req) }
+    fn mem_forget(mem_id: str, expected_sha256: str) -> kura_core.ForgetMemoryResult { svc.mem_forget(mem_id, expected_sha256) }
+    fn mem_promote(req: kura_core.PromoteMemoryRequest) -> kura_core.PromoteMemoryResult { svc.mem_promote(req) }
+    fn wiki_validate(opts: kura_core.ValidateOptions) -> kura_core.ValidateReport { svc.wiki_validate(opts) }
+    fn wiki_maintain(opts: kura_core.MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool) {
+        if semantic_report is .Some(rep_txt) {
+            let sr = svc.wiki_save_semantic_lint(rep_txt, semantic_fingerprint)
+            return (std.json.encode(sr), !sr.ok)
+        }
+        let rep = svc.wiki_maintain(opts)
+        if lint_bundle {
+            let b = kura_core.build_semantic_lint_bundle(svc.root, rep, max_bundle_bytes)
+            (std.json.encode(kura_core.MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
+        } else {
+            (std.json.encode(rep), !rep.ok)
+        }
+    }
+    fn soul_propose_trim(base_sha256: str, content: str) -> (str, bool) {
+        let (st, resp) = svc.soul_submit_proposal(base_sha256, content)
+        (std.json.encode(resp), st >= 400u16)
+    }
 }
 
 priv layer StatelessMcpBackend(root: str, telemetry_enabled: bool): McpBackend needs { std.sys.Fs, std.sys.Clock } {
     fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse {
-        let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-        let q_str = query.clone()
-        let resp = kura_core.search_wiki_hybrid(root, query, opts, idx_opts, [])
-        if telemetry_enabled { kura_core.record_wiki_search_telemetry(root, "mcp", q_str, resp, t0) }
-        resp
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
+        provide { kura_runtime.OfflineEmbedder } { s.wiki_search(query, opts, idx_opts) }
+    }
+    fn wiki_read(target: str) -> kura_core.ReadPageResult {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.wiki_read(target)
+    }
+    fn wiki_list(opts: kura_core.ListOptions) -> kura_core.ListPagesResult {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.wiki_list(opts)
+    }
+    fn wiki_inbox_drop(req: kura_core.InboxDropRequest) -> kura_core.InboxDropResult {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.wiki_inbox_drop(req)
+    }
+    fn wiki_log_append(req: kura_core.LogAppendRequest) -> kura_core.LogAppendResult {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.wiki_log_append(req)
+    }
+    fn wiki_sync_index(idx_opts: kura_core.IndexOptions, check_index_md: bool) -> kura_runtime.SyncPayload {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.wiki_sync_index(idx_opts, check_index_md)
     }
     fn mem_search(query: str, scope_log: str, opts: kura_core.MemorySearchOptions) -> kura_core.MemorySearchResponse {
-        let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-        let q_str = query.clone()
-        let resp = kura_core.search_memories_hybrid(root, query, opts, kura_core.IndexOptions {}, [])
-        if telemetry_enabled { kura_core.record_memory_search_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_str, scope: scope_log.clone(), start_ns: t0 }, resp) }
-        resp
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
+        provide { kura_runtime.OfflineEmbedder } { s.mem_search(query, scope_log, opts) }
+    }
+    fn mem_list(opts: kura_core.MemoryListOptions) -> kura_core.MemoryListResult {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.mem_list(opts)
     }
     fn recall(req: kura_core.RecallRequest) -> kura_core.RecallResponse {
-        let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-        let q_str = req.query.clone()
-        let proj = req.project.clone()
-        let res = kura_core.recall_context(root, req)
-        if telemetry_enabled { kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res) }
-        res
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
+        provide { kura_runtime.OfflineEmbedder } { s.recall(req) }
     }
     fn wiki_write(req: kura_core.WriteRequest) -> kura_core.WriteOutcome {
-        let is_dry = req.dry_run
-        let t0 = if telemetry_enabled && !is_dry { std.sys.Clock.now() } else { 0u64 }
-        let out = kura_core.write_page_cas(root, req)
-        if telemetry_enabled && !is_dry { kura_core.record_write_telemetry(root, "mcp", out, t0) }
-        out
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
+        provide { kura_runtime.OfflineEmbedder } { s.wiki_write(req) }
     }
     fn mem_save(scope_log: str, req: kura_core.SaveMemoryRequest) -> kura_core.SaveMemoryOutcome {
-        let is_dry = req.dry_run
-        let t0 = if telemetry_enabled && !is_dry { std.sys.Clock.now() } else { 0u64 }
-        let out = kura_core.save_memory(root, req)
-        if telemetry_enabled && !is_dry { kura_core.record_mem_save_telemetry(root, "mcp", scope_log, out, t0) }
-        out
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
+        provide { kura_runtime.OfflineEmbedder } { s.mem_save(scope_log, req) }
     }
     fn mem_forget(mem_id: str, expected_sha256: str) -> kura_core.ForgetMemoryResult {
-        let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-        let res = kura_core.forget_memory(root, mem_id, expected_sha256)
-        if telemetry_enabled { kura_core.record_mem_forget_telemetry(root, "mcp", res.ok, t0) }
-        res
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.mem_forget(mem_id, expected_sha256)
     }
     fn mem_promote(req: kura_core.PromoteMemoryRequest) -> kura_core.PromoteMemoryResult {
-        let is_dry = req.dry_run
-        let t0 = if telemetry_enabled && !is_dry { std.sys.Clock.now() } else { 0u64 }
-        let res = kura_core.promote_memory(root, req)
-        if telemetry_enabled && !is_dry { kura_core.record_mem_promote_telemetry(root, "mcp", res.ok, t0) }
-        res
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
+        provide { kura_runtime.OfflineEmbedder } { s.mem_promote(req) }
     }
-    fn wiki_validate(opts: kura_core.ValidateOptions) -> kura_core.ValidateReport { kura_core.validate_wiki(root, opts) }
+    fn wiki_validate(opts: kura_core.ValidateOptions) -> kura_core.ValidateReport {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release(); s.wiki_validate(opts)
+    }
     fn wiki_maintain(opts: kura_core.MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool) {
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
         if semantic_report is .Some(rep_txt) {
-            let sr = kura_core.save_semantic_lint_report(root, rep_txt, semantic_fingerprint)
+            let sr = s.wiki_save_semantic_lint(rep_txt, semantic_fingerprint)
             return (std.json.encode(sr), !sr.ok)
         }
-        let rep = kura_core.run_maintain(root, opts)
+        let rep = s.wiki_maintain(opts)
         if lint_bundle {
             let b = kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes)
             (std.json.encode(kura_core.MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
@@ -342,11 +324,8 @@ priv layer StatelessMcpBackend(root: str, telemetry_enabled: bool): McpBackend n
         }
     }
     fn soul_propose_trim(base_sha256: str, content: str) -> (str, bool) {
-        let _ = base_sha256
-        let _ = content
-        ("{\"ok\":false,\"err\":\"requires http daemon\"}", true)
-    }
-    fn on_mutated(flags: McpMutationFlags) {
-        let _ = flags
+        let s = kura_runtime.KuraService.stateless(root, "mcp", telemetry_enabled); defer s.release()
+        let (st, resp) = s.soul_submit_proposal(base_sha256, content)
+        (std.json.encode(resp), st >= 400u16)
     }
 }

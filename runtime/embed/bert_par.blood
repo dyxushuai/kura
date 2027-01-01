@@ -1,5 +1,5 @@
 /// Deadlock-free multi-core BERT/XLM-R forward pass over packed layer bytes using per-stage run_workers.
-namespace kura_cli
+namespace kura_runtime
 
 pub struct BertMeta {
     pub path: str,

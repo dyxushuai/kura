@@ -169,6 +169,48 @@ pub fn load_kura_limits_or_default(root: str) -> KuraLimits needs { std.sys.Fs }
     match load_kura_limits(root) { .Ok(l) => l, .Err(_) => KuraLimits {} }
 }
 
+pub fn canonical_root_key(p: str) -> str needs { std.sys.Fs } {
+    let raw = try { std.path.resolve(p)? } catch { std.sys.IoError { .. } => std.path.normalize(p) }
+    if raw.len() > 1 && raw.ends_with("/") { raw[0..(raw.len() - 1)].clone() } else { raw }
+}
+
+pub fn load_soul_config(cfg_path: str) -> Result<SoulConfig, str> needs { std.sys.Fs } {
+    if !fs_exists(cfg_path) {
+        return .Err("soul config not found: ${cfg_path} (run 'kura soul init --root <wiki>' first)")
+    }
+    check_regular_or_missing(cfg_path)?
+    let raw = try { std.sys.Fs.read_text(cfg_path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read soul config: ${cfg_path}"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in soul config: ${cfg_path}"),
+    }
+    match (try { std.json.decode<SoulConfig>(raw)? }) {
+        .Ok(cfg) => .Ok(cfg),
+        .Err(_) => .Err("invalid JSON in soul config: ${cfg_path}"),
+    }
+}
+
+pub fn load_matching_soul_policy(
+    root: str, cfg_path: str, env_chars: Option<u64>, cli_chars: Option<u64>,
+) -> Result<SoulBudgetPolicy, str> needs { std.sys.Fs } {
+    if cli_chars is .Some(c) {
+        return .Ok(SoulBudgetPolicy { default_chars: c, force_all: true })
+    }
+    let ws_soul = load_kura_limits_or_default(root).soul
+    let pol = soul_policy_from_limits(ws_soul)
+    if fs_exists(cfg_path) {
+        let cfg = load_soul_config(cfg_path)?
+        if canonical_root_key(root) == canonical_root_key(cfg.root) {
+            if cfg.warn_chars is .Some(c) { pol.default_chars = c }
+            for t in cfg.targets {
+                if !t.enabled { continue }
+                if t.warn_chars is .Some(c) { pol.target_char_overrides.push((t.agent.clone(), c)) }
+            }
+        }
+    }
+    if env_chars is .Some(c) { pol.default_chars = c }
+    .Ok(pol)
+}
+
 priv fn lookup_u64_override(list: Vec<(str, u64)>, agent: str) -> Option<u64> {
     for pair in list { if pair.0 == agent { return .Some(pair.1) } }
     .None

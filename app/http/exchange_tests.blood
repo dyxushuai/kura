@@ -61,16 +61,16 @@ test "build_server_config and build_worker_config enforce C10K bounds" {
 test "KuraHttpExchange check_head enforces pre-body auth, host, origin, CORS, and 404" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let _ = kura_core.init_wiki("ex1", "Exchange Test")
-        let cache = KuraHttpCache.new("ex1", false)
+        let cache = kura_runtime.KuraCache.new("ex1", false)
         let .Ok(mcp_http) = KuraMcpHttp.new("secret-tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
-        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: "ex1", enabled: false })
+        let br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: "ex1", enabled: false })
         defer {
-            release_http_cache(move cache)
+            kura_runtime.release_http_cache(move cache)
             release_mcp_http(move mcp_http)
             br.release()
         }
         let dual = "application/json, text/event-stream"
-        provide { OfflineEmbedder, KuraHttpExchange("ex1", "secret-tok", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, br) } {
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange("ex1", "secret-tok", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, br, "") } {
             let h = http.call_exchange(http.TestReq.get("/health"))
             assert h.status == 200u16
 
@@ -94,19 +94,19 @@ test "KuraHttpExchange check_head enforces pre-body auth, host, origin, CORS, an
             assert nf.status == 404u16
         }
 
-        let cache2 = KuraHttpCache.new("ex1", false)
+        let cache2 = kura_runtime.KuraCache.new("ex1", false)
         let .Ok(mcp_open) = KuraMcpHttp.new("", DEFAULT_HTTP_MAX_BODY) else {
-            release_http_cache(move cache2)
+            kura_runtime.release_http_cache(move cache2)
             assert false
             return
         }
-        let br2 = SoulBackrunHandle.new(SoulBackrunConfig { root: "ex1", enabled: false })
+        let br2 = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: "ex1", enabled: false })
         defer {
-            release_http_cache(move cache2)
+            kura_runtime.release_http_cache(move cache2)
             release_mcp_http(move mcp_open)
             br2.release()
         }
-        provide { OfflineEmbedder, KuraHttpExchange("ex1", "", false, DEFAULT_HTTP_MAX_BODY, cache2, mcp_open, br2) } {
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange("ex1", "", false, DEFAULT_HTTP_MAX_BODY, cache2, mcp_open, br2, "") } {
             let bad_host = http.call_exchange(
                 http.TestReq.post("/mcp").header("Host", "evil.example").header("Accept", dual).body_json("{}"),
             )
@@ -138,9 +138,9 @@ test "embed_texts_with_client uses http.Client.Stub cleanly" {
             200u16,
             "{\"embeddings\":[[0.1,0.2]]}",
         )
-        let ok = embed_texts_with_client("http://127.0.0.1:8080/embed", ["hello"])
+        let ok = kura_runtime.embed_texts_with_client("http://127.0.0.1:8080/embed", ["hello"])
         assert ok is .Ok(vs) && vs.len() == 1 && vs[0].len() == 2
-        let mismatch = embed_texts_with_client("http://127.0.0.1:8080/embed", ["a", "b"])
+        let mismatch = kura_runtime.embed_texts_with_client("http://127.0.0.1:8080/embed", ["a", "b"])
         assert mismatch is .Err(_)
 
         http.ClientStubCtrl.clear_routes()
@@ -150,27 +150,27 @@ test "embed_texts_with_client uses http.Client.Stub cleanly" {
             503u16,
             "busy",
         )
-        let err503 = embed_texts_with_client("http://127.0.0.1:8080/embed", ["hello"])
+        let err503 = kura_runtime.embed_texts_with_client("http://127.0.0.1:8080/embed", ["hello"])
         assert err503 is .Err(msg) && msg.contains("503")
     }
 }
 
 test "BoundServer with WorkerPool serves requests, sheds at capacity, and shuts down cleanly" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OfflineEmbedder } {
+    provide { std.sys.Host, std.tasks.PoolTasks, kura_runtime.OfflineEmbedder } {
         let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
         let root = "${tmp_base}/kura-bs-test-${std.sys.Process.pid()}"
         let _ = kura_core.init_wiki(root, "BoundServer Test")
         defer { let _ = try std.sys.Fs.remove_tree(root) }
 
-        let cache = KuraHttpCache.new(root, false)
+        let cache = kura_runtime.KuraCache.new(root, false)
         let .Ok(mcp_http) = KuraMcpHttp.new("", DEFAULT_HTTP_MAX_BODY) else {
-            release_http_cache(move cache)
+            kura_runtime.release_http_cache(move cache)
             assert false
             return
         }
-        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: root.clone(), enabled: false })
+        let br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: false })
         defer {
-            release_http_cache(move cache)
+            kura_runtime.release_http_cache(move cache)
             release_mcp_http(move mcp_http)
             br.release()
         }
@@ -254,15 +254,15 @@ test "exchange hardening: worker count nonzero, loopback range, /health host gua
         assert validate_http_query_and_vec("ok", [1.0 / 0.0]) is .Err
 
         let _ = kura_core.init_wiki("ex-host", "Host Guard")
-        let cache = KuraHttpCache.new("ex-host", false)
+        let cache = kura_runtime.KuraCache.new("ex-host", false)
         let .Ok(mcp_http) = KuraMcpHttp.new("", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
-        let br = SoulBackrunHandle.new(SoulBackrunConfig { root: "ex-host", enabled: false })
+        let br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: "ex-host", enabled: false })
         defer {
-            release_http_cache(move cache)
+            kura_runtime.release_http_cache(move cache)
             release_mcp_http(move mcp_http)
             br.release()
         }
-        provide { OfflineEmbedder, KuraHttpExchange("ex-host", "", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, br) } {
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange("ex-host", "", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, br, "") } {
             let evil = http.call_exchange(http.TestReq.get("/health").header("Host", "attacker.example"))
             assert evil.status == 403u16
             let ok_h = http.call_exchange(http.TestReq.get("/health").header("Host", "127.0.0.2:7331"))

@@ -171,7 +171,7 @@ priv fn has_env_soul_config() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("KURA_SOUL_CONFIG") { .Some(v) => v.trim().len() > 0, .None => false }
 }
 
-priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, kura_runtime.KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--domain", "--embed-url", "--mode", "--top", "--min-score"],
         bool_flags: ["--active-only", "--rebuild", "--no-cache", "--no-telemetry", "--json"],
@@ -198,10 +198,10 @@ priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -
         mode: mode_raw.clone(), rebuild: f.has("--rebuild"), no_cache: f.has("--no-cache"),
         embed_url: embed_url.clone(), tel_on,
     }, f.has("--json")) is .Some(rc) { return rc }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let qvec = embed_query_if_ready(EmbedQueryReq { root: root.clone(), kind: "doc", query: query.clone(), url_override: embed_url })
-    let resp = kura_core.search_wiki_hybrid(root, query, kura_core.SearchOptions { domain, top, min_score, active_only: f.has("--active-only"), mode: mode_raw }, kura_core.IndexOptions { rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), optimize: false }, qvec.view_of())
-    if tel_on { kura_core.record_wiki_search_telemetry(root, "cli", query, resp, t0) }
+    let qvec = if embed_url.len() > 0 { kura_runtime.embed_query_if_ready(kura_runtime.EmbedQueryReq { root: root.clone(), kind: "doc", query: query.clone(), url_override: embed_url }) } else { [] }
+    let svc = kura_runtime.KuraService.stateless(root, "cli", tel_on)
+    defer svc.release()
+    let resp = svc.wiki_search(query, kura_core.SearchOptions { domain, top, min_score, active_only: f.has("--active-only"), mode: mode_raw }, kura_core.IndexOptions { rebuild: f.has("--rebuild"), in_memory: f.has("--no-cache"), optimize: false }, qvec)
     if f.has("--json") {
         let _ = write_stdout("${std.json.encode(resp)}\n")
         return if resp.index.mode == "error" { 1u8 } else { 0u8 }
@@ -231,7 +231,7 @@ priv fn cmd_read(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { s
     let _ = write_stdout("path: ${r.path}\nid: ${r.id}\nsha256: ${r.sha256}\n---\n${r.content}"); 0u8
 }
 
-priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, KuraEmbedder } {
+priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, kura_runtime.KuraEmbedder } {
     let spec = FlagSpec {
         val_flags: ["--root", "--file", "--expected-sha256"],
         bool_flags: ["--dry-run", "--no-sync-index", "--no-telemetry"],
@@ -253,14 +253,13 @@ priv fn cmd_write(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) ->
     if try_daemon_write(root, allow_daemon, DaemonWriteParams {
         path: path.clone(), content: content.clone(), expected_sha256: exp_sha.clone(), dry_run, sync_index: sync_idx, tel_on,
     }) is .Some(rc) { return rc }
-    let t0 = if !dry_run && tel_on { std.sys.Clock.now() } else { 0u64 }
-    let w_out = kura_core.write_page_cas(root, kura_core.WriteRequest {
+    let svc = kura_runtime.KuraService.stateless(root, "cli", tel_on)
+    defer svc.release()
+    let w_out = svc.wiki_write(kura_core.WriteRequest {
         path, content, expected_sha256: exp_sha, dry_run, sync_index: sync_idx,
     })
-    if !dry_run && tel_on { kura_core.record_write_telemetry(root, "cli", w_out, t0) }
     match w_out {
         .Ok { path: p, new_sha256, bytes_written, index_synced, warnings, .. } => {
-            if !dry_run { let _ = embed_written_page_if_enabled(root, p) }
             for w in warnings { write_stderr("WARN: ${w}") }
             let _ = write_stdout("OK: ${p} sha256=${new_sha256} bytes=${bytes_written} index_synced=${index_synced}\n")
             0u8
@@ -327,7 +326,7 @@ priv fn cmd_validate(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs
 @derive(std.Json)
 priv struct SyncIndexCliJson { fts5: kura_core.IndexSyncStats, index_md: kura_core.SyncIndexResult }
 
-priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_sync_index(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, std.tasks.Tasks } {
     let spec = FlagSpec { val_flags: ["--root"], bool_flags: ["--rebuild", "--no-cache", "--optimize", "--sync-index", "--check-index", "--json"] }
     let .Some(f) = parse_cli_flags(args, 1, "sync-index", spec) else { return 2u8 }
     let root = f.get_or("--root", root0)
@@ -336,6 +335,9 @@ priv fn cmd_sync_index(args: Vec<str>, root0: str) -> u8 needs { std.sys.Fs, std
     let optimize = f.has("--optimize")
     let write_idx = f.has("--sync-index")
     let check_idx = f.has("--check-index")
+    if !no_cache && !write_idx {
+        if try_daemon_sync_index(root, allow_daemon, rebuild, optimize, check_idx, f.has("--json")) is .Some(rc) { return rc }
+    }
     let (st, idx) = if rebuild {
         let cur_sigs = kura_core.scan_domain_sigs(root)
         if cur_sigs.len() >= 128 {
@@ -416,7 +418,7 @@ priv fn dispatch_stats(args: Vec<str>, root0: str, allow_daemon: bool) -> u8 nee
 }
 
 priv fn run_cli_dispatch(args: Vec<str>, root: str, tel_on: bool, allow_daemon: bool) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, std.tasks.Tasks, KuraEmbedder }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, std.tasks.Tasks, kura_runtime.KuraEmbedder }
 {
     if args.len() == 0 { print_usage(); return 0u8 }
     match args[0] {
@@ -431,11 +433,11 @@ priv fn run_cli_dispatch(args: Vec<str>, root: str, tel_on: bool, allow_daemon: 
         "write" => cmd_write(args, root, tel_on, allow_daemon),
         "inbox" => cmd_inbox(args, root, allow_daemon),
         "validate" => cmd_validate(args, root, allow_daemon),
-        "sync-index" => cmd_sync_index(args, root),
+        "sync-index" => cmd_sync_index(args, root, allow_daemon),
         "maintain" => cmd_maintain(args, root, allow_daemon),
         "memory" => cmd_memory(args, root, tel_on, allow_daemon),
         "soul" => cmd_soul(args, root),
-        "embed" => cmd_embed(args, root),
+        "embed" => cmd_embed(args, root, allow_daemon),
         "recall" => cmd_recall(args, root, tel_on, allow_daemon),
         "stats" => dispatch_stats(args, root, allow_daemon),
         "serve" => cmd_serve(args, root, tel_on),
@@ -467,19 +469,19 @@ priv fn should_enable_unaudited_tls(args: Vec<str>) -> bool needs { std.sys.Env 
 priv fn run_main_with_embedder(args: Vec<str>, root: str, tel_on: bool, allow_daemon: bool) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Dns, tls.Tls, std.sys.Stdio, std.tasks.Tasks }
 {
-    let gguf_env = resolve_embed_gguf_env()
+    let gguf_env = kura_runtime.resolve_embed_gguf_env()
     let need_gguf = gguf_env.len() > 0 && args.len() > 0
         && (args[0] == "search" || args[0] == "write" || args[0] == "memory" || args[0] == "recall")
     if need_gguf {
-        if open_local_gguf(gguf_env) is .Ok(h) {
-            let rc = provide { LocalGgufEmbedder(h.model, h.mmap, h.model_name.clone(), h.model_url.clone()) } { run_cli_dispatch(args, root, tel_on, allow_daemon) }
-            release_local_gguf(move h)
+        if kura_runtime.open_local_gguf(gguf_env) is .Ok(h) {
+            let rc = provide { kura_runtime.LocalGgufEmbedder(h.model, h.mmap, h.model_name.clone(), h.model_url.clone()) } { run_cli_dispatch(args, root, tel_on, allow_daemon) }
+            kura_runtime.release_local_gguf(move h)
             return rc
         }
     }
     let env_url = std.sys.Env.var("KURA_EMBED_URL") ?? ""
     let env_model = std.sys.Env.var("KURA_EMBED_MODEL") ?? ""
-    provide { LiveEmbedder(env_url, env_model) } { run_cli_dispatch(args, root, tel_on, allow_daemon) }
+    provide { kura_runtime.LiveEmbedder(env_url, env_model) } { run_cli_dispatch(args, root, tel_on, allow_daemon) }
 }
 
 pub fn main() -> u8 {

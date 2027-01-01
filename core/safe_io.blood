@@ -29,6 +29,62 @@ priv fn ensure_safe_write_target(root: str, rel: str, create_parents: bool) -> R
     .Ok(abs)
 }
 
+/// Check that `rel` inside `root` has no symlink component within `root` and is regular or missing.
+pub fn check_rel_regular_or_missing(root: str, rel: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if has_symlink_component(root, rel) {
+        return .Err("symlink rejected: ${rel}")
+    }
+    let abs = join_rel(root, rel)
+    let st_res = try { std.sys.Fs.lstat(abs)? }
+    match st_res {
+        .Ok(st) => if st.kind is .File { .Ok(true) } else { .Err("target is not a regular file: ${rel}") },
+        .Err(e) => if e.kind is .NotFound { .Ok(false) } else { .Err("failed to stat target: ${rel}") },
+    }
+}
+
+/// Safely write UTF-8 text atomically under `root/rel` with explicit POSIX mode on the temp file.
+pub fn write_safe_text_atomic_mode(
+    root: str, rel: str, content: str, opts: SafeWriteOptions, mode: u32,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if opts.scan_secrets {
+        let hits = scan_secrets_in_text(content)
+        if hits.len() > 0 { return .Err("secret detected in ${rel} (${hits[0]})") }
+    }
+    if opts.max_bytes > 0u64 && content.len() > opts.max_bytes {
+        return .Err("${rel} exceeded ${opts.max_bytes} bytes")
+    }
+    let abs = ensure_safe_write_target(root, rel, opts.create_parents)?
+    let tmp_path = "${abs}.${std.perf.now_ns()}.tmp"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = match (try { std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.ReadWriteCreateTrunc, mode)? }) {
+        .Ok(f) => move f,
+        .Err(_) => return .Err("failed to create temp file for ${rel}"),
+    }
+    let data: [u8] = content
+    let wr_ok = match (try { std.sys.Fs.write_all(fd, data)? }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let sync_ok = if wr_ok {
+        match (try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    } else { false }
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !wr_ok || !sync_ok {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        return .Err("failed to write ${rel}")
+    }
+    match (try { std.sys.Fs.rename(tmp_path, abs)? }) {
+        .Ok(_) => .Ok(content.len()),
+        .Err(_) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+            .Err("failed to rename temp file for ${rel}")
+        },
+    }
+}
+
 /// Safely write UTF-8 text atomically under `root/rel` with symlink, regular-file, secret, and size guards.
 pub fn write_safe_text_atomic(root: str, rel: str, content: str, opts: SafeWriteOptions) -> Result<u64, str> needs { std.sys.Fs } {
     if opts.scan_secrets {

@@ -1,5 +1,5 @@
 /// Unified soul budget state and caller-driven singleflight L0/L1 recall leases.
-namespace kura_cli
+namespace kura_runtime
 
 priv const BACKRUN_CHECK_GAP_NS: u64 = 10_000_000_000u64
 priv const CAND_TRIAGE_COOLDOWN_NS: u64 = 1_800_000_000_000u64
@@ -226,7 +226,7 @@ priv fn trim_nl_end(s: str) -> str {
 pub fn compute_soul_state(root: str, soul_cfg_path: str, env_wc: Option<u64>) -> Option<(str, bool, str, bool)> needs { std.sys.Fs } {
     let base_abs = kura_core.join_rel(root, "soul.md")
     if kura_core.has_symlink_component(root, "soul.md") || !kura_core.fs_exists(base_abs) { return .None }
-    let policy = match load_matching_soul_policy(root, soul_cfg_path, env_wc, .None) { .Ok(p) => p, .Err(_) => return .None }
+    let policy = match kura_core.load_matching_soul_policy(root, soul_cfg_path, env_wc, .None) { .Ok(p) => p, .Err(_) => return .None }
     let base_txt = try { std.sys.Fs.read_text(base_abs)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
     let base_clean = trim_nl_end(base_txt)
     let base_bytes = base_clean.len(); let base_chars = kura_core.utf8_char_count(base_clean)
@@ -374,7 +374,7 @@ pub fn SoulBackrunHandle.try_claim_prompt_hint(h: SoulBackrunHandle) -> Option<s
         })
         return .None
     }
-    let prop_exists = match check_rel_regular_or_missing(h.cfg.root, PROPOSAL_REL) {
+    let prop_exists = match kura_core.check_rel_regular_or_missing(h.cfg.root, PROPOSAL_REL) {
         .Ok(b) => b,
         .Err(_) => false,
     }

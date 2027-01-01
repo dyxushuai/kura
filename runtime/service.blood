@@ -1,0 +1,421 @@
+/// Unified KuraService coordinating cache invalidation, leases, embedding hooks, and telemetry across all transports.
+namespace kura_runtime
+
+pub struct KuraService {
+    pub root: str,
+    pub transport: str,
+    pub telemetry_enabled: bool,
+    pub cache: Option<KuraCache>,
+    pub backrun: Option<SoulBackrunHandle>,
+    pub soul_cfg: SoulBackrunConfig,
+}
+
+pub fn KuraService.stateless(root: str, transport: str, telemetry_enabled: bool) -> KuraService {
+    KuraService {
+        root: root.clone(),
+        transport: transport.clone(),
+        telemetry_enabled,
+        cache: .None,
+        backrun: .None,
+        soul_cfg: SoulBackrunConfig { root: root.clone(), enabled: false },
+    }
+}
+
+pub fn KuraService.cached(root: str, transport: str, cache: KuraCache, backrun: SoulBackrunHandle) -> KuraService {
+    KuraService {
+        root: root.clone(),
+        transport: transport.clone(),
+        telemetry_enabled: cache.telemetry_enabled,
+        cache: .Some(cache.share()),
+        backrun: .Some(backrun.share()),
+        soul_cfg: clone_backrun_config(backrun.cfg),
+    }
+}
+
+pub fn KuraService.release(move s: KuraService) {
+    let KuraService { root: _, transport: _, telemetry_enabled: _, cache, backrun, soul_cfg: _ } = move s
+    if (move cache) is .Some(c) { release_http_cache(move c) }
+    if (move backrun) is .Some(b) { b.release() }
+}
+
+priv fn fallback_soul_policy(root: str, br_cfg: SoulBackrunConfig) -> kura_core.SoulBudgetPolicy needs { std.sys.Fs } {
+    let p = kura_core.soul_policy_from_limits(kura_core.load_kura_limits_or_default(root).soul)
+    if br_cfg.env_warn_chars is .Some(c) { p.default_chars = c }
+    p
+}
+
+pub fn load_policy_with_err(root: str, br_cfg: SoulBackrunConfig) -> (kura_core.SoulBudgetPolicy, str) needs { std.sys.Fs } {
+    match kura_core.load_matching_soul_policy(root, br_cfg.soul_config_path, br_cfg.env_warn_chars, .None) {
+        .Ok(p) => (p, ""),
+        .Err(msg) => (fallback_soul_policy(root, br_cfg), msg),
+    }
+}
+
+priv fn resolve_cached_query_vec_warn(
+    cache_opt: Option<KuraCache>,
+    root: str,
+    kind: str,
+    query: str,
+    caller_vec: Vec<f64>,
+    is_recall: bool,
+) -> (Vec<f64>, str, Option<str>)
+    needs { std.sys.Fs, KuraEmbedder }
+{
+    if caller_vec.len() > 0 { return (caller_vec.clone(), "", .None) }
+    let url = KuraEmbedder.resolve_url("")
+    if query.trim().len() == 0 || url.len() == 0 { return ([], "", .None) }
+    let space_hash = current_embed_space_hash("")
+    let check_kind = if is_recall { "all" } else { kind }
+    let .Some(cache) = cache_opt else {
+        let sk = embed_space_key(url)
+        let ready = if is_recall { kura_core.has_vectors_for_space(root, "mem", sk) || kura_core.has_vectors_for_space(root, "doc", sk) }
+            else { kura_core.has_vectors_for_space(root, kind, sk) }
+        if !ready { return ([], "", .None) }
+        let (qv, warn) = embed_single_query_warn(query, "")
+        return if qv.len() > 0 { (qv, space_hash, warn) } else { ([], "", warn) }
+    }
+    let ready = match cache.has_cached_vectors_for_space(check_kind, space_hash) {
+        .Some(b) => b,
+        .None => {
+            let sk = embed_space_key(url)
+            if is_recall { kura_core.has_vectors_for_space(root, "mem", sk) || kura_core.has_vectors_for_space(root, "doc", sk) }
+            else { kura_core.has_vectors_for_space(root, kind, sk) }
+        },
+    }
+    if !ready { return ([], "", .None) }
+    if cache.lookup_qvec(space_hash, query) is .Some(cv) { return (cv, space_hash, .None) }
+    let now_ns = std.perf.now_ns()
+    if cache.embed_circuit_open(now_ns) {
+        return ([], "", .Some("embedding circuit open; fallback to lexical"))
+    }
+    let (qvec, warn) = embed_single_query_warn(query, "")
+    if warn is .Some(_) {
+        cache.trip_embed_circuit(now_ns)
+        return ([], "", warn)
+    }
+    if qvec.len() > 0 {
+        cache.reset_embed_circuit()
+        cache.put_qvec(space_hash, query, qvec)
+        return (qvec, space_hash, .None)
+    }
+    ([], "", .None)
+}
+
+priv fn embed_mem_guarded(cache_opt: Option<KuraCache>, root: str, mem_id: str) needs { std.sys.Fs, KuraEmbedder } {
+    if cache_opt is .Some(cache) {
+        let now_ns = std.perf.now_ns()
+        if cache.embed_circuit_open(now_ns) { return }
+        if !embed_saved_memory_if_enabled(root, mem_id) { cache.trip_embed_circuit(now_ns) }
+    } else {
+        let _ = embed_saved_memory_if_enabled(root, mem_id)
+    }
+}
+
+priv fn embed_page_guarded(cache_opt: Option<KuraCache>, root: str, page_id: str, patch_delta: bool) needs { std.sys.Fs, KuraEmbedder } {
+    if cache_opt is .Some(cache) {
+        let now_ns = std.perf.now_ns()
+        if cache.embed_circuit_open(now_ns) { return }
+        match embed_written_page_with_vec(root, page_id) {
+            .Ok(.Some((did, vec))) => if patch_delta { cache.patch_l2_delta_vector(did, vec) },
+            .Ok(.None) => (),
+            .Err(_) => cache.trip_embed_circuit(now_ns),
+        }
+    } else {
+        let _ = embed_written_page_if_enabled(root, page_id)
+    }
+}
+
+pub fn KuraService.wiki_search(
+    s: KuraService, query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions, caller_vec: Vec<f64> = [],
+) -> kura_core.SearchResponse needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let t0 = if s.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let q_log = query.clone()
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(s.cache, s.root, "doc", query, caller_vec, false)
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let resp = match s.cache {
+        .Some(cache) => cache.search_wiki(query, opts, idx_opts, qvec.view_of(), exp_sp),
+        .None => kura_core.search_wiki_hybrid(s.root, query, opts, idx_opts, qvec.view_of(), exp_sp),
+    }
+    if ew_list.len() > 0 {
+        resp = kura_core.SearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, ew_list) }
+    }
+    if s.telemetry_enabled { kura_core.record_wiki_search_telemetry(s.root, s.transport, q_log, resp, t0) }
+    resp
+}
+
+pub fn KuraService.wiki_read(s: KuraService, target: str) -> kura_core.ReadPageResult needs { std.sys.Fs } {
+    kura_core.read_page(s.root, target)
+}
+
+pub fn KuraService.wiki_list(s: KuraService, opts: kura_core.ListOptions) -> kura_core.ListPagesResult needs { std.sys.Fs } {
+    kura_core.list_pages(s.root, opts)
+}
+
+pub fn KuraService.wiki_write(s: KuraService, req: kura_core.WriteRequest) -> kura_core.WriteOutcome needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let dry_run = req.dry_run
+    let t0 = if !dry_run && s.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let out = match s.cache {
+        .Some(cache) => cache.write_page_cas_fast(req),
+        .None => kura_core.write_page_cas(s.root, req),
+    }
+    if !dry_run && s.telemetry_enabled { kura_core.record_write_telemetry(s.root, s.transport, out, t0) }
+    if !dry_run {
+        if out is .Ok { path, .. } {
+            embed_page_guarded(s.cache, s.root, path, true)
+        }
+    }
+    out
+}
+
+pub fn KuraService.wiki_inbox_drop(s: KuraService, req: kura_core.InboxDropRequest) -> kura_core.InboxDropResult needs { std.sys.Fs, std.sys.Clock } {
+    kura_core.inbox_drop(s.root, req)
+}
+
+pub fn KuraService.wiki_log_append(s: KuraService, req: kura_core.LogAppendRequest) -> kura_core.LogAppendResult needs { std.sys.Fs, std.sys.Clock } {
+    kura_core.append_log_entry(s.root, req)
+}
+
+pub fn KuraService.wiki_sync_index(s: KuraService, idx_opts: kura_core.IndexOptions, check_index_md: bool) -> SyncPayload needs { std.sys.Fs, std.sys.Clock } {
+    let fts = kura_core.sync_index_only(s.root, idx_opts)
+    let idx = kura_core.sync_index(s.root, check_index_md)
+    if s.cache is .Some(cache) { cache.invalidate_l2() }
+    SyncPayload { fts5: fts, index_md_ok: idx.ok, index_md_in_sync: idx.in_sync, index_md_pages: idx.pages, index_md_diff: idx.diff_text }
+}
+
+pub fn KuraService.wiki_validate(s: KuraService, opts: kura_core.ValidateOptions) -> kura_core.ValidateReport needs { std.sys.Fs, std.sys.Clock } {
+    if s.backrun is .Some(_) {
+        let (pol, cfg_err) = load_policy_with_err(s.root, s.soul_cfg)
+        let rep = kura_core.validate_wiki_at_policy(s.root, opts, pol, kura_core.today_utc_date())
+        if cfg_err.len() > 0 { rep.errors.push("soul config error: ${cfg_err}"); rep.ok = false }
+        rep
+    } else {
+        kura_core.validate_wiki(s.root, opts)
+    }
+}
+
+pub fn KuraService.wiki_maintain(s: KuraService, opts: kura_core.MaintainOptions) -> kura_core.MaintainReport needs { std.sys.Fs, std.sys.Clock } {
+    let rep = if s.backrun is .Some(_) {
+        let (pol, cfg_err) = load_policy_with_err(s.root, s.soul_cfg)
+        let r = kura_core.run_maintain_with_policy(s.root, opts, pol)
+        if cfg_err.len() > 0 { r.hard_errors.push("soul config error: ${cfg_err}"); r.ok = false }
+        r
+    } else {
+        kura_core.run_maintain(s.root, opts)
+    }
+    if s.cache is .Some(cache) { cache.invalidate_l2(); cache.invalidate_l1() }
+    rep
+}
+
+pub fn KuraService.wiki_save_semantic_lint(s: KuraService, report: str, fingerprint: str) -> kura_core.SemanticLintSubmitResp needs { std.sys.Fs, std.sys.Clock } {
+    kura_core.save_semantic_lint_report(s.root, report, fingerprint)
+}
+
+pub fn KuraService.mem_search(
+    s: KuraService, query: str, scope_log: str, opts: kura_core.MemorySearchOptions, caller_vec: Vec<f64> = [],
+) -> kura_core.MemorySearchResponse needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let t0 = if s.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let q_log = query.clone()
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(s.cache, s.root, "mem", query, caller_vec, false)
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let resp = match s.cache {
+        .Some(cache) => cache.search_memory(query, opts, qvec.view_of(), exp_sp),
+        .None => kura_core.search_memories_hybrid(s.root, query, opts, kura_core.IndexOptions {}, qvec.view_of(), exp_sp),
+    }
+    if resp.results.len() == 0 && kura_core.is_multi_term_query(query) {
+        let mode_norm = kura_core.ascii_lower(opts.mode.trim())
+        if mode_norm.len() == 0 || mode_norm == "strict" {
+            let fb_opts = kura_core.MemorySearchOptions {
+                project: opts.project.clone(), agent: opts.agent.clone(), kind: opts.kind.clone(),
+                include_candidates: opts.include_candidates, include_archived: opts.include_archived,
+                all_scopes: opts.all_scopes, top: opts.top, min_score: 0.0, mode: "recall",
+            }
+            let fb = match s.cache {
+                .Some(cache) => cache.search_memory(query, fb_opts, [], exp_sp),
+                .None => kura_core.search_memories_hybrid(s.root, query, fb_opts, kura_core.IndexOptions {}, [], exp_sp),
+            }
+            if fb.results.len() > 0 {
+                if mode_norm.len() == 0 {
+                    resp = kura_core.MemorySearchResponse {
+                        query: fb.query, index: fb.index, results: fb.results,
+                        warnings: kura_core.merge_unique_warnings(fb.warnings, ["strict mode returned 0 hits; fell back to recall mode (pass mode=\"strict\" to disable)"]),
+                    }
+                } else {
+                    resp = kura_core.MemorySearchResponse {
+                        query: resp.query, index: resp.index, results: resp.results,
+                        warnings: kura_core.merge_unique_warnings(resp.warnings, ["strict mode returned 0 hits; retry with mode=\"recall\" for broader multi-term matching"]),
+                    }
+                }
+            }
+        }
+    }
+    if ew_list.len() > 0 {
+        resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, ew_list) }
+    }
+    if s.telemetry_enabled {
+        kura_core.record_memory_search_telemetry(
+            s.root,
+            kura_core.MemSearchTelMeta { transport: s.transport.clone(), query: q_log, scope: scope_log.clone(), start_ns: t0 },
+            resp,
+        )
+    }
+    resp
+}
+
+pub fn KuraService.mem_read(s: KuraService, mem_id: str) -> kura_core.ReadMemoryResult needs { std.sys.Fs } {
+    kura_core.read_memory(s.root, mem_id)
+}
+
+pub fn KuraService.mem_list(s: KuraService, opts: kura_core.MemoryListOptions) -> kura_core.MemoryListResult needs { std.sys.Fs } {
+    kura_core.list_memories(s.root, opts)
+}
+
+pub fn KuraService.mem_save(s: KuraService, scope_log: str, req: kura_core.SaveMemoryRequest) -> kura_core.SaveMemoryOutcome needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let dry_run = req.dry_run
+    let t0 = if !dry_run && s.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let out = kura_core.save_memory(s.root, req)
+    if !dry_run && s.telemetry_enabled { kura_core.record_mem_save_telemetry(s.root, s.transport, scope_log, out, t0) }
+    if !dry_run {
+        if out is .Saved { id: saved_id, .. } {
+            embed_mem_guarded(s.cache, s.root, saved_id)
+            if s.cache is .Some(cache) { cache.invalidate_l1() }
+        }
+    }
+    out
+}
+
+pub fn KuraService.mem_forget(s: KuraService, id: str, expected_sha256: str) -> kura_core.ForgetMemoryResult needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = if s.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let res = kura_core.forget_memory(s.root, id, expected_sha256)
+    if s.telemetry_enabled { kura_core.record_mem_forget_telemetry(s.root, s.transport, res.ok, t0) }
+    if res.ok { if s.cache is .Some(cache) { cache.invalidate_l1() } }
+    res
+}
+
+pub fn KuraService.mem_promote(s: KuraService, req: kura_core.PromoteMemoryRequest) -> kura_core.PromoteMemoryResult needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let dry_run = req.dry_run
+    let t0 = if !dry_run && s.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let res = kura_core.promote_memory(s.root, req)
+    if !dry_run && s.telemetry_enabled { kura_core.record_mem_promote_telemetry(s.root, s.transport, res.ok, t0) }
+    if res.ok && !dry_run {
+        embed_mem_guarded(s.cache, s.root, res.memory_id)
+        embed_page_guarded(s.cache, s.root, res.wiki_page_id, false)
+        if s.cache is .Some(cache) { cache.invalidate_l2(); cache.invalidate_l1() }
+    }
+    res
+}
+
+pub fn KuraService.recall(s: KuraService, req: kura_core.RecallRequest, caller_vec: Vec<f64> = []) -> kura_core.RecallResponse needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let t0 = if s.telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
+    let q_log = req.query.clone()
+    let p_log = req.project.clone()
+    let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(s.cache, s.root, "mem", req.query, caller_vec, true)
+    let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
+    let res = match s.cache {
+        .Some(cache) => cache.recall(req, qvec.view_of(), exp_sp),
+        .None => kura_core.recall_context_hybrid_with_mode(s.root, req, req.mode, qvec.view_of(), exp_sp),
+    }
+    let mode_norm = kura_core.ascii_lower(req.mode.trim())
+    let need_recall_fb = res.ok && res.memories.len() == 0 && res.wiki_hits.len() == 0 && kura_core.is_multi_term_query(req.query)
+    let recall_would_hit = false
+    if need_recall_fb && (mode_norm.len() == 0 || mode_norm == "strict") {
+        let fb_req = kura_core.RecallRequest {
+            query: req.query.clone(), project: req.project.clone(), agent: req.agent.clone(),
+            budget_bytes: req.budget_bytes, top_memories: req.top_memories, top_wiki: req.top_wiki,
+            include_candidates: req.include_candidates, active_only_wiki: req.active_only_wiki, mode: "recall",
+        }
+        let fb = match s.cache {
+            .Some(cache) => cache.recall(fb_req, [], exp_sp),
+            .None => kura_core.recall_context_hybrid_with_mode(s.root, fb_req, "recall", [], exp_sp),
+        }
+        if fb.ok && (fb.memories.len() > 0 || fb.wiki_hits.len() > 0) {
+            if mode_norm.len() == 0 {
+                res = kura_core.with_recall_warnings(fb, ["strict mode returned 0 hits; fell back to recall mode (pass mode=\"strict\" to disable)"])
+            } else {
+                recall_would_hit = true
+            }
+        }
+    }
+    if ew_list.len() > 0 { res = kura_core.with_recall_warnings(res, ew_list) }
+    if res.ok {
+        let claimed: Option<kura_core.RecallAction> = match s.backrun {
+            .Some(backrun) => {
+                let (cand_cnt, cand_age) = match s.cache { .Some(c) => c.candidate_backlog(), .None => (0u64, 0i64) }
+                backrun.claim_next_recall_action(cand_cnt, cand_age)
+            },
+            .None => .None,
+        }
+        if claimed is .Some(action) {
+            res = kura_core.with_recall_action(res, action)
+        } else if recall_would_hit && res.next_action is .None {
+            res = kura_core.with_recall_action(res, kura_core.RecallAction {
+                kind: "retry_recall",
+                tool: "kura_recall",
+                reason: "strict_zero_hit",
+                hint: "strict mode returned 0 hits; retry with mode=\"recall\" for broader multi-term matching",
+            })
+        }
+    }
+    if s.telemetry_enabled {
+        kura_core.record_recall_telemetry(s.root, kura_core.MemSearchTelMeta { transport: s.transport.clone(), query: q_log, scope: p_log, start_ns: t0 }, res)
+    }
+    res
+}
+
+pub fn KuraService.embed_sync(s: KuraService, kind: str, url_override: str) -> EmbedSyncResult needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+    let res = sync_embeddings(s.root, kind, url_override)
+    if res.ok {
+        if s.cache is .Some(cache) {
+            cache.reset_embed_state()
+            cache.invalidate_l2()
+            cache.invalidate_l1()
+        }
+    }
+    res
+}
+
+pub fn KuraService.stats(s: KuraService, days: i64) -> kura_core.TelemetryStats needs { std.sys.Fs, std.sys.Clock } {
+    kura_core.compute_telemetry_stats(s.root, days)
+}
+
+pub fn KuraService.soul_sync_or_status(s: KuraService, check_only: bool) -> (u16, Result<HttpSoulSyncReport, str>) needs { std.sys.Fs } {
+    if !check_only && !s.soul_cfg.allow_http_soul_sync {
+        return (403u16, .Err("HTTP soul sync is disabled (start kura serve with --soul-sync to enable)"))
+    }
+    let cfg_path = s.soul_cfg.soul_config_path
+    if cfg_path.len() == 0 || !kura_core.fs_exists(cfg_path) { return (404u16, .Err("soul config not found")) }
+    let scfg = match kura_core.load_soul_config(cfg_path) { .Ok(c) => c, .Err(msg) => return (400u16, .Err(msg)) }
+    if kura_core.canonical_root_key(scfg.root) != kura_core.canonical_root_key(s.root) {
+        return (400u16, .Err("soul config root does not match server root"))
+    }
+    let (pol, cfg_err) = load_policy_with_err(scfg.root, s.soul_cfg)
+    if cfg_err.len() > 0 { return (400u16, .Err(cfg_err)) }
+    let rep = kura_core.sync_soul_targets(scfg.root, scfg.targets, kura_core.SoulSyncOptions { check_only, policy: .Some(pol) }, "")
+    let safe_rep = to_http_soul_report(rep)
+    let st = if check_only || safe_rep.errors == 0u64 { 200u16 } else { 500u16 }
+    (st, .Ok(safe_rep))
+}
+
+pub fn KuraService.soul_get_proposal(s: KuraService) -> (u16, Result<SoulProposalResp, str>) needs { std.sys.Fs } {
+    if kura_core.check_rel_regular_or_missing(s.root, PROPOSAL_REL) is .Err(msg) { return (400u16, .Err(msg)) }
+    let prop_path = kura_core.join_rel(s.root, PROPOSAL_REL)
+    if !kura_core.fs_exists(prop_path) {
+        return (200u16, .Ok(SoulProposalResp { exists: false, path: PROPOSAL_REL, base_sha256: "", content: "", status: "none" }))
+    }
+    let txt = try { std.sys.Fs.read_text(prop_path)? } catch {
+        std.sys.IoError { .. } => return (500u16, .Err("failed to read proposal")),
+        std.Malformed { .. } => return (500u16, .Err("invalid UTF-8 in proposal")),
+    }
+    let base_sha = parse_proposal_base_sha256(txt)
+    let st = match compute_soul_state(s.root, s.soul_cfg.soul_config_path, s.soul_cfg.env_warn_chars) {
+        .Some((cur_fp, _, _, _)) => if base_sha.len() > 0 && base_sha == cur_fp { "ready" } else { "stale" },
+        .None => "unknown",
+    }
+    (200u16, .Ok(SoulProposalResp { exists: true, path: PROPOSAL_REL, base_sha256: base_sha, content: txt, status: st }))
+}
+
+pub fn KuraService.soul_submit_proposal(s: KuraService, base_sha256: str, content: str) -> (u16, SoulProposalSubmitResp) needs { std.sys.Fs, std.sys.Clock } {
+    match s.backrun {
+        .Some(backrun) => backrun.submit_proposal(base_sha256, content),
+        .None => (501u16, SoulProposalSubmitResp { ok: false, path: PROPOSAL_REL, base_sha256: "", bytes_written: 0u64, status: "error", err: "requires http daemon" }),
+    }
+}

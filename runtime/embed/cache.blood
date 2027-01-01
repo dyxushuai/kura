@@ -1,5 +1,5 @@
 /// Shared bounded query-vector LRU cache and embedder circuit breaker.
-namespace kura_cli
+namespace kura_runtime
 
 pub const QVEC_LRU_MAX: u64 = 256
 pub const EMBED_CIRCUIT_COOLDOWN_NS: u64 = 30_000_000_000u64
@@ -40,7 +40,7 @@ priv fn qvec_lru_key(space_hash: str, query: str) -> str {
     "${space_hash}\n${nq}"
 }
 
-priv fn rotate_lru_to_back(mut entries: Vec<QVecLruEntry>, idx: u64) {
+pub fn rotate_lru_to_back(mut entries: Vec<QVecLruEntry>, idx: u64) {
     let n = entries.len()
     if idx + 1 >= n { return }
     let j = idx
