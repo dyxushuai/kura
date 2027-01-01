@@ -33,7 +33,7 @@ cleanup() {
 print_source_guidance() {
     cat >&2 <<EOF
 Prebuilt binaries are published only for Linux x86_64.
-To build from source with Blood 0.0.29:
+To build from source with Blood 0.0.30:
   git clone https://github.com/${REPO}.git && cd kura
   export PATH="\$HOME/.blood/bin:\$PATH"
   blood pkg fetch

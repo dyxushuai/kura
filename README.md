@@ -3,16 +3,16 @@
 [![CI](https://github.com/dyxushuai/kura/actions/workflows/ci.yml/badge.svg)](https://github.com/dyxushuai/kura/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MCP: Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-0ea5e9.svg)](docs/cli-and-api.md)
-[![Blood: 0.0.29](https://img.shields.io/badge/Blood-0.0.29-334155.svg)](https://github.com/anomalyco/blood)
+[![Blood: 0.0.30](https://img.shields.io/badge/Blood-0.0.30-334155.svg)](https://github.com/anomalyco/blood)
 
-`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. It compiles to one native binary written in Blood `0.0.29`, with zero external runtime dependencies and zero network capabilities in `kura_core`.
+`kura` is a local-first Markdown knowledge base, scoped persistent memory store, and agent instruction manager (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor `.mdc`) for AI coding agents. It compiles to one native binary written in Blood `0.0.30`, with zero external runtime dependencies and zero network capabilities in `kura_core`.
 
 All facts stay in plain UTF-8 Markdown files under a directory you choose. Disposable WAL-backed SQLite metadata caches under `.cache/` compile into unified CSR in-memory inverted indexes (Block-Max WAND for L2), and `kura` exposes a Daemon-First CLI (`--local` fallback), a Streamable HTTP MCP server (`/mcp`), and a local REST API (`/api/*`). Optional dense vector search runs either in-process with pure-Blood GGUF BERT/XLM-R inference (`--embed-gguf` / `KURA_EMBED_GGUF`, zero network) or over HTTP (`KURA_EMBED_URL`).
 
 ```mermaid
 flowchart LR
     A["Coding Agents (Claude, Codex, Cursor, +6)"] --> B["Streamable HTTP /mcp / REST /api/* / Daemon-First CLI"]
-    B --> C["kura native binary (Blood 0.0.29)"]
+    B --> C["kura native binary (Blood 0.0.30)"]
     C --> D["L0 Soul (soul.md, 8K chars soft)"]
     C --> E["L1 Memories (memories/, 2K chars soft)"]
     C --> F["L2 Wiki (Markdown, 32K chars soft)"]
@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install
 
 In five steps you will build `kura`, initialize a directory, save and recall a memory, and connect a coding agent.
 
-1. Install `kura` (prebuilt Linux `x86_64` release or build from source with Blood `0.0.29`):
+1. Install `kura` (prebuilt Linux `x86_64` release or build from source with Blood `0.0.30`):
 
 	Prebuilt Linux `x86_64`:
 
@@ -57,7 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install
 
 	Pass `--version v0.5.5`, `--prefix DIR`, or `--dry-run` with `sh -s -- ...` to pin a release or inspect URLs first.
 
-	Or build from source with Blood `0.0.29`:
+	Or build from source with Blood `0.0.30`:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

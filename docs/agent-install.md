@@ -26,7 +26,7 @@ On Linux `x86_64`, download the checksum-verified release binary into `~/.local/
 curl -fsSL https://raw.githubusercontent.com/dyxushuai/kura/main/scripts/install.sh | sh
 ```
 
-On macOS or ARM64, build from source with Blood `0.0.29`:
+On macOS or ARM64, build from source with Blood `0.0.30`:
 
 ```sh
 git clone https://github.com/dyxushuai/kura.git && cd kura
