@@ -170,7 +170,7 @@ priv fn handle_api_memory_save(req: http.Request, root: str, cache: KuraHttpCach
         .Invalid { .. } => 400u16,
         .IoError { .. } => 500u16,
     }
-    let (payload, _) = kura_core.encode_save_memory_outcome(out)
+    let (payload, _) = encode_save_memory_outcome(out)
     json_raw_resp(status, payload)
 }
 

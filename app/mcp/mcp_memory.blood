@@ -1,5 +1,5 @@
 /// MCP tool handlers and schemas for L1 memory management and budgeted recall.
-namespace kura_core
+namespace kura_cli
 
 @derive(std.Json)
 priv struct MemSearchArgs {
@@ -91,7 +91,7 @@ priv struct MemSimilarPayload {
     status: str,
     error_code: str = "similar_exists",
     message: str,
-    candidates: Vec<SimilarCandidate>,
+    candidates: Vec<kura_core.SimilarCandidate>,
 }
 
 @derive(std.Json)
@@ -112,8 +112,8 @@ priv struct MemErrPayload {
     errors: Vec<str>,
 }
 
-pub fn encode_save_memory_outcome(move out: SaveMemoryOutcome) -> (str, bool) {
-    let ec = classify_mem_save_error(out)
+pub fn encode_save_memory_outcome(move out: kura_core.SaveMemoryOutcome) -> (str, bool) {
+    let ec = kura_core.classify_mem_save_error(out)
     match out {
         .Saved { id, path, old_sha256, new_sha256, created, diff, warnings } => (
             std.json.encode(MemSavedPayload { status: "ok", id: move id, path: move path, old_sha256: move old_sha256, new_sha256: move new_sha256, created, diff: move diff, warnings: move warnings }),
@@ -138,12 +138,12 @@ pub fn encode_save_memory_outcome(move out: SaveMemoryOutcome) -> (str, bool) {
     }
 }
 
-pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, MemorySearchOptions, str), jsonrpc.RpcError> {
+pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, kura_core.MemorySearchOptions, str), jsonrpc.RpcError> {
     let .Ok(args) = (try { std.json.decode<MemSearchArgs>(args_json)? }) else {
         return .Err(jsonrpc.RpcError.invalid_params("invalid memory_search arguments"))
     }
     let mode_raw = args.mode ?? ""
-    let mode_val = match parse_search_mode(mode_raw) {
+    let mode_val = match kura_core.parse_search_mode(mode_raw) {
         .Ok(m) => m,
         .Err(msg) => return .Err(jsonrpc.RpcError.invalid_params(msg)),
     }
@@ -152,29 +152,29 @@ pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, MemorySearchOptions,
         .None => if mode_val == .Recall { 0.0 } else { 0.5 },
     }
     let proj = args.project ?? ""
-    .Ok((args.query, MemorySearchOptions {
+    .Ok((args.query, kura_core.MemorySearchOptions {
         project: proj.clone(),
         agent: args.agent ?? "",
         kind: args.kind ?? "",
         include_candidates: args.include_candidates ?? false,
         include_archived: args.include_archived ?? false,
         all_scopes: args.all_scopes ?? false,
-        top: std.num.min(args.top ?? 8, MAX_SEARCH_TOP),
+        top: std.num.min(args.top ?? 8, kura_core.MAX_SEARCH_TOP),
         min_score,
         mode: mode_raw,
     }, proj))
 }
 
-pub fn mcp_parse_recall(root: str, args_json: str) -> Result<RecallRequest, jsonrpc.RpcError> needs { std.sys.Fs } {
+pub fn mcp_parse_recall(root: str, args_json: str) -> Result<kura_core.RecallRequest, jsonrpc.RpcError> needs { std.sys.Fs } {
     let .Ok(args) = (try { std.json.decode<RecallArgs>(args_json)? }) else {
         return .Err(jsonrpc.RpcError.invalid_params("invalid kura_recall arguments"))
     }
     let mode_raw = args.mode ?? ""
-    if parse_search_mode(mode_raw) is .Err(msg) {
+    if kura_core.parse_search_mode(mode_raw) is .Err(msg) {
         return .Err(jsonrpc.RpcError.invalid_params(msg))
     }
-    let def_budget = load_kura_limits_or_default(root).recall.default_budget_bytes
-    .Ok(RecallRequest {
+    let def_budget = kura_core.load_kura_limits_or_default(root).recall.default_budget_bytes
+    .Ok(kura_core.RecallRequest {
         query: args.query,
         project: args.project ?? "",
         agent: args.agent ?? "",
@@ -187,11 +187,11 @@ pub fn mcp_parse_recall(root: str, args_json: str) -> Result<RecallRequest, json
     })
 }
 
-pub fn mcp_parse_mem_save(args_json: str) -> Result<(str, SaveMemoryRequest), jsonrpc.RpcError> {
+pub fn mcp_parse_mem_save(args_json: str) -> Result<(str, kura_core.SaveMemoryRequest), jsonrpc.RpcError> {
     let .Ok(args) = (try { std.json.decode<MemSaveArgs>(args_json)? }) else {
         return .Err(jsonrpc.RpcError.invalid_params("invalid memory_save arguments"))
     }
-    let mask = MemoryUpdateMask {
+    let mask = kura_core.MemoryUpdateMask {
         partial: true,
         set_scope: args.scope is .Some(_),
         set_kind: args.kind is .Some(_),
@@ -204,7 +204,7 @@ pub fn mcp_parse_mem_save(args_json: str) -> Result<(str, SaveMemoryRequest), js
         set_source_session: args.source_session is .Some(_),
     }
     let scope_str = args.scope ?? "global"
-    .Ok((scope_str.clone(), SaveMemoryRequest {
+    .Ok((scope_str.clone(), kura_core.SaveMemoryRequest {
         id: args.id ?? "",
         scope: scope_str,
         kind: args.kind ?? "fact",
@@ -230,11 +230,11 @@ pub fn mcp_parse_mem_forget(args_json: str) -> Result<(str, str), jsonrpc.RpcErr
     .Ok((args.id, args.expected_sha256 ?? ""))
 }
 
-pub fn mcp_parse_mem_promote(args_json: str) -> Result<PromoteMemoryRequest, jsonrpc.RpcError> {
+pub fn mcp_parse_mem_promote(args_json: str) -> Result<kura_core.PromoteMemoryRequest, jsonrpc.RpcError> {
     let .Ok(args) = (try { std.json.decode<MemPromoteArgs>(args_json)? }) else {
         return .Err(jsonrpc.RpcError.invalid_params("invalid memory_promote arguments"))
     }
-    .Ok(PromoteMemoryRequest {
+    .Ok(kura_core.PromoteMemoryRequest {
         memory_id: args.memory_id,
         wiki_path: args.wiki_path,
         wiki_content: args.wiki_content,
@@ -247,7 +247,7 @@ pub fn mcp_parse_mem_promote(args_json: str) -> Result<PromoteMemoryRequest, jso
 }
 
 pub fn render_memories_resource(root: str) -> str needs { std.sys.Fs } {
-    let res = list_memories(root, MemoryListOptions {})
+    let res = kura_core.list_memories(root, kura_core.MemoryListOptions {})
     let out = std.bytes.Bytes.new()
     out.push_str("# Active L1 Memories (${res.memories.len()})\n\n")
     for m in res.memories {
@@ -264,79 +264,79 @@ pub struct McpMutationFlags {
 }
 
 pub service McpBackend {
-    fn wiki_search(query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse;
-    fn mem_search(query: str, scope_log: str, opts: MemorySearchOptions) -> MemorySearchResponse;
-    fn recall(req: RecallRequest) -> RecallResponse;
-    fn wiki_write(req: WriteRequest) -> WriteOutcome;
-    fn mem_save(scope_log: str, req: SaveMemoryRequest) -> SaveMemoryOutcome;
-    fn mem_forget(mem_id: str, expected_sha256: str) -> ForgetMemoryResult;
-    fn mem_promote(req: PromoteMemoryRequest) -> PromoteMemoryResult;
-    fn wiki_validate(opts: ValidateOptions) -> ValidateReport;
-    fn wiki_maintain(opts: MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool);
+    fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse;
+    fn mem_search(query: str, scope_log: str, opts: kura_core.MemorySearchOptions) -> kura_core.MemorySearchResponse;
+    fn recall(req: kura_core.RecallRequest) -> kura_core.RecallResponse;
+    fn wiki_write(req: kura_core.WriteRequest) -> kura_core.WriteOutcome;
+    fn mem_save(scope_log: str, req: kura_core.SaveMemoryRequest) -> kura_core.SaveMemoryOutcome;
+    fn mem_forget(mem_id: str, expected_sha256: str) -> kura_core.ForgetMemoryResult;
+    fn mem_promote(req: kura_core.PromoteMemoryRequest) -> kura_core.PromoteMemoryResult;
+    fn wiki_validate(opts: kura_core.ValidateOptions) -> kura_core.ValidateReport;
+    fn wiki_maintain(opts: kura_core.MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool);
     fn soul_propose_trim(base_sha256: str, content: str) -> (str, bool);
     fn on_mutated(flags: McpMutationFlags);
 }
 
-pub layer StatelessMcpBackend(root: str, telemetry_enabled: bool): McpBackend needs { std.sys.Fs, std.sys.Clock } {
-    fn wiki_search(query: str, opts: SearchOptions, idx_opts: IndexOptions) -> SearchResponse {
+priv layer StatelessMcpBackend(root: str, telemetry_enabled: bool): McpBackend needs { std.sys.Fs, std.sys.Clock } {
+    fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse {
         let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
         let q_str = query.clone()
-        let resp = search_wiki_hybrid(root, query, opts, idx_opts, [])
-        if telemetry_enabled { record_wiki_search_telemetry(root, "mcp", q_str, resp, t0) }
+        let resp = kura_core.search_wiki_hybrid(root, query, opts, idx_opts, [])
+        if telemetry_enabled { kura_core.record_wiki_search_telemetry(root, "mcp", q_str, resp, t0) }
         resp
     }
-    fn mem_search(query: str, scope_log: str, opts: MemorySearchOptions) -> MemorySearchResponse {
+    fn mem_search(query: str, scope_log: str, opts: kura_core.MemorySearchOptions) -> kura_core.MemorySearchResponse {
         let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
         let q_str = query.clone()
-        let resp = search_memories_hybrid(root, query, opts, IndexOptions {}, [])
-        if telemetry_enabled { record_memory_search_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: scope_log.clone(), start_ns: t0 }, resp) }
+        let resp = kura_core.search_memories_hybrid(root, query, opts, kura_core.IndexOptions {}, [])
+        if telemetry_enabled { kura_core.record_memory_search_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_str, scope: scope_log.clone(), start_ns: t0 }, resp) }
         resp
     }
-    fn recall(req: RecallRequest) -> RecallResponse {
+    fn recall(req: kura_core.RecallRequest) -> kura_core.RecallResponse {
         let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
         let q_str = req.query.clone()
         let proj = req.project.clone()
-        let res = recall_context(root, req)
-        if telemetry_enabled { record_recall_telemetry(root, MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res) }
+        let res = kura_core.recall_context(root, req)
+        if telemetry_enabled { kura_core.record_recall_telemetry(root, kura_core.MemSearchTelMeta { transport: "mcp", query: q_str, scope: proj, start_ns: t0 }, res) }
         res
     }
-    fn wiki_write(req: WriteRequest) -> WriteOutcome {
+    fn wiki_write(req: kura_core.WriteRequest) -> kura_core.WriteOutcome {
         let is_dry = req.dry_run
         let t0 = if telemetry_enabled && !is_dry { std.sys.Clock.now() } else { 0u64 }
-        let out = write_page_cas(root, req)
-        if telemetry_enabled && !is_dry { record_write_telemetry(root, "mcp", out, t0) }
+        let out = kura_core.write_page_cas(root, req)
+        if telemetry_enabled && !is_dry { kura_core.record_write_telemetry(root, "mcp", out, t0) }
         out
     }
-    fn mem_save(scope_log: str, req: SaveMemoryRequest) -> SaveMemoryOutcome {
+    fn mem_save(scope_log: str, req: kura_core.SaveMemoryRequest) -> kura_core.SaveMemoryOutcome {
         let is_dry = req.dry_run
         let t0 = if telemetry_enabled && !is_dry { std.sys.Clock.now() } else { 0u64 }
-        let out = save_memory(root, req)
-        if telemetry_enabled && !is_dry { record_mem_save_telemetry(root, "mcp", scope_log, out, t0) }
+        let out = kura_core.save_memory(root, req)
+        if telemetry_enabled && !is_dry { kura_core.record_mem_save_telemetry(root, "mcp", scope_log, out, t0) }
         out
     }
-    fn mem_forget(mem_id: str, expected_sha256: str) -> ForgetMemoryResult {
+    fn mem_forget(mem_id: str, expected_sha256: str) -> kura_core.ForgetMemoryResult {
         let t0 = if telemetry_enabled { std.sys.Clock.now() } else { 0u64 }
-        let res = forget_memory(root, mem_id, expected_sha256)
-        if telemetry_enabled { record_mem_forget_telemetry(root, "mcp", res.ok, t0) }
+        let res = kura_core.forget_memory(root, mem_id, expected_sha256)
+        if telemetry_enabled { kura_core.record_mem_forget_telemetry(root, "mcp", res.ok, t0) }
         res
     }
-    fn mem_promote(req: PromoteMemoryRequest) -> PromoteMemoryResult {
+    fn mem_promote(req: kura_core.PromoteMemoryRequest) -> kura_core.PromoteMemoryResult {
         let is_dry = req.dry_run
         let t0 = if telemetry_enabled && !is_dry { std.sys.Clock.now() } else { 0u64 }
-        let res = promote_memory(root, req)
-        if telemetry_enabled && !is_dry { record_mem_promote_telemetry(root, "mcp", res.ok, t0) }
+        let res = kura_core.promote_memory(root, req)
+        if telemetry_enabled && !is_dry { kura_core.record_mem_promote_telemetry(root, "mcp", res.ok, t0) }
         res
     }
-    fn wiki_validate(opts: ValidateOptions) -> ValidateReport { validate_wiki(root, opts) }
-    fn wiki_maintain(opts: MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool) {
+    fn wiki_validate(opts: kura_core.ValidateOptions) -> kura_core.ValidateReport { kura_core.validate_wiki(root, opts) }
+    fn wiki_maintain(opts: kura_core.MaintainOptions, lint_bundle: bool, max_bundle_bytes: u64, semantic_report: Option<str>, semantic_fingerprint: str) -> (str, bool) {
         if semantic_report is .Some(rep_txt) {
-            let sr = save_semantic_lint_report(root, rep_txt, semantic_fingerprint)
+            let sr = kura_core.save_semantic_lint_report(root, rep_txt, semantic_fingerprint)
             return (std.json.encode(sr), !sr.ok)
         }
-        let rep = run_maintain(root, opts)
+        let rep = kura_core.run_maintain(root, opts)
         if lint_bundle {
-            let b = build_semantic_lint_bundle(root, rep, max_bundle_bytes)
-            (std.json.encode(MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
+            let b = kura_core.build_semantic_lint_bundle(root, rep, max_bundle_bytes)
+            (std.json.encode(kura_core.MaintainBundleResp { ok: rep.ok, as_of: rep.as_of, fingerprint: rep.fingerprint, bundle: b }), !rep.ok)
         } else {
             (std.json.encode(rep), !rep.ok)
         }

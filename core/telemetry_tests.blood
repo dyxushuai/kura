@@ -45,11 +45,7 @@ test "telemetry_scrub_and_rollup" {
     }
 }
 
-priv fn tel_mcp_call(root: str, raw: str) -> McpOutcome needs { std.sys.Fs, std.sys.Clock } {
-    provide { StatelessMcpBackend(root, true) } { mcp_handle_bytes(root, raw) }
-}
-
-test "telemetry_locked_rotation_and_direct_mcp_emission" {
+test "telemetry_locked_rotation" {
     provide { std.sys.Host } {
         assert TELEMETRY_MAX_BYTES == 5_000_000
 
@@ -76,28 +72,6 @@ test "telemetry_locked_rotation_and_direct_mcp_emission" {
         assert prev_txt.contains("\"second\"")
         let rot_st = compute_telemetry_stats_at(root, 7i64, now)
         assert rot_st.total_events == 2 && rot_st.zero_hit_calls == 1
-
-        // Direct MCP emission across wiki + memory tools without JSON decode roundtrip.
-        let tmp_mcp = std.r#test.TempDir.with_prefix("kura-tel-mcp-")?
-        defer std.r#test.TempDir.close_quiet(move tmp_mcp)
-        let mroot = tmp_mcp.path()
-        let _ = init_wiki(mroot, "Direct MCP Telemetry")
-        let _ = save_memory(mroot, SaveMemoryRequest { scope: "project:github.com/acme/demo", kind: "fact", text: "Beta unrelated baseline note", force: true })
-        let _ = save_memory(mroot, SaveMemoryRequest { scope: "project:github.com/acme/demo", kind: "fact", text: "Gamma unrelated baseline note", force: true })
-        let doc = "---\\nid: direct-note\\ntitle: Direct Note\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [direct]\\n---\\n\\nTelemetry direct body.\\n"
-        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":{\"path\":\"notes/direct-note.md\",\"content\":\"${doc}\"}}}") is .Reply)
-        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"Direct Note\"}}}") is .Reply)
-        let .Reply(ms_rep) = tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Alpha direct memory rule\",\"scope\":\"project:github.com/acme/demo\",\"kind\":\"fact\",\"force\":true}}}") else { assert false; return }
-        assert ms_rep.contains("\\\"status\\\":\\\"ok\\\"")
-        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}") is .Reply)
-        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kura_recall\",\"arguments\":{\"query\":\"Alpha direct\",\"project\":\"github.com/acme/demo\"}}}") is .Reply)
-        assert (tel_mcp_call(mroot, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_forget\",\"arguments\":{\"id\":\"m_nonexistent\"}}}") is .Reply)
-
-        let mcp_st = compute_telemetry_stats(mroot, 7i64)
-        assert mcp_st.total_events == 6
-        assert mcp_st.ops.len() == 6
-        assert mcp_st.search_calls == 3
-        assert mcp_st.zero_hit_calls == 0
 
         // Fail-safe silent return when .cache is blocked by a regular file.
         let tmp_ro = std.r#test.TempDir.with_prefix("kura-tel-block-")?

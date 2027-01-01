@@ -1,5 +1,5 @@
 /// Canonical MCP tool schemas and validated pkg/mcp Catalog derived from shared enum constants.
-namespace kura_core
+namespace kura_cli
 
 pub const SEARCH_MODE_ENUM: [str; 2] = ["strict", "recall"]
 pub const MEMORY_KIND_ENUM: [str; 7] = ["profile", "preference", "rule", "fact", "procedure", "episode", "wiki_pointer"]
@@ -72,7 +72,7 @@ pub fn build_kura_mcp_catalog() -> Result<mcp.Catalog, mcp.Error> {
         let scope_desc = "Scope: global (default), project:<host/owner/repo>, project:dir:<abs>, or agent:<name>."
         let p_prop = "\"project\":{\"type\":\"string\",\"description\":\"${proj_desc}\"}"
         let s_prop = "\"scope\":{\"type\":\"string\",\"description\":\"${scope_desc}\"}"
-        let mode_prop = enum_prop("mode", SEARCH_MODE_ENUM)
+        let mode_prop = "\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"],\"description\":\"Search mode. Omitted (default): tries strict first and falls back to recall on multi-term 0-hit queries (kura_recall, memory_search). 'strict': enforces abstention with no fallback. 'recall': always maximizes recall (min_score=0.0).\"}"
         let kind_prop = enum_prop("kind", MEMORY_KIND_ENUM)
         let state_prop = enum_prop("state", MEMORY_STATE_ENUM)
         let origin_prop = enum_prop("origin", MEMORY_ORIGIN_ENUM)

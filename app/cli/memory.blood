@@ -64,7 +64,7 @@ priv fn cmd_mem_save(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool)
     if !dry_run {
         if out is .Saved { id: saved_id, .. } { let _ = embed_saved_memory_if_enabled(root, saved_id) }
     }
-    let (payload, is_err) = kura_core.encode_save_memory_outcome(out)
+    let (payload, is_err) = encode_save_memory_outcome(out)
     if f.has("--json") { let _ = write_stdout("${payload}\n") }
     else if !is_err { let _ = write_stdout("OK: ${payload}\n") }
     else { write_stderr("ERROR: ${payload}") }

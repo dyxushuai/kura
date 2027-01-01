@@ -283,7 +283,7 @@ pub fn contains_word_ci(haystack: str, needle: str) -> bool {
 }
 
 pub fn is_valid_json_bytes(bytes: [u8]) -> bool {
-    let res = try jsonrpc.validate_json_value_bytes(bytes)
+    let res = try std.json.Doc.parse_bytes(bytes)
     res is .Ok
 }
 

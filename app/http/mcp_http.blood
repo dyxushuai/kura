@@ -13,7 +13,7 @@ pub struct KuraMcpHttp {
 }
 
 pub fn KuraMcpHttp.new(token: str, max_body_bytes: u64) -> Result<KuraMcpHttp, str> {
-    let .Ok(catalog) = kura_core.build_kura_mcp_catalog() else {
+    let .Ok(catalog) = build_kura_mcp_catalog() else {
         return .Err("failed to build MCP catalog")
     }
     let origin = if token.len() > 0 {
@@ -76,14 +76,14 @@ priv fn exec_mcp_event(
     provide { DaemonMcpBackend(root, cache, backrun) } {
         match event {
             .CallTool { call } => .Tool {
-                res: kura_core.dispatch_mcp_tool(root, call.name, call.arguments_raw),
+                res: dispatch_mcp_tool(root, call.name, call.arguments_raw),
             },
             .ListResources { .. } => .ListResources {
-                items: kura_core.list_mcp_resources(root),
+                items: list_mcp_resources(root),
             },
             .ReadResource { request } => {
                 let uri = request.uri.clone()
-                .ReadResource { uri, res: kura_core.read_mcp_resource(root, request.uri) }
+                .ReadResource { uri, res: read_mcp_resource(root, request.uri) }
             },
             _ => .None,
         }
@@ -130,7 +130,7 @@ pub fn handle_mcp_http(
         return std.sync.Shared.with_mutex<McpHttpState, http.Response>(mcp_http.state) { mut st =>
             let reply_status = match move work {
                 .Tool { res } => match move res {
-                    .Ok((payload, is_err)) => st.server.reply_tool(sid, kura_core.make_tool_result(move payload, is_err)),
+                    .Ok((payload, is_err)) => st.server.reply_tool(sid, make_tool_result(move payload, is_err)),
                     .Err(err) => st.server.reply_error(sid, move err),
                 },
                 .ListResources { items } => st.server.reply_resources(sid, mcp.Page { items }),
@@ -149,6 +149,7 @@ pub fn handle_mcp_http(
                 .None => mcp.ReplyStatus.Queued,
             }
             if reply_status != mcp.ReplyStatus.Queued {
+                let _ = st.server.finish_http_response(move response)
                 return json_raw_resp(404u16, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Session not found\"},\"id\":null}")
             }
             finalize_mcp_http_resp(st.server.finish_http_response(move response))

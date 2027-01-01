@@ -5,14 +5,10 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "jsonrpc", source: .Blood }
-        Dep { name: "mcp", source: .Blood }
         Dep { name: "gguf", source: .Blood }
         Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
-        Dep { name: "mcp.client", source: .Blood }
-        Dep { name: "mcp.testing", source: .Blood }
     ]
 }
