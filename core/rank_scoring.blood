@@ -36,6 +36,10 @@ pub fn resolve_search_mode(raw: str, min_score: f64) -> SearchMode {
     }
 }
 
+pub fn is_multi_term_query(query: str) -> bool {
+    tokenize(query).len() >= 2
+}
+
 pub struct SearchOptions {
     pub domain: str = "", pub top: u64 = 5, pub min_score: f64 = 1.2,
     pub active_only: bool = false, pub mode: str = "",

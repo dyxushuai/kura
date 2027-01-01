@@ -66,7 +66,7 @@ pub fn svc_wiki_search(
     resp
 }
 
-pub layer DaemonMcpBackend(root: str, cache: KuraHttpCache, backrun: SoulBackrunHandle): kura_core.McpBackend needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
+pub layer DaemonMcpBackend(root: str, cache: KuraHttpCache, backrun: SoulBackrunHandle): McpBackend needs { std.sys.Fs, std.sys.Clock, KuraEmbedder } {
     fn wiki_search(query: str, opts: kura_core.SearchOptions, idx_opts: kura_core.IndexOptions) -> kura_core.SearchResponse {
         svc_wiki_search(root, cache, "mcp", query, opts, idx_opts)
     }
@@ -108,7 +108,7 @@ pub layer DaemonMcpBackend(root: str, cache: KuraHttpCache, backrun: SoulBackrun
         let (st, resp) = backrun.submit_proposal(base_sha256, content)
         (std.json.encode(resp), st >= 400u16)
     }
-    fn on_mutated(flags: kura_core.McpMutationFlags) {
+    fn on_mutated(flags: McpMutationFlags) {
         if flags.invalidate_l2 { cache.invalidate_l2() }
         if flags.invalidate_l1 { cache.invalidate_l1() }
     }
@@ -128,6 +128,30 @@ pub fn svc_mem_search(
     let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "mem", query, caller_vec, false)
     let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
     let resp = cache.search_memory(query, opts, qvec.view_of(), exp_sp)
+    if resp.results.len() == 0 && kura_core.is_multi_term_query(query) {
+        let mode_norm = kura_core.ascii_lower(opts.mode.trim())
+        if mode_norm.len() == 0 || mode_norm == "strict" {
+            let fb_opts = kura_core.MemorySearchOptions {
+                project: opts.project.clone(), agent: opts.agent.clone(), kind: opts.kind.clone(),
+                include_candidates: opts.include_candidates, include_archived: opts.include_archived,
+                all_scopes: opts.all_scopes, top: opts.top, min_score: 0.0, mode: "recall",
+            }
+            let fb = cache.search_memory(query, fb_opts, [], exp_sp)
+            if fb.results.len() > 0 {
+                if mode_norm.len() == 0 {
+                    resp = kura_core.MemorySearchResponse {
+                        query: fb.query, index: fb.index, results: fb.results,
+                        warnings: kura_core.merge_unique_warnings(fb.warnings, ["strict mode returned 0 hits; fell back to recall mode (pass mode=\"strict\" to disable)"]),
+                    }
+                } else {
+                    resp = kura_core.MemorySearchResponse {
+                        query: resp.query, index: resp.index, results: resp.results,
+                        warnings: kura_core.merge_unique_warnings(resp.warnings, ["strict mode returned 0 hits; retry with mode=\"recall\" for broader multi-term matching"]),
+                    }
+                }
+            }
+        }
+    }
     if ew_list.len() > 0 {
         resp = kura_core.MemorySearchResponse { query: resp.query, index: resp.index, results: resp.results, warnings: kura_core.merge_unique_warnings(resp.warnings, ew_list) }
     }
@@ -242,6 +266,24 @@ pub fn svc_recall(
     let (qvec, exp_sp, emb_warn) = resolve_cached_query_vec_warn(cache, root, "mem", req.query, caller_vec, true)
     let ew_list: Vec<str> = match emb_warn { .Some(ew) => [ew], .None => [] }
     let res = cache.recall(req, qvec.view_of(), exp_sp)
+    let mode_norm = kura_core.ascii_lower(req.mode.trim())
+    let need_recall_fb = res.ok && res.memories.len() == 0 && res.wiki_hits.len() == 0 && kura_core.is_multi_term_query(req.query)
+    let recall_would_hit = false
+    if need_recall_fb && (mode_norm.len() == 0 || mode_norm == "strict") {
+        let fb_req = kura_core.RecallRequest {
+            query: req.query.clone(), project: req.project.clone(), agent: req.agent.clone(),
+            budget_bytes: req.budget_bytes, top_memories: req.top_memories, top_wiki: req.top_wiki,
+            include_candidates: req.include_candidates, active_only_wiki: req.active_only_wiki, mode: "recall",
+        }
+        let fb = cache.recall(fb_req, [], exp_sp)
+        if fb.ok && (fb.memories.len() > 0 || fb.wiki_hits.len() > 0) {
+            if mode_norm.len() == 0 {
+                res = kura_core.with_recall_warnings(fb, ["strict mode returned 0 hits; fell back to recall mode (pass mode=\"strict\" to disable)"])
+            } else {
+                recall_would_hit = true
+            }
+        }
+    }
     if ew_list.len() > 0 {
         res = kura_core.with_recall_warnings(res, ew_list)
     }
@@ -249,6 +291,13 @@ pub fn svc_recall(
         let (cand_cnt, cand_age) = cache.candidate_backlog()
         if backrun.claim_next_recall_action(cand_cnt, cand_age) is .Some(action) {
             res = kura_core.with_recall_action(res, action)
+        } else if recall_would_hit && res.next_action is .None {
+            res = kura_core.with_recall_action(res, kura_core.RecallAction {
+                kind: "retry_recall",
+                tool: "kura_recall",
+                reason: "strict_zero_hit",
+                hint: "strict mode returned 0 hits; retry with mode=\"recall\" for broader multi-term matching",
+            })
         }
     }
     if cache.telemetry_enabled {

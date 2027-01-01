@@ -347,9 +347,18 @@ class TestKuraRankingAndFreshness(unittest.TestCase):
                     _, r_s, e_s = client.call_tool(tool, {"query": q_partial, "mode": "strict"})
                     self.assertFalse(e_s, r_s)
                     self.assertEqual(r_s[k], [])
+                    if tool == "kura_recall":
+                        self.assertEqual((r_s.get("next_action") or {}).get("kind"), "retry_recall")
+                    if tool == "memory_search":
+                        self.assertTrue(any("mode=\"recall\"" in w for w in r_s.get("warnings", [])), r_s)
                     _, r_r, e_r = client.call_tool(tool, {"query": q_partial, "mode": "recall"})
                     self.assertFalse(e_r, r_r)
                     self.assertGreaterEqual(len(r_r[k]), 1)
+                    if tool in ("memory_search", "kura_recall"):
+                        _, r_def, e_def = client.call_tool(tool, {"query": q_partial})
+                        self.assertFalse(e_def, r_def)
+                        self.assertGreaterEqual(len(r_def[k]), 1)
+                        self.assertTrue(any("fell back to recall mode" in w for w in r_def.get("warnings", [])), r_def)
                     raw_bad, err_bad, is_err = client.call_tool(tool, {"query": q_partial, "mode": "bogus"})
                     self.assertTrue(is_err, raw_bad)
                     self.assertEqual(err_bad.get("code"), -32602)
