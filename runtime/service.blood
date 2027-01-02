@@ -315,9 +315,10 @@ pub fn KuraService.recall(s: KuraService, req: kura_core.RecallRequest, caller_v
         .None => kura_core.recall_context_hybrid_with_mode(s.root, req, req.mode, qvec.view_of(), exp_sp),
     }
     let mode_norm = kura_core.ascii_lower(req.mode.trim())
-    let need_recall_fb = res.ok && res.memories.len() == 0 && res.wiki_hits.len() == 0 && kura_core.is_multi_term_query(req.query)
+    let primary_zero = res.memories.len() == 0 && res.wiki_hits.len() == 0
     let recall_would_hit = false
-    if need_recall_fb && (mode_norm.len() == 0 || mode_norm == "strict") {
+    let run_fb = kura_core.recall_needs_lexical_backfill(res, req) && (mode_norm.len() == 0 || (mode_norm == "strict" && primary_zero))
+    if run_fb {
         let fb_req = kura_core.RecallRequest {
             query: req.query.clone(), project: req.project.clone(), agent: req.agent.clone(),
             budget_bytes: req.budget_bytes, top_memories: req.top_memories, top_wiki: req.top_wiki,
@@ -327,12 +328,18 @@ pub fn KuraService.recall(s: KuraService, req: kura_core.RecallRequest, caller_v
             .Some(cache) => cache.recall(fb_req, [], exp_sp),
             .None => kura_core.recall_context_hybrid_with_mode(s.root, fb_req, "recall", [], exp_sp),
         }
-        if fb.ok && (fb.memories.len() > 0 || fb.wiki_hits.len() > 0) {
-            if mode_norm.len() == 0 {
-                res = kura_core.with_recall_warnings(fb, ["strict mode returned 0 hits; fell back to recall mode (pass mode=\"strict\" to disable)"])
-            } else {
-                recall_would_hit = true
+        if mode_norm.len() == 0 {
+            let (merged, added) = kura_core.merge_recall_backfill(res, fb, req)
+            if added {
+                let warn = if primary_zero {
+                    "strict mode returned 0 hits; fell back to recall mode (pass mode=\"strict\" to disable)"
+                } else {
+                    "strict mode partially matched; backfilled remaining slots from lexical recall (pass mode=\"strict\" to disable)"
+                }
+                res = kura_core.with_recall_warnings(merged, [warn])
             }
+        } else if primary_zero && fb.ok && (fb.memories.len() > 0 || fb.wiki_hits.len() > 0) {
+            recall_would_hit = true
         }
     }
     if ew_list.len() > 0 { res = kura_core.with_recall_warnings(res, ew_list) }

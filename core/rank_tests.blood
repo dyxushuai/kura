@@ -385,3 +385,85 @@ test "l1_zero_hit_scope_hint surfaces candidate-only project scope on unscoped z
         assert rc.ok && rc.memories.len() >= 1
     }
 }
+
+test "merge_recall_backfill deduplicates, keeps strict first, respects caps, and preserves warnings" {
+    let m1 = MemorySearchHit {
+        id: "m1", path: "memories/m1.md", scope: "global", kind: "fact", state: "active",
+        observed_at: "2027-01-01", updated: "2027-01-01", wiki_target: "", score: 2.0,
+        text: "strict mem", why: "test",
+    }
+    let m2 = MemorySearchHit {
+        id: "m2", path: "memories/m2.md", scope: "global", kind: "fact", state: "active",
+        observed_at: "2027-01-01", updated: "2027-01-01", wiki_target: "", score: 0.8,
+        text: "fallback mem", why: "test",
+    }
+    let w1 = SearchHit {
+        id: "w1", title: "W1", path: "concepts/w1.md", domain: "systems", kind: "concept",
+        status: "active", confidence: "high", observed_at: "2027-01-01", score: 0.9,
+        reasons: ["lexical"], snippet: "fallback wiki",
+    }
+    let req = RecallRequest { query: "alpha beta", top_memories: 2, top_wiki: 1, budget_bytes: 0 }
+    let primary = RecallResponse {
+        query: "alpha beta", budget_bytes: 0, used_bytes: 0, truncated: false,
+        memories: [m1.clone()], wiki_hits: [], warnings: ["existing warn"],
+    }
+    assert recall_needs_lexical_backfill(primary, req)
+    let fallback = RecallResponse {
+        query: "alpha beta", budget_bytes: 0, used_bytes: 0, truncated: false,
+        memories: [m1.clone(), m2.clone()], wiki_hits: [w1.clone()],
+    }
+    let (merged, added) = merge_recall_backfill(primary, fallback, req)
+    assert added
+    assert merged.memories.len() == 2 && merged.memories[0].id == "m1" && merged.memories[1].id == "m2"
+    assert merged.wiki_hits.len() == 1 && merged.wiki_hits[0].id == "w1"
+    assert merged.warnings.len() == 1 && merged.warnings[0] == "existing warn"
+
+    let (noop, added2) = merge_recall_backfill(primary, RecallResponse {
+        query: "alpha beta", budget_bytes: 0, used_bytes: 0, truncated: false,
+        memories: [m1.clone()], wiki_hits: [],
+    }, req)
+    assert !added2 && noop.memories.len() == 1 && noop.wiki_hits.len() == 0
+    assert !recall_needs_lexical_backfill(primary, RecallRequest { query: "alpha", top_memories: 2, top_wiki: 1, budget_bytes: 0 })
+
+    let mem_only_req = RecallRequest { query: "alpha beta", top_memories: 2, top_wiki: 0, budget_bytes: 0 }
+    let two_mems = RecallResponse {
+        query: "alpha beta", budget_bytes: 0, used_bytes: 0, truncated: false,
+        memories: [m1.clone(), m2.clone()], wiki_hits: [],
+    }
+    assert !recall_needs_lexical_backfill(two_mems, mem_only_req)
+
+    let zero_mem_primary = RecallResponse {
+        query: "alpha beta", budget_bytes: 0, used_bytes: 0, truncated: false,
+        memories: [], wiki_hits: [w1.clone()], warnings: ["stale zero-hit mem hint"],
+    }
+    let mem_fb = RecallResponse {
+        query: "alpha beta", budget_bytes: 0, used_bytes: 0, truncated: false,
+        memories: [m2.clone()], wiki_hits: [], warnings: ["fb warn"],
+    }
+    let (zm_merged, zm_added) = merge_recall_backfill(zero_mem_primary, mem_fb, req)
+    assert zm_added && zm_merged.warnings.len() == 1 && zm_merged.warnings[0] == "fb warn"
+
+    let trunc_primary = RecallResponse {
+        query: "alpha beta", budget_bytes: 200, used_bytes: 180, truncated: true,
+        memories: [m1.clone()], wiki_hits: [],
+    }
+    assert !recall_needs_lexical_backfill(trunc_primary, req)
+
+    // Tight budget must never evict a primary strict memory hit to admit a fallback wiki hit.
+    let m1_sz = std.json.encode(m1).len() + 1
+    let m2_sz = std.json.encode(m2).len() + 1
+    let w1_sz = std.json.encode(w1).len() + 1
+    let tight_budget = m1_sz + m2_sz + w1_sz / 2
+    let tight_primary = RecallResponse {
+        query: "alpha beta", budget_bytes: tight_budget, used_bytes: m1_sz + m2_sz, truncated: false,
+        memories: [m1, m2], wiki_hits: [],
+    }
+    let tight_fb = RecallResponse {
+        query: "alpha beta", budget_bytes: tight_budget, used_bytes: w1_sz, truncated: false,
+        memories: [], wiki_hits: [w1],
+    }
+    let (tight_out, tight_added) = merge_recall_backfill(tight_primary, tight_fb, RecallRequest {
+        query: "alpha beta", top_memories: 2, top_wiki: 1, budget_bytes: tight_budget,
+    })
+    assert !tight_added && tight_out.memories.len() == 2 && tight_out.wiki_hits.len() == 0
+}

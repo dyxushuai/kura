@@ -61,15 +61,17 @@ def _check_version_ssot(root: Path, errors: list[str]) -> None:
     m_kv = KURA_VER_RE.search(fm_path.read_text(encoding="utf-8"))
     if m_tc:
         tc = m_tc.group(1)
+        tc_re = re.compile(rf"(?<![\d.]){re.escape(tc)}(?![\d.-])")
         for rel in (".github/workflows/ci.yml", ".github/workflows/release.yml", "README.md", "CITATION.cff", "scripts/install.sh", "site/index.html"):
             p = root / rel
-            if p.is_file() and tc not in p.read_text(encoding="utf-8"):
+            if p.is_file() and not tc_re.search(p.read_text(encoding="utf-8")):
                 errors.append(f"[single_version_ssot] {rel}: missing Blood toolchain version {tc} (SSOT: workspace.blood)")
     if m_kv:
         kv = m_kv.group(1)
+        kv_re = re.compile(rf"(?<![\d.]){re.escape(kv)}(?![\d.-])")
         for rel in ("CITATION.cff", "site/index.html"):
             p = root / rel
-            if p.is_file() and kv not in p.read_text(encoding="utf-8"):
+            if p.is_file() and not kv_re.search(p.read_text(encoding="utf-8")):
                 errors.append(f"[single_version_ssot] {rel}: missing Kura version {kv} (SSOT: core/frontmatter.blood)")
 
 

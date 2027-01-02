@@ -167,6 +167,67 @@ pub fn recall_context_hybrid_with_mode(root: str, req: RecallRequest, mode: str,
     with_recall_warnings(assemble_recall_response(req, mem_resp, wiki_resp), plan.extra_warnings)
 }
 
+pub fn recall_needs_lexical_backfill(res: RecallResponse, req: RecallRequest) -> bool {
+    if !res.ok || res.truncated || !is_multi_term_query(req.query) { return false }
+    let mem_empty = req.top_memories > 0 && res.memories.len() == 0
+    let wiki_empty = req.top_wiki > 0 && res.wiki_hits.len() == 0
+    let min_total = std.num.min(2u64, req.top_memories + req.top_wiki)
+    mem_empty || wiki_empty || (res.memories.len() + res.wiki_hits.len()) < min_total
+}
+
+pub fn merge_recall_backfill(primary: RecallResponse, fallback: RecallResponse, req: RecallRequest) -> (RecallResponse, bool) {
+    if !primary.ok || !fallback.ok {
+        return (primary.clone(), false)
+    }
+    let mem_cap = std.num.min(req.top_memories, MAX_SEARCH_TOP)
+    let wiki_cap = std.num.min(req.top_wiki, MAX_SEARCH_TOP)
+    let merged_mems = primary.memories.clone()
+    let added = false
+    for fm in fallback.memories {
+        if merged_mems.len() >= mem_cap { break }
+        let dup = for pm in merged_mems {
+            if pm.id == fm.id { break true }
+        } else { false }
+        if !dup {
+            merged_mems.push(fm.clone())
+            added = true
+        }
+    }
+    let merged_wiki = primary.wiki_hits.clone()
+    for fw in fallback.wiki_hits {
+        if merged_wiki.len() >= wiki_cap { break }
+        let dup = for pw in merged_wiki {
+            if pw.id == fw.id { break true }
+        } else { false }
+        if !dup {
+            merged_wiki.push(fw.clone())
+            added = true
+        }
+    }
+    if !added {
+        return (primary.clone(), false)
+    }
+    let packed = pack_recall_response(primary.query, primary.budget_bytes, merged_mems, merged_wiki)
+    if packed.memories.len() < primary.memories.len() || packed.wiki_hits.len() < primary.wiki_hits.len() {
+        return (primary.clone(), false)
+    }
+    if packed.memories.len() <= primary.memories.len() && packed.wiki_hits.len() <= primary.wiki_hits.len() {
+        return (primary.clone(), false)
+    }
+    let warnings = if primary.memories.len() == 0 && packed.memories.len() > 0 {
+        fallback.warnings.clone()
+    } else {
+        primary.warnings.clone()
+    }
+    let out = RecallResponse {
+        query: packed.query, budget_bytes: packed.budget_bytes, used_bytes: packed.used_bytes,
+        truncated: packed.truncated, memories: packed.memories, wiki_hits: packed.wiki_hits,
+        ok: primary.ok, err: primary.err.clone(), warnings,
+        next_action: primary.next_action.clone(),
+    }
+    (out, true)
+}
+
 pub fn recall_context_with_mode(root: str, req: RecallRequest, mode: str) -> RecallResponse needs { std.sys.Fs, std.sys.Clock } {
     recall_context_hybrid_with_mode(root, req, mode, [])
 }

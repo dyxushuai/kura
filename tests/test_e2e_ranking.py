@@ -363,6 +363,40 @@ class TestKuraRankingAndFreshness(unittest.TestCase):
                     self.assertTrue(is_err, raw_bad)
                     self.assertEqual(err_bad.get("code"), -32602)
 
+    def test_partial_strict_recall_backfills_only_in_default_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kura-e2e-backfill-") as tmp:
+            root = seed_synthetic_wiki(Path(tmp) / "wiki")
+            (root / "notes" / "proxy-notes.md").write_text(
+                make_note_md(
+                    "proxy-notes",
+                    "Proxy Notes",
+                    "Proxy routing overview without keepalive word.\n",
+                    tags=["proxy", "architecture"],
+                ),
+                encoding="utf-8",
+            )
+            mem = run_cmd([
+                str(self.kura_bin), "memory", "save", "--root", str(root),
+                "--scope", "global", "--kind", "fact", "--force", "--json",
+                "--text", "architecture proxy keepalive compact recall invariant",
+            ])
+            self.assertEqual(mem.returncode, 0, mem.stderr)
+            q_mix = "architecture proxy keepalive compact recall"
+            with McpHttpClient(self.kura_bin, root) as client:
+                client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+                client.notify("notifications/initialized")
+                _, r_strict, e_strict = client.call_tool("kura_recall", {"query": q_mix, "mode": "strict"})
+                self.assertFalse(e_strict, r_strict)
+                self.assertEqual(len(r_strict["memories"]), 1)
+                self.assertEqual(len(r_strict["wiki_hits"]), 0)
+                self.assertIsNone(r_strict.get("next_action"))
+
+                _, r_def, e_def = client.call_tool("kura_recall", {"query": q_mix})
+                self.assertFalse(e_def, r_def)
+                self.assertEqual(len(r_def["memories"]), 1)
+                self.assertGreaterEqual(len(r_def["wiki_hits"]), 1)
+                self.assertTrue(any("partially matched; backfilled" in w for w in r_def.get("warnings", [])), r_def)
+
 
 if __name__ == "__main__":
     unittest.main()
