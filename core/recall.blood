@@ -66,8 +66,8 @@ pub fn with_recall_action(res: RecallResponse, action: RecallAction) -> RecallRe
 
 priv fn build_recall_plan(req: RecallRequest, resolved_proj: str, mode_override: str, extra_warnings: Vec<str>) -> RecallPlan {
     let eff_mode = resolve_search_mode(if mode_override.trim().len() > 0 { mode_override } else { req.mode }, 1.0)
-    let mem_min = if eff_mode == .Recall { 0.0 } else { 0.5 }
-    let wiki_min = if eff_mode == .Recall { 0.0 } else { 1.2 }
+    let mem_min = if eff_mode == .Recall { 0.0 } else { DEFAULT_MEM_MIN_SCORE }
+    let wiki_min = if eff_mode == .Recall { 0.0 } else { DEFAULT_WIKI_MIN_SCORE }
     let mode_str = match eff_mode { .Strict => "strict", .Recall => "recall" }
     RecallPlan {
         mem_opts: MemorySearchOptions {

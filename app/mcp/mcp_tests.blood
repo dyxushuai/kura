@@ -39,10 +39,10 @@ test "MCP JSON-RPC handles initialize, notification, tools/list, CAS write confl
         assert r_list.contains("\"status\":{\"type\":\"string\",\"enum\":[\"draft\",\"active\",\"stale\",\"superseded\"]}")
         assert r_list.contains("\"verb\":{\"type\":\"string\",\"enum\":[\"ingest\",\"query\",\"lint\"]}")
         assert (try { let _ = std.json.decode<std.json.Value>(r_list)?; true }) is .Ok(true)
-        for k in MEMORY_KIND_ENUM { assert kura_core.parse_memory_kind(k) is .Ok(_) }
-        for st in MEMORY_STATE_ENUM { assert kura_core.parse_memory_state(st) is .Ok(_) }
-        for wk in WIKI_KIND_ENUM { assert kura_core.is_valid_kind(wk) }
-        for ws in WIKI_STATUS_ENUM { assert kura_core.is_valid_status(ws) }
+        for k in kura_core.MEMORY_KIND_ENUM { assert kura_core.parse_memory_kind(k) is .Ok(_) }
+        for st in kura_core.MEMORY_STATE_ENUM { assert kura_core.parse_memory_state(st) is .Ok(_) }
+        for wk in kura_core.WIKI_KIND_ENUM { assert kura_core.is_valid_kind(wk) }
+        for ws in kura_core.WIKI_STATUS_ENUM { assert kura_core.is_valid_status(ws) }
 
         // 4. wiki_write create -> wiki_read -> wiki_write stale conflict
         let doc_v1 = "---\\nid: demo-note\\ntitle: Demo v1\\nkind: note\\ndomain: notes\\nstatus: active\\nconfidence: high\\nupdated: 2026-12-25\\ntags: [demo]\\n---\\n\\nHello wiki.\\n"

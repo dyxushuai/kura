@@ -372,7 +372,7 @@ pub fn build_l2_mem_index(mut db: bsqlite.Database) -> L2MemIndex needs { std.sy
 pub fn sync_and_build_l2_mem_index(
     root: str, sigs: [FileSig], opts: IndexOptions,
 ) -> Result<((u64, u64, u64, u64, bool), L2MemIndex, i64), str> needs { std.sys.Fs } {
-    let db = open_kura_db_rw(root, ".cache/kura.sqlite")?
+    let db = open_kura_db_rw(root, CACHE_WIKI_DB_REL)?
     let run_res = try {
         let st = sync_into_with_sigs(mut db, root, sigs, opts, true)?
         let mem_idx = build_l2_mem_index(mut db)?
@@ -387,7 +387,7 @@ pub fn sync_and_build_l2_mem_index(
 }
 
 pub fn load_l2_mem_index_from_cache(root: str) -> Result<L2MemIndex, str> needs { std.sys.Fs } {
-    let db = open_kura_db_rw(root, ".cache/kura.sqlite")?
+    let db = open_kura_db_rw(root, CACHE_WIKI_DB_REL)?
     let mi_res = try { build_l2_mem_index(mut db)? }
     bsqlite.Database.close(move db)
     match move mi_res {

@@ -46,6 +46,31 @@ HOT_ZERO_COPY_FILES = {
     "core/validate/sources.blood",
 }
 JSON_VALUE_RE = re.compile(r"std\.json\.Value\b|\bValue\.parse\b|\bdecode_value\b")
+DOMAIN_ENUM_RE = re.compile(
+    r"pub const (?:SEARCH_MODE|MEMORY_KIND|MEMORY_STATE|MEMORY_ORIGIN|WIKI_KIND|WIKI_STATUS|LOG_VERB)_ENUM\b"
+)
+TOOLCHAIN_VER_RE = re.compile(r'toolchain:\s*"(\d+\.\d+\.\d+)"')
+KURA_VER_RE = re.compile(r'pub fn version\(\)\s*->\s*str\s*\{\s*"(\d+\.\d+\.\d+)"\s*\}')
+
+
+def _check_version_ssot(root: Path, errors: list[str]) -> None:
+    ws_path, fm_path = root / "workspace.blood", root / "core" / "frontmatter.blood"
+    if not ws_path.is_file() or not fm_path.is_file():
+        return
+    m_tc = TOOLCHAIN_VER_RE.search(ws_path.read_text(encoding="utf-8"))
+    m_kv = KURA_VER_RE.search(fm_path.read_text(encoding="utf-8"))
+    if m_tc:
+        tc = m_tc.group(1)
+        for rel in (".github/workflows/ci.yml", ".github/workflows/release.yml", "README.md", "CITATION.cff", "scripts/install.sh", "site/index.html"):
+            p = root / rel
+            if p.is_file() and tc not in p.read_text(encoding="utf-8"):
+                errors.append(f"[single_version_ssot] {rel}: missing Blood toolchain version {tc} (SSOT: workspace.blood)")
+    if m_kv:
+        kv = m_kv.group(1)
+        for rel in ("CITATION.cff", "site/index.html"):
+            p = root / rel
+            if p.is_file() and kv not in p.read_text(encoding="utf-8"):
+                errors.append(f"[single_version_ssot] {rel}: missing Kura version {kv} (SSOT: core/frontmatter.blood)")
 
 
 def _iter_repo_files(root: Path) -> list[str]:
@@ -357,6 +382,15 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                         f"[single_service_facade] {rel}:{idx}: direct validate/maintain/search_wiki call in app/http/; "
                         "route through KuraService in runtime/service.blood"
                     )
+                if rel.startswith("app/http/") and not is_test and ("register_http_routes" in ln or ": http.App" in ln):
+                    errors.append(
+                        f"[single_route_table] {rel}:{idx}: duplicate http.App / register_http_routes in app/http/; "
+                        "use KuraHttpExchange and register_exchange_routes"
+                    )
+                if rel != "core/schema.blood" and DOMAIN_ENUM_RE.search(ln):
+                    errors.append(
+                        f"[single_domain_enums] {rel}:{idx}: duplicate domain *_ENUM constant outside core/schema.blood"
+                    )
                 if (rel.startswith("app/http/") or rel.startswith("app/mcp/")) and ("bsqlite." in ln or "upsert_vector_batch" in ln):
                     errors.append(
                         f"[package_isolation] {rel}:{idx}: direct bsqlite/upsert_vector_batch in transport layer; "
@@ -396,6 +430,7 @@ def check_repo(root: Path, today: dt.date) -> list[str]:
                         "(direct callers to POST /api/maintain)"
                     )
 
+    _check_version_ssot(root, errors)
     return errors
 
 

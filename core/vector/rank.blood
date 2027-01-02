@@ -150,9 +150,9 @@ pub fn search_memories_hybrid(
         .Err(msg) => return MemorySearchResponse { query: query.clone(), index: err_sync_stats(msg), results: [] },
     }
     let as_of_days = today_utc_date().to_epoch_days()
-    if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura-memory.sqlite") {
-        let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
-        if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
+    if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, CACHE_MEM_DB_REL) {
+        let db_path = join_rel(root, CACHE_MEM_DB_REL)
+        if open_kura_db_rw(root, CACHE_MEM_DB_REL) is .Ok(db) {
             let run_res = try {
                 let st = sync_mem_db(mut db, root, "disk", db_path, idx_opts)?
                 let mi = build_l1_mem_index(mut db)?
@@ -186,9 +186,9 @@ pub fn search_wiki_hybrid(
         }
         return fb
     }
-    let db_path = join_rel(root, ".cache/kura.sqlite")
-    if ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, ".cache/kura.sqlite") {
-        if open_kura_db_rw(root, ".cache/kura.sqlite") is .Ok(db) {
+    let db_path = join_rel(root, CACHE_WIKI_DB_REL)
+    if ensure_real_dir(root, ".cache") is .Ok(_) && !has_symlink_component(root, CACHE_WIKI_DB_REL) {
+        if open_kura_db_rw(root, CACHE_WIKI_DB_REL) is .Ok(db) {
             let run_res = try {
                 let st = sync_into(mut db, root, idx_opts, true)?
                 let mi = build_l2_mem_index(mut db)?

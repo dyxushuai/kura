@@ -205,7 +205,7 @@ pub fn build_l1_mem_index(mut db: bsqlite.Database) -> L1MemIndex needs { std.sy
 pub fn sync_and_build_l1_mem_index(
     root: str, db_path: str, sigs: [FileSig], opts: IndexOptions,
 ) -> Result<(IndexSyncStats, L1MemIndex, i64), str> needs { std.sys.Fs } {
-    let db = open_kura_db_rw(root, ".cache/kura-memory.sqlite")?
+    let db = open_kura_db_rw(root, CACHE_MEM_DB_REL)?
     let run_res = try {
         let st = sync_mem_db_with_sigs(mut db, root, "disk", db_path, sigs, opts)?
         let mem_idx = build_l1_mem_index(mut db)?

@@ -8,7 +8,7 @@ priv const CAND_TRIAGE_STALE_DAYS: i64 = 7i64
 priv const SEMANTIC_LINT_PERIOD_DAYS: i64 = 7i64
 priv const SEMANTIC_LINT_COOLDOWN_NS: u64 = 21_600_000_000_000u64
 priv const MAX_PROPOSAL_BYTES: u64 = 262_144u64
-pub const PROPOSAL_REL: str = ".cache/soul-trim-proposal.md"
+pub const PROPOSAL_REL: str = kura_core.CACHE_PROPOSAL_REL
 priv const PROPOSAL_HDR_PREFIX: str = "<!-- kura-proposal: base_sha256="
 priv const PROPOSAL_HDR_SUFFIX: str = " -->"
 

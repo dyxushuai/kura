@@ -218,8 +218,8 @@ pub fn sync_memory_index(root: str, opts: IndexOptions) -> IndexSyncStats needs 
         return err_sync_stats("symlink rejected for .cache/kura-memory.sqlite")
     }
     if !opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) {
-        let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
-        if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
+        let db_path = join_rel(root, CACHE_MEM_DB_REL)
+        if open_kura_db_rw(root, CACHE_MEM_DB_REL) is .Ok(db) {
             let sr = try { sync_mem_db(mut db, root, "disk", db_path, opts)? }
             bsqlite.Database.close(move db)
             if sr is .Ok(stats) { return stats }
@@ -255,8 +255,8 @@ pub fn search_memories(root: str, query: str, opts: MemorySearchOptions, idx_opt
     }
     let as_of_days = today_utc_date().to_epoch_days()
     if !idx_opts.in_memory && ensure_real_dir(root, ".cache") is .Ok(_) {
-        let db_path = join_rel(join_rel(root, ".cache"), "kura-memory.sqlite")
-        if open_kura_db_rw(root, ".cache/kura-memory.sqlite") is .Ok(db) {
+        let db_path = join_rel(root, CACHE_MEM_DB_REL)
+        if open_kura_db_rw(root, CACHE_MEM_DB_REL) is .Ok(db) {
             let run_res = try { run_l1_search_on_db(mut db, root, "disk", db_path, as_of_days, query, eff_opts, idx_opts)? }
             bsqlite.Database.close(move db)
             if run_res is .Ok((stats, hits, warns)) {

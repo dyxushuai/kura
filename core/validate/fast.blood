@@ -65,12 +65,12 @@ pub fn try_populate_collision_maps_from_db(
     mut alias_owner: Map<str, str>,
     mut active_wallets: Map<str, str>,
 ) -> bool needs { std.sys.Fs } {
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura.sqlite") {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, CACHE_WIKI_DB_REL) {
         return false
     }
-    let db_path = join_rel(root, ".cache/kura.sqlite")
+    let db_path = join_rel(root, CACHE_WIKI_DB_REL)
     if !fs_exists(db_path) { return false }
-    let .Ok(db) = open_kura_db_rw(root, ".cache/kura.sqlite") else { return false }
+    let .Ok(db) = open_kura_db_rw(root, CACHE_WIKI_DB_REL) else { return false }
     let run_res = try {
         let schema_ok = db_schema_matches(mut db)
         let count_ok = if !schema_ok {

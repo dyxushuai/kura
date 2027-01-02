@@ -16,14 +16,11 @@ pub fn is_domain_name(name: str) -> bool {
 }
 
 pub fn is_valid_kind(s: str) -> bool {
-    match s {
-        "index" => true, "entity" => true, "concept" => true,
-        "case" => true, "note" => true, "reference" => true, _ => false,
-    }
+    str_in_enum(s, WIKI_KIND_ENUM)
 }
 
 pub fn is_valid_status(s: str) -> bool {
-    match s { "draft" => true, "active" => true, "stale" => true, "superseded" => true, _ => false }
+    str_in_enum(s, WIKI_STATUS_ENUM)
 }
 
 pub fn is_valid_confidence(s: str) -> bool {

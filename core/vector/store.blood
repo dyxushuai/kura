@@ -73,7 +73,7 @@ pub fn qvec_cosine(q_vals: [i64], q_norm: f64, doc_qvec: [u8]) -> f64 {
 }
 
 pub fn vectors_db_path(root: str) -> str {
-    join_rel(join_rel(root, ".cache"), "kura-vectors.sqlite")
+    join_rel(root, CACHE_VEC_DB_REL)
 }
 
 pub fn init_vec_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -82,7 +82,7 @@ pub fn init_vec_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
 }
 
 pub fn open_vec_rw(root: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
-    open_kura_db_rw(root, ".cache/kura-vectors.sqlite")
+    open_kura_db_rw(root, CACHE_VEC_DB_REL)
 }
 
 priv fn cell_blob_bytes(row: bsqlite.OutRow, col: u64) -> Vec<u8> {
@@ -103,7 +103,7 @@ priv fn read_existing_vec_shas(root: str, kind: str) -> Map<str, str> needs { st
     let out: Map<str, str> = Map.new()
     let db_path = vectors_db_path(root)
     if !fs_exists(db_path) { return out }
-    if open_kura_db_ro(root, ".cache/kura-vectors.sqlite") is .Ok(db) {
+    if open_kura_db_ro(root, CACHE_VEC_DB_REL) is .Ok(db) {
         let rr = try {
             let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
             let rs = db.query_params("SELECT item_id, content_sha FROM vec_items WHERE kind = ?", p.view_of())?
@@ -147,9 +147,9 @@ pub fn list_vector_items(root: str, kind: str, include_existing: bool) -> Vec<Mi
     }
     if kind == "doc" {
         let _ = sync_index_only(root, IndexOptions {})
-        let kdb = join_rel(join_rel(root, ".cache"), "kura.sqlite")
+        let kdb = join_rel(root, CACHE_WIKI_DB_REL)
         if !fs_exists(kdb) { return out }
-        if open_kura_db_ro(root, ".cache/kura.sqlite") is .Ok(db) {
+        if open_kura_db_ro(root, CACHE_WIKI_DB_REL) is .Ok(db) {
             let rr = try {
                 let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs ORDER BY doc_id")?
                 for r in rs.rows {
@@ -185,7 +185,7 @@ pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { 
     let db_path = vectors_db_path(root)
     if !fs_exists(db_path) { return out }
     let raw: Vec<(str, str, Vec<u8>)> = []
-    if open_kura_db_ro(root, ".cache/kura-vectors.sqlite") is .Ok(db) {
+    if open_kura_db_ro(root, CACHE_VEC_DB_REL) is .Ok(db) {
         let rr = try {
             let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind)]
             let rs = db.query_params("SELECT item_id, content_sha, qvec FROM vec_items WHERE kind = ?", p.view_of())?
@@ -240,7 +240,7 @@ pub fn load_vectors_for_kind(root: str, kind: str) -> Map<str, Vec<u8>> needs { 
 /// Deletes a single vector row `(kind, item_id)` from `.cache/kura-vectors.sqlite` if present.
 pub fn delete_vector_item(root: str, kind: str, item_id: str) -> Result<bool, str> needs { std.sys.Fs } {
     if kind != "mem" && kind != "doc" { return .Err("invalid vector kind: ${kind}") }
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") { return .Err("vector store path is a symlink") }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, CACHE_VEC_DB_REL) { return .Err("vector store path is a symlink") }
     if !fs_exists(vectors_db_path(root)) { return .Ok(false) }
     let db = open_vec_rw(root)?
     let dr = try {
@@ -257,12 +257,12 @@ pub fn delete_vector_item(root: str, kind: str, item_id: str) -> Result<bool, st
 
 priv fn live_doc_vec_shas(root: str) -> Result<Map<str, str>, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura.sqlite") {
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, CACHE_WIKI_DB_REL) {
         return .Err("symlink rejected for .cache/kura.sqlite")
     }
-    let kdb = join_rel(join_rel(root, ".cache"), "kura.sqlite")
+    let kdb = join_rel(root, CACHE_WIKI_DB_REL)
     if !fs_exists(kdb) { return .Ok(out) }
-    let db = open_kura_db_ro(root, ".cache/kura.sqlite")?
+    let db = open_kura_db_ro(root, CACHE_WIKI_DB_REL)?
     let rr = try {
         let rs = db.query("SELECT doc_id, title, body_verified, body_unverified FROM docs")?
         for r in rs.rows {
@@ -299,7 +299,7 @@ priv fn disk_doc_vec_shas(root: str) -> Map<str, str> needs { std.sys.Fs } {
 /// Reads candidate rows BEFORE scanning authoritative Markdown so concurrent new commits cannot be falsely GC'd.
 pub fn gc_vectors(root: str, kind: str) -> Result<u64, str> needs { std.sys.Fs } {
     if kind != "mem" && kind != "doc" { return .Err("invalid vector kind: ${kind}") }
-    if has_symlink_component(root, ".cache") || has_symlink_component(root, ".cache/kura-vectors.sqlite") { return .Ok(0) }
+    if has_symlink_component(root, ".cache") || has_symlink_component(root, CACHE_VEC_DB_REL) { return .Ok(0) }
     if !fs_exists(vectors_db_path(root)) { return .Ok(0) }
     let db = open_vec_rw(root)?
     let candidates: Vec<(str, str)> = []

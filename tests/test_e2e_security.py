@@ -264,7 +264,11 @@ class KuraSecurityE2ETests(unittest.TestCase):
             # 4. http_get_readonly
             (fake / "app" / "http").mkdir(parents=True, exist_ok=True)
             (fake / "app" / "http" / "server.blood").write_text(
-                "priv fn handle_api_search() {\n  let x = IndexOptions { rebuild: true, in_memory: true }\n}\n",
+                "priv fn register_http_routes() {}\npriv fn handle_api_search() {\n  let x = IndexOptions { rebuild: true, in_memory: true }\n}\n",
+                encoding="utf-8",
+            )
+            (fake / "app" / "bad_enum.blood").write_text(
+                "pub const MEMORY_KIND_ENUM: [str; 1] = [\"fact\"]\n",
                 encoding="utf-8",
             )
             # 5. no_secrets_or_personal_data + 6. no_typographic_dashes + 7. canonical_telemetry_rotation + expired exception
@@ -320,6 +324,8 @@ class KuraSecurityE2ETests(unittest.TestCase):
                 "[no_syscalls_under_cache_mutex]",
                 "[single_safe_write_boundary]",
                 "[single_service_facade]",
+                "[single_route_table]",
+                "[single_domain_enums]",
                 "[single_sqlite_open_boundary]",
             ):
                 self.assertIn(rule, out, f"missing {rule} in:\n{out}")

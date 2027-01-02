@@ -86,17 +86,13 @@ priv fn mcp_parse_wiki_search(args_json: str) -> Result<(str, kura_core.SearchOp
     if args.rebuild ?? false { return .Err(jsonrpc.RpcError.invalid_params("rebuild=true is not allowed on wiki_search; use wiki_sync_index or wiki_maintain")) }
     if args.no_cache ?? false { return .Err(jsonrpc.RpcError.invalid_params("no_cache=true is not allowed on wiki_search; use wiki_sync_index or wiki_maintain")) }
     let mode_raw = args.mode ?? ""
-    let mode_val = match kura_core.parse_search_mode(mode_raw) {
-        .Ok(m) => m,
+    let (_, min_score) = match kura_core.resolve_search_min_score(mode_raw, args.min_score, kura_core.DEFAULT_WIKI_MIN_SCORE) {
+        .Ok(p) => p,
         .Err(msg) => return .Err(jsonrpc.RpcError.invalid_params(msg)),
-    }
-    let min_score = match args.min_score {
-        .Some(v) => v,
-        .None => if mode_val == .Recall { 0.0 } else { 1.2 },
     }
     let opts = kura_core.SearchOptions {
         domain: args.domain ?? "",
-        top: std.num.min(args.top ?? 5, kura_core.MAX_SEARCH_TOP),
+        top: std.num.min(args.top ?? kura_core.DEFAULT_WIKI_TOP, kura_core.MAX_SEARCH_TOP),
         min_score,
         active_only: args.active_only ?? false,
         mode: mode_raw,

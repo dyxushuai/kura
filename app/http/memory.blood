@@ -104,8 +104,8 @@ priv fn handle_api_memory_search(req: http.Request, svc: kura_runtime.KuraServic
         return json_err_resp(400u16, "invalid memory search JSON body")
     }
     let mode_raw = args.mode ?? ""
-    let min_score = match resolve_search_min_score(mode_raw, args.min_score, 0.5) {
-        .Ok(v) => v,
+    let (_, min_score) = match kura_core.resolve_search_min_score(mode_raw, args.min_score, kura_core.DEFAULT_MEM_MIN_SCORE) {
+        .Ok(p) => p,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
     let proj_str = args.project ?? ""

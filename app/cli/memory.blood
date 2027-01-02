@@ -82,14 +82,15 @@ priv fn cmd_mem_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: boo
     let kind = f.get_or("--kind", "")
     let embed_url = f.get_or("--embed-url", "")
     let mode_raw = f.get_or("--mode", "")
-    let .Some(top) = f.get_u64("--top", 8) else { return 2u8 }
-    let has_min_score = f.has("--min-score")
-    let .Some(min_score) = f.get_f64("--min-score", 0.5) else { return 2u8 }
-    let mode_val = match kura_core.parse_search_mode(mode_raw) {
-        .Ok(m) => m,
+    let .Some(top) = f.get_u64("--top", kura_core.DEFAULT_MEM_TOP) else { return 2u8 }
+    let exp_ms: Option<f64> = if f.has("--min-score") {
+        let .Some(v) = f.get_f64("--min-score", kura_core.DEFAULT_MEM_MIN_SCORE) else { return 2u8 }
+        .Some(v)
+    } else { .None }
+    let (_, min_score) = match kura_core.resolve_search_min_score(mode_raw, exp_ms, kura_core.DEFAULT_MEM_MIN_SCORE) {
+        .Ok(p) => p,
         .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 },
     }
-    if !has_min_score && mode_val == .Recall { min_score = 0.0 }
     if try_daemon_memory_search(root, allow_daemon, DaemonMemSearchParams {
         query: query.clone(), project: project.clone(), agent: agent.clone(), kind: kind.clone(),
         include_candidates: f.has("--include-candidates"), include_archived: f.has("--include-archived"),
@@ -148,9 +149,9 @@ priv fn cmd_mem_forget(args: Vec<str>, root0: str, tel0: bool, allow_daemon: boo
     let id = if f.pos.len() > 0 { f.pos[f.pos.len() - 1].clone() } else { "" }
     let exp_sha = f.get_or("--expected-sha256", "")
     if try_daemon_memory_forget(root, allow_daemon, id, exp_sha, tel_on, f.has("--json")) is .Some(rc) { return rc }
-    let t0 = if tel_on { std.sys.Clock.now() } else { 0u64 }
-    let r = kura_core.forget_memory(root, id, exp_sha)
-    if tel_on { kura_core.record_mem_forget_telemetry(root, "cli", r.ok, t0) }
+    let svc = kura_runtime.KuraService.stateless(root, "cli", tel_on)
+    defer svc.release()
+    let r = svc.mem_forget(id, exp_sha)
     if f.has("--json") { let _ = write_stdout("${std.json.encode(r)}\n") }
     else if r.ok { let _ = write_stdout("OK: archived ${r.id} (${r.path})\n") }
     else { write_stderr("ERROR: ${r.err}") }

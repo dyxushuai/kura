@@ -1,23 +1,23 @@
-/// Canonical MCP tool schemas and validated pkg/mcp Catalog derived from shared enum constants.
+/// Canonical MCP tool schemas and validated pkg/mcp Catalog derived from kura_core enum SSOT constants.
 namespace kura_cli
 
-pub const SEARCH_MODE_ENUM: [str; 2] = ["strict", "recall"]
-pub const MEMORY_KIND_ENUM: [str; 7] = ["profile", "preference", "rule", "fact", "procedure", "episode", "wiki_pointer"]
-pub const MEMORY_STATE_ENUM: [str; 4] = ["candidate", "active", "superseded", "archived"]
-pub const MEMORY_ORIGIN_ENUM: [str; 2] = ["agent", "inferred"]
-pub const WIKI_KIND_ENUM: [str; 6] = ["index", "entity", "concept", "case", "note", "reference"]
-pub const WIKI_STATUS_ENUM: [str; 4] = ["draft", "active", "stale", "superseded"]
-pub const LOG_VERB_ENUM: [str; 3] = ["ingest", "query", "lint"]
-
-priv fn enum_prop(name: str, vals: [str]) -> str {
+priv fn enum_prop_desc(name: str, vals: [str], desc: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("\"${name}\":{\"type\":\"string\",\"enum\":[")
     for i in 0..vals.len {
         if i > 0 { out.push_str(",") }
         out.push_str("\"${vals[i]}\"")
     }
-    out.push_str("]}")
+    out.push_str("]")
+    if desc.len() > 0 {
+        out.push_str(",\"description\":\"${desc}\"")
+    }
+    out.push_str("}")
     out.to_str() ?? ""
+}
+
+priv fn enum_prop(name: str, vals: [str]) -> str {
+    enum_prop_desc(name, vals, "")
 }
 
 priv fn ann_ro() -> mcp.Tool.Annotations {
@@ -72,13 +72,13 @@ pub fn build_kura_mcp_catalog() -> Result<mcp.Catalog, mcp.Error> {
         let scope_desc = "Scope: global (default), project:<host/owner/repo>, project:dir:<abs>, or agent:<name>."
         let p_prop = "\"project\":{\"type\":\"string\",\"description\":\"${proj_desc}\"}"
         let s_prop = "\"scope\":{\"type\":\"string\",\"description\":\"${scope_desc}\"}"
-        let mode_prop = "\"mode\":{\"type\":\"string\",\"enum\":[\"strict\",\"recall\"],\"description\":\"Search mode. Omitted (default): tries strict first and falls back to recall on multi-term 0-hit queries (kura_recall, memory_search). 'strict': enforces abstention with no fallback. 'recall': always maximizes recall (min_score=0.0).\"}"
-        let kind_prop = enum_prop("kind", MEMORY_KIND_ENUM)
-        let state_prop = enum_prop("state", MEMORY_STATE_ENUM)
-        let origin_prop = enum_prop("origin", MEMORY_ORIGIN_ENUM)
-        let wiki_kind_prop = enum_prop("kind", WIKI_KIND_ENUM)
-        let wiki_status_prop = enum_prop("status", WIKI_STATUS_ENUM)
-        let verb_prop = enum_prop("verb", LOG_VERB_ENUM)
+        let mode_prop = enum_prop_desc("mode", kura_core.SEARCH_MODE_ENUM, "Search mode. Omitted (default): tries strict first and falls back to recall on multi-term 0-hit queries (kura_recall, memory_search). 'strict': enforces abstention with no fallback. 'recall': always maximizes recall (min_score=0.0).")
+        let kind_prop = enum_prop("kind", kura_core.MEMORY_KIND_ENUM)
+        let state_prop = enum_prop("state", kura_core.MEMORY_STATE_ENUM)
+        let origin_prop = enum_prop("origin", kura_core.MEMORY_ORIGIN_ENUM)
+        let wiki_kind_prop = enum_prop("kind", kura_core.WIKI_KIND_ENUM)
+        let wiki_status_prop = enum_prop("status", kura_core.WIKI_STATUS_ENUM)
+        let verb_prop = enum_prop("verb", kura_core.LOG_VERB_ENUM)
         let tools: Vec<mcp.Tool> = [
             build_tool("wiki_search", "Hybrid BM25+ CSR search and optional dense vector fusion across wiki pages (wallets, aliases, event_date, CJK/ASCII).", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"min_score\":{\"type\":\"number\"},\"active_only\":{\"type\":\"boolean\"},${mode_prop}},\"required\":[\"query\"]}", ann_ro())?,
             build_tool("wiki_read", "Read a wiki page by id or relative path and return its content, metadata, and exact SHA-256 for CAS writes.", "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}", ann_ro())?,

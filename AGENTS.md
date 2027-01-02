@@ -16,6 +16,7 @@
 | --- | --- |
 | Every `.blood` and `.py` file `<= 500` lines (including untracked files before `git add`) | `scripts/check_repo_invariants.py` (`line_limit`, `git ls-files --cached --others --exclude-standard`) |
 | Single recall orchestration owner (`prepare_recall_plan` + `assemble_recall_response`) | Architecture (`core/recall.blood`) + `scripts/check_repo_invariants.py` (`single_recall_owner`) |
+| Single HTTP route table (`KuraHttpExchange` + `register_exchange_routes`), single domain enum SSOT (`core/schema.blood`), and synced Blood/Kura version pins (`workspace.blood`, `core/frontmatter.blood`) | Architecture (`core/schema.blood`, `app/http/exchange.blood`) + `scripts/check_repo_invariants.py` (`single_route_table`, `single_domain_enums`, `single_version_ssot`) |
 | Single semantic abstention owner & anisotropic cosine floor | Architecture (`effective_vec_cos_threshold` + `DEFAULT_VEC_COS_THRESHOLD` in `core/vector/rank.blood`) + `scripts/check_repo_invariants.py` (`single_vec_cos_threshold`) + `core/vector/vector_tests.blood` |
 | Full-range max-abs `i8` quantization on dense vectors | Architecture (`quantize_l2_i8` in `core/vector/store.blood`) + `core/vector/vector_tests.blood` |
 | Tokenizer edits auto-invalidate L1 & L2 SQLite indexes | Architecture (`tokenizer_schema_tag()` in `core/tokenize.blood`) + `core/vector/space_tests.blood` |

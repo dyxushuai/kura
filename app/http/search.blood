@@ -48,14 +48,6 @@ priv fn query_form(req: http.Request) -> Vec<(str, str)> {
     http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
 }
 
-priv fn resolve_search_min_score(mode_raw: str, opt_ms: Option<f64>, default_strict: f64) -> Result<f64, str> {
-    let mode_val = kura_core.parse_search_mode(mode_raw)?
-    .Ok(match opt_ms {
-        .Some(v) => v,
-        .None => if mode_val == .Recall { 0.0 } else { default_strict },
-    })
-}
-
 priv fn handle_api_search(req: http.Request, svc: kura_runtime.KuraService, tel_on: bool) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, kura_runtime.KuraEmbedder }
 {
@@ -64,22 +56,21 @@ priv fn handle_api_search(req: http.Request, svc: kura_runtime.KuraService, tel_
     if q.trim().len() == 0 { return json_err_resp(400u16, "missing required query parameter 'q'") }
     if validate_http_query_and_vec(q, []) is .Err(msg) { return json_err_resp(400u16, msg) }
     let mode = http.Form.get_cloned(pairs.view_of(), "mode") ?? ""
-    let mode_val = match kura_core.parse_search_mode(mode) {
-        .Ok(m) => m,
+    let (_, def_ms) = match kura_core.resolve_search_min_score(mode, .None, kura_core.DEFAULT_WIKI_MIN_SCORE) {
+        .Ok(p) => p,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
     let domain = http.Form.get_cloned(pairs.view_of(), "domain") ?? ""
     let top_opt: Option<u64> = match http.Form.get_cloned(pairs.view_of(), "top") {
         .Some(s) => try { std.num.parse_u64(s)? },
-        .None => .Some(5),
+        .None => .Some(kura_core.DEFAULT_WIKI_TOP),
     }
     let ms_raw = http.Form.get_cloned(pairs.view_of(), "min_score")
-    let def_ms = if mode_val == .Recall { 0.0 } else { 1.2 }
     let min_score: f64 = match ms_raw {
         .Some(s) => match (try { std.num.parse_f64(s)? }) { .Ok(v) => v, .Err(_) => def_ms },
         .None => def_ms,
     }
-    let top = std.num.min(top_opt ?? 5, kura_core.MAX_SEARCH_TOP)
+    let top = std.num.min(top_opt ?? kura_core.DEFAULT_WIKI_TOP, kura_core.MAX_SEARCH_TOP)
     let active_only = parse_query_bool(http.Form.get_cloned(pairs.view_of(), "active_only") ?? "")
     if parse_query_bool(http.Form.get_cloned(pairs.view_of(), "rebuild") ?? "") {
         return json_err_resp(400u16, "rebuild=true is not allowed on GET /api/search; use POST /api/maintain with {\"rebuild\": true}")
@@ -116,8 +107,8 @@ priv fn handle_api_search_post(req: http.Request, svc: kura_runtime.KuraService,
         return json_err_resp(400u16, msg)
     }
     let mode_raw = args.mode ?? ""
-    let min_score = match resolve_search_min_score(mode_raw, args.min_score, 1.2) {
-        .Ok(v) => v,
+    let (_, min_score) = match kura_core.resolve_search_min_score(mode_raw, args.min_score, kura_core.DEFAULT_WIKI_MIN_SCORE) {
+        .Ok(p) => p,
         .Err(msg) => return json_err_resp(400u16, msg),
     }
     let resp = svc.wiki_search(

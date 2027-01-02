@@ -183,16 +183,17 @@ priv fn cmd_search(args: Vec<str>, root0: str, tel0: bool, allow_daemon: bool) -
     let domain = f.get_or("--domain", "")
     let embed_url = f.get_or("--embed-url", "")
     let mode_raw = f.get_or("--mode", "")
-    let .Some(top) = f.get_u64("--top", 5) else { return 2u8 }
-    let has_min_score = f.has("--min-score")
-    let .Some(min_score) = f.get_f64("--min-score", 1.2) else { return 2u8 }
+    let .Some(top) = f.get_u64("--top", kura_core.DEFAULT_WIKI_TOP) else { return 2u8 }
+    let exp_ms: Option<f64> = if f.has("--min-score") {
+        let .Some(v) = f.get_f64("--min-score", kura_core.DEFAULT_WIKI_MIN_SCORE) else { return 2u8 }
+        .Some(v)
+    } else { .None }
     let query = std.text.join(f.pos, " ")
     if query.trim().len() == 0 { write_stderr("search requires <query>"); return 2u8 }
-    let mode_val = match kura_core.parse_search_mode(mode_raw) {
-        .Ok(m) => m,
+    let (_, min_score) = match kura_core.resolve_search_min_score(mode_raw, exp_ms, kura_core.DEFAULT_WIKI_MIN_SCORE) {
+        .Ok(p) => p,
         .Err(msg) => { write_stderr("ERROR: ${msg}"); return 2u8 },
     }
-    if !has_min_score && mode_val == .Recall { min_score = 0.0 }
     if try_daemon_search(root, allow_daemon, DaemonSearchParams {
         query: query.clone(), domain: domain.clone(), top, min_score, active_only: f.has("--active-only"),
         mode: mode_raw.clone(), rebuild: f.has("--rebuild"), no_cache: f.has("--no-cache"),

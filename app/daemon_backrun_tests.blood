@@ -63,8 +63,8 @@ test "caller-driven singleflight lease issues one prompt, accepts proposal, reje
         let cache = kura_runtime.KuraCache.new(root, false)
         let .Ok(mcp_http) = KuraMcpHttp.new("tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
         defer { kura_runtime.release_http_cache(move cache); release_mcp_http(move mcp_http) }
-        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh) } {
-            let rp = http.call_req(http.TestReq.get("/api/soul/proposal").bearer("tok"))
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange(root, "tok", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, bh, "") } {
+            let rp = http.call_exchange(http.TestReq.get("/api/soul/proposal").bearer("tok"))
             assert rp.status == 200u16
             let body = rp.body_text()?
             assert body.contains("\"status\":\"unknown\"") && !body.contains("\"status\":\"ready\"")
@@ -192,28 +192,28 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
         let cache = kura_runtime.KuraCache.new(root, false)
         let .Ok(mcp_http) = KuraMcpHttp.new("tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
         defer { bh_off.release(); kura_runtime.release_http_cache(move cache); release_mcp_http(move mcp_http) }
-        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh_off) } {
-            let rs = http.call_req(http.TestReq.get("/api/soul/status").bearer("tok"))
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange(root, "tok", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, bh_off, "") } {
+            let rs = http.call_exchange(http.TestReq.get("/api/soul/status").bearer("tok"))
             assert rs.status == 200u16
             let sb = rs.body_text()?
             assert sb.contains("drifted") && !sb.contains(sentinel) && !sb.contains("\"diff\"") && !sb.contains(target_md)
-            let ry = http.call_req(http.TestReq.post("/api/soul/sync").bearer("tok"))
+            let ry = http.call_exchange(http.TestReq.post("/api/soul/sync").bearer("tok"))
             assert ry.status == 403u16
         }
 
         // Corrupt soul.json surfaces ok:false in /api/validate and /api/maintain.
         std.sys.write_text(scfg_path, "{broken-json")?
-        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh_off) } {
-            let rv = http.call_req(http.TestReq.get("/api/validate?strict_graph=false").bearer("tok"))
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange(root, "tok", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, bh_off, "") } {
+            let rv = http.call_exchange(http.TestReq.get("/api/validate?strict_graph=false").bearer("tok"))
             assert rv.status == 200u16
             let vb = rv.body_text()?
             assert vb.contains("\"ok\":false") && vb.contains("soul config error")
-            let rm = http.call_req(http.TestReq.post("/api/maintain").bearer("tok").body_json("{}"))
+            let rm = http.call_exchange(http.TestReq.post("/api/maintain").bearer("tok").body_json("{}"))
             assert rm.status == 200u16
             let mb = rm.body_text()?
             assert mb.contains("\"ok\":false") && mb.contains("soul config error")
             let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
-            let mv = http.call_req(
+            let mv = http.call_exchange(
                 http.TestReq.post("/mcp").bearer("tok")
                     .header("Accept", "application/json, text/event-stream")
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_validate\",\"arguments\":{\"strict_graph\":false},${meta}}}"),
@@ -221,7 +221,7 @@ test "discovery URL guard, PID/URL ownership, HTTP soul redaction, and corrupt s
             assert mv.status == 200u16
             let mvb = mv.body_text()?
             assert mvb.contains("soul config error") && mvb.contains("\\\"ok\\\":false")
-            let mm = http.call_req(
+            let mm = http.call_exchange(
                 http.TestReq.post("/mcp").bearer("tok")
                     .header("Accept", "application/json, text/event-stream")
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_maintain\",\"arguments\":{},${meta}}}"),

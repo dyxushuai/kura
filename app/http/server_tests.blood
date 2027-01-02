@@ -32,72 +32,76 @@ test "parse_ipv4_host, loopback check, and localhost origin allowlist" {
     assert !is_allowed_localhost_host("http://localhost:7331")
 }
 
-test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API" {
+test "KuraHttpExchange serves Streamable HTTP MCP, auth, origin checks, and REST API" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let _ = kura_core.init_wiki("h1", "HTTP Test")
         let note = "---\nid: alpha-note\ntitle: Alpha HTTP\nkind: note\ndomain: notes\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [http]\n---\n\nHTTP body.\n"
         assert (kura_core.write_page_cas("h1", kura_core.WriteRequest { path: "notes/alpha-note.md", content: note, sync_index: false })) is .Ok
         let dual_accept = "application/json, text/event-stream"
         let meta26 = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let h_cache = kura_runtime.KuraCache.new("h1", true)
+        let .Ok(h_mcp) = KuraMcpHttp.new("secret-tok", DEFAULT_HTTP_MAX_BODY) else { kura_runtime.release_http_cache(move h_cache); assert false; return }
+        let h_br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: "h1", enabled: false })
+        defer { kura_runtime.release_http_cache(move h_cache); release_mcp_http(move h_mcp); h_br.release() }
 
-        provide { kura_runtime.OfflineEmbedder, KuraHttpApp("h1", "secret-tok") } {
-            let h = http.call_req(http.TestReq.get("/health"))
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange("h1", "secret-tok", true, DEFAULT_HTTP_MAX_BODY, h_cache, h_mcp, h_br, "") } {
+            let h = http.call_exchange(http.TestReq.get("/health"))
             assert h.status == 200u16
             let hb = h.body_text()?
             assert hb.contains("\"service\":\"kura\"") && hb.contains("\"root_sha256\":\"")
             assert hb.contains("\"root\":\"\"") && !hb.contains("\"scheduler\"") && hb.contains("\"soul_backrun\"")
 
-            let u1 = http.call_req(http.TestReq.post("/mcp").header("Origin", "http://localhost:3000").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+            let u1 = http.call_exchange(http.TestReq.post("/mcp").header("Origin", "http://localhost:3000").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
             assert u1.status == 401u16 && (u1.header("Access-Control-Allow-Origin") ?? "") == "http://localhost:3000"
-            assert http.call_req(http.TestReq.post("/mcp").bearer("wrong").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")).status == 401u16
+            assert http.call_exchange(http.TestReq.post("/mcp").bearer("wrong").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")).status == 401u16
 
             // Single Accept or bad Content-Type rejected by pkg/mcp/http.
-            assert http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", "application/json").body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")).status == 406u16
-            assert http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", "text/xml").body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")).status == 406u16
-            assert http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Content-Type", "text/plain").body_bytes("hi")).status == 415u16
+            assert http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", "application/json").body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")).status == 406u16
+            assert http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", "text/xml").body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")).status == 406u16
+            assert http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Content-Type", "text/plain").body_bytes("hi")).status == 415u16
 
             // Legacy stateful Mcp-Session-Id flow: initialize -> initialized -> ping -> DELETE -> 404.
-            let r_init = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"))
+            let r_init = http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"))
             assert r_init.status == 200u16 && (r_init.content_type() ?? "").contains("application/json") && (r_init.body_text()?).contains("\"resources\":{}")
             let .Some(sid_raw) = r_init.header("Mcp-Session-Id") else { assert false; return }
             let sid = sid_raw.to_owned()
-            assert http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Mcp-Session-Id", sid).body_json("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).status == 202u16
-            assert http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Mcp-Session-Id", sid).body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")).status == 200u16
-            assert http.call_req(http.TestReq.delete("/mcp").bearer("secret-tok").header("Mcp-Session-Id", sid)).status == 204u16
-            assert http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Mcp-Session-Id", sid).body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")).status == 404u16
+            assert http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Mcp-Session-Id", sid).body_json("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).status == 202u16
+            assert http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Mcp-Session-Id", sid).body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")).status == 200u16
+            assert http.call_exchange(http.TestReq.delete("/mcp").bearer("secret-tok").header("Mcp-Session-Id", sid)).status == 204u16
+            assert http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("Mcp-Session-Id", sid).body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")).status == 404u16
 
             // Modern 2026-07-28 stateless flow: no Mcp-Session-Id required; mismatched version header -> 400 -32020.
-            let r_disc = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{${meta26}}}"))
+            let r_disc = http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{${meta26}}}"))
             assert r_disc.status == 200u16 && (r_disc.body_text()?).contains("2026-07-28")
-            let r_tl26 = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{${meta26}}}"))
+            let r_tl26 = http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{${meta26}}}"))
             assert r_tl26.status == 200u16 && (r_tl26.body_text()?).contains("wiki_search")
-            let r_mismatch = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("MCP-Protocol-Version", "2025-11-25").body_json("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"server/discover\",\"params\":{${meta26}}}"))
+            let r_mismatch = http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).header("MCP-Protocol-Version", "2025-11-25").body_json("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"server/discover\",\"params\":{${meta26}}}"))
             assert r_mismatch.status == 400u16 && (r_mismatch.body_text()?).contains("-32020")
 
             // Bad JSON and batch [] return 400; GET without Accept: text/event-stream returns 406.
-            let r_bad = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{bad"))
+            let r_bad = http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("{bad"))
             assert r_bad.status == 400u16 && (r_bad.body_text()?).contains("-32700")
-            let r_bat = http.call_req(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("[]"))
+            let r_bat = http.call_exchange(http.TestReq.post("/mcp").bearer("secret-tok").header("Accept", dual_accept).body_json("[]"))
             assert r_bat.status == 400u16 && (r_bat.body_text()?).contains("-32600")
-            assert http.call_req(http.TestReq.get("/mcp").bearer("secret-tok")).status == 406u16
+            assert http.call_exchange(http.TestReq.get("/mcp").bearer("secret-tok")).status == 406u16
 
-            let r_ls = http.call_req(http.TestReq.get("/api/pages?domain=notes").bearer("secret-tok"))
+            let r_ls = http.call_exchange(http.TestReq.get("/api/pages?domain=notes").bearer("secret-tok"))
             assert r_ls.status == 200u16 && (r_ls.body_text()?).contains("alpha-note")
-            let r_pg = http.call_req(http.TestReq.get("/api/page?target=alpha-note").bearer("secret-tok"))
+            let r_pg = http.call_exchange(http.TestReq.get("/api/page?target=alpha-note").bearer("secret-tok"))
             assert r_pg.status == 200u16 && (r_pg.body_text()?).contains("Alpha HTTP")
-            let r_404 = http.call_req(http.TestReq.get("/api/page?target=missing").bearer("secret-tok"))
+            let r_404 = http.call_exchange(http.TestReq.get("/api/page?target=missing").bearer("secret-tok"))
             assert r_404.status == 404u16
-            let r_q400 = http.call_req(http.TestReq.get("/api/search").bearer("tok"))
+            let r_q400 = http.call_exchange(http.TestReq.get("/api/search").bearer("tok"))
             assert r_q400.status == 401u16
-            let r_q400_ok = http.call_req(http.TestReq.get("/api/search").bearer("secret-tok"))
+            let r_q400_ok = http.call_exchange(http.TestReq.get("/api/search").bearer("secret-tok"))
             assert r_q400_ok.status == 400u16
-            let r_log = http.call_req(
+            let r_log = http.call_exchange(
                 http.TestReq.post("/api/log")
                     .bearer("secret-tok")
                     .body_json("{\"verb\":\"lint\",\"summary\":\"rest log\"}"),
             )
             assert r_log.status == 200u16 && (r_log.body_text()?).contains("rest log")
-            let r_in = http.call_req(
+            let r_in = http.call_exchange(
                 http.TestReq.post("/api/inbox")
                     .bearer("secret-tok")
                     .body_json("{\"slug\":\"rest-drop\",\"content\":\"draft\"}"),
@@ -106,16 +110,20 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
         }
 
         // Unauthenticated localhost mode blocks untrusted Origin and Host.
-        provide { kura_runtime.OfflineEmbedder, KuraHttpApp("h1", "") } {
+        let o_cache = kura_runtime.KuraCache.new("h1", true)
+        let .Ok(o_mcp) = KuraMcpHttp.new("", DEFAULT_HTTP_MAX_BODY) else { kura_runtime.release_http_cache(move o_cache); assert false; return }
+        let o_br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: "h1", enabled: false })
+        defer { kura_runtime.release_http_cache(move o_cache); release_mcp_http(move o_mcp); o_br.release() }
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange("h1", "", true, DEFAULT_HTTP_MAX_BODY, o_cache, o_mcp, o_br, "") } {
             let disc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{${meta26}}}"
-            let r_bad_orig = http.call_req(
+            let r_bad_orig = http.call_exchange(
                 http.TestReq.post("/mcp")
                     .header("Accept", dual_accept)
                     .header("Origin", "https://attacker.example")
                     .body_json(disc),
             )
             assert r_bad_orig.status == 403u16
-            let r_ok_orig = http.call_req(
+            let r_ok_orig = http.call_exchange(
                 http.TestReq.post("/mcp")
                     .header("Accept", dual_accept)
                     .header("Origin", "http://localhost:3000")
@@ -124,25 +132,25 @@ test "KuraHttpApp serves Streamable HTTP MCP, auth, origin checks, and REST API"
             assert r_ok_orig.status == 200u16
             assert (r_ok_orig.header("Access-Control-Allow-Origin") ?? "") == "http://localhost:3000"
             assert (r_ok_orig.header("Vary") ?? "") == "Origin"
-            let r_no_orig = http.call_req(
+            let r_no_orig = http.call_exchange(
                 http.TestReq.post("/mcp").header("Accept", dual_accept).body_json(disc),
             )
             assert r_no_orig.status == 200u16
             assert r_no_orig.header("Access-Control-Allow-Origin") is .None
-            let r_reb = http.call_req(http.TestReq.get("/api/search?q=alpha&rebuild=true"))
+            let r_reb = http.call_exchange(http.TestReq.get("/api/search?q=alpha&rebuild=true"))
             assert r_reb.status == 400u16 && (r_reb.body_text()?).contains("POST /api/maintain")
-            let r_nc = http.call_req(http.TestReq.get("/api/search?q=alpha&no_cache=true"))
+            let r_nc = http.call_exchange(http.TestReq.get("/api/search?q=alpha&no_cache=true"))
             assert r_nc.status == 400u16 && (r_nc.body_text()?).contains("POST /api/maintain")
-            let r_rest_cors = http.call_req(http.TestReq.get("/api/pages").header("Origin", "http://localhost:3000"))
+            let r_rest_cors = http.call_exchange(http.TestReq.get("/api/pages").header("Origin", "http://localhost:3000"))
             assert r_rest_cors.status == 200u16 && r_rest_cors.header("Access-Control-Allow-Origin") is .None
-            let r_opt = http.call_req(http.TestReq.options("/mcp").header("Origin", "http://127.0.0.1:7331"))
+            let r_opt = http.call_exchange(http.TestReq.options("/mcp").header("Origin", "http://127.0.0.1:7331"))
             assert r_opt.status == 204u16
             assert (r_opt.header("Access-Control-Allow-Origin") ?? "") == "http://127.0.0.1:7331"
-            assert http.call_req(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "evil.example").body_json(disc)).status == 403u16
-            assert http.call_req(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "127.0.0.1.evil.example").body_json(disc)).status == 403u16
-            assert http.call_req(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "127.0.0.1:7331").body_json(disc)).status == 200u16
-            assert http.call_req(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "localhost").body_json(disc)).status == 200u16
-            assert http.call_req(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "[::1]:7331").body_json(disc)).status == 200u16
+            assert http.call_exchange(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "evil.example").body_json(disc)).status == 403u16
+            assert http.call_exchange(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "127.0.0.1.evil.example").body_json(disc)).status == 403u16
+            assert http.call_exchange(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "127.0.0.1:7331").body_json(disc)).status == 200u16
+            assert http.call_exchange(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "localhost").body_json(disc)).status == 200u16
+            assert http.call_exchange(http.TestReq.post("/mcp").header("Accept", dual_accept).header("Host", "[::1]:7331").body_json(disc)).status == 200u16
         }
     }
 }
@@ -194,35 +202,39 @@ test "kura_runtime.KuraCache concurrent unlocked reads, mode strict|recall, tele
 
         // 2. KURA_NO_TELEMETRY / telemetry_enabled=false writes zero telemetry, and mode strict|recall + 400/-32602 work.
         let tel_path = kura_core.join_rel(root, ".cache/kura-telemetry.jsonl")
-        provide { kura_runtime.OfflineEmbedder, KuraHttpAppLive(root, "tok", false) } {
-            let bad_s = http.call_req(http.TestReq.get("/api/search?q=mesh&mode=bad").bearer("tok"))
+        let l_cache = kura_runtime.KuraCache.new(root, false)
+        let .Ok(l_mcp) = KuraMcpHttp.new("tok", DEFAULT_HTTP_MAX_BODY) else { kura_runtime.release_http_cache(move l_cache); assert false; return }
+        let l_br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: false })
+        defer { kura_runtime.release_http_cache(move l_cache); release_mcp_http(move l_mcp); l_br.release() }
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange(root, "tok", false, DEFAULT_HTTP_MAX_BODY, l_cache, l_mcp, l_br, "") } {
+            let bad_s = http.call_exchange(http.TestReq.get("/api/search?q=mesh&mode=bad").bearer("tok"))
             assert bad_s.status == 400u16
 
-            let strict_s = http.call_req(http.TestReq.get("/api/search?q=mesh+routing+extra+missing+term&mode=strict").bearer("tok"))
+            let strict_s = http.call_exchange(http.TestReq.get("/api/search?q=mesh+routing+extra+missing+term&mode=strict").bearer("tok"))
             assert strict_s.status == 200u16 && !(strict_s.body_text()?).contains("alpha-mesh")
 
-            let recall_s = http.call_req(http.TestReq.get("/api/search?q=mesh+routing+extra+missing+term&mode=recall").bearer("tok"))
+            let recall_s = http.call_exchange(http.TestReq.get("/api/search?q=mesh+routing+extra+missing+term&mode=recall").bearer("tok"))
             assert recall_s.status == 200u16 && (recall_s.body_text()?).contains("alpha-mesh")
 
-            let bad_ms = http.call_req(http.TestReq.post("/api/memory/search").bearer("tok").body_json("{\"query\":\"Aurora\",\"mode\":\"invalid\"}"))
+            let bad_ms = http.call_exchange(http.TestReq.post("/api/memory/search").bearer("tok").body_json("{\"query\":\"Aurora\",\"mode\":\"invalid\"}"))
             assert bad_ms.status == 400u16
-            let rec_ms = http.call_req(http.TestReq.post("/api/memory/search").bearer("tok").body_json("{\"query\":\"Aurora cluster extra missing\",\"mode\":\"recall\"}"))
+            let rec_ms = http.call_exchange(http.TestReq.post("/api/memory/search").bearer("tok").body_json("{\"query\":\"Aurora cluster extra missing\",\"mode\":\"recall\"}"))
             assert rec_ms.status == 200u16 && (rec_ms.body_text()?).contains("Aurora")
 
-            let bad_rc = http.call_req(http.TestReq.post("/api/recall").bearer("tok").body_json("{\"query\":\"Aurora\",\"mode\":\"nope\"}"))
+            let bad_rc = http.call_exchange(http.TestReq.post("/api/recall").bearer("tok").body_json("{\"query\":\"Aurora\",\"mode\":\"nope\"}"))
             assert bad_rc.status == 400u16
-            let ok_rc = http.call_req(http.TestReq.post("/api/recall").bearer("tok").body_json("{\"query\":\"Aurora extra missing\",\"mode\":\"recall\"}"))
+            let ok_rc = http.call_exchange(http.TestReq.post("/api/recall").bearer("tok").body_json("{\"query\":\"Aurora extra missing\",\"mode\":\"recall\"}"))
             assert ok_rc.status == 200u16 && (ok_rc.body_text()?).contains("Aurora")
 
             let meta26_s = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
-            let mcp_bad_mode = http.call_req(
+            let mcp_bad_mode = http.call_exchange(
                 http.TestReq.post("/mcp").bearer("tok")
                     .header("Accept", "application/json, text/event-stream")
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"mesh\",\"mode\":\"bogus\"},${meta26_s}}}"),
             )
             assert mcp_bad_mode.status == 200u16 && (mcp_bad_mode.body_text()?).contains("-32602")
 
-            let mcp_recall = http.call_req(
+            let mcp_recall = http.call_exchange(
                 http.TestReq.post("/mcp").bearer("tok")
                     .header("Accept", "application/json, text/event-stream")
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"kura_recall\",\"arguments\":{\"query\":\"Aurora extra missing\",\"mode\":\"recall\"},${meta26_s}}}"),
@@ -231,27 +243,27 @@ test "kura_runtime.KuraCache concurrent unlocked reads, mode strict|recall, tele
 
             // Write new page via POST /api/write invalidates cache so immediate search finds it.
             let p_b = "---\nid: beta-node\ntitle: Beta Node\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [beta]\n---\n\nBeta distributed cache.\n"
-            let w_resp = http.call_req(
+            let w_resp = http.call_exchange(
                 http.TestReq.post("/api/write").bearer("tok")
                     .body_json(std.json.encode(WriteApiArgs { path: "systems/beta-node.md", content: p_b, sync_index: .Some(false) })),
             )
             assert w_resp.status == 200u16
-            let s_beta = http.call_req(http.TestReq.get("/api/search?q=Beta+Node").bearer("tok"))
+            let s_beta = http.call_exchange(http.TestReq.get("/api/search?q=Beta+Node").bearer("tok"))
             assert s_beta.status == 200u16 && (s_beta.body_text()?).contains("beta-node")
         }
         assert !kura_core.fs_exists(tel_path)
 
         // 3. Write-time MCP embed hooks + dry_run skip + index.md skip + promote dual-embed.
         let meta26 = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
-        provide { MockHttpEmbedder, KuraHttpAppLive(root, "tok", false) } {
-            let dry_w = http.call_req(
+        provide { MockHttpEmbedder, KuraHttpExchange(root, "tok", false, DEFAULT_HTTP_MAX_BODY, l_cache, l_mcp, l_br, "") } {
+            let dry_w = http.call_exchange(
                 http.TestReq.post("/mcp").bearer("tok")
                     .header("Accept", "application/json, text/event-stream")
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Dry run memory must not embed.\",\"dry_run\":true},${meta26}}}"),
             )
             assert dry_w.status == 200u16 && !kura_core.has_vectors(root, "mem")
 
-            let save_w = http.call_req(
+            let save_w = http.call_exchange(
                 http.TestReq.post("/mcp").bearer("tok")
                     .header("Accept", "application/json, text/event-stream")
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"text\":\"Gamma vector hook memory.\"},${meta26}}}"),
@@ -260,7 +272,7 @@ test "kura_runtime.KuraCache concurrent unlocked reads, mode strict|recall, tele
 
             let p_c = "---\nid: gamma-page\ntitle: Gamma Page\nkind: note\ndomain: systems\nstatus: active\nconfidence: high\nupdated: 2026-12-25\ntags: [gamma]\n---\n\nGamma vector wiki page.\n"
             let w_args = std.json.encode(WriteApiArgs { path: "systems/gamma-page.md", content: p_c, sync_index: .Some(false) })
-            let mcp_w = http.call_req(
+            let mcp_w = http.call_exchange(
                 http.TestReq.post("/mcp").bearer("tok")
                     .header("Accept", "application/json, text/event-stream")
                     .body_json("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_write\",\"arguments\":${w_args},${meta26}}}"),
@@ -268,7 +280,7 @@ test "kura_runtime.KuraCache concurrent unlocked reads, mode strict|recall, tele
             assert mcp_w.status == 200u16 && kura_core.load_vectors_for_kind(root, "doc").contains("gamma-page")
 
             // Reject caller-supplied embed_url override over HTTP (SSRF/exfiltration guard).
-            let ssrf = http.call_req(
+            let ssrf = http.call_exchange(
                 http.TestReq.post("/api/embed/sync").bearer("tok")
                     .body_json("{\"kind\":\"all\",\"embed_url\":\"http://169.254.169.254/\"}"),
             )
@@ -344,14 +356,14 @@ test "soul backrun fingerprint dedup, secret guard, proposal lifecycle, and disc
         let cache = kura_runtime.KuraCache.new(root, false)
         let .Ok(mcp_http) = KuraMcpHttp.new("tok", DEFAULT_HTTP_MAX_BODY) else { assert false; return }
         defer { kura_runtime.release_http_cache(move cache); release_mcp_http(move mcp_http) }
-        provide { kura_runtime.OfflineEmbedder, KuraHttpAppShared(root, "tok", false, cache, mcp_http, bh1) } {
-            let post_ok = http.call_req(http.TestReq.post("/api/soul/proposal").bearer("tok").body_json("{\"base_sha256\":\"${fp1}\",\"content\":\"# Trimmed Soul\\nCompact rule.\\n\"}"))
+        provide { kura_runtime.OfflineEmbedder, KuraHttpExchange(root, "tok", false, DEFAULT_HTTP_MAX_BODY, cache, mcp_http, bh1, "") } {
+            let post_ok = http.call_exchange(http.TestReq.post("/api/soul/proposal").bearer("tok").body_json("{\"base_sha256\":\"${fp1}\",\"content\":\"# Trimmed Soul\\nCompact rule.\\n\"}"))
             assert post_ok.status == 200u16 && (post_ok.body_text()?).contains("\"status\":\"ready\"")
-            let rp = http.call_req(http.TestReq.get("/api/soul/proposal").bearer("tok"))
+            let rp = http.call_exchange(http.TestReq.get("/api/soul/proposal").bearer("tok"))
             assert rp.status == 200u16 && (rp.body_text()?).contains("\"status\":\"ready\"")
-            let rs = http.call_req(http.TestReq.get("/api/soul/status").bearer("tok"))
+            let rs = http.call_exchange(http.TestReq.get("/api/soul/status").bearer("tok"))
             assert rs.status == 200u16 && (rs.body_text()?).contains("drifted")
-            let ry = http.call_req(http.TestReq.post("/api/soul/sync").bearer("tok"))
+            let ry = http.call_exchange(http.TestReq.post("/api/soul/sync").bearer("tok"))
             assert ry.status == 200u16 && (ry.body_text()?).contains("\"changed\":1")
         }
         assert (std.sys.Fs.read_text(kura_core.join_rel(root, "soul.md"))?) == soul_txt

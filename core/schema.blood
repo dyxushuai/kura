@@ -1,0 +1,37 @@
+/// Single source of truth for Kura domain enums, search defaults, and `.cache/*` relative paths.
+namespace kura_core
+
+pub const SEARCH_MODE_ENUM: [str; 2] = ["strict", "recall"]
+pub const MEMORY_KIND_ENUM: [str; 7] = ["profile", "preference", "rule", "fact", "procedure", "episode", "wiki_pointer"]
+pub const MEMORY_STATE_ENUM: [str; 4] = ["candidate", "active", "superseded", "archived"]
+pub const MEMORY_ORIGIN_ENUM: [str; 2] = ["agent", "inferred"]
+pub const WIKI_KIND_ENUM: [str; 6] = ["index", "entity", "concept", "case", "note", "reference"]
+pub const WIKI_STATUS_ENUM: [str; 4] = ["draft", "active", "stale", "superseded"]
+pub const LOG_VERB_ENUM: [str; 3] = ["ingest", "query", "lint"]
+
+pub const DEFAULT_MEM_MIN_SCORE: f64 = 0.5
+pub const DEFAULT_WIKI_MIN_SCORE: f64 = 1.2
+pub const DEFAULT_MEM_TOP: u64 = 8
+pub const DEFAULT_WIKI_TOP: u64 = 5
+
+pub const CACHE_WIKI_DB_REL: str = ".cache/kura.sqlite"
+pub const CACHE_MEM_DB_REL: str = ".cache/kura-memory.sqlite"
+pub const CACHE_VEC_DB_REL: str = ".cache/kura-vectors.sqlite"
+pub const CACHE_SERVE_JSON_REL: str = ".cache/kura-serve.json"
+pub const CACHE_PROPOSAL_REL: str = ".cache/soul-trim-proposal.md"
+
+pub fn str_in_enum(val: str, items: [str]) -> bool {
+    for item in items {
+        if val == item { return true }
+    }
+    false
+}
+
+pub fn resolve_search_min_score(mode_raw: str, explicit: Option<f64>, default_strict: f64) -> Result<(SearchMode, f64), str> {
+    let mode_val = parse_search_mode(mode_raw)?
+    let min_score = match explicit {
+        .Some(v) => v,
+        .None => if mode_val == .Recall { 0.0 } else { default_strict },
+    }
+    .Ok((mode_val, min_score))
+}

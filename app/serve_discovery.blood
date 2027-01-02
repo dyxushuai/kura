@@ -1,7 +1,7 @@
 /// Loopback discovery file management and symlink-safe regular-file checks for `kura serve`.
 namespace kura_cli
 
-pub const DISCOVERY_REL: str = ".cache/kura-serve.json"
+pub const DISCOVERY_REL: str = kura_core.CACHE_SERVE_JSON_REL
 
 @derive(std.Json)
 priv struct ServeDiscovery {

@@ -271,37 +271,6 @@ priv fn handle_api_sync_index(req: http.Request, svc: kura_runtime.KuraService) 
     json_raw_resp(st, std.json.encode(payload))
 }
 
-priv fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    let big = http.RoutePolicy { max_body: .Some(DEFAULT_HTTP_MAX_BODY) }
-    b.add(.Get, "/health", 1u32)?
-    b.add(.Post, "/mcp", 2u32, big)?
-    b.add(.Delete, "/mcp", 3u32)?
-    b.add(.Get, "/mcp", 4u32)?
-    b.add(.Options, "/mcp", 5u32)?
-    b.add(.Get, "/api/pages", 10u32)?
-    b.add(.Get, "/api/search", 11u32)?
-    b.add(.Post, "/api/search", 18u32, big)?
-    b.add(.Get, "/api/page", 12u32)?
-    b.add(.Post, "/api/write", 13u32, big)?
-    b.add(.Post, "/api/inbox", 14u32, big)?
-    b.add(.Post, "/api/log", 15u32)?
-    b.add(.Get, "/api/validate", 16u32)?
-    b.add(.Post, "/api/maintain", 17u32)?
-    b.add(.Get, "/api/memory/list", 20u32)?
-    b.add(.Post, "/api/memory/search", 21u32)?
-    b.add(.Post, "/api/memory/save", 22u32, big)?
-    b.add(.Post, "/api/memory/forget", 23u32)?
-    b.add(.Post, "/api/memory/promote", 24u32, big)?
-    b.add(.Post, "/api/recall", 25u32)?
-    b.add(.Post, "/api/embed/sync", 26u32)?
-    b.add(.Get, "/api/stats", 27u32)?
-    b.add(.Post, "/api/sync-index", 28u32)?
-    b.add(.Get, "/api/soul/status", 29u32)?
-    b.add(.Post, "/api/soul/sync", 30u32)?
-    b.add(.Get, "/api/soul/proposal", 31u32)?
-    b.add(.Post, "/api/soul/proposal", 32u32, big)?
-}
-
 priv fn dispatch_http_route(
     mut req: http.Request,
     root: str,
@@ -393,42 +362,6 @@ priv fn dispatch_http_route(
         _ => http.Response.status(404u16),
     }
     if is_mcp { attach_localhost_cors(cors_orig, move resp) } else { resp }
-}
-
-layer KuraHttpApp(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
-    let cache: kura_runtime.KuraCache = kura_runtime.KuraCache.new(root, true)
-    defer kura_runtime.release_http_cache(move cache)
-    let mcp_opt: Option<KuraMcpHttp> = new_mcp_http_opt(token, DEFAULT_HTTP_MAX_BODY)
-    defer release_mcp_http_opt(move mcp_opt)
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response {
-        let .Some(mcp_http) = mcp_opt else { return json_err_resp(500u16, "mcp.http.Server unavailable") }
-        let br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: false })
-        defer br.release()
-        dispatch_http_route(mut req, root, token, true, cache, mcp_http, br, kura_runtime.initial_backrun_status(false, ""))
-    }
-}
-
-layer KuraHttpAppLive(root: str, token: str, telemetry_enabled: bool): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
-    let cache: kura_runtime.KuraCache = kura_runtime.KuraCache.new(root, telemetry_enabled)
-    defer kura_runtime.release_http_cache(move cache)
-    let mcp_opt: Option<KuraMcpHttp> = new_mcp_http_opt(token, DEFAULT_HTTP_MAX_BODY)
-    defer release_mcp_http_opt(move mcp_opt)
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response {
-        let .Some(mcp_http) = mcp_opt else { return json_err_resp(500u16, "mcp.http.Server unavailable") }
-        let br = kura_runtime.SoulBackrunHandle.new(kura_runtime.SoulBackrunConfig { root: root.clone(), enabled: false })
-        defer br.release()
-        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, mcp_http, br, kura_runtime.initial_backrun_status(false, ""))
-    }
-}
-
-layer KuraHttpAppShared(root: str, token: str, telemetry_enabled: bool, cache: kura_runtime.KuraCache, mcp_http: KuraMcpHttp, backrun: kura_runtime.SoulBackrunHandle): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kura_runtime.KuraEmbedder } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_http_routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response {
-        let bst = if req.route_id == 1u32 { backrun.snapshot() } else { kura_runtime.initial_backrun_status(false, "") }
-        dispatch_http_route(mut req, root, token, telemetry_enabled, cache, mcp_http, backrun, bst)
-    }
 }
 
 pub fn run_http_server(cfg: HttpServerConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, kura_runtime.KuraEmbedder } {

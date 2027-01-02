@@ -83,13 +83,9 @@ pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, kura_core.MemorySear
         return .Err(jsonrpc.RpcError.invalid_params("invalid memory_search arguments"))
     }
     let mode_raw = args.mode ?? ""
-    let mode_val = match kura_core.parse_search_mode(mode_raw) {
-        .Ok(m) => m,
+    let (_, min_score) = match kura_core.resolve_search_min_score(mode_raw, args.min_score, kura_core.DEFAULT_MEM_MIN_SCORE) {
+        .Ok(p) => p,
         .Err(msg) => return .Err(jsonrpc.RpcError.invalid_params(msg)),
-    }
-    let min_score = match args.min_score {
-        .Some(v) => v,
-        .None => if mode_val == .Recall { 0.0 } else { 0.5 },
     }
     let proj = args.project ?? ""
     .Ok((args.query, kura_core.MemorySearchOptions {
@@ -99,7 +95,7 @@ pub fn mcp_parse_mem_search(args_json: str) -> Result<(str, kura_core.MemorySear
         include_candidates: args.include_candidates ?? false,
         include_archived: args.include_archived ?? false,
         all_scopes: args.all_scopes ?? false,
-        top: std.num.min(args.top ?? 8, kura_core.MAX_SEARCH_TOP),
+        top: std.num.min(args.top ?? kura_core.DEFAULT_MEM_TOP, kura_core.MAX_SEARCH_TOP),
         min_score,
         mode: mode_raw,
     }, proj))
